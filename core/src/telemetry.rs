@@ -70,6 +70,13 @@ pub struct TelemetrySnapshot {
     /// finished turn. Cleared by the next snapshot the transcript itself
     /// produces. Always `false` for tails without that fallback.
     pub quiet_timeout: bool,
+    /// `true` when `state` is `Busy` only because background subagents work, or are still to be
+    /// handed back, after the main agent ended its turn (issue #284). Always `false` for tails
+    /// without background agents.
+    pub busy_in_background: bool,
+    /// `true` when `state` is `Idle` because the agent's last entry asks its user something
+    /// (a question, a plan to approve) and waits for the answer (issue #293).
+    pub awaiting_answer: bool,
     /// What the session is about, as far as the agent's own files say
     /// (see [`crate::session_title`]). `None` until a title or a first
     /// prompt has been seen, and for agents that record neither.

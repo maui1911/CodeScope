@@ -71,6 +71,8 @@ fn mid_turn(snapshot: &TelemetrySnapshot) -> Option<TelemetrySnapshot> {
         TelemetrySnapshot {
             state,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             ..snapshot.clone()
         }
     })
@@ -96,6 +98,8 @@ mod tests {
             last_turn_duration: None,
             state,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             title: None,
         }
     }

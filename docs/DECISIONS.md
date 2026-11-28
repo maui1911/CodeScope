@@ -1167,9 +1167,12 @@ board, each with their own CodeScope or another tool that follows the
   there is no tab yet, the item's card on the board. Claude Code
   writes a question or a permission prompt to its transcript only once
   it is answered, so while it waits the session reads as busy, not as
-  in a pending tool call, and it cannot be told apart from a long tool
-  call or a long think
-  (`agents::claude::telemetry`, `agents::codex::telemetry`). The
+  in a pending tool call, and its transcript cannot tell it apart from
+  a long tool call or a long think
+  (`agents::claude::telemetry`, `agents::codex::telemetry`). The bell
+  tells them apart for a Claude Code tab by its terminal title
+  ([ADR-0028](#adr-0028--claude-codes-terminal-title-tells-when-it-waits-on-the-user));
+  the three-minute rule doesn't use that yet. The
   permission mode comes from the phase's agent profile; CodeScope does
   not override it.
 * **Repair.** On a red check, a merge conflict, or a base branch the
@@ -1250,3 +1253,69 @@ board, each with their own CodeScope or another tool that follows the
   stays as it is and is not part of this; a bot that takes board items
   would be a decision of its own.
 * Screens are designed before any of this is built.
+
+## ADR-0028 — Claude Code's terminal title tells when it waits on the user
+
+**Date:** 2026-11-28
+**Status:** Accepted
+
+CodeScope reads a session's activity from its transcript. Claude Code
+(v2.1.332) doesn't always write a question to its transcript before it
+is answered: seen in auto mode after a tool call, the transcript stops
+at an `api-request` line, so the session reads as busy for as long as
+the question is open (#505). And every tool call is a pending tool
+call there, so the bell's *Needs attention* rang for a build running in
+a background tab, but not for that question.
+
+**Decision:** for a Claude Code tab, its terminal title decides a turn
+that its transcript says goes on (`agents::claude::title`,
+`apply_activity_notifications`).
+
+* Claude Code leads its title with `◐`/`◑` while it works, a running
+  tool included, and with `✳` once it stops: at the end of a turn, at a
+  question, at a permission prompt.
+* A busy session or a pending tool call whose title has said `✳` for
+  2 s of that turn waits on the user: the bell's *Needs attention*
+  rings for it, and while CodeScope isn't the active window an OS
+  notification does too. While the title spins it works, and nothing
+  rings. The 2 s pass over the end of a turn whose transcript hasn't
+  been read yet. They count from when the turn goes on, so a prompt
+  sent while `✳` is still up doesn't ring.
+* A question the transcript does have (the idle of #293) waits on the
+  user the same way, so both kinds ring alike. Its dot stays idle.
+* The title counts once it has spun in that session: inside tmux,
+  screen or zellij Claude Code leads with `✳` while it works too. It
+  doesn't count while only background agents work after the turn
+  ended (#284).
+* Other agents, and a title without one of these glyphs, keep the
+  transcript's state. Only their end of turn raises an OS
+  notification, because their pending tool call is every tool call.
+
+**Alternatives:**
+
+* *OSC 7501*, Claude Code's program-status sequence
+  (`state=working|blocked|…`): Claude Code sends it only to a terminal
+  that answers `OSC 7501 ; ?`. Under Windows' ConPTY that answer never
+  reaches it (`programStatus=no (probe: no reply to OSC 7501 ; ?)` in
+  its debug log), while CSI and DCS answers do.
+* *BEL:* with `preferredNotifChannel` at its default `auto`, Claude
+  Code sends nothing to a terminal it doesn't know. Changing that
+  setting is the user's, not CodeScope's, and `terminal_bell` would
+  ring at the end of every turn too.
+* *Busy with nothing new for some minutes*, like the board's *may be
+  waiting*: rings for every long build or long think, and minutes late.
+* *Reading the screen* for "Do you want to proceed?": text that changes
+  with Claude Code's releases.
+
+**Consequences:**
+
+* Relies on undocumented Claude Code details: the glyphs, and that it
+  titles its terminal at all (`CLAUDE_CODE_DISABLE_TERMINAL_TITLE`
+  turns that off). If they change, the title reads as unknown and the
+  bell falls back to the transcript: a question it doesn't have rings
+  nothing again, and every tool call rings.
+* *Needs attention* rings 2 s later than before for a permission
+  prompt.
+* A question the transcript doesn't have still shows a busy dot, and
+  the board's *may be waiting* (ADR-0027) still uses its three-minute
+  rule.

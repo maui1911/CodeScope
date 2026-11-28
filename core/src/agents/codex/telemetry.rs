@@ -272,6 +272,8 @@ impl RolloutParser {
             last_turn_duration: self.last_turn_duration,
             state: self.state,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             title: self.title.clone(),
         })
     }

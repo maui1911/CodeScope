@@ -5249,6 +5249,8 @@ mod tests {
             last_turn_duration: None,
             state: SessionState::Busy,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             title: None,
         };
         stall.observe(Some(&busy), start);
