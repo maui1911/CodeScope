@@ -143,6 +143,8 @@ CODESCOPE_DEV=1 cargo run --bin codescope
 
 The dev build gets its own single-instance lock (Windows) and its own `CodeScope.Dev` config and state folders (projects, settings, layout, logs), and shows `CodeScope [dev]` in the window title with a `[dev]` badge in the titlebar. See `CLAUDE.md` for the exact paths per platform.
 
+Give the variable a name instead of `1` to run more than one dev build: `CODESCOPE_DEV=dogfood` uses `CodeScope.Dev.dogfood` folders and lock of its own, and shows `[dev dogfood]`.
+
 ## Keyboard shortcuts
 
 App chords use `Ctrl+Shift`, never plain `Ctrl+letter`. Plain `Ctrl+letter` belongs to the agent or shell inside the terminal — `Ctrl+W` is backward-kill-word, `Ctrl+R` reverse history search, `Ctrl+T` transpose, `Ctrl+D` EOF — so CodeScope leaves those alone and passes them straight through. On macOS, `Cmd` works in place of `Ctrl`.

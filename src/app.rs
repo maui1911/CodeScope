@@ -8469,7 +8469,7 @@ impl Render for AppShell {
             // this is the one label you want to catch at a glance. The
             // OS window title carries the same marker, see
             // `crate::window_title`.
-            .when(self.paths.dev_mode, |row| {
+            .when_some(self.paths.dev_marker(), |row, marker| {
                 row.child(
                     div()
                         .font(theme::font_mono())
@@ -8477,7 +8477,7 @@ impl Render for AppShell {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::accent(&theme))
                         .flex_none()
-                        .child("[dev]"),
+                        .child(marker),
                 )
             })
             // Flex filler so the version slug pushes to the right edge
