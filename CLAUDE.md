@@ -76,7 +76,7 @@ at process start and redirects (paths come from `AppPaths` accessor
 methods — `projects_file()`, `layout_file()`, `window_file()`,
 `settings_file()`):
 
-- single-instance mutex → `Global\CodeScope.SingleInstance.Dev`
+- single-instance mutex → `Local\CodeScope.SingleInstance.Dev`
   (Windows only)
 - Windows: `%APPDATA%\CodeScope\` → `%APPDATA%\CodeScope.Dev\`
   (`projects.json`, `settings.json`);
@@ -90,6 +90,14 @@ methods — `projects_file()`, `layout_file()`, `window_file()`,
 - window title → `CodeScope [dev]` (taskbar / alt-tab), plus a
   matching accent-coloured `[dev]` badge next to the wordmark in the
   custom titlebar. Installed builds stay `CodeScope`
+
+A name instead of `1` gives a dev slot of its own, so two dev builds
+can run side by side: `CODESCOPE_DEV=dogfood` uses
+`CodeScope.Dev.dogfood` folders, the
+`Local\CodeScope.SingleInstance.Dev.dogfood` mutex and the title
+`CodeScope [dev dogfood]`. Characters other than ASCII letters,
+digits, `-` and `_` become `-`, and the name stops at 32 characters.
+`CODESCOPE_DEV=1` stays the `CodeScope.Dev` slot above.
 
 The Dev store is independent — projects opened in the dev build are
 separate from the installed build's projects. Typical loop: keep the
