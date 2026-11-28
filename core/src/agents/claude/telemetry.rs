@@ -598,6 +598,7 @@ pub fn process_new_lines(
     let mut state = snapshot.as_ref().map_or(SessionState::Unknown, |s| {
         if s.quiet_timeout { SessionState::Busy } else { s.state }
     });
+    let mut awaiting_answer = snapshot.as_ref().is_some_and(|s| s.awaiting_answer);
     let mut model: Option<String> = snapshot.as_ref().and_then(|s| s.model.clone());
     let mut title: Option<SessionTitle> = snapshot.as_ref().and_then(|s| s.title.clone());
     let mut changed = false;
@@ -670,10 +671,12 @@ pub fn process_new_lines(
             // set. Not a fresh prompt either, so `last_user_ts` stays.
             _ if entry.local_command_answer => {
                 state = SessionState::Idle;
+                awaiting_answer = false;
                 changed = true;
             }
             EntryKind::User => {
                 state = SessionState::Busy;
+                awaiting_answer = false;
                 // Anchor for the last-turn duration; tool-result
                 // entries don't reset the anchor (they're internal
                 // to a turn the user already kicked off).
@@ -691,17 +694,17 @@ pub fn process_new_lines(
                 changed = true;
             }
             EntryKind::Assistant => {
-                state = match entry.stop_reason.as_deref() {
+                (state, awaiting_answer) = match entry.stop_reason.as_deref() {
                     // A "tool call" that is really a question to the
                     // human (AskUserQuestion / plan approval) blocks
                     // until they answer — that is idle time, not work
                     // (issue #293). The answer arrives as a
                     // tool-result user entry, which flips the state
                     // back to `Busy` on its own.
-                    Some("tool_use") if entry.awaiting_user_input => SessionState::Idle,
-                    Some("tool_use") => SessionState::PendingToolUse,
-                    Some("end_turn") => SessionState::Idle,
-                    _ => state,
+                    Some("tool_use") if entry.awaiting_user_input => (SessionState::Idle, true),
+                    Some("tool_use") => (SessionState::PendingToolUse, false),
+                    Some("end_turn") => (SessionState::Idle, false),
+                    _ => (state, awaiting_answer),
                 };
 
                 let has_usage = entry.input_tokens > 0
@@ -767,7 +770,9 @@ pub fn process_new_lines(
     // later as a queued `<task-notification>`, followed by a user entry
     // with the agent's hand-back (which flips the state back to `Busy`
     // on its own). Until that entry lands the turn is not over either.
-    if state == SessionState::Idle && (!agents.pending.is_empty() || agents.handback_due) {
+    let busy_in_background =
+        state == SessionState::Idle && (!agents.pending.is_empty() || agents.handback_due);
+    if busy_in_background {
         state = SessionState::Busy;
     }
 
@@ -787,6 +792,8 @@ pub fn process_new_lines(
             last_turn_duration,
             state,
             quiet_timeout: false,
+            busy_in_background,
+            awaiting_answer,
             title,
         });
     } else if title_changed {
@@ -801,6 +808,8 @@ pub fn process_new_lines(
                     last_turn_duration: None,
                     state: SessionState::Unknown,
                     quiet_timeout: false,
+                    busy_in_background: false,
+                    awaiting_answer: false,
                     title,
                 });
             }
@@ -1276,7 +1285,9 @@ mod tests {
         let mut last_user_ts = None;
         read_lines(&path.to_path_buf(), &mut tail, &mut snap, &mut last_user_ts);
 
-        assert_eq!(snap.unwrap().state, SessionState::Idle);
+        let snap = snap.unwrap();
+        assert_eq!(snap.state, SessionState::Idle);
+        assert!(snap.awaiting_answer);
     }
 
     #[test]
@@ -1296,7 +1307,9 @@ mod tests {
         let mut last_user_ts = None;
         read_lines(&path.to_path_buf(), &mut tail, &mut snap, &mut last_user_ts);
 
-        assert_eq!(snap.unwrap().state, SessionState::Idle);
+        let snap = snap.unwrap();
+        assert_eq!(snap.state, SessionState::Idle);
+        assert!(snap.awaiting_answer);
     }
 
     #[test]
@@ -1360,7 +1373,9 @@ mod tests {
         let mut last_user_ts = None;
         read_lines(&path.to_path_buf(), &mut tail, &mut snap, &mut last_user_ts);
 
-        assert_eq!(snap.unwrap().state, SessionState::Busy);
+        let snap = snap.unwrap();
+        assert_eq!(snap.state, SessionState::Busy);
+        assert!(!snap.awaiting_answer);
     }
 
     #[test]
@@ -1567,18 +1582,29 @@ mod tests {
         // Catch-up read first, so the launch below is seen live.
         process_new_lines(&path, &mut tail, &mut snap, &mut last_user_ts, &mut agents);
 
-        // Main agent spawns a background subagent and then wraps up
-        // its own turn — the state must not go green yet.
-        append_lines(&path, &[LAUNCH, END_TURN]);
+        append_lines(&path, &[LAUNCH]);
         process_new_lines(&path, &mut tail, &mut snap, &mut last_user_ts, &mut agents);
         assert_eq!(snap.as_ref().unwrap().state, SessionState::Busy);
+        assert!(!snap.as_ref().unwrap().busy_in_background, "the main agent still works");
+
+        // Main agent spawns a background subagent and then wraps up
+        // its own turn — the state must not go green yet.
+        append_lines(&path, &[END_TURN]);
+        process_new_lines(&path, &mut tail, &mut snap, &mut last_user_ts, &mut agents);
+        assert_eq!(snap.as_ref().unwrap().state, SessionState::Busy);
+        assert!(snap.as_ref().unwrap().busy_in_background);
 
         // Subagent reports back; the main agent's next end_turn is
         // the real idle.
-        append_lines(&path, &[NOTIFICATION, END_TURN]);
+        append_lines(&path, &[NOTIFICATION]);
+        process_new_lines(&path, &mut tail, &mut snap, &mut last_user_ts, &mut agents);
+        assert!(!snap.as_ref().unwrap().busy_in_background, "the hand-back turn is the main's");
+        append_lines(&path, &[END_TURN]);
         process_new_lines(&path, &mut tail, &mut snap, &mut last_user_ts, &mut agents);
         assert!(agents.pending.is_empty());
         assert_eq!(snap.as_ref().unwrap().state, SessionState::Idle);
+        assert!(!snap.as_ref().unwrap().busy_in_background);
+        assert!(!snap.as_ref().unwrap().awaiting_answer, "an ended turn asks nothing");
     }
 
     #[test]
@@ -1813,6 +1839,7 @@ mod tests {
         append_lines(&path, &[END_TURN]);
         process_new_lines(&path, &mut tail, &mut snap, &mut last_user_ts, &mut agents);
         assert_eq!(snap.as_ref().unwrap().state, SessionState::Busy);
+        assert!(snap.as_ref().unwrap().busy_in_background, "the hand-back is still to come");
 
         append_lines(
             &path,

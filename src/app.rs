@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use codescope_core::agents::claude::title as claude_title;
 use codescope_core::{
     AppPaths, FontSettings, LayoutState, ProjectsConfig, Session, SessionManager, Settings, Theme,
     WindowState, now_iso8601,
@@ -1064,8 +1065,9 @@ pub struct AppShell {
     /// after each telemetry tick to match `telemetry_tails`, so a
     /// rotated/closed session doesn't leak.
     last_session_state: HashMap<String, codescope_core::SessionState>,
-    /// Cross-platform OS-toast notifier for the "turn complete"
-    /// signal. Port of C# `WindowsIdleToastNotifier`. Owns its own
+    claude_title_watches: HashMap<String, claude_title::TitleWatch>,
+    /// Cross-platform OS-toast notifier for the "turn complete" and
+    /// "needs attention" signals. Port of C# `WindowsIdleToastNotifier`. Owns its own
     /// 2 s per-session de-dupe so the FS-watcher and poll-fallback
     /// re-fires don't stack two toasts. Actual `Notification::show()`
     /// runs on the background executor in [`Self::apply_activity_notifications`]
@@ -1861,6 +1863,7 @@ impl AppShell {
             text_blink_phase: true,
             notifications: crate::notifications::Notifications::new(),
             last_session_state: HashMap::new(),
+            claude_title_watches: HashMap::new(),
             idle_notifier: crate::idle_notifier::IdleNotifier::new(),
             window_active_cached: true,
             telemetry_tails: HashMap::new(),
@@ -7216,9 +7219,14 @@ impl AppShell {
     ///
     /// - `* → PendingToolUse` (where previous state ≠ `PendingToolUse`)
     ///   → `SessionWaiting` "Needs attention" / "Agent paused on a tool
-    ///   prompt."
+    ///   prompt." For a Claude Code tab, its terminal title decides a
+    ///   turn that goes on, and a question in its transcript counts as
+    ///   waiting too (#505, `claude::title::TitleWatch`).
     /// - `(Busy | PendingToolUse) → Idle` → `SessionReady` "Ready" /
     ///   "Turn complete[ · <turn-duration>]".
+    ///
+    /// While the window isn't active, the end of a turn and a wait the
+    /// title or the transcript confirms also raise an OS toast.
     ///
     /// Suppresses the notification when the tab is the one the user is
     /// currently looking at (focused group's active tab) — bell noise
@@ -7255,6 +7263,8 @@ impl AppShell {
         // The String clone of the session id only happens on a real
         // transition, not on the 4× per second no-op poll.
         let mut state_updates: Vec<(String, codescope_core::SessionState)> = Vec::new();
+        let mut watch_updates: Vec<(String, claude_title::TitleWatch)> = Vec::new();
+        let now = Instant::now();
 
         for group in &self.groups {
             for tab in &group.tabs {
@@ -7265,7 +7275,17 @@ impl AppShell {
                     .get(sid)
                     .copied()
                     .unwrap_or(codescope_core::SessionState::Unknown);
-                let state = notified_state(&snap);
+                let title = tab
+                    .agent_id
+                    .filter(|agent| *agent == codescope_core::AgentId::Claude)
+                    .and_then(|_| tab.terminal.read(cx).title())
+                    .and_then(claude_title::title_activity);
+                let watch_before = self.claude_title_watches.get(sid).copied().unwrap_or_default();
+                let mut watch = watch_before;
+                let state = tracked_state(&snap, title, &mut watch, now);
+                if watch != watch_before {
+                    watch_updates.push((sid.to_string(), watch));
+                }
                 if prev == state {
                     continue;
                 }
@@ -7275,30 +7295,16 @@ impl AppShell {
                 // the immutable `&self.groups` borrow).
                 state_updates.push((sid.to_string(), state));
 
-                // OS-level "turn complete" toast: fires on
-                // `(Busy | PendingToolUse) → Idle` regardless of which
-                // tab is currently focused. The gate is "user is not
-                // looking at the app window" — there's no point
-                // pinging the OS if the user is already staring at
-                // CodeScope. Matches the C# `IdleNotifier` placement
-                // *before* the SelectedTab suppression check.
+                // OS-level toast for a finished turn or a confirmed
+                // wait, regardless of which tab is currently focused.
+                // The gate is "user is not looking at the app window" —
+                // there's no point pinging the OS if the user is
+                // already staring at CodeScope. Matches the C#
+                // `IdleNotifier` placement *before* the SelectedTab
+                // suppression check.
                 if !self.window_active_cached
-                    && matches!(
-                        (prev, state),
-                        (
-                            codescope_core::SessionState::Busy
-                                | codescope_core::SessionState::PendingToolUse,
-                            codescope_core::SessionState::Idle
-                        )
-                    )
+                    && let Some(detail) = os_toast_detail(prev, state, &snap, &watch)
                 {
-                    let detail = match snap.last_turn_duration {
-                        Some(d) => format!(
-                            "Turn complete · {}",
-                            codescope_core::ClaudeTranscriptTail::format_duration(d)
-                        ),
-                        None => "Turn complete.".to_string(),
-                    };
                     pending_toasts.push((
                         sid.to_string(),
                         tab.title.to_string(),
@@ -7313,7 +7319,7 @@ impl AppShell {
                     continue;
                 }
                 if let Some((kind, title, detail)) =
-                    classify_activity_transition(prev, &snap)
+                    classify_activity_transition(prev, state, snap.last_turn_duration)
                 {
                     pending.push(Pending {
                         kind,
@@ -7345,10 +7351,19 @@ impl AppShell {
         for (sid, state) in state_updates {
             self.last_session_state.insert(sid, state);
         }
+        for (sid, watch) in watch_updates {
+            if watch == claude_title::TitleWatch::default() {
+                self.claude_title_watches.remove(&sid);
+            } else {
+                self.claude_title_watches.insert(sid, watch);
+            }
+        }
         // Reap entries whose tail no longer exists (session closed or
         // rotated). Keeps the map bounded and resets first-observation
         // semantics for a re-adopted session.
         self.last_session_state
+            .retain(|sid, _| self.telemetry_tails.contains_key(sid));
+        self.claude_title_watches
             .retain(|sid, _| self.telemetry_tails.contains_key(sid));
 
         for p in pending {
@@ -10133,41 +10148,75 @@ fn notified_state(snap: &codescope_core::TelemetrySnapshot) -> codescope_core::S
     if snap.quiet_timeout { codescope_core::SessionState::Busy } else { snap.state }
 }
 
+fn tracked_state(
+    snap: &codescope_core::TelemetrySnapshot,
+    title: Option<claude_title::TitleActivity>,
+    watch: &mut claude_title::TitleWatch,
+    now: Instant,
+) -> codescope_core::SessionState {
+    let state = if snap.awaiting_answer {
+        codescope_core::SessionState::PendingToolUse
+    } else {
+        notified_state(snap)
+    };
+    let title = title.filter(|_| snap.awaiting_answer || !snap.busy_in_background);
+    watch.state_at(state, title, now)
+}
+
+fn os_toast_detail(
+    prev: codescope_core::SessionState,
+    state: codescope_core::SessionState,
+    snap: &codescope_core::TelemetrySnapshot,
+    watch: &claude_title::TitleWatch,
+) -> Option<String> {
+    use codescope_core::SessionState::*;
+    let waits_on_user = snap.awaiting_answer || watch.saw_stop();
+    match (prev, state) {
+        (Busy | PendingToolUse, Idle) => Some(turn_complete_detail(snap.last_turn_duration)),
+        (p, PendingToolUse) if p != PendingToolUse && waits_on_user => {
+            Some("Needs attention.".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn turn_complete_detail(last_turn_duration: Option<Duration>) -> String {
+    match last_turn_duration {
+        Some(d) => format!(
+            "Turn complete · {}",
+            codescope_core::ClaudeTranscriptTail::format_duration(d)
+        ),
+        None => "Turn complete.".to_string(),
+    }
+}
+
 /// Pure transition classifier for the bell notification — extracted so
 /// the small state machine can be unit-tested without an `AppShell`.
 ///
-/// Returns `Some((kind, title, detail))` when the `prev → snap.state`
+/// Returns `Some((kind, title, detail))` when the `prev → state`
 /// transition warrants a bell entry, `None` otherwise. The set of
 /// firing transitions mirrors C#
 /// `MainViewModel.PushActivityNotification`.
 fn classify_activity_transition(
     prev: codescope_core::SessionState,
-    snap: &codescope_core::TelemetrySnapshot,
+    state: codescope_core::SessionState,
+    last_turn_duration: Option<Duration>,
 ) -> Option<(crate::notifications::NotificationKind, &'static str, String)> {
     use codescope_core::SessionState::*;
-    if prev == snap.state {
+    if prev == state {
         return None;
     }
-    match (prev, snap.state) {
+    match (prev, state) {
         (p, PendingToolUse) if p != PendingToolUse => Some((
             crate::notifications::NotificationKind::SessionWaiting,
             "Needs attention",
             "Agent paused on a tool prompt.".to_string(),
         )),
-        (Busy | PendingToolUse, Idle) => {
-            let detail = match snap.last_turn_duration {
-                Some(d) => format!(
-                    "Turn complete · {}",
-                    codescope_core::ClaudeTranscriptTail::format_duration(d)
-                ),
-                None => "Turn complete.".to_string(),
-            };
-            Some((
-                crate::notifications::NotificationKind::SessionReady,
-                "Ready",
-                detail,
-            ))
-        }
+        (Busy | PendingToolUse, Idle) => Some((
+            crate::notifications::NotificationKind::SessionReady,
+            "Ready",
+            turn_complete_detail(last_turn_duration),
+        )),
         _ => None,
     }
 }
@@ -10866,25 +10915,23 @@ mod tests {
             last_turn_duration: None,
             state,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             title: None,
         }
     }
 
     #[test]
     fn classify_activity_transition_returns_none_when_state_unchanged() {
-        let snap = snap_with_state(codescope_core::SessionState::Busy);
-        assert!(classify_activity_transition(codescope_core::SessionState::Busy, &snap).is_none());
+        use codescope_core::SessionState::*;
+        assert!(classify_activity_transition(Busy, Busy, None).is_none());
     }
 
     #[test]
     fn classify_activity_transition_fires_waiting_on_entry_to_pending_tool_use() {
-        let snap = snap_with_state(codescope_core::SessionState::PendingToolUse);
-        for prev in [
-            codescope_core::SessionState::Unknown,
-            codescope_core::SessionState::Idle,
-            codescope_core::SessionState::Busy,
-        ] {
-            let out = classify_activity_transition(prev, &snap);
+        use codescope_core::SessionState::*;
+        for prev in [Unknown, Idle, Busy] {
+            let out = classify_activity_transition(prev, PendingToolUse, None);
             let (kind, title, detail) = out.expect("should fire SessionWaiting");
             assert_eq!(kind, crate::notifications::NotificationKind::SessionWaiting);
             assert_eq!(title, "Needs attention");
@@ -10894,20 +10941,15 @@ mod tests {
 
     #[test]
     fn classify_activity_transition_does_not_re_fire_pending_to_pending() {
-        let snap = snap_with_state(codescope_core::SessionState::PendingToolUse);
-        // Same state ⇒ None (state-unchanged guard covers it).
-        assert!(
-            classify_activity_transition(codescope_core::SessionState::PendingToolUse, &snap)
-                .is_none()
-        );
+        use codescope_core::SessionState::*;
+        assert!(classify_activity_transition(PendingToolUse, PendingToolUse, None).is_none());
     }
 
     #[test]
     fn classify_activity_transition_fires_ready_on_busy_to_idle() {
-        let snap = snap_with_state(codescope_core::SessionState::Idle);
+        use codescope_core::SessionState::*;
         let (kind, title, detail) =
-            classify_activity_transition(codescope_core::SessionState::Busy, &snap)
-                .expect("should fire SessionReady");
+            classify_activity_transition(Busy, Idle, None).expect("should fire SessionReady");
         assert_eq!(kind, crate::notifications::NotificationKind::SessionReady);
         assert_eq!(title, "Ready");
         assert_eq!(detail, "Turn complete.");
@@ -10930,44 +10972,36 @@ mod tests {
         // still there, so "Ready" fires.
         let prev = notified_state(&timed_out);
         assert_ne!(prev, notified_state(&ended));
-        let (kind, _, _) =
-            classify_activity_transition(prev, &ended).expect("should fire SessionReady");
+        let (kind, _, _) = classify_activity_transition(prev, notified_state(&ended), None)
+            .expect("should fire SessionReady");
         assert_eq!(kind, crate::notifications::NotificationKind::SessionReady);
     }
 
     #[test]
     fn classify_activity_transition_fires_ready_on_pending_to_idle() {
-        let snap = snap_with_state(codescope_core::SessionState::Idle);
-        let out = classify_activity_transition(
-            codescope_core::SessionState::PendingToolUse,
-            &snap,
-        );
+        use codescope_core::SessionState::*;
+        let out = classify_activity_transition(PendingToolUse, Idle, None);
         let (kind, _, _) = out.expect("should fire SessionReady");
         assert_eq!(kind, crate::notifications::NotificationKind::SessionReady);
     }
 
     #[test]
     fn classify_activity_transition_appends_turn_duration_when_available() {
-        let mut snap = snap_with_state(codescope_core::SessionState::Idle);
-        snap.last_turn_duration = Some(std::time::Duration::from_secs(75));
-        let (_, _, detail) =
-            classify_activity_transition(codescope_core::SessionState::Busy, &snap).unwrap();
+        use codescope_core::SessionState::*;
+        let turn = Some(Duration::from_secs(75));
+        let (_, _, detail) = classify_activity_transition(Busy, Idle, turn).unwrap();
         // 75 s → "1m 15s" per `ClaudeTranscriptTail::format_duration`.
         assert_eq!(detail, "Turn complete · 1m 15s");
     }
 
     #[test]
     fn classify_activity_transition_unknown_to_idle_or_busy_is_silent() {
+        use codescope_core::SessionState::*;
         // First observation in Idle / Busy must NOT fire — only
         // PendingToolUse on first observation is loud (matches C#).
-        for st in [
-            codescope_core::SessionState::Idle,
-            codescope_core::SessionState::Busy,
-        ] {
-            let snap = snap_with_state(st);
+        for st in [Idle, Busy] {
             assert!(
-                classify_activity_transition(codescope_core::SessionState::Unknown, &snap)
-                    .is_none(),
+                classify_activity_transition(Unknown, st, None).is_none(),
                 "Unknown → {:?} should be silent",
                 st
             );
@@ -10976,9 +11010,140 @@ mod tests {
 
     #[test]
     fn classify_activity_transition_idle_to_busy_is_silent() {
-        let snap = snap_with_state(codescope_core::SessionState::Busy);
-        assert!(
-            classify_activity_transition(codescope_core::SessionState::Idle, &snap).is_none()
-        );
+        use codescope_core::SessionState::*;
+        assert!(classify_activity_transition(Idle, Busy, None).is_none());
+    }
+
+    fn notices(steps: &[(codescope_core::TelemetrySnapshot, &str, u64)]) -> Vec<String> {
+        let start = Instant::now();
+        let mut watch = claude_title::TitleWatch::default();
+        let mut prev = codescope_core::SessionState::Unknown;
+        let mut notices = Vec::new();
+        for (snap, title, secs) in steps {
+            let title = claude_title::title_activity(title);
+            let now = start + Duration::from_secs(*secs);
+            let state = tracked_state(snap, title, &mut watch, now);
+            if let Some((_, bell, _)) = classify_activity_transition(prev, state, None) {
+                notices.push(format!("bell {bell}"));
+            }
+            if prev != state
+                && let Some(toast) = os_toast_detail(prev, state, snap, &watch)
+            {
+                notices.push(format!("toast {toast}"));
+            }
+            prev = state;
+        }
+        notices
+    }
+
+    const WAITS: [&str; 4] =
+        ["bell Needs attention", "toast Needs attention.", "bell Ready", "toast Turn complete."];
+    const ENDS: [&str; 2] = ["bell Ready", "toast Turn complete."];
+
+    #[test]
+    fn a_question_claude_code_keeps_out_of_its_transcript_needs_attention() {
+        use codescope_core::SessionState::*;
+        let timed_out = codescope_core::TelemetrySnapshot {
+            quiet_timeout: true,
+            ..snap_with_state(Idle)
+        };
+        let steps = [
+            (snap_with_state(Busy), "◐ Red or blue question", 0),
+            (snap_with_state(Busy), "✳ Red or blue question", 5),
+            (snap_with_state(Busy), "✳ Red or blue question", 6),
+            (snap_with_state(Busy), "✳ Red or blue question", 7),
+            (timed_out.clone(), "✳ Red or blue question", 60),
+            (timed_out, "✳ Red or blue question", 120),
+            (snap_with_state(Busy), "◑ Red or blue question", 121),
+            (snap_with_state(Idle), "✳ Red or blue question", 130),
+        ];
+        assert_eq!(notices(&steps), WAITS);
+    }
+
+    #[test]
+    fn a_question_in_the_transcript_needs_attention_too() {
+        use codescope_core::SessionState::*;
+        let asks = codescope_core::TelemetrySnapshot {
+            awaiting_answer: true,
+            ..snap_with_state(Idle)
+        };
+        let steps = [
+            (snap_with_state(Busy), "◐ Red or blue question", 0),
+            (asks.clone(), "✳ Red or blue question", 3),
+            (asks, "✳ Red or blue question", 5),
+            (snap_with_state(Busy), "◑ Red or blue question", 30),
+            (snap_with_state(Idle), "✳ Red or blue question", 40),
+        ];
+        assert_eq!(notices(&steps), WAITS);
+    }
+
+    #[test]
+    fn a_tool_that_runs_while_the_title_spins_does_not_need_attention() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "◐ Create note.txt file", 0),
+            (snap_with_state(PendingToolUse), "◑ Create note.txt file", 1),
+            (snap_with_state(PendingToolUse), "◐ Create note.txt file", 25),
+            (snap_with_state(Busy), "◑ Create note.txt file", 26),
+            (snap_with_state(Busy), "✳ Create note.txt file", 30),
+            (snap_with_state(Idle), "✳ Create note.txt file", 31),
+        ];
+        assert_eq!(notices(&steps), ENDS);
+    }
+
+    #[test]
+    fn a_prompt_sent_after_a_long_idle_does_not_need_attention() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "◐ Create note.txt file", 0),
+            (snap_with_state(Idle), "✳ Create note.txt file", 10),
+            (snap_with_state(Busy), "✳ Create note.txt file", 300),
+            (snap_with_state(Busy), "◐ Create note.txt file", 301),
+            (snap_with_state(Idle), "✳ Create note.txt file", 320),
+        ];
+        assert_eq!(notices(&steps), [ENDS, ENDS].concat());
+    }
+
+    #[test]
+    fn a_permission_prompt_needs_attention_once_the_title_has_stopped() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "◐ Create note.txt file", 0),
+            (snap_with_state(PendingToolUse), "✳ Create note.txt file", 4),
+            (snap_with_state(PendingToolUse), "✳ Create note.txt file", 5),
+            (snap_with_state(PendingToolUse), "✳ Create note.txt file", 6),
+            (snap_with_state(Busy), "◐ Create note.txt file", 40),
+            (snap_with_state(Idle), "✳ Create note.txt file", 50),
+        ];
+        assert_eq!(notices(&steps), WAITS);
+    }
+
+    #[test]
+    fn background_agents_that_outlive_the_turn_do_not_need_attention() {
+        use codescope_core::SessionState::*;
+        let in_background = codescope_core::TelemetrySnapshot {
+            busy_in_background: true,
+            ..snap_with_state(Busy)
+        };
+        let steps = [
+            (snap_with_state(Busy), "◐ Review the branch", 0),
+            (in_background.clone(), "✳ Review the branch", 10),
+            (in_background, "✳ Review the branch", 300),
+            (snap_with_state(Busy), "✳ Review the branch", 301),
+            (snap_with_state(Busy), "◑ Review the branch", 302),
+            (snap_with_state(Idle), "✳ Review the branch", 320),
+        ];
+        assert_eq!(notices(&steps), ENDS);
+    }
+
+    #[test]
+    fn an_agent_without_a_title_glyph_rings_on_its_transcript_and_toasts_only_its_end() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "codex", 0),
+            (snap_with_state(PendingToolUse), "codex", 1),
+            (snap_with_state(Idle), "codex", 30),
+        ];
+        assert_eq!(notices(&steps), ["bell Needs attention", ENDS[0], ENDS[1]]);
     }
 }
