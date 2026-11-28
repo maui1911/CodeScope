@@ -1,6 +1,7 @@
 //! Which board items to dispatch and what their agent gets: the rules of `docs/board-protocol.md`
 //! as pure functions, and the files a dispatch writes into its worktree.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,7 +53,7 @@ const EXCLUDED_FILES: [&str; 6] = [
 pub struct StatusChange {
     /// Login of who moved it; `None` for a deleted account.
     pub actor: Option<String>,
-    /// Set when one of the board's workflows moved it.
+    /// Set when one of the board's workflows moved it, GitHub's built-in ones too.
     pub was_automated: bool,
     /// Name of the column it moved into.
     pub status: String,
@@ -232,6 +233,8 @@ pub enum Hold {
     /// that move yet.
     MoveNotShownYet,
     MovedBeforeAdded,
+    /// Moved into its column before that column was mapped to the trigger role it has now.
+    MovedBeforeRemap,
     MovedByWorkflow,
     /// Moved by someone else: on an item not assigned to the user alone, or without write access.
     MovedByOther(String),
@@ -295,6 +298,12 @@ impl Hold {
         )
     }
 
+    /// Whether a choice of the user's is all that keeps the round from starting: which project,
+    /// cloning the repository, or starting a fork's pull request.
+    pub fn needs_choice(&self) -> bool {
+        matches!(self, Hold::SeveralProjects(_) | Hold::NoProject(_) | Hold::FromFork)
+    }
+
     /// One line for the item's card.
     pub fn label(&self) -> String {
         match self {
@@ -305,6 +314,9 @@ impl Hold {
             Hold::MoveNotShownYet => "Waits for its move to show on its timeline".into(),
             Hold::MovedBeforeAdded => {
                 "Moved before the board was added: move it again to start".into()
+            }
+            Hold::MovedBeforeRemap => {
+                "Moved before its column was remapped: move it again to start".into()
             }
             Hold::MovedByWorkflow => "Moved by a workflow: move it yourself to start".into(),
             Hold::MovedByOther(login) => format!("Moved by @{login}: move it yourself to start"),
@@ -373,6 +385,9 @@ pub struct Facts<'a> {
     pub mover_can_write: Option<bool>,
     /// When the board was added, ISO 8601; earlier moves start nothing.
     pub board_added_at: &'a str,
+    /// When each trigger role last got another column, ISO 8601; earlier moves into it start
+    /// nothing.
+    pub remapped_at: &'a BTreeMap<ColumnRole, String>,
     /// When this decision is made, ISO 8601.
     pub now: &'a str,
     /// Projects with a remote for the item's repository.
@@ -496,6 +511,10 @@ fn check(
     }
     if !is_at_or_after(&change.created_at, facts.board_added_at) {
         return Err(Hold::MovedBeforeAdded);
+    }
+    let remapped_at = board.role_of(item, mapping).and_then(|r| facts.remapped_at.get(&r));
+    if remapped_at.is_some_and(|at| !is_at_or_after(&change.created_at, at)) {
+        return Err(Hold::MovedBeforeRemap);
     }
     if change.was_automated {
         return Err(Hold::MovedByWorkflow);
@@ -759,6 +778,25 @@ pub fn projects_for_repository<'a>(
                 .map(|(name, _)| (project, name.as_str()))
         })
         .collect()
+}
+
+/// The project that works on an item of `repository`, with the name of its remote for it: the
+/// first of `picks` with such a remote, else the only project with one. `Err` holds how many
+/// projects have one when that leaves none or several.
+pub fn project_for_item<'a>(
+    projects: &'a [ProjectRemotes],
+    repository: &str,
+    picks: &[Option<&str>],
+) -> Result<(&'a ProjectRemotes, &'a str), usize> {
+    let found = projects_for_repository(projects, repository);
+    let picked = picks.iter().flatten().find_map(|id| {
+        found.iter().find(|(project, _)| project.project_id == *id).copied()
+    });
+    match (picked, found.as_slice()) {
+        (Some(project), _) => Ok(project),
+        (None, [project]) => Ok(*project),
+        (None, found) => Err(found.len()),
+    }
 }
 
 /// The first message of a dispatched session: one line without quotes, pointing at [`TASK_FILE`].
@@ -1413,6 +1451,7 @@ mod tests {
     const ADDED: &str = "2026-11-25T09:00:00Z";
     const MOVED: &str = "2026-11-25T10:00:00Z";
     const NOW: &str = "2026-11-25T11:00:00Z";
+    static NOT_REMAPPED: BTreeMap<ColumnRole, String> = BTreeMap::new();
 
     fn board_with(item: BoardItem) -> Board {
         let columns = [
@@ -1475,6 +1514,7 @@ mod tests {
             change: Some(change),
             mover_can_write: None,
             board_added_at: ADDED,
+            remapped_at: &NOT_REMAPPED,
             now: NOW,
             projects: 1,
             dispatch: None,
@@ -2172,6 +2212,39 @@ mod tests {
     }
 
     #[test]
+    fn moves_before_their_column_became_a_trigger_start_nothing() {
+        let change = moved_by(VIEWER, "Ready");
+        let later = "2026-11-25T10:30:00Z".to_string();
+        let ready = BTreeMap::from([(ColumnRole::Ready, later.clone())]);
+        let remapped = Facts {
+            remapped_at: &ready,
+            ..facts(&change)
+        };
+        assert_eq!(
+            run_decide(issue_in("y"), &remapped),
+            Some(Err(Hold::MovedBeforeRemap))
+        );
+        let research = BTreeMap::from([(ColumnRole::Research, later)]);
+        let other_role = Facts {
+            remapped_at: &research,
+            ..facts(&change)
+        };
+        assert_eq!(
+            run_decide(issue_in("y"), &other_role),
+            Some(Ok(Round::Implementation))
+        );
+        let earlier = BTreeMap::from([(ColumnRole::Ready, ADDED.to_string())]);
+        let moved_since = Facts {
+            remapped_at: &earlier,
+            ..facts(&change)
+        };
+        assert_eq!(
+            run_decide(issue_in("y"), &moved_since),
+            Some(Ok(Round::Implementation))
+        );
+    }
+
+    #[test]
     fn moves_before_the_board_was_added_start_nothing() {
         let change = StatusChange {
             created_at: "2026-11-25T08:59:59Z".into(),
@@ -2360,6 +2433,23 @@ mod tests {
         assert!(later.iter().all(Hold::starts_later));
         let never = [Hold::Closed, Hold::Handled, Hold::NoMove, Hold::MovedByOther("octo".into())];
         assert!(!never.iter().any(Hold::starts_later));
+    }
+
+    #[test]
+    fn only_a_choice_of_the_user_s_is_all_that_holds_a_round_that_needs_them() {
+        let choices = [
+            Hold::SeveralProjects("acme/web".into()),
+            Hold::FromFork,
+            Hold::NoProject("acme/web".into()),
+        ];
+        assert!(choices.iter().all(Hold::needs_choice));
+        let others = [
+            Hold::LimitReached(3),
+            Hold::OtherProgram,
+            Hold::MovedByOther("octo".into()),
+            Hold::NoProgressColumn(ColumnRole::Researching),
+        ];
+        assert!(!others.iter().any(Hold::needs_choice));
     }
 
     #[test]
@@ -2622,6 +2712,39 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.project_id, "fork");
         assert_eq!(found[0].1, "upstream");
+    }
+
+    #[test]
+    fn a_pick_settles_which_of_several_projects_works_on_an_item() {
+        let project = |id: &str, url: &str| ProjectRemotes {
+            project_id: id.into(),
+            path: format!("D:/{id}"),
+            remotes: vec![("origin".into(), url.into())],
+        };
+        let projects = vec![
+            project("main", "https://github.com/maui1911/CodeScope.git"),
+            project("review", "git@github.com:maui1911/CodeScope.git"),
+            project("other", "https://github.com/maui1911/other"),
+        ];
+        let id = |found: Result<(&ProjectRemotes, &str), usize>| {
+            found.map(|(project, remote)| (project.project_id.clone(), remote.to_string()))
+        };
+        let repo = "maui1911/codescope";
+        assert_eq!(id(project_for_item(&projects, repo, &[])), Err(2));
+        assert_eq!(
+            id(project_for_item(&projects, repo, &[None, Some("review")])),
+            Ok(("review".into(), "origin".into()))
+        );
+        assert_eq!(
+            id(project_for_item(&projects, repo, &[Some("gone"), Some("other"), Some("main")])),
+            Ok(("main".into(), "origin".into())),
+            "a pick without a remote for the repository counts for nothing"
+        );
+        assert_eq!(
+            id(project_for_item(&projects, "maui1911/other", &[Some("main")])),
+            Ok(("other".into(), "origin".into()))
+        );
+        assert_eq!(id(project_for_item(&projects, "acme/web", &[Some("main")])), Err(0));
     }
 
     #[test]

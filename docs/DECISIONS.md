@@ -393,20 +393,30 @@ idiom mirrors the in-app modals (`new_project_dialog.rs`,
 
 **Consequences:**
 - The Rust port ships `src/settings_dialog.rs` with no C# counterpart.
-- Saves go through [`Settings::save`] — the existing settings-file watcher
-  in `app.rs` picks up the change on its next tick, and `apply_settings`
-  is also called inline so the swap is instant.
+- The dialog has a page per section, picked in a left column, after the
+  *Settings* design of ADR-0027: *Appearance* (theme, font, scrollback,
+  cursor), *Agents* (default agent) and *Boards* (how `gh` is signed in,
+  each board with *Map columns* and *Remove*, the dispatch limit, and
+  which board events notify). A section appears once it has a setting,
+  so the design's *General* and *Updates* aren't there yet. The design's
+  *Project for draft issues* is left out: a draft issue is not
+  dispatched (ADR-0027), so there is nothing for it to pick.
+- Saves go through [`Settings::update`]: the dialog writes its own fields
+  onto the file as it is at Save, so a board added, mapped or removed
+  while the dialog is open stays. `apply_settings` is also called inline
+  so the swap is instant.
 - The dialog can preview the theme live as the user clicks through the
-  list; Cancel explicitly reapplies the snapshot of `Settings` captured
-  when the dialog opened, reverting any in-flight preview (the file-watch
-  poller cannot do this on its own because `settings.json` is untouched
-  during a preview). Font + scrollback edits only take effect for
+  list; Cancel puts back the theme of the settings in use, reverting any
+  in-flight preview (the file-watch poller cannot do this on its own
+  because `settings.json` is untouched during a preview). Font +
+  scrollback edits only take effect for
   newly-spawned tabs (running terminals keep their baked-in palette /
   scrollback); the dialog surfaces a small "Applies to new tabs only."
   hint to make this explicit.
-- No new schema fields — anything not yet representable in `Settings`
-  (e.g. per-theme overrides for an external theme bundle) stays out of
-  reach of the dialog until the underlying struct grows the capability.
+- The dialog edits what `Settings` holds; a page grows only when the
+  struct does (`notify` came with the *Boards* page). Anything not yet
+  representable (e.g. per-theme overrides for an external theme bundle)
+  stays out of reach until then.
 
 ---
 
@@ -894,7 +904,9 @@ board, each with their own CodeScope or another tool that follows the
   several boards. An item finds its project through its repository; a
   project belongs to every repository any of its remotes points to
   (`origin` is often a fork, the issues live on `upstream`). When
-  several projects match, the user picks once per board. A draft issue
+  several projects match, the user picks once per board. When none
+  does, the item *needs you*: *Clone and start* clones the repository
+  as a new project, and the next board read starts the round. A draft issue
   is not dispatched: it has no repository and no timeline that says
   who moved it. It waits, with that reason shown on it in the board
   panel, until a person converts it to an issue and moves it again.
@@ -1036,9 +1048,10 @@ board, each with their own CodeScope or another tool that follows the
   every teammate's screen: an agent (and whose), CI, a person (*you*,
   or a GitHub login), the reviewers, or nobody. *Needs you* adds what
   only the user's own CodeScope knows, such as a session waiting for
-  input, so it shows only to them. The board panel filters on *Mine*
-  or *All*; the toast and the bell fire only for the user's own
-  dispatches.
+  input, so it shows only to them. The board panel filters on *Mine*,
+  *All* or *Needs you*, and the *Board* button and the status bar
+  count what needs the user on every board; the toast and the bell
+  fire only for the user's own dispatches.
 * **Branch and link.** The branch is `<number>-<slug>`, the `gh issue
   develop` default, and can be edited in the manual dispatch dialog.
   Research uses it as a local branch. When implementation starts,
@@ -1146,12 +1159,16 @@ board, each with their own CodeScope or another tool that follows the
   once (a setting); the rest wait in their trigger column. The existing OS
   toast (`idle_notifier`) and an entry in the in-app bell fire when
   findings are ready, when a dispatch *needs you*, and when a session
-  may be waiting on the user: in a pending tool call for over three
-  minutes without its transcript growing. `notify_rust` cannot route a
-  click on a Windows toast, so
-  the bell entry is what opens the tab. A permission prompt writes
-  nothing until it is answered, so it cannot be told apart from a long
-  tool call
+  may be waiting on the user: mid-turn for over three minutes without
+  its transcript growing. Each of the three can be turned off in
+  *Settings → Boards* (`notify`). A choice before a round can start
+  rings once per move. `notify_rust` cannot route a click on a
+  Windows toast, so the bell entry is what opens the tab, or, while
+  there is no tab yet, the item's card on the board. Claude Code
+  writes a question or a permission prompt to its transcript only once
+  it is answered, so while it waits the session reads as busy, not as
+  in a pending tool call, and it cannot be told apart from a long tool
+  call or a long think
   (`agents::claude::telemetry`, `agents::codex::telemetry`). The
   permission mode comes from the phase's agent profile; CodeScope does
   not override it.

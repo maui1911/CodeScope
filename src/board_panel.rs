@@ -3,6 +3,7 @@
 //! share; opening one closes the others. Boards are read every 30 s whether or not the panel is
 //! on stage.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use codescope_core::board::github::{
     LINKED_PULL_REQUEST_WORKFLOW, TriggerReads, moves_back_from_review,
 };
+use codescope_core::board::turn::OpenPullRequest;
 use codescope_core::board::{
     Board, BoardItem, BoardRef, BoardSettings, ColumnRole, ItemKind, ItemState, PanelColumn,
     PanelGroup, PanelSection, RoleKind, effective_mapping, missing_roles, panel_columns,
@@ -23,12 +25,13 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::app::board_dispatch::{
-    CardAction, CardNote, DispatchState, NoteTone, ReadInput, ReadOutput, read_boards,
+    CardNote, DispatchCount, DispatchState, DrawerRead, NoteTone, ReadInput, ReadOutput,
+    TurnLabel, read_boards,
 };
 use crate::dialogs::confirm::ConfirmSpec;
 use crate::theme;
 
-const BOARD_READ_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const BOARD_READ_INTERVAL: Duration = Duration::from_secs(30);
 const MOVE_BACK_SHOWN_WITHIN: Duration = Duration::from_secs(60);
 const READ_AGE_REFRESH: Duration = Duration::from_secs(5);
 const DONE_PREVIEW: usize = 5;
@@ -40,13 +43,35 @@ pub(crate) struct BoardPanelState {
     pub reads_by_url: HashMap<String, BoardRead>,
     pub selected_url: Option<String>,
     pub show_all_done: bool,
+    pub filter: BoardFilter,
     /// The item whose drawer is open, on the selected board.
     pub drawer: Option<String>,
+    /// What the open drawer read of its item.
+    pub details: Option<DrawerRead>,
     /// Items CodeScope moved back to Todo for the user, until a read shows the move.
     pub moved_back: HashMap<String, MoveBack>,
     pub reading: bool,
     pub last_read: Option<Instant>,
     pub dispatch: DispatchState,
+}
+
+/// Which items of the selected board the panel shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BoardFilter {
+    /// The user's own items, as [`AppShell::my_items`] has them.
+    Mine,
+    #[default]
+    All,
+    /// The items that need the user, as the board header counts them.
+    NeedsYou,
+}
+
+/// What the cards of a board show beyond their item, by item id.
+struct Cards<'a> {
+    notes: &'a HashMap<String, CardNote>,
+    turns: &'a HashMap<String, TurnLabel>,
+    /// The item whose drawer is open.
+    selected: Option<&'a str>,
 }
 
 /// A move back to Todo the panel already shows, before a board read does.
@@ -69,11 +94,14 @@ pub(crate) struct BoardRead {
     pub read_at: Option<Instant>,
     /// Last moves and linked pull requests of the items in trigger columns; `None` until read.
     pub triggers: Option<TriggerReads>,
+    /// The open pull request of each item in *In progress* or *In review*, by content id, as the
+    /// last read that could read them found it.
+    pub turns: Option<HashMap<String, Option<OpenPullRequest>>>,
     pub workflows: Option<Vec<String>>,
     pub workflows_read_at: Option<Instant>,
 }
 
-fn read_age(read_at: Option<Instant>) -> SharedString {
+pub(crate) fn read_age(read_at: Option<Instant>) -> SharedString {
     let Some(at) = read_at else {
         return "not read yet".into();
     };
@@ -105,7 +133,7 @@ fn keep_moves_back(board: &mut Board, moved_back: &mut HashMap<String, MoveBack>
     });
 }
 
-fn board_label(settings: &BoardSettings, read: Option<&BoardRead>) -> SharedString {
+pub(crate) fn board_label(settings: &BoardSettings, read: Option<&BoardRead>) -> SharedString {
     if let Some(board) = read.and_then(|r| r.last_good.as_ref()) {
         return board.title.clone().into();
     }
@@ -130,12 +158,15 @@ fn state_color(item: &BoardItem, theme: &Theme) -> Hsla {
     kind_color(item.kind, item.state, theme)
 }
 
+/// The purple GitHub gives what is merged or done.
+pub(crate) fn done_purple() -> Hsla {
+    theme::rgb_to_hsla(codescope_core::Rgb::from_hex(DONE_PURPLE))
+}
+
 fn kind_color(kind: ItemKind, state: ItemState, theme: &Theme) -> Hsla {
     match (kind, state) {
         (ItemKind::Draft, _) => theme::text_faint(),
-        (_, ItemState::Merged) | (ItemKind::Issue, ItemState::Closed) => {
-            theme::rgb_to_hsla(codescope_core::Rgb::from_hex(DONE_PURPLE))
-        }
+        (_, ItemState::Merged) | (ItemKind::Issue, ItemState::Closed) => done_purple(),
         (ItemKind::PullRequest, ItemState::Closed) => theme::danger(),
         (ItemKind::PullRequest, ItemState::Open) => theme::accent(theme),
         (ItemKind::Issue, ItemState::Open) => theme::signal_ok(),
@@ -167,8 +198,10 @@ impl AppShell {
                     this.run_dispatch(window, cx);
                     this.collect_findings(cx);
                     this.watch_pull_requests(cx);
+                    this.watch_attention(cx);
                     this.run_handovers(window, cx);
                     this.run_cleanups(window, cx);
+                    this.push_board_needs_you(cx);
                     this.begin_board_read(false, cx)
                 }) else {
                     break;
@@ -178,6 +211,7 @@ impl AppShell {
                     let finished = this.update_in(cx, |this, window, cx| {
                         this.finish_board_read(output, cx);
                         this.run_dispatch(window, cx);
+                        this.push_board_needs_you(cx);
                     });
                     if finished.is_err() {
                         break;
@@ -187,6 +221,11 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    fn push_board_needs_you(&self, cx: &mut Context<Self>) {
+        let need_you = self.boards_count(cx).map_or(0, |count| count.need_you);
+        self.sidebar_entity().update(cx, |sidebar, cx| sidebar.set_board_needs_you(need_you, cx));
     }
 
     /// Boards without `addedAt`, from before dispatch existed or added by hand to `settings.json`,
@@ -252,6 +291,9 @@ impl AppShell {
                     read.error = None;
                     read.read_at = Some(Instant::now());
                     read.triggers = fetch.triggers;
+                    if let Some(turns) = fetch.turns {
+                        read.turns = Some(turns);
+                    }
                 }
                 Err(err) => read.error = Some(err),
             }
@@ -284,6 +326,7 @@ impl AppShell {
                 error: None,
                 read_at: Some(Instant::now()),
                 triggers: None,
+                turns: None,
                 workflows: None,
                 workflows_read_at: None,
             },
@@ -291,7 +334,7 @@ impl AppShell {
         self.board.selected_url = Some(url);
     }
 
-    fn selected_board(&self) -> Option<&BoardSettings> {
+    pub(crate) fn selected_board(&self) -> Option<&BoardSettings> {
         let boards = &self.settings.boards;
         self.board
             .selected_url
@@ -318,7 +361,12 @@ impl AppShell {
         cx.notify();
     }
 
-    fn remove_board(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn remove_board(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let spec = ConfirmSpec::destructive(
             "Remove this board?",
             "CodeScope stops reading it. Nothing changes on GitHub.",
@@ -371,18 +419,43 @@ impl AppShell {
                 .size_full()
                 .bg(canvas)
                 .text_color(ink)
-                .child(self.render_board_header(theme, None, cx))
+                .child(self.render_board_header(theme, None, None, cx))
                 .child(self.render_board_empty(theme, cx))
                 .into_any_element();
         };
         let read = self.board.reads_by_url.get(&settings.url);
         let notes = self.card_notes(&settings.url, cx);
+        let turns = self.turn_labels(&settings.url);
+        let need_you = self.need_you_items(&settings.url, &notes, &turns);
+        let count = self.dispatch_count(&settings.url, need_you.len(), &turns, cx);
+        let shown = match self.board.filter {
+            BoardFilter::Mine => Some(self.my_items(&settings.url, cx)),
+            BoardFilter::All => None,
+            BoardFilter::NeedsYou => Some(need_you),
+        };
         let mut body = div().id("board-body").flex_grow().h_full().overflow_scroll();
         body.style().min_size.height = Some(gpui::Length::Definite(px(0.0).into()));
         body.style().min_size.width = Some(gpui::Length::Definite(px(0.0).into()));
         let body = match read.and_then(|r| r.last_good.as_ref()) {
             Some(board) => {
-                body.child(self.render_board_columns(theme, &settings, board, &notes, cx))
+                let board = match &shown {
+                    Some(shown) => Cow::Owned(Board {
+                        items: board
+                            .items
+                            .iter()
+                            .filter(|item| shown.contains(&item.id))
+                            .cloned()
+                            .collect(),
+                        ..board.clone()
+                    }),
+                    None => Cow::Borrowed(board),
+                };
+                let cards = Cards {
+                    notes: &notes,
+                    turns: &turns,
+                    selected: self.board.drawer.as_deref(),
+                };
+                body.child(self.render_board_columns(theme, &settings, &board, cards, cx))
             }
             None => body.child(self.render_board_message(theme, read)),
         };
@@ -417,7 +490,7 @@ impl AppShell {
             .bg(canvas)
             .text_color(ink)
             .font(theme::font_sans())
-            .child(self.render_board_header(theme, Some(&settings), cx))
+            .child(self.render_board_header(theme, Some(&settings), Some(count), cx))
             .when(!missing.is_empty(), |s| {
                 s.child(render_missing_roles(theme, &missing))
             })
@@ -431,6 +504,7 @@ impl AppShell {
         &self,
         theme: &Arc<Theme>,
         selected: Option<&BoardSettings>,
+        count: Option<DispatchCount>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let accent = theme::accent(theme);
@@ -481,6 +555,7 @@ impl AppShell {
                             this.board.selected_url = Some(url.clone());
                             this.board.show_all_done = false;
                             this.board.drawer = None;
+                            this.board.details = None;
                             cx.notify();
                         }),
                     )
@@ -523,6 +598,7 @@ impl AppShell {
         };
 
         let selected_url = selected.map(|s| s.url.clone());
+        let has_read = read.is_some_and(|r| r.last_good.is_some());
         let board_url = read
             .and_then(|r| r.last_good.as_ref())
             .map(|b| b.url.clone())
@@ -548,6 +624,17 @@ impl AppShell {
                     .text_color(color)
                     .child(text)
             }))
+            .children(count.map(|count| {
+                div()
+                    .text_size(px(13.0))
+                    .text_color(if count.need_you > 0 {
+                        theme::signal_review()
+                    } else {
+                        theme::ink_dim(theme)
+                    })
+                    .child(format!("· {}", count.text()))
+            }))
+            .when(selected.is_some(), |s| s.child(self.render_filter(theme, cx)))
             .child(div().flex_grow())
             .when(selected.is_some(), |s| {
                 s.child(
@@ -568,6 +655,16 @@ impl AppShell {
                     cx.listener(|this, _, window, cx| this.open_add_board_dialog(window, cx)),
                 ),
             )
+            .when(has_read, |s| {
+                s.child(text_button("board-settings", "Board settings", accent).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(url) = this.selected_board().map(|b| b.url.clone()) {
+                            this.open_board_settings_dialog(&url, window, cx);
+                        }
+                    }),
+                ))
+            })
             .children(board_url.map(|url| {
                 text_button("board-open", "Open on GitHub", accent).on_mouse_down(
                     MouseButton::Left,
@@ -589,6 +686,46 @@ impl AppShell {
                 ),
             )
             .into_any_element()
+    }
+
+    fn render_filter(&self, theme: &Arc<Theme>, cx: &mut Context<Self>) -> impl IntoElement {
+        let option = |id: &'static str, label: &'static str, filter: BoardFilter| {
+            let active = self.board.filter == filter;
+            div()
+                .id(id)
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .when(active, |s| {
+                    s.bg(theme::elevated(theme)).text_color(theme::ink(theme))
+                })
+                .when(!active, |s| {
+                    s.text_color(theme::ink_dim(theme))
+                        .hover(|s| s.text_color(theme::ink(theme)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.board.filter = filter;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+        div()
+            .ml(px(8.0))
+            .flex()
+            .flex_row()
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(theme::divider(theme))
+            .child(option("board-mine", "Mine", BoardFilter::Mine))
+            .child(option("board-all", "All", BoardFilter::All))
+            .child(option("board-needs-you", "Needs you", BoardFilter::NeedsYou))
     }
 
     fn render_board_empty(&self, theme: &Arc<Theme>, cx: &mut Context<Self>) -> AnyElement {
@@ -675,11 +812,10 @@ impl AppShell {
         theme: &Arc<Theme>,
         settings: &BoardSettings,
         board: &Board,
-        notes: &HashMap<String, CardNote>,
+        cards: Cards,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let columns = panel_columns(board, &effective_mapping(board, &settings.columns));
-        let selected = self.board.drawer.as_deref();
         div()
             .flex()
             .flex_row()
@@ -692,8 +828,7 @@ impl AppShell {
                     PanelGroup::Done => self
                         .render_done_column(theme, column, board, cx)
                         .into_any_element(),
-                    _ => render_group_column(theme, column, board, (notes, selected), cx)
-                        .into_any_element(),
+                    _ => render_group_column(theme, column, board, &cards, cx).into_any_element(),
                 }
             }))
             .into_any_element()
@@ -850,7 +985,7 @@ fn render_group_column(
     theme: &Arc<Theme>,
     column: &PanelColumn,
     board: &Board,
-    cards: (&HashMap<String, CardNote>, Option<&str>),
+    cards: &Cards,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let framed = matches!(
@@ -891,7 +1026,7 @@ fn render_section(
     section: &PanelSection,
     board: &Board,
     heading: bool,
-    (notes, selected): (&HashMap<String, CardNote>, Option<&str>),
+    cards: &Cards,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let trigger = section.role.map(ColumnRole::kind) == Some(RoleKind::Trigger);
@@ -935,15 +1070,16 @@ fn render_section(
         })
         .children(section.items.iter().map(|&index| {
             let item = &board.items[index];
-            let chosen = selected == Some(item.id.as_str());
-            render_card(theme, (item, index, chosen), notes.get(&item.id), cx).into_any_element()
+            let chosen = cards.selected == Some(item.id.as_str());
+            let (note, turn) = (cards.notes.get(&item.id), cards.turns.get(&item.id));
+            render_card(theme, (item, index, chosen), (note, turn), cx).into_any_element()
         }))
 }
 
 fn render_card(
     theme: &Arc<Theme>,
     (item, index, selected): (&BoardItem, usize, bool),
-    dispatch: Option<&CardNote>,
+    (dispatch, turn): (Option<&CardNote>, Option<&TurnLabel>),
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let note = match item.state {
@@ -991,14 +1127,28 @@ fn render_card(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
+                .gap_x(px(6.0))
+                .gap_y(px(2.0))
                 .text_size(px(11.0))
                 .text_color(theme::text_faint())
                 .font(theme::font_mono())
                 .child(state_dot(state_color(item, theme)))
                 .child(reference)
-                .children(note.map(|n| div().child(format!("· {n}")))),
+                .children(note.map(|n| div().child(format!("· {n}"))))
+                .children(turn.map(|turn| {
+                    div()
+                        .flex_grow()
+                        .flex()
+                        .justify_end()
+                        .text_color(if turn.yours {
+                            theme::signal_review()
+                        } else {
+                            theme::ink_muted(theme)
+                        })
+                        .child(turn.text.clone())
+                })),
         )
         .child(
             div()
@@ -1021,11 +1171,6 @@ fn render_card(
             match note.action {
                 Some(action) => {
                     let item_id = item.id.clone();
-                    let label = match action {
-                        CardAction::Decide => "Decide",
-                        CardAction::ReadyForReview => "Ready for review",
-                        CardAction::StartFromFork => "Start…",
-                    };
                     let button = div()
                         .id(("board-card-action", index))
                         .flex_shrink_0()
@@ -1040,20 +1185,10 @@ fn render_card(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                match action {
-                                    CardAction::Decide => {
-                                        this.open_decide_dialog(&item_id, window, cx)
-                                    }
-                                    CardAction::ReadyForReview => {
-                                        this.ready_for_review(&item_id, cx)
-                                    }
-                                    CardAction::StartFromFork => {
-                                        this.confirm_fork_start(&item_id, window, cx)
-                                    }
-                                }
+                                this.take_card_action(action, &item_id, window, cx);
                             }),
                         )
-                        .child(label);
+                        .child(action.label());
                     div()
                         .flex()
                         .flex_row()

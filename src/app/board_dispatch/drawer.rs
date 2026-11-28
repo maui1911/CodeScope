@@ -1,5 +1,5 @@
 //! The item drawer's contents (ADR-0027): one board item as CodeScope knows it from the last
-//! board read and the worktree row of its dispatch, without a read of its own.
+//! board read and the worktree row of its dispatch, and what the drawer read when it opened.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,6 +15,7 @@ use codescope_core::board::{BoardItem, ColumnRole, ItemKind, ItemState, RoleKind
 use codescope_core::SessionState;
 use gpui::{App, AppContext as _, Context, SharedString};
 
+use super::details::{DetailsView, details_view};
 use super::{AppShell, CardAction, CardNote, NoteTone, ToastKind};
 use crate::board_panel::{BoardRead, MoveBack};
 
@@ -43,6 +44,8 @@ pub(crate) struct ItemDrawer {
     pub pull_request_url: Option<String>,
     /// Set while it can move back to Todo.
     pub back_to_todo: Option<BackToTodo>,
+    /// What the drawer read when it opened.
+    pub details: DetailsView,
 }
 
 /// What the card's button asks of the user, in the drawer's own words.
@@ -116,6 +119,10 @@ impl AppShell {
         let note = notes.get(item_id);
 
         let mut rows = vec![Row::new("Assigned", assigned(&item.assignees, viewer))];
+        if let Some(turn) = self.turn_labels(board_url).remove(item_id) {
+            let needs = turn.yours.then(|| ("needs you".to_string(), Mark::Busy));
+            rows.push(Row::new("Turn", turn.text.to_string()).marked(needs));
+        }
         let mut needs_link = None;
         if let Some((project_id, path, branch, record)) = &dispatch {
             rows.push(Row::new("Worktree", worktree_label(path)));
@@ -177,7 +184,11 @@ impl AppShell {
             let asks = dispatch.as_ref().zip(read_pr).and_then(|((project_id, _, _, r), pr)| {
                 self.review_request((project_id.as_str(), r), pr, cx).map(|request| request.names())
             });
-            let link = needs_link.clone().or_else(|| item.url.clone().map(|url| ("Open PR", url)));
+            let open_item = match item.kind {
+                ItemKind::PullRequest => "Open PR",
+                ItemKind::Issue | ItemKind::Draft => "Open issue",
+            };
+            let link = needs_link.clone().or_else(|| item.url.clone().map(|url| (open_item, url)));
             let pr = read_pr.map(|pr| pr.number);
             let posted = dispatch.as_ref().and_then(|(_, _, _, r)| {
                 r.pull_request.as_ref().or(watch.and_then(|w| w.reported.as_ref()))
@@ -236,6 +247,7 @@ impl AppShell {
             dispatched: dispatch.is_some(),
             pull_request_url: dispatch.as_ref().and(read_pr).map(|pr| pr.url.clone()),
             back_to_todo,
+            details: details_view(self.board.details.as_ref(), item_id, viewer, now()),
         })
     }
 }
@@ -396,6 +408,19 @@ fn needs(action: CardAction, kind: ItemKind, facts: Facts, note: &str) -> Needs 
             note.to_string(),
             "Its branch can change the skills and CLAUDE.md the agent loads, so it starts only \
              once you say so."
+                .to_string(),
+        ),
+        (CardAction::CloneAndStart, _) => (
+            "Clone it first".to_string(),
+            note.to_string(),
+            "Clone and start adds the clone as a project; the round then starts on its own."
+                .to_string(),
+        ),
+        (CardAction::PickProject, _) => (
+            "Which project?".to_string(),
+            note.to_string(),
+            "Pick the one that works on it, for this item or for every item of its repository \
+             on this board."
                 .to_string(),
         ),
     };
@@ -646,6 +671,12 @@ mod tests {
         );
         let fork = needs(CardAction::StartFromFork, ItemKind::PullRequest, facts(None), "Fork");
         assert_eq!(fork.text, "Fork");
+        let several = "Several projects have maui1911/CodeScope as a remote";
+        let pick = needs(CardAction::PickProject, ItemKind::Issue, facts(None), several);
+        assert_eq!((pick.title.as_str(), pick.text.as_str()), ("Which project?", several));
+        let none = "No project has maui1911/notes-sync as a remote";
+        let clone = needs(CardAction::CloneAndStart, ItemKind::Issue, facts(None), none);
+        assert_eq!((clone.title.as_str(), clone.text.as_str()), ("Clone it first", none));
     }
 
     #[test]

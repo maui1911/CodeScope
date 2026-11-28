@@ -392,6 +392,7 @@ impl AppShell {
             .items_center()
             .justify_center()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.cancel_decide_dialog(cx)),
@@ -526,7 +527,7 @@ fn render_point(
         }))
 }
 
-fn radio(on: bool, accent: Hsla, divider: Hsla) -> impl IntoElement {
+pub(crate) fn radio(on: bool, accent: Hsla, divider: Hsla) -> impl IntoElement {
     div()
         .mt(px(2.0))
         .flex_shrink_0()
@@ -542,7 +543,7 @@ fn radio(on: bool, accent: Hsla, divider: Hsla) -> impl IntoElement {
         })
 }
 
-fn checkbox(on: bool, accent: Hsla, divider: Hsla, canvas: Hsla) -> impl IntoElement {
+pub(crate) fn checkbox(on: bool, accent: Hsla, divider: Hsla, canvas: Hsla) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .size(px(14.0))

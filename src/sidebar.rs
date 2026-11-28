@@ -437,6 +437,9 @@ pub enum SidebarEvent {
     OpenBots,
     /// User clicked the footer "Board" button; the host toggles the board panel.
     OpenBoard,
+    /// User clicked the item chip of a worktree a board dispatch made; the host opens the item's
+    /// card on its board.
+    OpenBoardItem { board_url: String, item_id: String },
     /// User picked "View changes" in a worktree's context menu. The
     /// host opens the full-pane diff viewer for that worktree —
     /// same panel `Ctrl+Shift+D` opens for the focused tab.
@@ -584,6 +587,15 @@ struct WorktreeRowData {
     /// disclosure in the sidebar — mirrors C#
     /// `WorktreeViewModel.History`.
     closed_sessions: Vec<ClosedSessionRow>,
+    item: Option<WorktreeItem>,
+}
+
+/// The board item a dispatch made a worktree for.
+#[derive(Clone)]
+struct WorktreeItem {
+    board_url: String,
+    item_id: String,
+    number: u32,
 }
 
 /// Resolve a persisted `Session.agent_id` to the display name the
@@ -814,6 +826,8 @@ pub struct Sidebar {
     /// DataTrigger.
     overview_visible: bool,
     board_visible: bool,
+    /// Items on the boards that need the user, pushed by `AppShell`'s board poll.
+    board_needs_you: usize,
     /// Footer "Bots" button state, pushed by `AppShell`'s bots poll:
     /// whether the selected project has a bot control plane (the
     /// button is hidden otherwise), whether the inbox is on stage, and
@@ -919,6 +933,7 @@ impl Sidebar {
             active_context_path: None,
             overview_visible: false,
             board_visible: false,
+            board_needs_you: 0,
             bots_footer: BotsFooter::default(),
             agent_registry,
             filter: String::new(),
@@ -990,6 +1005,15 @@ impl Sidebar {
     pub fn set_board_visible(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.board_visible != value {
             self.board_visible = value;
+            cx.notify();
+        }
+    }
+
+    /// Set how many items on the boards need the user, which the footer "Board" button shows
+    /// while it is more than none.
+    pub fn set_board_needs_you(&mut self, value: usize, cx: &mut Context<Self>) {
+        if self.board_needs_you != value {
+            self.board_needs_you = value;
             cx.notify();
         }
     }
@@ -3331,6 +3355,11 @@ impl Render for Sidebar {
                             path: wt.path.clone(),
                             branch: wt.branch.clone(),
                             closed_sessions,
+                            item: wt.dispatch.as_ref().map(|dispatch| WorktreeItem {
+                                board_url: dispatch.board_url.clone(),
+                                item_id: dispatch.item_id.clone(),
+                                number: dispatch.number,
+                            }),
                         }
                     })
                     .collect();
@@ -4042,7 +4071,34 @@ impl Render for Sidebar {
                             .truncate()
                             .font(theme::font_mono())
                             .child(wt_label),
-                    );
+                    )
+                    .children(wt.item.as_ref().map(|item| {
+                        let board_url = item.board_url.clone();
+                        let item_id = item.item_id.clone();
+                        div()
+                            .id(("worktree-item", id_hash(&wt_row_id)))
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .border_1()
+                            .border_color(theme::divider(&theme))
+                            .rounded(px(4.0))
+                            .text_size(px(10.0))
+                            .text_color(theme::ink_muted(&theme))
+                            .font(theme::font_mono())
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(ink_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(SidebarEvent::OpenBoardItem {
+                                        board_url: board_url.clone(),
+                                        item_id: item_id.clone(),
+                                    });
+                                }),
+                            )
+                            .child(SharedString::from(format!("#{}", item.number)))
+                    }));
                 // Resolve the PR cache for this worktree (matched on
                 // the *current* branch, same logic the menu uses) so
                 // both the status slug and the badge can read from a
@@ -4579,7 +4635,21 @@ impl Render for Sidebar {
                     MouseButton::Left,
                     cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenBoard)),
                 )
-                .child(div().flex_grow().child("Board"));
+                .child(div().flex_grow().child("Board"))
+                .when(self.board_needs_you > 0, |s| {
+                    s.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::signal_review())
+                            .font(theme::font_mono())
+                            .child(div().size(px(6.0)).rounded_full().bg(theme::signal_review()))
+                            .child(SharedString::from(self.board_needs_you.to_string())),
+                    )
+                });
 
             // Bots — same shape as Overview, shown only when the
             // selected project has a bot control plane. The count pill
@@ -7457,6 +7527,7 @@ mod tests {
             path: path.into(),
             branch: branch.map(|s| s.to_string()),
             closed_sessions: Vec::new(),
+            item: None,
         }
     }
 

@@ -19,10 +19,11 @@ use codescope_core::board::dispatch::{
     add_dispatch_worktree, add_fork_worktree, add_pull_request_worktree, branch_base, branch_name,
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
     fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, is_plain_branch,
-    launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, projects_for_repository,
-    remote_branch_tip, set_fork_push, start_still_wanted, task_file, task_message,
-    track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
+    launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, project_for_item,
+    projects_for_repository, remote_branch_tip, set_fork_push, start_still_wanted, task_file,
+    task_message, track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
 };
+use codescope_core::board::attention::{Attention, Stall};
 use codescope_core::board::answers::{
     Answer, Comment, after_findings, answer_body, answers_section, choices_text, chosen,
     find_answers,
@@ -42,6 +43,7 @@ use codescope_core::board::pull_request::{
 };
 use codescope_core::board::dispatch_settings::{DispatchSettings, ReviewRequest};
 use codescope_core::board::setup::run_setup;
+use codescope_core::board::turn::{OpenPullRequest, reads_pull_request};
 use codescope_core::board::reply::{read_reply, reply_problems_message};
 use codescope_core::board::repair::{
     Fault, FaultKind, REPAIR_ATTEMPTS, Repair, RepairStep, fault, repair_message, repair_step,
@@ -53,7 +55,7 @@ use codescope_core::board::{
 };
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
-use codescope_core::{AgentProfile, SessionState, TelemetrySnapshot};
+use codescope_core::{AgentProfile, SessionState, Settings, TelemetrySnapshot};
 use codescope_core::projects::{Project, ProjectKind, ProjectsConfig};
 use codescope_core::worktree_create::{PendingId, record_dispatch, record_posted_findings};
 use codescope_terminal::TerminalView;
@@ -63,11 +65,15 @@ use gpui::{App, AppContext as _, Context, Entity, SharedString, Window};
 use super::{AppShell, ToastKind};
 
 mod cleanup;
+mod details;
 mod drawer;
+mod turns;
+pub(crate) use details::{DetailsView, DrawerRead, FindingsView, MoveRow};
 pub(crate) use drawer::{ItemDrawer, Mark, Needs};
+pub(crate) use turns::{DispatchCount, TurnLabel};
 use crate::dialogs::confirm::ConfirmSpec;
 use crate::dialogs::new_worktree::sanitize_branch_to_folder;
-use crate::notifications::NotificationKind;
+use crate::notifications::{NotificationKind, NotificationTarget};
 
 const REMOTES_MAX_AGE: Duration = Duration::from_secs(300);
 const VIEWER_MAX_AGE: Duration = Duration::from_secs(300);
@@ -100,6 +106,9 @@ pub(crate) struct DispatchState {
     failed: HashMap<String, (String, String)>,
     /// Item id → the move of a fork's pull request the user confirmed starting.
     fork_confirmed: HashMap<String, String>,
+    /// Item id → the project the user picked for its next round, out of several with a remote
+    /// for its repository.
+    project_picked: HashMap<String, String>,
     holds: HashMap<String, Hold>,
     /// Rounds whose findings are being posted.
     posting: HashSet<RoundKey>,
@@ -120,6 +129,10 @@ pub(crate) struct DispatchState {
     seen_from_start: HashSet<RoundKey>,
     /// Item id → the cleanup of a dispatch whose work ended.
     cleanups: HashMap<String, cleanup::Cleanup>,
+    /// Item id → how long its session has been mid-turn with nothing new.
+    stalls: HashMap<String, Stall>,
+    /// Item id → the move whose choice the bell rang for.
+    choices_rung: HashMap<String, String>,
 }
 
 /// What the board poll knows about the pull request of an implementation or review round, and
@@ -641,6 +654,9 @@ pub(crate) struct BoardFetch {
     /// Last moves and linked pull requests of the items in trigger columns; `None` when they
     /// couldn't be read.
     pub triggers: Option<TriggerReads>,
+    /// The open pull request of each item in *In progress* or *In review*, by content id; `None`
+    /// when it couldn't be read.
+    pub turns: Option<HashMap<String, Option<OpenPullRequest>>>,
     pub workflows: Option<Result<Vec<String>, String>>,
 }
 
@@ -667,6 +683,30 @@ pub(crate) enum CardAction {
     Decide,
     ReadyForReview,
     StartFromFork,
+    PickProject,
+    CloneAndStart,
+}
+
+impl CardAction {
+    /// The text on its button.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            CardAction::Decide => "Decide",
+            CardAction::ReadyForReview => "Ready for review",
+            CardAction::StartFromFork | CardAction::PickProject => "Start…",
+            CardAction::CloneAndStart => "Clone and start",
+        }
+    }
+}
+
+/// The project the user picked in the dialog for an item several projects could work on.
+pub(crate) struct ProjectPick {
+    pub board_url: String,
+    pub item_id: String,
+    pub repository: String,
+    pub project_id: String,
+    /// Set to keep the pick for every item of the repository on the board.
+    pub for_board: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -935,6 +975,21 @@ pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
         if let (Ok(board), Some(found), Some(viewer)) = (&board, &triggers, &viewer) {
             check_access(board, &found.changes, viewer, &input.known_access, &mut output.access);
         }
+        let turns = board.as_ref().ok().and_then(|board| {
+            let mapping = effective_mapping(board, &stored);
+            let ids: Vec<String> = board
+                .items
+                .iter()
+                .filter(|item| reads_pull_request(item, board.role_of(item, &mapping)))
+                .filter_map(|item| item.content_id.clone())
+                .collect();
+            if ids.is_empty() {
+                return Some(HashMap::new());
+            }
+            github::fetch_turn_reads(&ids)
+                .inspect_err(|err| eprintln!("warning: couldn't read turns on {url}: {err:#}"))
+                .ok()
+        });
         let workflows = match BoardRef::parse_url(&url) {
             Some(wanted) if board.is_ok() && input.workflows_due.contains(&url) => Some(
                 github::fetch_enabled_workflows(&wanted).map_err(|err| {
@@ -948,6 +1003,7 @@ pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
             url,
             board,
             triggers,
+            turns,
             workflows,
         });
     }
@@ -959,19 +1015,21 @@ pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
             read_discussions(&input.discussions, &input.known_access, &mut output.access);
     }
     if (any_trigger || input.dispatched) && let Some(projects) = input.projects {
-        output.remotes = Some(
-            projects
-                .into_iter()
-                .map(|(project_id, path)| ProjectRemotes {
-                    remotes: codescope_core::git::remote_urls(Path::new(&path))
-                        .unwrap_or_default(),
-                    project_id,
-                    path,
-                })
-                .collect(),
-        );
+        output.remotes = Some(read_remotes(projects));
     }
     output
+}
+
+/// The remotes of each `(project id, path)`; a project whose remotes can't be read has none.
+pub(crate) fn read_remotes(projects: Vec<(String, String)>) -> Vec<ProjectRemotes> {
+    projects
+        .into_iter()
+        .map(|(project_id, path)| ProjectRemotes {
+            remotes: codescope_core::git::remote_urls(Path::new(&path)).unwrap_or_default(),
+            project_id,
+            path,
+        })
+        .collect()
 }
 
 fn check_access(
@@ -1301,11 +1359,16 @@ impl AppShell {
     }
 
     /// The projects as the sidebar has them, which follows its own edits as well as this shell's.
-    fn current_projects<'a>(&self, cx: &'a App) -> &'a ProjectsConfig {
+    pub(crate) fn current_projects<'a>(&self, cx: &'a App) -> &'a ProjectsConfig {
         self.sidebar.read(cx).projects()
     }
 
-    fn local_projects(&self, cx: &App) -> Vec<(String, String)> {
+    /// Add the folder at `path` as a project, at the bottom of the sidebar.
+    pub(crate) fn add_local_project(&mut self, path: String, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, cx| sidebar.add_project(path, None, cx));
+    }
+
+    pub(crate) fn local_projects(&self, cx: &App) -> Vec<(String, String)> {
         self.current_projects(cx)
             .projects
             .iter()
@@ -1395,8 +1458,7 @@ impl AppShell {
                 branch: branch.or(new_branch)?,
             });
         }
-        let remotes = &self.board.dispatch.remotes;
-        let (matched, _) = *projects_for_repository(remotes, item.repository.as_deref()?).first()?;
+        let (matched, _) = self.project_of(board_url, item, None).ok()?;
         let project = self.current_projects(cx).project(&matched.project_id)?;
         let branch = new_branch?;
         let folder = sanitize_branch_to_folder(&branch);
@@ -1406,6 +1468,33 @@ impl AppShell {
             path: PathBuf::from(project.worktree_root_path()).join(folder),
             branch,
         })
+    }
+
+    /// The projects with a remote for `repository`, each with the name of that remote.
+    pub(crate) fn projects_with_remote(&self, repository: &str) -> Vec<(&ProjectRemotes, &str)> {
+        projects_for_repository(&self.board.dispatch.remotes, repository)
+    }
+
+    /// The project that works on `item` of the board at `board_url`, with its remote for the
+    /// item's repository: `dispatched`, the project of its dispatch, the user's pick for it or
+    /// for its repository on that board, or else the only project with such a remote. `Err`
+    /// holds how many projects have one when that leaves none or several.
+    pub(crate) fn project_of(
+        &self,
+        board_url: &str,
+        item: &BoardItem,
+        dispatched: Option<&str>,
+    ) -> Result<(&ProjectRemotes, &str), usize> {
+        let repository = item.repository.as_deref().ok_or(0usize)?;
+        let state = &self.board.dispatch;
+        let for_board = self
+            .settings
+            .boards
+            .iter()
+            .find(|b| b.url == board_url)
+            .and_then(|b| b.picked_project(repository));
+        let for_item = state.project_picked.get(&item.id).map(String::as_str);
+        project_for_item(&state.remotes, repository, &[dispatched, for_item, for_board])
     }
 
     fn running_dispatches(&self, cx: &App) -> usize {
@@ -1451,6 +1540,7 @@ impl AppShell {
         let mut seen = HashSet::new();
         let mut decided = HashSet::new();
         let mut starts = Vec::new();
+        let mut choices = Vec::new();
         let state = &self.board.dispatch;
         for settings in &self.settings.boards {
             let Some(read) = self.board.reads_by_url.get(&settings.url) else {
@@ -1490,12 +1580,11 @@ impl AppShell {
                     change,
                     mover_can_write,
                     board_added_at: &settings.added_at,
+                    remapped_at: &settings.remapped_at,
                     now: &now,
-                    projects: item
-                        .repository
-                        .as_deref()
-                        .map(|r| projects_for_repository(&state.remotes, r).len())
-                        .unwrap_or(0),
+                    projects: self
+                        .project_of(&settings.url, item, worktree.map(|(id, ..)| id.as_str()))
+                        .map_or_else(|count| count, |_| 1),
                     dispatch: record,
                     pull_request: own_pull_request(record, state.watches.get(&item.id)),
                     linked,
@@ -1513,6 +1602,18 @@ impl AppShell {
                 match decision {
                     None => {}
                     Some(Err(hold)) => {
+                        if hold.needs_choice()
+                            && let Some(change) = change
+                        {
+                            choices.push(Choice {
+                                board_url: settings.url.clone(),
+                                item_id: item.id.clone(),
+                                number: item.number,
+                                title: item.title.clone(),
+                                hold: hold.clone(),
+                                moved_at: change.created_at.clone(),
+                            });
+                        }
                         holds.insert(item.id.clone(), hold);
                     }
                     Some(Ok(round)) => {
@@ -1550,8 +1651,18 @@ impl AppShell {
         state.holds.retain(|id, _| !seen.contains(id));
         state.holds.extend(holds);
         state.failed.retain(|id, _| decided.contains(id) || !seen.contains(id));
+        let choices = new_choices(&mut state.choices_rung, choices, &seen);
         for start in starts {
             self.start_dispatch(start, &viewer, window, cx);
+        }
+        for choice in choices {
+            let (title, detail) = choice_bell(&choice);
+            let card = NotificationTarget::BoardItem {
+                board_url: choice.board_url,
+                item_id: choice.item_id,
+            };
+            let kind = NotificationKind::SessionWaiting;
+            self.ring_away(Attention::NeedsYou, kind, title, detail, Some(card), cx);
         }
     }
 
@@ -1600,13 +1711,19 @@ impl AppShell {
         ) else {
             return;
         };
-        let matched = projects_for_repository(&self.board.dispatch.remotes, &repository)
-            .first()
+        let dispatched = self
+            .dispatch_records(cx)
+            .into_iter()
+            .find(|(_, _, _, r)| r.board_url == board_url && r.item_id == item.id)
+            .map(|(project_id, ..)| project_id);
+        let matched = self
+            .project_of(&board_url, &item, dispatched.as_deref())
+            .ok()
             .map(|(project, remote)| {
                 let url = project
                     .remotes
                     .iter()
-                    .find(|(name, _)| name.as_str() == *remote)
+                    .find(|(name, _)| name.as_str() == remote)
                     .map(|(_, url)| url.clone())
                     .unwrap_or_default();
                 (project.project_id.clone(), remote.to_string(), url)
@@ -1752,6 +1869,7 @@ impl AppShell {
         };
         self.board.dispatch.readied.remove(&item.id);
         self.board.dispatch.fork_confirmed.remove(&item.id);
+        self.board.dispatch.project_picked.remove(&item.id);
         self.board.dispatch.starting.insert(item.id.clone(), round);
         self.board.dispatch.failed.remove(&item.id);
         cx.notify();
@@ -2149,12 +2267,12 @@ impl AppShell {
         sessions.next()
     }
 
-    fn tab_title_at(&self, path: &Path, agent: Option<&str>) -> Option<SharedString> {
+    fn bell_target_at(&self, path: &Path, agent: Option<&str>) -> Option<NotificationTarget> {
         let tabs = self.tabs_on(path);
         let own = tabs
             .iter()
             .find(|tab| !runs_another_agent(tab.agent_profile_id.as_deref(), agent));
-        own.or(tabs.first()).map(|tab| tab.title.clone())
+        own.or(tabs.first()).map(|tab| NotificationTarget::Tab(tab.title.clone()))
     }
 
     fn round_tab_at(&self, path: &Path, agent: Option<&str>) -> Option<(usize, usize)> {
@@ -2237,9 +2355,9 @@ impl AppShell {
             Remind::Notice => {
                 let Notice { title, detail } = notice;
                 self.push_toast(ToastKind::Err, title.clone(), Some(detail.clone().into()), cx);
-                let tab_title = self.tab_title_at(path, agent);
+                let bell_target = self.bell_target_at(path, agent);
                 let kind = NotificationKind::SessionWaiting;
-                self.push_notification(kind, title, detail, tab_title, cx);
+                self.ring_away(Attention::NeedsYou, kind, title, detail, bell_target, cx);
             }
             Remind::Nothing => {}
         }
@@ -2374,8 +2492,9 @@ impl AppShell {
             ToastKind::Ok
         };
         self.push_toast(kind, title.clone(), Some(detail.clone().into()), cx);
-        let tab_title = self.tab_title_at(&path, record.agent.as_deref());
-        self.push_notification(NotificationKind::SessionReady, title, detail, tab_title, cx);
+        let bell_target = self.bell_target_at(&path, record.agent.as_deref());
+        let kind = NotificationKind::SessionReady;
+        self.ring_away(Attention::Findings, kind, title, detail, bell_target, cx);
         cx.notify();
     }
 
@@ -2431,6 +2550,65 @@ impl AppShell {
         let (board, mapping) = self.board_and_mapping(board_url)?;
         let column = mapped_column(board, &mapping, role)?;
         Some((board.clone(), column.id.clone()))
+    }
+
+    /// Follow each dispatched session mid-turn, and ring once when one may be waiting for the
+    /// user.
+    pub(crate) fn watch_attention(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let records = self.dispatch_records(cx);
+        self.board
+            .dispatch
+            .stalls
+            .retain(|id, _| records.iter().any(|(_, _, _, r)| r.item_id == *id));
+        for (_, path, _, record) in records {
+            let agent = record.agent.as_deref();
+            let snapshot = self.telemetry_at(&path, agent, cx);
+            let stall = self.board.dispatch.stalls.entry(record.item_id.clone()).or_default();
+            stall.observe(snapshot.as_ref(), now);
+            if !stall.ring(now) {
+                continue;
+            }
+            let bell_target = self.bell_target_at(&path, agent);
+            self.ring_away(
+                Attention::MayBeWaiting,
+                NotificationKind::SessionWaiting,
+                format!("#{} may be waiting for you", record.number),
+                format!(
+                    "{}. Nothing new in its session for 3 min: maybe a question or a permission \
+                     prompt.",
+                    record.title
+                ),
+                bell_target,
+                cx,
+            );
+        }
+    }
+
+    /// Ring the bell, and show an OS toast too while CodeScope isn't the active window, unless
+    /// the user turned off notifying about `attention`. Only the bell entry opens the tab.
+    fn ring_away(
+        &mut self,
+        attention: Attention,
+        kind: NotificationKind,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        bell_target: Option<NotificationTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.notify.wants(attention) {
+            return;
+        }
+        let (title, detail) = (title.into(), detail.into());
+        if !self.window_active_cached {
+            let (toast_title, toast_detail) = (title.clone(), detail.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    crate::idle_notifier::fire_os_notification(&toast_title, &toast_detail);
+                })
+                .detach();
+        }
+        self.push_notification(kind, title, detail, bell_target, cx);
     }
 
     /// Watch the pull request of every implementation and review round, and of research on an
@@ -2508,12 +2686,13 @@ impl AppShell {
                 self.move_to_in_review(&record, cx);
             }
             if ring {
-                let tab_title = self.tab_title_at(&path, record.agent.as_deref());
-                self.push_notification(
+                let bell_target = self.bell_target_at(&path, record.agent.as_deref());
+                self.ring_away(
+                    Attention::NeedsYou,
                     NotificationKind::SessionWaiting,
                     format!("#{} waits for you", record.number),
                     "Implementation stopped without a pull request.",
-                    tab_title,
+                    bell_target,
                     cx,
                 );
             }
@@ -2667,12 +2846,13 @@ impl AppShell {
                 let ring = stop.is_some() && watch.review_stop() == stop && watch.rang_for != stop;
                 if ring {
                     watch.rang_for = stop;
-                    let tab_title = self.tab_title_at(&path, record.agent.as_deref());
-                    self.push_notification(
+                    let bell_target = self.bell_target_at(&path, record.agent.as_deref());
+                    self.ring_away(
+                        Attention::NeedsYou,
                         NotificationKind::SessionWaiting,
                         format!("#{} waits for you", record.number),
                         "Review stopped without a push or a reply.",
-                        tab_title,
+                        bell_target,
                         cx,
                     );
                 }
@@ -2853,8 +3033,12 @@ impl AppShell {
             )
         };
         self.push_toast(toast, title.clone(), Some(detail.clone().into()), cx);
-        let tab_title = self.tab_title_at(path, record.agent.as_deref());
-        self.push_notification(kind, title, detail, tab_title, cx);
+        let bell_target = self.bell_target_at(path, record.agent.as_deref());
+        if pr.is_draft {
+            self.ring_away(Attention::NeedsYou, kind, title, detail, bell_target, cx);
+        } else {
+            self.push_notification(kind, title, detail, bell_target, cx);
+        }
         cx.notify();
     }
 
@@ -3098,6 +3282,53 @@ impl AppShell {
             });
         })
         .detach();
+    }
+
+    /// Do what the button of `action` on the card or drawer of `item_id` does.
+    pub(crate) fn take_card_action(
+        &mut self,
+        action: CardAction,
+        item_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            CardAction::Decide => self.open_decide_dialog(item_id, window, cx),
+            CardAction::ReadyForReview => self.ready_for_review(item_id, cx),
+            CardAction::StartFromFork => self.confirm_fork_start(item_id, window, cx),
+            CardAction::PickProject => self.open_pick_project_dialog(item_id, window, cx),
+            CardAction::CloneAndStart => self.open_clone_start_dialog(item_id, window, cx),
+        }
+    }
+
+    /// Start the item of `pick` with the project picked for it, kept for its repository on the
+    /// board when the user asked for that.
+    pub(crate) fn pick_project(
+        &mut self,
+        pick: ProjectPick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ProjectPick { board_url, item_id, repository, project_id, for_board } = pick;
+        if for_board {
+            let saved = Settings::update(self.paths_ref(), |settings| {
+                if let Some(board) = settings.boards.iter_mut().find(|b| b.url == board_url) {
+                    board.pick_project(&repository, &project_id);
+                }
+            });
+            match saved {
+                Ok(settings) => self.apply_settings(settings, cx),
+                Err(err) => self.push_toast(
+                    ToastKind::Err,
+                    "Couldn't remember the project for this board",
+                    Some(format!("{err:#}").into()),
+                    cx,
+                ),
+            }
+        }
+        self.board.dispatch.project_picked.insert(item_id, project_id);
+        self.run_dispatch(window, cx);
+        cx.notify();
     }
 
     /// Mark the draft pull request of `item_id` ready for review; the next watch moves the item
@@ -3486,7 +3717,7 @@ impl AppShell {
         note: Option<ForwardNote>,
         cx: &mut Context<Self>,
     ) {
-        let tab_title = self.tab_title_at(path, record.agent.as_deref());
+        let bell_target = self.bell_target_at(path, record.agent.as_deref());
         let Some(watch) = self.board.dispatch.watches.get_mut(&record.item_id) else {
             return;
         };
@@ -3506,11 +3737,12 @@ impl AppShell {
             "Its session stopped without a push or a reply after {} commented.",
             named(&names)
         );
-        self.push_notification(
+        self.ring_away(
+            Attention::NeedsYou,
             NotificationKind::SessionWaiting,
             format!("#{} waits for you", record.number),
             detail,
-            tab_title,
+            bell_target,
             cx,
         );
     }
@@ -3675,7 +3907,7 @@ impl AppShell {
         note: Option<RepairNote>,
         cx: &mut Context<Self>,
     ) {
-        let tab_title = self.tab_title_at(path, record.agent.as_deref());
+        let bell_target = self.bell_target_at(path, record.agent.as_deref());
         let Some(watch) = self.board.dispatch.watches.get_mut(&record.item_id) else {
             return;
         };
@@ -3694,11 +3926,12 @@ impl AppShell {
             return;
         };
         watch.repair_rang = Some(rang_for);
-        self.push_notification(
+        self.ring_away(
+            Attention::NeedsYou,
             NotificationKind::SessionWaiting,
             format!("#{} waits for you", record.number),
             detail,
-            tab_title,
+            bell_target,
             cx,
         );
     }
@@ -3706,6 +3939,7 @@ impl AppShell {
     /// What each card on the board at `board_url` says about dispatch, by item id.
     pub(crate) fn card_notes(&self, board_url: &str, cx: &App) -> HashMap<String, CardNote> {
         let state = &self.board.dispatch;
+        let now = Instant::now();
         let viewer = state.viewer.as_ref().map(|v| v.login.as_str());
         let records: Vec<_> = self
             .dispatch_records(cx)
@@ -3746,7 +3980,13 @@ impl AppShell {
                 let handover = state.watches.get(&r.item_id).and_then(handover_card);
                 let cleanup = self.cleanup_card(&r);
                 let parked = parked_note(self.item_role(&r.board_url, &r.item_id));
-                let note = cleanup.or(parked).or(handover).or(watched).unwrap_or(note);
+                let stalled = waiting_note(state.stalls.get(&r.item_id), now);
+                let note = cleanup
+                    .or(parked)
+                    .or(handover)
+                    .or(stalled)
+                    .or(watched)
+                    .unwrap_or(note);
                 (r.item_id, note)
             })
             .collect();
@@ -4055,11 +4295,74 @@ fn parked_note(role: Option<ColumnRole>) -> Option<CardNote> {
     Some(CardNote::new(text, NoteTone::Waiting))
 }
 
+/// The card's line while its session may be waiting for the user.
+fn waiting_note(stall: Option<&Stall>, now: Instant) -> Option<CardNote> {
+    let since = stall?.waiting_since(now)?;
+    let span = codescope_core::time::span(now.duration_since(since).as_secs_f64());
+    let text = format!("May be waiting for you · nothing new for {span}");
+    Some(CardNote::new(text, NoteTone::NeedsYou))
+}
+
+/// An item a board read found waiting for a choice of the user's.
+struct Choice {
+    board_url: String,
+    item_id: String,
+    number: Option<u32>,
+    title: String,
+    hold: Hold,
+    /// When the move into its trigger column was made.
+    moved_at: String,
+}
+
+/// The choices the bell hasn't rung for yet: once per move. `rung` forgets the items no board
+/// shows any more.
+fn new_choices(
+    rung: &mut HashMap<String, String>,
+    choices: Vec<Choice>,
+    on_a_board: &HashSet<String>,
+) -> Vec<Choice> {
+    rung.retain(|item_id, _| on_a_board.contains(item_id));
+    choices
+        .into_iter()
+        .filter(|choice| {
+            let before = rung.insert(choice.item_id.clone(), choice.moved_at.clone());
+            before.as_deref() != Some(choice.moved_at.as_str())
+        })
+        .collect()
+}
+
+/// The bell's title and line for an item that waits for a choice of the user's.
+fn choice_bell(choice: &Choice) -> (String, String) {
+    let ask = match &choice.hold {
+        Hold::SeveralProjects(repository) => {
+            format!("Several projects have {repository} as a remote: pick the one that works on it")
+        }
+        Hold::FromFork => "From a fork: look at what its branch changes, then start it".into(),
+        Hold::NoProject(repository) => {
+            format!("No project has {repository} as a remote: clone it to start")
+        }
+        hold => hold.label(),
+    };
+    let title = match choice.number {
+        Some(number) => format!("#{number} waits for you"),
+        None => "An item waits for you".into(),
+    };
+    (title, format!("{}. {ask}.", choice.title))
+}
+
 /// The card line of an item that waits.
 fn hold_note(hold: &Hold) -> CardNote {
     match hold {
         Hold::FromFork => CardNote {
             action: Some(CardAction::StartFromFork),
+            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+        },
+        Hold::SeveralProjects(_) => CardNote {
+            action: Some(CardAction::PickProject),
+            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+        },
+        Hold::NoProject(_) => CardNote {
+            action: Some(CardAction::CloneAndStart),
             ..CardNote::new(hold.label(), NoteTone::NeedsYou)
         },
         _ => CardNote::new(hold.label(), NoteTone::Waiting),
@@ -4250,6 +4553,35 @@ fn pull_request_note(
 mod tests {
     use super::*;
     use codescope_core::board::findings::DecisionOption;
+
+    #[test]
+    fn a_choice_rings_once_per_move_and_says_what_to_choose() {
+        let choice = |moved_at: &str| Choice {
+            board_url: "https://github.com/users/octo/projects/1".into(),
+            item_id: "PVTI_1".into(),
+            number: Some(7),
+            title: "Add dark mode".into(),
+            hold: Hold::SeveralProjects("acme/web".into()),
+            moved_at: moved_at.into(),
+        };
+        let on_a_board = HashSet::from(["PVTI_1".to_string()]);
+        let mut rung = HashMap::new();
+
+        let first = new_choices(&mut rung, vec![choice("t1")], &on_a_board);
+        assert_eq!(first.len(), 1);
+        let (title, detail) = choice_bell(&first[0]);
+        assert_eq!(title, "#7 waits for you");
+        assert_eq!(
+            detail,
+            "Add dark mode. Several projects have acme/web as a remote: pick the one that works \
+             on it."
+        );
+        assert!(new_choices(&mut rung, vec![choice("t1")], &on_a_board).is_empty(), "next read");
+        assert_eq!(new_choices(&mut rung, vec![choice("t2")], &on_a_board).len(), 1, "moved again");
+
+        new_choices(&mut rung, Vec::new(), &HashSet::new());
+        assert!(rung.is_empty(), "taken off the board");
+    }
 
     fn tab(running: Option<&[u32]>, claude_idle: Option<bool>, typed: bool) -> TabAtHandover {
         tab_at_handover(&TabProbe {
@@ -4711,6 +5043,16 @@ mod tests {
     }
 
     #[test]
+    fn an_item_several_projects_could_take_asks_which() {
+        let note = hold_note(&Hold::SeveralProjects("maui1911/CodeScope".into()));
+        assert!(note.tone == NoteTone::NeedsYou);
+        assert!(note.action == Some(CardAction::PickProject));
+        let none = hold_note(&Hold::NoProject("maui1911/CodeScope".into()));
+        assert!(none.tone == NoteTone::NeedsYou);
+        assert!(none.action == Some(CardAction::CloneAndStart));
+    }
+
+    #[test]
     fn starting_a_fork_s_pull_request_warns_what_its_branch_can_do() {
         let head = PullRequestHead {
             branch: "main".into(),
@@ -4893,6 +5235,28 @@ mod tests {
         let note = pull_request_note(&watch, Some(&posted(415)), ItemKind::Issue).unwrap();
         assert_eq!(note.text.as_ref(), "PR #415 · checks failing");
         assert!(note.tone == NoteTone::Failed);
+    }
+
+    #[test]
+    fn a_session_with_nothing_new_mid_turn_may_be_waiting_for_you() {
+        let start = Instant::now();
+        let mut stall = Stall::default();
+        let busy = codescope_core::TelemetrySnapshot {
+            model: None,
+            tokens_used: 1_000,
+            context_pct: None,
+            turn_count: 1,
+            last_turn_duration: None,
+            state: SessionState::Busy,
+            quiet_timeout: false,
+            title: None,
+        };
+        stall.observe(Some(&busy), start);
+        assert!(waiting_note(Some(&stall), start + Duration::from_secs(179)).is_none());
+        let note = waiting_note(Some(&stall), start + Duration::from_secs(7 * 60 + 30)).unwrap();
+        assert_eq!(note.text.as_ref(), "May be waiting for you · nothing new for 7 min");
+        assert!(note.tone == NoteTone::NeedsYou && note.action.is_none());
+        assert!(waiting_note(None, start).is_none());
     }
 
     #[test]

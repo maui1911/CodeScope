@@ -3,6 +3,7 @@
 //! GitHub Projects board through `gh`.
 
 pub mod answers;
+pub mod attention;
 pub mod cleanup;
 pub mod dispatch;
 pub mod dispatch_settings;
@@ -13,6 +14,7 @@ pub mod pull_request;
 pub mod repair;
 pub mod reply;
 pub mod setup;
+pub mod turn;
 
 use std::collections::BTreeMap;
 
@@ -310,6 +312,22 @@ pub fn effective_mapping(board: &Board, mapping: &ColumnMapping) -> ColumnMappin
     effective
 }
 
+/// Map `role` to the column named `column`. A role that had that column takes the one `role`
+/// had, or is left without one.
+pub fn remap(mapping: &mut ColumnMapping, role: ColumnRole, column: &str) {
+    let previous = mapping.insert(role, column.to_string());
+    let holder = mapping
+        .iter()
+        .find(|(other, name)| **other != role && name.as_str() == column)
+        .map(|(other, _)| *other);
+    if let Some(holder) = holder {
+        match previous {
+            Some(previous) => mapping.insert(holder, previous),
+            None => mapping.remove(&holder),
+        };
+    }
+}
+
 /// The column a role maps to: the one with exactly that name, else the only one whose
 /// [`normalize_column_name`] matches.
 pub fn mapped_column<'a>(
@@ -351,9 +369,47 @@ pub struct BoardSettings {
     pub columns: ColumnMapping,
     /// When the board was added, ISO 8601; moves made before then start nothing.
     pub added_at: String,
+    /// When each trigger role last got another column, ISO 8601; moves into it made before then
+    /// start nothing.
+    #[serde(deserialize_with = "known_roles", skip_serializing_if = "BTreeMap::is_empty")]
+    pub remapped_at: BTreeMap<ColumnRole, String>,
+    /// The project id picked on this board for the items of an `owner/name` repository that
+    /// several projects have a remote for.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, String>,
     /// Keys this build doesn't know, kept so a save doesn't drop what a newer build wrote.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl BoardSettings {
+    /// Store `mapping` as the board's columns at `now`; each trigger role whose column on
+    /// `board` it changes is stamped with `now` in [`Self::remapped_at`].
+    pub fn remap_columns(&mut self, board: &Board, mapping: ColumnMapping, now: &str) {
+        let before = effective_mapping(board, &self.columns);
+        for role in ColumnRole::ALL.into_iter().filter(|r| r.kind() == RoleKind::Trigger) {
+            if before.get(&role) != mapping.get(&role) {
+                self.remapped_at.insert(role, now.to_string());
+            }
+        }
+        self.columns = mapping;
+    }
+
+    /// The project id picked on this board for `repository`, compared without case.
+    pub fn picked_project(&self, repository: &str) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|(picked_for, _)| picked_for.eq_ignore_ascii_case(repository))
+            .map(|(_, project_id)| project_id.as_str())
+    }
+
+    /// Pick `project_id` for `repository` on this board, in place of a pick under any casing.
+    pub fn pick_project(&mut self, repository: &str, project_id: &str) {
+        self.projects
+            .retain(|picked_for, _| !picked_for.eq_ignore_ascii_case(repository));
+        self.projects
+            .insert(repository.to_string(), project_id.to_string());
+    }
 }
 
 fn known_roles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ColumnMapping, D::Error> {
@@ -740,6 +796,27 @@ mod tests {
     }
 
     #[test]
+    fn remapping_a_role_to_a_taken_column_hands_the_other_role_its_old_column() {
+        let names = |pairs: &[(ColumnRole, &str)]| -> ColumnMapping {
+            pairs.iter().map(|(role, name)| (*role, name.to_string())).collect()
+        };
+        let mut mapping = names(&[(ColumnRole::Ready, "Ready"), (ColumnRole::InProgress, "Doing")]);
+        remap(&mut mapping, ColumnRole::Ready, "Doing");
+        assert_eq!(
+            mapping,
+            names(&[(ColumnRole::Ready, "Doing"), (ColumnRole::InProgress, "Ready")])
+        );
+        remap(&mut mapping, ColumnRole::Research, "Ready");
+        assert_eq!(
+            mapping,
+            names(&[(ColumnRole::Ready, "Doing"), (ColumnRole::Research, "Ready")]),
+            "a role that had no column leaves the other role without one"
+        );
+        remap(&mut mapping, ColumnRole::Research, "Ready");
+        assert_eq!(mapping.len(), 2);
+    }
+
+    #[test]
     fn effective_mapping_keeps_stored_choices_and_fills_the_rest() {
         let b = board(
             vec![
@@ -766,6 +843,41 @@ mod tests {
     }
 
     #[test]
+    fn remapping_stamps_each_trigger_role_whose_column_changed() {
+        let b = board(
+            vec![
+                column("a", "Research"),
+                column("b", "Ready"),
+                column("c", "Doing"),
+                column("d", "Done"),
+            ],
+            vec![],
+        );
+        let mut settings = BoardSettings {
+            columns: ColumnMapping::from([(ColumnRole::Ready, "Ready".to_string())]),
+            ..BoardSettings::default()
+        };
+        let unchanged = effective_mapping(&b, &settings.columns);
+        settings.remap_columns(&b, unchanged.clone(), "2026-11-28T10:00:00Z");
+        assert!(settings.remapped_at.is_empty(), "a filled-in column is no change");
+        assert_eq!(settings.columns, unchanged);
+        assert!(!serde_json::to_string(&settings).unwrap().contains("remappedAt"));
+
+        let mut moved = unchanged.clone();
+        remap(&mut moved, ColumnRole::Ready, "Doing");
+        remap(&mut moved, ColumnRole::Done, "Ready");
+        settings.remap_columns(&b, moved.clone(), "2026-11-28T10:00:00Z");
+        assert_eq!(
+            settings.remapped_at,
+            BTreeMap::from([(ColumnRole::Ready, "2026-11-28T10:00:00Z".to_string())])
+        );
+        assert_eq!(settings.columns, moved);
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""remappedAt":{"ready":"2026-11-28T10:00:00Z"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<BoardSettings>(&json).unwrap(), settings);
+    }
+
+    #[test]
     fn board_settings_round_trip_with_camel_case_role_keys() {
         let settings = BoardSettings {
             url: "https://github.com/users/maui1911/projects/3".into(),
@@ -782,6 +894,20 @@ mod tests {
             serde_json::from_str::<BoardSettings>(&json).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn a_board_keeps_one_picked_project_per_repository_whatever_its_casing() {
+        let mut settings = BoardSettings::default();
+        assert_eq!(settings.picked_project("maui1911/CodeScope"), None);
+        assert!(!serde_json::to_string(&settings).unwrap().contains("projects"));
+        settings.pick_project("maui1911/CodeScope", "main");
+        settings.pick_project("Maui1911/codescope", "review");
+        assert_eq!(settings.picked_project("MAUI1911/CODESCOPE"), Some("review"));
+        assert_eq!(settings.projects.len(), 1);
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""projects":{"Maui1911/codescope":"review"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<BoardSettings>(&json).unwrap(), settings);
     }
 
     #[test]

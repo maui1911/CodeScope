@@ -1179,6 +1179,11 @@ pub struct AppShell {
     pub(crate) project_settings_dialog:
         Option<crate::dialogs::project_settings::ProjectSettingsDialogState>,
     pub(crate) decide_dialog: Option<crate::dialogs::decide::DecideDialogState>,
+    pub(crate) pick_project_dialog:
+        Option<crate::dialogs::pick_project::PickProjectDialogState>,
+    pub(crate) clone_start_dialog: Option<crate::dialogs::clone_start::CloneStartDialogState>,
+    pub(crate) board_settings_dialog:
+        Option<crate::dialogs::board_settings::BoardSettingsDialogState>,
     /// Monotonic sequence for diff-viewer background requests, so a
     /// stale `git diff` result can never clobber a newer one.
     pub(crate) diff_request_seq: u64,
@@ -1438,6 +1443,9 @@ impl AppShell {
                 SidebarEvent::OpenBoard => {
                     let next = !this.show_board;
                     this.set_show_board(next, cx);
+                }
+                SidebarEvent::OpenBoardItem { board_url, item_id } => {
+                    this.open_board_item(board_url.clone(), item_id, cx);
                 }
                 SidebarEvent::ReopenSession { session_id } => {
                     this.reopen_session(session_id.clone(), window, cx);
@@ -1874,6 +1882,9 @@ impl AppShell {
             add_board_dialog: None,
             project_settings_dialog: None,
             decide_dialog: None,
+            pick_project_dialog: None,
+            clone_start_dialog: None,
+            board_settings_dialog: None,
             diff_viewer: None,
             diff_request_seq: 0,
             settings_dialog: None,
@@ -5339,7 +5350,13 @@ impl AppShell {
                     };
                     let title = entry.title.clone();
                     let detail = entry.detail.clone();
-                    let session_title = entry.session_title.clone();
+                    let session_title = match &entry.target {
+                        Some(crate::notifications::NotificationTarget::Tab(title)) => {
+                            Some(title.clone())
+                        }
+                        Some(crate::notifications::NotificationTarget::BoardItem { .. })
+                        | None => None,
+                    };
                     let timestamp =
                         crate::notifications::format_hhmm(entry.timestamp);
                     let has_divider = i > 0;
@@ -5386,24 +5403,29 @@ impl AppShell {
                                 // read. This is what the footer hint
                                 // ("Click an entry to jump to its
                                 // session.") promises.
-                                if let Some(session_title) =
-                                    this.notifications.activate(id)
-                                {
-                                    let target = this
-                                        .groups
-                                        .iter()
-                                        .enumerate()
-                                        .find_map(|(g_idx, group)| {
-                                            group
-                                                .tabs
-                                                .iter()
-                                                .position(|t| t.title == session_title)
-                                                .map(|t_idx| (g_idx, t_idx))
-                                        });
-                                    if let Some((g_idx, t_idx)) = target {
-                                        this.show_workspace(cx);
-                                        this.activate_tab(g_idx, t_idx, window, cx);
+                                use crate::notifications::NotificationTarget;
+                                match this.notifications.activate(id) {
+                                    Some(NotificationTarget::Tab(session_title)) => {
+                                        let target = this
+                                            .groups
+                                            .iter()
+                                            .enumerate()
+                                            .find_map(|(g_idx, group)| {
+                                                group
+                                                    .tabs
+                                                    .iter()
+                                                    .position(|t| t.title == session_title)
+                                                    .map(|t_idx| (g_idx, t_idx))
+                                            });
+                                        if let Some((g_idx, t_idx)) = target {
+                                            this.show_workspace(cx);
+                                            this.activate_tab(g_idx, t_idx, window, cx);
+                                        }
                                     }
+                                    Some(NotificationTarget::BoardItem { board_url, item_id }) => {
+                                        this.open_board_item(board_url, &item_id, cx);
+                                    }
+                                    None => {}
                                 }
                                 this.notifications.set_open(false);
                                 cx.notify();
@@ -5426,6 +5448,7 @@ impl AppShell {
                                 .flex()
                                 .flex_col()
                                 .flex_grow()
+                                .min_w(px(0.0))
                                 .child(
                                     div()
                                         .text_size(px(12.0))
@@ -5490,7 +5513,7 @@ impl AppShell {
             .pb(px(8.0))
             .text_size(px(10.5))
             .text_color(ink_dim)
-            .child("Click an entry to jump to its session.");
+            .child("Click an entry to go to its tab or card.");
 
         // Outer panel — 360 px wide, max-height 420 px, anchored
         // bottom-right above the status bar (mirroring the Popup
@@ -6299,6 +6322,24 @@ impl AppShell {
             row
         });
 
+        let board_segment = self.boards_count(cx).map(|count| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(ink_dim)
+                .child(div().child(count.running_text()))
+                .children(count.need_you_text().map(|text| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(div().child("·"))
+                        .child(div().text_color(theme::signal_review()).child(text))
+                }))
+        });
+
         // Empty-state tagline — `StatusEmptyVisible` in C# is
         // `Projects.Count == 0`, regardless of whether a tab is
         // focused. The session cluster yields to it below so the
@@ -6502,6 +6543,9 @@ impl AppShell {
                 clusters.push(model_cluster);
             }
             if let Some(seg) = agent_segment {
+                clusters.push(vec![seg.into_any_element()]);
+            }
+            if let Some(seg) = board_segment {
                 clusters.push(vec![seg.into_any_element()]);
             }
             if let Some(gl) = group_label {
@@ -7308,7 +7352,8 @@ impl AppShell {
             .retain(|sid, _| self.telemetry_tails.contains_key(sid));
 
         for p in pending {
-            self.push_notification(p.kind, p.title, p.detail, Some(p.session_title), cx);
+            let tab = crate::notifications::NotificationTarget::Tab(p.session_title);
+            self.push_notification(p.kind, p.title, p.detail, Some(tab), cx);
         }
     }
 
@@ -7323,10 +7368,10 @@ impl AppShell {
         kind: crate::notifications::NotificationKind,
         title: impl Into<SharedString>,
         detail: impl Into<SharedString>,
-        session_title: Option<SharedString>,
+        target: Option<crate::notifications::NotificationTarget>,
         cx: &mut Context<Self>,
     ) -> u64 {
-        let id = self.notifications.push(kind, title, detail, session_title);
+        let id = self.notifications.push(kind, title, detail, target);
         cx.notify();
         id
     }
@@ -8665,6 +8710,9 @@ impl Render for AppShell {
             .children(self.render_add_board_dialog(window, &theme, cx))
             .children(self.render_project_settings_dialog(window, &theme, cx))
             .children(self.render_decide_dialog(window, &theme, cx))
+            .children(self.render_pick_project_dialog(window, &theme, cx))
+            .children(self.render_clone_start_dialog(window, &theme, cx))
+            .children(self.render_board_settings_dialog(window, &theme, cx))
             .children(self.render_confirm_dialog(window, &theme, cx))
     }
 }
