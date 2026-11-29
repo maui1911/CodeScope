@@ -3166,6 +3166,26 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_round_keeps_the_arguments_set_for_its_agent() {
+        let mut settings = crate::Settings::default();
+        settings.set_agent_override(
+            "claude",
+            crate::agent_registry::AgentOverride {
+                args: vec!["--verbose".into()],
+                permission_mode: Some("plan".into()),
+                ..Default::default()
+            },
+        );
+        let registry = crate::agent_registry::AgentRegistry::from_settings(&settings);
+        let claude = registry.get_by_id("claude").unwrap();
+        let resume = resume_for_task(claude, "abc-1").unwrap();
+        assert_eq!(
+            launch_with_task(&resume, "go").unwrap(),
+            "claude --resume abc-1 --verbose --permission-mode plan 'go'"
+        );
+    }
+
+    #[test]
     fn a_session_resumes_only_by_an_id_safe_to_type_and_a_profile_that_resumes_by_id() {
         let claude = built_in("claude");
         assert_eq!(resume_for_task(&claude, ""), None);
