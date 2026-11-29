@@ -4350,11 +4350,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut env = HashMap::new();
-        env.insert("TERM".into(), "xterm-256color".into());
-        env.insert("COLORTERM".into(), "truecolor".into());
-        env.insert("TERM_PROGRAM".into(), "CodeScope".into());
-        env.insert("TERM_PROGRAM_VERSION".into(), "0.0.1".into());
+        let env = tab_env();
 
         // Resolve working directory + tab title. Explicit args win;
         // otherwise pull project context from the sidebar — clone the
@@ -10148,6 +10144,16 @@ fn notified_state(snap: &codescope_core::TelemetrySnapshot) -> codescope_core::S
     if snap.quiet_timeout { codescope_core::SessionState::Busy } else { snap.state }
 }
 
+fn tab_env() -> HashMap<String, String> {
+    HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        ("TERM_PROGRAM".into(), "CodeScope".into()),
+        ("TERM_PROGRAM_VERSION".into(), "0.0.1".into()),
+        ("CODESCOPE_DEV".into(), String::new()),
+    ])
+}
+
 fn tracked_state(
     snap: &codescope_core::TelemetrySnapshot,
     title: Option<claude_title::TitleActivity>,
@@ -11012,6 +11018,13 @@ mod tests {
     fn classify_activity_transition_idle_to_busy_is_silent() {
         use codescope_core::SessionState::*;
         assert!(classify_activity_transition(Idle, Busy, None).is_none());
+    }
+
+    #[test]
+    fn a_tab_s_shell_starts_outside_the_dev_slot_codescope_runs_in() {
+        let env = tab_env();
+        assert_eq!(env.get("CODESCOPE_DEV").map(String::as_str), Some(""));
+        assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("CodeScope"));
     }
 
     fn notices(steps: &[(codescope_core::TelemetrySnapshot, &str, u64)]) -> Vec<String> {
