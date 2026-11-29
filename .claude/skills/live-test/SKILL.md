@@ -11,17 +11,21 @@ The user works next to the window you test, in the installed build and in the do
 
 1. **Sort the steps.** Go through the change's manual steps. Everything you can do with a click, the wheel or a look is yours. Only these go under *Test by hand*: typing into a terminal (posted keys never reach it without focus), a second GitHub account, and another OS.
 
-2. **Build into a target dir of your own**, so a running exe never locks someone else's build:
+2. **Start a copy of your build**, so the running exe never locks your next build. Build in the worktree's own `target` and copy the exe into a folder for the slot. The exe has its assets built in, so the copy runs on its own:
 
    ```pwsh
-   cargo build --bin codescope --target-dir target/live<issue>
+   cargo build --bin codescope
+   New-Item -ItemType Directory -Force target/live535 | Out-Null
+   Copy-Item target/debug/codescope.exe target/live535/
    ```
+
+   Don't build with a `--target-dir` of its own: that builds every crate again, minutes and gigabytes per test. For a newer build, `Stop-LiveSlot -KeepFolders`, copy again and start with `-Reuse`.
 
 3. **Start a slot.** Name it after the issue, such as `w535`. Each PowerShell call is a new process, so import the module in every call:
 
    ```pwsh
    Import-Module ./.claude/skills/live-test/LiveTest.psm1
-   Start-LiveSlot -Slot w535 -Exe target/live535/debug/codescope.exe -Settings $settings -Projects (New-LiveProjects -Path $dir)
+   Start-LiveSlot -Slot w535 -Exe target/live535/codescope.exe -Settings $settings -Projects (New-LiveProjects -Path $dir)
    ```
 
    The slot starts from empty folders (`-Reuse` keeps the last run's). It gets its own lock and window title (`CodeScope [dev w535]`), and a fixed window size from `-Bounds`. Seed only what the test needs, see [Seeds](#seeds). Done when it returns a window with `Foreground : False`.
