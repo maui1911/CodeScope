@@ -1197,11 +1197,15 @@ board, each with their own CodeScope or another tool that follows the
      waiting*, and its card and the bell say so at once. The tab's own
      *Needs attention* raises the OS notification for that stop, so
      the board adds only its bell entry.
-  2. Without that title (inside tmux, screen or zellij, or with
-     `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`), a write to one of the
+  2. When the title says nothing about the turn, a write to one of the
      session's subagent transcripts
      (`<session-id>/subagents/agent-*.jsonl`) is something new, as a
-     write to its own transcript is.
+     write to its own transcript is. That covers a terminal without
+     the title (tmux, screen, zellij,
+     `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`), and a background subagent
+     that works on after the main turn ended: the title then says `✳`
+     and isn't read (#284). Claude Code v2.1.332 runs every subagent
+     in the background, so this is the case of #530.
   3. A session that has gone three minutes mid-turn with nothing new
      *may be waiting*. This is the rule for other CLIs, and for a
      Claude Code session without a title to read.
