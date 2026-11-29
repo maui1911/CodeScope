@@ -20,6 +20,8 @@
 //! has no C# counterpart to match; a C# build reading a config that
 //! references it simply won't resolve the id.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Settings;
@@ -64,6 +66,10 @@ pub struct AgentProfile {
     #[serde(default)]
     pub resume_by_id_args: Vec<String>,
 
+    /// Args added to every launch, new or resumed, after the args of that launch shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_args: Vec<String>,
+
     /// True for the default agent picked when creating a tab without
     /// explicit selection.
     #[serde(default)]
@@ -81,6 +87,58 @@ pub struct AgentProfile {
     /// 1_000_000. Users can override via settings.
     #[serde(default)]
     pub context_window_tokens: u32,
+}
+
+impl AgentProfile {
+    /// Whether `command` starts Claude Code, so it takes `--permission-mode`.
+    pub fn runs_claude_code(&self) -> bool {
+        Path::new(self.command.trim())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("claude"))
+    }
+}
+
+/// The values Settings offers for Claude Code's `--permission-mode`.
+pub const CLAUDE_PERMISSION_MODES: [&str; 5] =
+    ["default", "acceptEdits", "auto", "plan", "bypassPermissions"];
+
+/// What the user set for one agent in Settings → Agents, laid over that agent's profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentOverride {
+    /// Added to every launch of the agent, new or resumed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Claude Code's `--permission-mode`; `None` leaves Claude Code's own `defaultMode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Keys this build doesn't know, kept so a save doesn't drop what a newer build wrote.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AgentOverride {
+    /// True when it changes nothing, so Settings can leave it out.
+    pub fn is_empty(&self) -> bool {
+        self.args.is_empty() && self.permission_mode.is_none() && self.extra.is_empty()
+    }
+
+    fn launch_args_for(&self, profile: &AgentProfile) -> Vec<String> {
+        let mode = self
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty() && profile.runs_claude_code());
+        let mode_args = mode.into_iter().flat_map(|mode| ["--permission-mode", mode]);
+        profile
+            .launch_args
+            .iter()
+            .chain(&self.args)
+            .cloned()
+            .chain(mode_args.map(str::to_string))
+            .collect()
+    }
 }
 
 /// In-memory registry backed by a list passed at construction time.
@@ -111,26 +169,23 @@ impl AgentRegistry {
         Self::new(built_in_defaults())
     }
 
-    /// Build a registry from the user's settings. If
-    /// `settings.agents` is non-empty those overrides are used as-is;
-    /// otherwise the built-in defaults are returned. Mirrors C#
-    /// `AgentRegistry.FromConfig`.
-    ///
-    /// `settings.default_agent` is then reconciled onto the resulting
-    /// list — the profile whose id matches (case-insensitive) is
-    /// flagged `is_default = true` and every other profile is demoted
-    /// to `false`. This keeps `get_default()` honest no matter which
-    /// of the two settings surfaces the user touched. Empty or
-    /// unknown ids leave the list untouched, so a typo in
-    /// `settings.json` doesn't silently wipe the built-in default.
+    /// The built-ins, with `settings.agents` merged in by id and `settings.agent_overrides`
+    /// laid over the result; then one profile is flagged default, see [`default_agent_id`].
     pub fn from_settings(settings: &Settings) -> Self {
-        let agents = if settings.agents.is_empty() {
-            built_in_defaults()
-        } else {
-            settings.agents.clone()
-        };
+        let mut agents = built_in_defaults();
+        for listed in &settings.agents {
+            match agents.iter_mut().find(|agent| agent.id.eq_ignore_ascii_case(&listed.id)) {
+                Some(built_in) => *built_in = listed.clone(),
+                None => agents.push(listed.clone()),
+            }
+        }
+        for agent in &mut agents {
+            if let Some(change) = settings.agent_override(&agent.id) {
+                agent.launch_args = change.launch_args_for(agent);
+            }
+        }
         let mut reg = Self::new(agents);
-        reg.apply_default_agent(&settings.default_agent);
+        reg.apply_default_agent(default_agent_id(settings));
         reg
     }
 
@@ -200,6 +255,18 @@ impl AgentRegistry {
     }
 }
 
+/// `settings.default_agent`, unless the user's own `agents` list leaves that id out and flags
+/// one of its profiles default: an older build, where the list replaced the built-ins, picked
+/// that flagged profile.
+fn default_agent_id(settings: &Settings) -> &str {
+    let named = settings.default_agent.as_str();
+    let listed = settings.agents.iter().any(|agent| agent.id.eq_ignore_ascii_case(named));
+    match settings.agents.iter().find(|agent| agent.is_default) {
+        Some(flagged) if !listed => &flagged.id,
+        _ => named,
+    }
+}
+
 /// Built-in profiles shipped with the app. Mirrors the C#
 /// `AgentRegistry.BuildDefaults()` list 1:1 — argv, flags, icons, and
 /// context-window tokens all kept identical so the Rust port behaves
@@ -219,6 +286,7 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume".into()],
+            launch_args: vec![],
             is_default: true,
             icon: Some("✶".into()),
             context_window_tokens: 1_000_000,
@@ -235,6 +303,7 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["resume".into()],
+            launch_args: vec![],
             is_default: false,
             icon: Some("◇".into()),
             context_window_tokens: 0,
@@ -259,6 +328,7 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--session".into()],
+            launch_args: vec![],
             is_default: false,
             icon: Some("◈".into()),
             context_window_tokens: 0,
@@ -278,6 +348,7 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume=".into()],
+            launch_args: vec![],
             is_default: false,
             icon: Some("⊛".into()),
             context_window_tokens: 0,
@@ -299,6 +370,7 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--session".into()],
+            launch_args: vec![],
             is_default: false,
             icon: Some("π".into()),
             context_window_tokens: 0,
@@ -316,6 +388,7 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume".into()],
+            launch_args: vec![],
             is_default: false,
             icon: Some("✦".into()),
             // Gemini CLI defaults to Gemini 2.5 Pro, whose standard
@@ -345,8 +418,9 @@ pub fn built_in_defaults() -> Vec<AgentProfile> {
 ///    just the bare `command` — matches C# `CreateAgentSession` with
 ///    `resume = true` and an empty `ResumeArgs`.
 ///
-/// Tokens are joined with single spaces. The result is intended for
-/// `auto_type` in a PowerShell prompt, exactly like the C# build.
+/// Both shapes end with `launch_args`. Tokens are joined with single
+/// spaces. The result is intended for `auto_type` in a PowerShell
+/// prompt, exactly like the C# build.
 pub fn build_resume_auto_type(
     profile: &AgentProfile,
     agent_session_id: Option<&str>,
@@ -361,8 +435,9 @@ pub fn build_resume_auto_type(
 
     if let Some(id) = id_for_resume
         && !profile.resume_by_id_args.is_empty() {
-            let mut argv: Vec<String> =
-                Vec::with_capacity(1 + profile.resume_by_id_args.len());
+            let mut argv: Vec<String> = Vec::with_capacity(
+                2 + profile.resume_by_id_args.len() + profile.launch_args.len(),
+            );
             argv.push(profile.command.clone());
             let last_idx = profile.resume_by_id_args.len() - 1;
             for (i, token) in profile.resume_by_id_args.iter().enumerate() {
@@ -377,22 +452,26 @@ pub fn build_resume_auto_type(
                     argv.push(token.clone());
                 }
             }
+            argv.extend(profile.launch_args.iter().cloned());
             return Some(argv.join(" "));
         }
         // Fall through to resume_args — the profile has no per-id
         // resume verb, so the best we can do is "continue most
         // recent" or just re-launch.
 
-    let mut argv: Vec<String> = Vec::with_capacity(1 + profile.resume_args.len());
+    let mut argv: Vec<String> =
+        Vec::with_capacity(1 + profile.resume_args.len() + profile.launch_args.len());
     argv.push(profile.command.clone());
     argv.extend(profile.resume_args.iter().cloned());
+    argv.extend(profile.launch_args.iter().cloned());
     Some(argv.join(" "))
 }
 
 /// Build the auto-type command string used to launch a brand-new
 /// session for `profile`. Mirrors C#
 /// `SessionManager.CreateAgentSession` with `resume = false`:
-/// `[command, new_session_args...]` joined by single spaces.
+/// `[command, new_session_args..., launch_args...]` joined by single
+/// spaces.
 ///
 /// Returns `None` when `profile.command` is empty — defensive against
 /// a hand-edited `settings.json` so callers can fall back to a plain
@@ -414,9 +493,11 @@ pub fn build_new_session_auto_type(profile: &AgentProfile) -> Option<String> {
     if command.is_empty() {
         return None;
     }
-    let mut argv: Vec<String> = Vec::with_capacity(1 + profile.new_session_args.len());
+    let mut argv: Vec<String> =
+        Vec::with_capacity(1 + profile.new_session_args.len() + profile.launch_args.len());
     argv.push(command.to_string());
     argv.extend(profile.new_session_args.iter().cloned());
+    argv.extend(profile.launch_args.iter().cloned());
     Some(argv.join(" "))
 }
 
@@ -484,6 +565,7 @@ mod tests {
                 new_session_args: vec![],
                 session_id_flag: None,
                 resume_by_id_args: vec![],
+                launch_args: vec![],
                 is_default: false,
                 icon: None,
                 context_window_tokens: 0,
@@ -496,6 +578,7 @@ mod tests {
                 new_session_args: vec![],
                 session_id_flag: None,
                 resume_by_id_args: vec![],
+                launch_args: vec![],
                 is_default: false,
                 icon: None,
                 context_window_tokens: 0,
@@ -546,25 +629,195 @@ mod tests {
     }
 
     #[test]
-    fn from_settings_uses_overrides_when_provided() {
+    fn a_listed_profile_with_a_new_id_is_a_custom_agent_next_to_the_built_ins() {
         let settings = Settings {
-            agents: vec![AgentProfile {
-                id: "custom".into(),
-                display_name: "Custom".into(),
-                command: "custom-cli".into(),
-                resume_args: vec![],
-                new_session_args: vec![],
-                session_id_flag: None,
-                resume_by_id_args: vec![],
-                is_default: true,
-                icon: None,
-                context_window_tokens: 0,
-            }],
+            agents: vec![custom("custom", "custom-cli", true)],
             ..Default::default()
         };
         let reg = AgentRegistry::from_settings(&settings);
-        assert_eq!(reg.get_all().len(), 1);
+        let ids: Vec<&str> = reg.get_all().iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["claude", "codex", "opencode", "copilot", "pi", "gemini", "custom"]);
+        assert_eq!(reg.get_by_id("codex"), Some(&registry_profile("codex")));
+    }
+
+    #[test]
+    fn a_listed_profile_with_a_built_in_id_replaces_that_built_in() {
+        let mut codex = registry_profile("codex");
+        codex.command = "codex-nightly".into();
+        let settings = Settings { agents: vec![codex.clone()], ..Default::default() };
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(reg.get_all().len(), built_in_defaults().len());
+        assert_eq!(reg.get_by_id("codex").unwrap().command, "codex-nightly");
+        assert_eq!(reg.get_all()[1].id, "codex");
+    }
+
+    #[test]
+    fn an_override_adds_its_arguments_to_that_agent_only() {
+        let mut settings = Settings::default();
+        settings.set_agent_override(
+            "claude",
+            AgentOverride {
+                args: vec!["--model".into(), "opus".into()],
+                permission_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        );
+        let reg = AgentRegistry::from_settings(&settings);
+        let claude = reg.get_by_id("claude").unwrap();
+        assert_eq!(claude.launch_args, ["--model", "opus", "--permission-mode", "auto"]);
+        let mut rest = claude.clone();
+        rest.launch_args.clear();
+        assert_eq!(rest, registry_profile("claude"));
+        assert_eq!(reg.get_by_id("codex").unwrap(), &registry_profile("codex"));
+    }
+
+    #[test]
+    fn an_override_key_matches_its_agent_in_any_case() {
+        let mut settings = Settings::default();
+        settings.agent_overrides.insert(
+            "CLAUDE".into(),
+            AgentOverride { permission_mode: Some("plan".into()), ..Default::default() },
+        );
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(reg.get_by_id("claude").unwrap().launch_args, ["--permission-mode", "plan"]);
+    }
+
+    #[test]
+    fn the_permission_mode_is_left_out_for_an_agent_that_is_not_claude_code() {
+        let mut settings = Settings::default();
+        settings.set_agent_override(
+            "codex",
+            AgentOverride {
+                args: vec!["--full-auto".into()],
+                permission_mode: Some("auto".into()),
+                ..Default::default()
+            },
+        );
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(reg.get_by_id("codex").unwrap().launch_args, ["--full-auto"]);
+    }
+
+    #[test]
+    fn a_custom_agent_takes_an_override_and_the_mode_when_it_runs_claude_code() {
+        let settings = Settings {
+            agents: vec![custom("claude-work", r"C:\Tools\Claude.EXE", false)],
+            agent_overrides: [(
+                "claude-work".to_string(),
+                AgentOverride { permission_mode: Some("acceptEdits".into()), ..Default::default() },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(
+            reg.get_by_id("claude-work").unwrap().launch_args,
+            ["--permission-mode", "acceptEdits"]
+        );
+    }
+
+    #[test]
+    fn a_blank_permission_mode_adds_no_flag() {
+        let mut settings = Settings::default();
+        settings.set_agent_override(
+            "claude",
+            AgentOverride { permission_mode: Some("  ".into()), ..Default::default() },
+        );
+        let reg = AgentRegistry::from_settings(&settings);
+        assert!(reg.get_by_id("claude").unwrap().launch_args.is_empty());
+    }
+
+    #[test]
+    fn the_old_full_list_loads_to_the_same_profiles_and_default() {
+        let json = r#"{
+          "defaultAgent": "claude",
+          "agents": [
+            { "id": "claude", "displayName": "Claude Code", "command": "claude",
+              "resumeArgs": ["--permission-mode", "auto"],
+              "newSessionArgs": ["--permission-mode", "auto"],
+              "resumeByIdArgs": ["--permission-mode", "auto", "--resume"],
+              "isDefault": true, "icon": "✶", "contextWindowTokens": 1000000 },
+            { "id": "codex", "displayName": "Codex", "command": "codex",
+              "resumeArgs": ["resume"], "newSessionArgs": [], "resumeByIdArgs": ["resume"],
+              "isDefault": false, "icon": "◇", "contextWindowTokens": 0 },
+            { "id": "opencode", "displayName": "OpenCode", "command": "opencode",
+              "resumeArgs": ["--continue"], "newSessionArgs": [],
+              "resumeByIdArgs": ["--session"], "isDefault": false, "icon": "◈",
+              "contextWindowTokens": 0 },
+            { "id": "copilot", "displayName": "Copilot CLI", "command": "copilot",
+              "resumeArgs": ["--continue"], "newSessionArgs": [],
+              "resumeByIdArgs": ["--resume="], "isDefault": false, "icon": "⊛",
+              "contextWindowTokens": 0 },
+            { "id": "pi", "displayName": "Pi", "command": "pi", "resumeArgs": ["-c"],
+              "newSessionArgs": [], "resumeByIdArgs": ["--session"], "isDefault": false,
+              "icon": "π", "contextWindowTokens": 0 },
+            { "id": "gemini", "displayName": "Gemini CLI", "command": "gemini",
+              "resumeArgs": [], "newSessionArgs": [], "resumeByIdArgs": ["--resume"],
+              "isDefault": false, "icon": "✦", "contextWindowTokens": 1000000 }
+          ]
+        }"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(reg.get_all(), settings.agents.as_slice());
+        let claude = reg.get_default().unwrap();
+        assert_eq!(claude.id, "claude");
+        assert_eq!(
+            build_new_session_auto_type(claude),
+            Some("claude --permission-mode auto".into())
+        );
+        assert_eq!(
+            build_resume_auto_type(claude, Some("abc")),
+            Some("claude --permission-mode auto --resume abc".into())
+        );
+    }
+
+    #[test]
+    fn a_listed_profile_flagged_default_beats_a_default_agent_the_list_leaves_out() {
+        let settings = Settings {
+            agents: vec![custom("custom", "custom-cli", true)],
+            ..Default::default()
+        };
+        assert_eq!(settings.default_agent, "claude");
+        let reg = AgentRegistry::from_settings(&settings);
         assert_eq!(reg.get_default().unwrap().id, "custom");
+        assert!(!reg.get_by_id("claude").unwrap().is_default);
+    }
+
+    #[test]
+    fn a_default_agent_the_list_names_beats_a_flag_on_another_listed_profile() {
+        let settings = Settings {
+            default_agent: "second".into(),
+            agents: vec![custom("first", "first-cli", true), custom("second", "second-cli", false)],
+            ..Default::default()
+        };
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(reg.get_default().unwrap().id, "second");
+    }
+
+    #[test]
+    fn a_default_agent_naming_a_built_in_wins_when_no_listed_profile_is_flagged() {
+        let settings = Settings {
+            default_agent: "codex".into(),
+            agents: vec![custom("custom", "custom-cli", false)],
+            ..Default::default()
+        };
+        let reg = AgentRegistry::from_settings(&settings);
+        assert_eq!(reg.get_default().unwrap().id, "codex");
+    }
+
+    fn custom(id: &str, command: &str, is_default: bool) -> AgentProfile {
+        AgentProfile {
+            id: id.into(),
+            display_name: id.into(),
+            command: command.into(),
+            resume_args: vec![],
+            new_session_args: vec![],
+            session_id_flag: None,
+            resume_by_id_args: vec![],
+            launch_args: vec![],
+            is_default,
+            icon: None,
+            context_window_tokens: 0,
+        }
     }
 
     #[test]
@@ -645,6 +898,7 @@ mod tests {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume".into()],
+            launch_args: vec![],
             is_default: true,
             icon: Some("✶".into()),
             context_window_tokens: 1_000_000,
@@ -664,6 +918,7 @@ mod tests {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume".into()],
+            launch_args: vec![],
             is_default: true,
             icon: Some("✶".into()),
             context_window_tokens: 1_000_000,
@@ -832,6 +1087,7 @@ mod tests {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume".into()],
+            launch_args: vec![],
             is_default: false,
             icon: None,
             context_window_tokens: 0,
@@ -855,6 +1111,7 @@ mod tests {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec!["--resume".into(), "--id".into()],
+            launch_args: vec![],
             is_default: false,
             icon: None,
             context_window_tokens: 0,
@@ -918,6 +1175,7 @@ mod tests {
             new_session_args: vec!["--init".into(), "fresh".into()],
             session_id_flag: None,
             resume_by_id_args: vec![],
+            launch_args: vec![],
             is_default: true,
             icon: None,
             context_window_tokens: 0,
@@ -926,6 +1184,103 @@ mod tests {
             build_new_session_auto_type(&profile),
             Some("my-cli --init fresh".into()),
         );
+    }
+
+    fn with_launch_args(id: &str, args: &[&str]) -> AgentProfile {
+        let mut profile = registry_profile(id);
+        profile.launch_args = args.iter().map(|arg| arg.to_string()).collect();
+        profile
+    }
+
+    #[test]
+    fn a_new_session_carries_the_launch_args_after_its_own() {
+        let mut profile = with_launch_args("claude", &["--permission-mode", "auto"]);
+        assert_eq!(
+            build_new_session_auto_type(&profile),
+            Some("claude --permission-mode auto".into())
+        );
+        profile.new_session_args = vec!["--verbose".into()];
+        assert_eq!(
+            build_new_session_auto_type(&profile),
+            Some("claude --verbose --permission-mode auto".into())
+        );
+    }
+
+    #[test]
+    fn a_resume_by_id_carries_the_launch_args_after_the_id() {
+        let claude = with_launch_args("claude", &["--permission-mode", "auto"]);
+        assert_eq!(
+            build_resume_auto_type(&claude, Some("abc-123")),
+            Some("claude --resume abc-123 --permission-mode auto".into())
+        );
+        let copilot = with_launch_args("copilot", &["--allow-all-tools"]);
+        assert_eq!(
+            build_resume_auto_type(&copilot, Some("abc-123")),
+            Some("copilot --resume=abc-123 --allow-all-tools".into())
+        );
+        let codex = with_launch_args("codex", &["--full-auto"]);
+        assert_eq!(
+            build_resume_auto_type(&codex, Some("abc-123")),
+            Some("codex resume abc-123 --full-auto".into())
+        );
+    }
+
+    #[test]
+    fn a_resume_without_an_id_carries_the_launch_args() {
+        let claude = with_launch_args("claude", &["--permission-mode", "plan"]);
+        assert_eq!(
+            build_resume_auto_type(&claude, None),
+            Some("claude --permission-mode plan".into())
+        );
+        let copilot = with_launch_args("copilot", &["--allow-all-tools"]);
+        assert_eq!(
+            build_resume_auto_type(&copilot, None),
+            Some("copilot --continue --allow-all-tools".into())
+        );
+    }
+
+    #[test]
+    fn settings_carry_a_permission_mode_into_new_and_resumed_claude_sessions() {
+        let mut settings = Settings::default();
+        settings.set_agent_override(
+            "claude",
+            AgentOverride { permission_mode: Some("auto".into()), ..Default::default() },
+        );
+        let reg = AgentRegistry::from_settings(&settings);
+        let claude = reg.get_by_id("claude").unwrap();
+        assert_eq!(
+            build_new_session_auto_type(claude),
+            Some("claude --permission-mode auto".into())
+        );
+        assert_eq!(
+            build_resume_auto_type(claude, Some("abc")),
+            Some("claude --resume abc --permission-mode auto".into())
+        );
+        assert_eq!(
+            build_resume_auto_type(claude, None),
+            Some("claude --permission-mode auto".into())
+        );
+    }
+
+    #[test]
+    fn launch_args_are_written_only_when_there_are_some() {
+        let bare = serde_json::to_string(&registry_profile("claude")).unwrap();
+        assert!(!bare.contains("launchArgs"));
+        let json =
+            serde_json::to_string(&with_launch_args("claude", &["--permission-mode", "auto"]))
+                .unwrap();
+        assert!(json.contains(r#""launchArgs":["--permission-mode","auto"]"#));
+    }
+
+    #[test]
+    fn runs_claude_code_reads_the_program_name_of_the_command() {
+        let mut profile = registry_profile("claude");
+        assert!(profile.runs_claude_code());
+        profile.command = r"C:\Program Files\Claude\claude.exe".into();
+        assert!(profile.runs_claude_code());
+        profile.command = "claudeflare".into();
+        assert!(!profile.runs_claude_code());
+        assert!(!registry_profile("codex").runs_claude_code());
     }
 
     #[test]
@@ -941,6 +1296,7 @@ mod tests {
             new_session_args: vec!["--init".into()],
             session_id_flag: None,
             resume_by_id_args: vec![],
+            launch_args: vec![],
             is_default: false,
             icon: None,
             context_window_tokens: 0,
@@ -962,6 +1318,7 @@ mod tests {
             new_session_args: vec!["--init".into()],
             session_id_flag: None,
             resume_by_id_args: vec![],
+            launch_args: vec![],
             is_default: false,
             icon: None,
             context_window_tokens: 0,
@@ -984,6 +1341,7 @@ mod tests {
             new_session_args: vec![],
             session_id_flag: None,
             resume_by_id_args: vec![],
+            launch_args: vec![],
             is_default: true,
             icon: None,
             context_window_tokens: 0,

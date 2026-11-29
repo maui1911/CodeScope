@@ -9,12 +9,13 @@
 //! the root, on each board and under `notify` are kept through a save,
 //! so an older build doesn't drop what a newer one wrote.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::agent_registry::AgentProfile;
+use crate::agent_registry::{AgentOverride, AgentProfile};
 use crate::board::BoardSettings;
 use crate::board::attention::Attention;
 use crate::paths::AppPaths;
@@ -62,13 +63,13 @@ pub struct Settings {
     #[serde(rename = "defaultAgent", alias = "default_agent")]
     pub default_agent: String,
 
-    /// Optional user-defined agent overrides. When non-empty, the
-    /// registry uses these instead of the built-in defaults — mirrors
-    /// `ProjectsConfig.Agents` in the C# build, which lets power
-    /// users hand-edit the on-disk config to add/replace agents
-    /// without a code change. Empty (the default) keeps the shipped
-    /// 5-agent defaults.
+    /// Hand-written whole profiles: one with a built-in id replaces that built-in, one with a
+    /// new id is a custom agent next to the built-ins.
     pub agents: Vec<AgentProfile>,
+
+    /// What Settings → Agents changes per agent id, laid over the profile with that id.
+    #[serde(rename = "agentOverrides", skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_overrides: BTreeMap<String, AgentOverride>,
 
     /// Boards the board panel reads and dispatch takes work from (ADR-0027).
     pub boards: Vec<BoardSettings>,
@@ -92,6 +93,7 @@ impl Default for Settings {
             cursor: CursorSettings::default(),
             default_agent: DEFAULT_AGENT_ID.to_string(),
             agents: Vec::new(),
+            agent_overrides: BTreeMap::new(),
             boards: Vec::new(),
             dispatch_limit: crate::board::dispatch::DEFAULT_DISPATCH_LIMIT,
             notify: NotifySettings::default(),
@@ -237,6 +239,22 @@ impl Default for CursorSettings {
 }
 
 impl Settings {
+    /// The override for agent `id`; the id matches in any case, like `AgentRegistry::get_by_id`.
+    pub fn agent_override(&self, id: &str) -> Option<&AgentOverride> {
+        self.agent_overrides
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(id))
+            .map(|(_, value)| value)
+    }
+
+    /// Store `value` as the override for agent `id`; an empty one is removed.
+    pub fn set_agent_override(&mut self, id: &str, value: AgentOverride) {
+        self.agent_overrides.retain(|key, _| !key.eq_ignore_ascii_case(id));
+        if !value.is_empty() {
+            self.agent_overrides.insert(id.to_string(), value);
+        }
+    }
+
     /// Read [`AppPaths::settings_file`]. Missing file → defaults.
     /// Malformed JSON → propagated error so the user gets a clear
     /// message instead of silently losing their config.
@@ -478,6 +496,65 @@ mod tests {
         assert_eq!(loaded.cursor.shape, CursorShape::Underline);
         assert!(!loaded.cursor.blinking);
         assert_eq!(loaded.default_agent, "codex");
+    }
+
+    #[test]
+    fn agent_overrides_load_and_save_with_the_keys_this_build_does_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"agentOverrides": {"claude": {"permissionMode": "auto", "later": 1}}}"#,
+        )
+        .unwrap();
+        let settings = Settings::load_from(&path).unwrap();
+        let claude = settings.agent_override("claude").expect("override loaded");
+        assert_eq!(claude.permission_mode.as_deref(), Some("auto"));
+        assert!(claude.args.is_empty());
+
+        settings.save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["agentOverrides"],
+            serde_json::json!({"claude": {"permissionMode": "auto", "later": 1}})
+        );
+    }
+
+    #[test]
+    fn settings_without_agent_overrides_write_no_key_for_them() {
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(json.get("agentOverrides").is_none());
+    }
+
+    #[test]
+    fn an_agent_override_is_found_by_id_in_any_case() {
+        let mut settings = Settings::default();
+        settings.agent_overrides.insert(
+            "Claude".into(),
+            AgentOverride { args: vec!["--verbose".into()], ..Default::default() },
+        );
+        assert_eq!(settings.agent_override("claude").unwrap().args, ["--verbose"]);
+        assert!(settings.agent_override("codex").is_none());
+    }
+
+    #[test]
+    fn setting_an_agent_override_replaces_it_whatever_the_case_of_its_key() {
+        let mut settings = Settings::default();
+        settings.agent_overrides.insert("Claude".into(), AgentOverride::default());
+        let auto = AgentOverride { permission_mode: Some("auto".into()), ..Default::default() };
+        settings.set_agent_override("claude", auto.clone());
+        assert_eq!(settings.agent_overrides.len(), 1);
+        assert_eq!(settings.agent_overrides.get("claude"), Some(&auto));
+    }
+
+    #[test]
+    fn an_empty_agent_override_is_removed() {
+        let mut settings = Settings::default();
+        let auto = AgentOverride { permission_mode: Some("auto".into()), ..Default::default() };
+        settings.set_agent_override("claude", auto);
+        settings.set_agent_override("CLAUDE", AgentOverride::default());
+        assert!(settings.agent_overrides.is_empty());
     }
 
     #[test]
