@@ -857,14 +857,30 @@ pub fn task_message(kind: ItemKind, number: u32) -> String {
 /// The agent's launch line with `task` as the first message of an interactive session; `None`
 /// when CodeScope doesn't know how that CLI takes one.
 pub fn launch_with_task(launch: &str, task: &str) -> Option<String> {
-    let program = launch.split_whitespace().next()?;
-    let name = Path::new(program).file_stem()?.to_str()?.to_ascii_lowercase();
     let quoted = format!("'{}'", task.replace('\'', ""));
-    match name.as_str() {
+    match program_of(launch)?.as_str() {
         "claude" | "codex" | "pi" => Some(format!("{launch} {quoted}")),
         "gemini" | "copilot" => Some(format!("{launch} -i {quoted}")),
         _ => None,
     }
+}
+
+/// The line that resumes session `session_id` of `profile`, for [`launch_with_task`] to add a
+/// task to; `None` for an id unsafe to type, or a CLI not known to take a task on resume (only
+/// Claude Code and Codex do).
+pub fn resume_for_task(profile: &crate::AgentProfile, session_id: &str) -> Option<String> {
+    if profile.resume_by_id_args.is_empty()
+        || !crate::agent_registry::is_plain_session_id(session_id)
+    {
+        return None;
+    }
+    let resume = crate::build_resume_auto_type(profile, Some(session_id))?;
+    matches!(program_of(&resume)?.as_str(), "claude" | "codex").then_some(resume)
+}
+
+fn program_of(launch: &str) -> Option<String> {
+    let program = launch.split_whitespace().next()?;
+    Some(Path::new(program).file_stem()?.to_str()?.to_ascii_lowercase())
 }
 
 /// The `SKILL.md` of skill `name`: in the worktree's repository first, then in the user's own
@@ -3063,6 +3079,49 @@ mod tests {
         assert_eq!(launch_with_task("copilot", "it's").unwrap(), "copilot -i 'its'");
         assert_eq!(launch_with_task("opencode", "go"), None);
         assert_eq!(launch_with_task("", "go"), None);
+    }
+
+    fn built_in(id: &str) -> crate::AgentProfile {
+        crate::built_in_defaults().into_iter().find(|p| p.id == id).unwrap()
+    }
+
+    #[test]
+    fn resumes_claude_code_and_codex_with_the_task_and_no_other_cli() {
+        let id = "f3b97fd8-1697-4325-b075-da31a284b704";
+        let resumed = |profile: &crate::AgentProfile, task: &str| {
+            launch_with_task(&resume_for_task(profile, id)?, task)
+        };
+        assert_eq!(
+            resumed(&built_in("claude"), "go").unwrap(),
+            format!("claude --resume {id} 'go'")
+        );
+        assert_eq!(
+            resumed(&built_in("codex"), "it's").unwrap(),
+            format!("codex resume {id} 'its'")
+        );
+        let custom = crate::AgentProfile {
+            command: "C:/tools/codex.exe".into(),
+            ..built_in("codex")
+        };
+        assert_eq!(
+            resumed(&custom, "go").unwrap(),
+            format!("C:/tools/codex.exe resume {id} 'go'")
+        );
+        for other in ["gemini", "copilot", "pi", "opencode"] {
+            assert_eq!(resume_for_task(&built_in(other), id), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_session_resumes_only_by_an_id_safe_to_type_and_a_profile_that_resumes_by_id() {
+        let claude = built_in("claude");
+        assert_eq!(resume_for_task(&claude, ""), None);
+        assert_eq!(resume_for_task(&claude, "abc; rm -rf ~"), None);
+        let no_resume = crate::AgentProfile {
+            resume_by_id_args: Vec::new(),
+            ..claude
+        };
+        assert_eq!(resume_for_task(&no_resume, "abc-123"), None);
     }
 
     #[test]

@@ -66,13 +66,6 @@ pub fn next_step(sent: usize, state: ClaudeState) -> StopStep {
     }
 }
 
-/// A session id safe to type into a shell: UUID-shaped (ASCII
-/// alphanumerics and dashes, at most 64). It comes from a file any
-/// process in the tab can write, and is typed at a shell prompt.
-fn is_plain_session_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
 /// The command that brings the tab's `claude` back once it exited:
 /// `claude --resume <id>` when the conversation has a transcript, a
 /// plain `claude` otherwise. A session nobody sent a prompt in yet
@@ -84,7 +77,7 @@ pub fn relaunch_command(
     session_id: &str,
     has_transcript: bool,
 ) -> Option<String> {
-    if !is_plain_session_id(session_id) {
+    if !crate::agent_registry::is_plain_session_id(session_id) {
         return None;
     }
     if has_transcript {
