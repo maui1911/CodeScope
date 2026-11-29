@@ -294,8 +294,9 @@ are open for it: add one to the board to work on it`
 
 `Waits for Enter in its session's tab: something was typed there`
 
-- **Means:** Claude Code waits for a prompt in a tab on the item's worktree, but something was
-  typed there after the last Enter. The task would join that draft.
+- **Means:** Claude Code or Codex waits for a prompt in a tab on the item's worktree, or the round's
+  own tab is back at its shell, but something was typed there after the last Enter. The task, or
+  the command that resumes the session, would join that draft.
 - **Next:** it starts once the line is sent or cleared.
 - **You can:** press Enter in that tab, or clear what you typed.
 
@@ -303,8 +304,8 @@ are open for it: add one to the board to work on it`
 
 `Waits: its session was stopped with Ctrl+Z; type fg in its tab to resume it`
 
-- **Means:** Claude Code in a tab on the item's worktree is suspended, so what CodeScope types
-  would reach the shell.
+- **Means:** Claude Code or Codex in a tab on the item's worktree is suspended, so what CodeScope
+  types would reach the shell.
 - **Next:** it starts once the session runs again and is idle.
 - **You can:** type `fg` in that tab.
 
@@ -312,8 +313,8 @@ are open for it: add one to the board to work on it`
 
 `Waits: quit what runs in its worktree's tab, or close the tab`
 
-- **Means:** something other than an idle Claude Code runs in a tab on the item's worktree, or
-  CodeScope can't read what runs there.
+- **Means:** something other than an idle Claude Code or Codex runs in a tab on the item's
+  worktree, or CodeScope can't read what runs there, such as a Codex whose turn it hasn't read yet.
 - **Next:** it starts once the tab is free.
 - **You can:** quit that program, or close the tab.
 
