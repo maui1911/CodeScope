@@ -72,7 +72,9 @@ by default. To use your team's own:
 The agent finds the skill in the repository, such as `.claude/skills/<name>/SKILL.md`, or in your
 home folder. Without one, CodeScope's own prompt runs. See
 [Files](../reference/files.md#skills) for every folder it looks in. CodeScope always adds its own
-handover rules to the task, so a skill can't break the handover.
+handover rules to the task, so a skill can't break the handover. A skill does replace CodeScope's
+own work for the round; [Write a skill per round](prepare-a-repository.md#write-a-skill-per-round)
+says what it should keep.
 
 ## Name the reviewers
 

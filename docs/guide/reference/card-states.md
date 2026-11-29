@@ -595,6 +595,9 @@ post them, type fg in its session's tab to resume it, or close the tab`
 `PR #N · no checks`, `PR #N · checks running`, `PR #N · checks passing`
 
 - **Means:** the pull request is open and ready for review, with this state of its checks.
+  `no checks` means no check has reported on its last commit yet: the repository runs none on
+  pull requests, or the first hasn't started. See
+  [Run checks on pull requests](../how-to/prepare-a-repository.md#run-checks-on-pull-requests).
 - **Next:** the reviewers review it. On a pull request your dispatch opened, a failing check, a
   conflict or a base that moved on starts a repair while nobody has reviewed it.
 - **You can:** merge it once it is approved. Move it to Ready to hand a review to the agent.

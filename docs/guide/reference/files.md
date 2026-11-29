@@ -41,6 +41,10 @@ unless the project names another. The agent looks for `<folder>/skills/<name>/SK
 worktree first, then in your home folder, where `<folder>` is one of `.claude`, `.agents`,
 `.codex`, `.gemini`, `.opencode` and `.github`. Without one, CodeScope's own prompt runs.
 
+A skill replaces only the *Work* paragraph of `.codescope/dispatch.md`, CodeScope's own work for
+the round. The item and the handover rules stay. See
+[Write a skill per round](../how-to/prepare-a-repository.md#write-a-skill-per-round).
+
 ## In CodeScope's folders
 
 | File | What it holds |
