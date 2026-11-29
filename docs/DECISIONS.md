@@ -1029,7 +1029,10 @@ board, each with their own CodeScope or another tool that follows the
   by anyone. That is the round's one move on. A round that stops
   without its result (findings, a pull request, a push, a reply)
   leaves its session idle, and the dispatch *needs you* until the user
-  steers it in the tab.
+  steers it in the tab. Each stop rings once. A research round whose
+  tab is closed without findings needs you too; that rings only when
+  the stop before it didn't, so closing the tab after a ring stays
+  quiet.
 * **Answers.** The needs-you dialog shows decision points as choices
   with the advice selected. The answer is posted as a comment where
   the findings are ("B1 A, B2 B"), and the dialog can move the item to
@@ -1178,7 +1181,7 @@ board, each with their own CodeScope or another tool that follows the
   *Settings → Boards* (`notify`). A choice before a round can start
   rings once per move. `notify_rust` cannot route a click on a
   Windows toast, so the bell entry is what opens the tab, or, while
-  there is no tab yet, the item's card on the board. Claude Code
+  there is no tab yet or no more, the item's card on the board. Claude Code
   writes a question or a permission prompt to its transcript only once
   it is answered, so while it waits the session reads as busy, not as
   in a pending tool call, and its transcript cannot tell it apart from
