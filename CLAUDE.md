@@ -120,6 +120,8 @@ dev-mode separation keeps working.
 - Write the test first for `codescope-core` services (TDD for logic,
   not UI). Tests live next to the code they cover, behind
   `#[cfg(test)]`
+- Live-test a UI change with the `live-test` skill before you list
+  anything under *Test by hand* in a PR
 - Keep commits focused; one concern per commit
 - Never commit new work directly to `main` — always create a feature
   branch and open a PR (even for small changes). `main` is protected;
