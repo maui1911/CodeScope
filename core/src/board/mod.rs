@@ -1,6 +1,7 @@
 //! Boards on a host: the work intake for dispatch (ADR-0027, terms in
 //! `GLOSSARY.md`). This module is host-neutral; [`host`] is the seam a host
-//! adapter fills, and [`github`] reads a GitHub Projects board through `gh`.
+//! adapter fills; [`github`] reads a GitHub Projects board through `gh`, and
+//! [`gitea`] a Gitea project board through `tea`.
 
 pub mod answers;
 pub mod attention;
@@ -380,6 +381,9 @@ pub struct BoardSettings {
     /// several projects have a remote for.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, String>,
+    /// The `tea` login a Gitea board is read and written with; `None` for a GitHub board.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tea: Option<gitea::TeaLogin>,
     /// Keys this build doesn't know, kept so a save doesn't drop what a newer build wrote.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use super::answers::Comment;
 use super::dispatch::StatusChange;
 use super::dispatch_settings::ReviewRequest;
+use super::gitea::{Gitea, GiteaBoard, TeaLogin, host_key, issue_path, owner_name};
 use super::pull_request::{LinkedPullRequest, PullRequest, PullRequestHead};
 use super::turn::OpenPullRequest;
 use super::{Board, BoardRef, BoardSettings};
@@ -18,12 +19,18 @@ use super::{Board, BoardRef, BoardSettings};
 pub enum Host {
     /// github.com, through `gh`.
     GitHub,
+    /// A Gitea instance, through `tea` as this login.
+    Gitea(TeaLogin),
 }
 
 impl Host {
     /// The host of the board `settings` names; `None` when its URL is no board CodeScope knows.
     pub fn of(settings: &BoardSettings) -> Option<Host> {
-        Host::of_url(&settings.url)
+        match &settings.tea {
+            Some(login) => GiteaBoard::parse(&settings.url, &login.url)
+                .map(|_| Host::Gitea(login.clone())),
+            None => Host::of_url(&settings.url),
+        }
     }
 
     /// The host a board URL names on its own; `None` when it needs the board's settings too.
@@ -44,6 +51,7 @@ impl Host {
     pub fn api(&self) -> Box<dyn BoardHost> {
         match self {
             Host::GitHub => Box::new(super::github::GitHub),
+            Host::Gitea(login) => Box::new(Gitea::new(&login.url, &login.name)),
         }
     }
 
@@ -51,26 +59,45 @@ impl Host {
     pub fn cli(&self) -> AgentCli {
         match self {
             Host::GitHub => AgentCli::Gh,
+            Host::Gitea(login) => AgentCli::Tea {
+                login: login.name.clone(),
+                host_key: host_key(&login.url),
+                user: login.user.clone(),
+            },
         }
     }
 }
 
 /// The command line an agent reads and writes the host with; its methods give the commands a
-/// task file names, without backticks.
+/// task file names, in backticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentCli {
     /// The GitHub CLI.
     Gh,
+    /// The Gitea CLI, as `tea` login `login`, which signs in as `user`.
+    Tea {
+        login: String,
+        /// What qualifies the instance's repositories, as [`host_key`] gives it.
+        host_key: String,
+        user: String,
+    },
 }
 
 impl AgentCli {
-    /// Read issue or pull request `number` of `repository`, at `url`, with its comments.
+    /// Read the issue or pull request at `url` with its comments.
     pub fn read_item(&self, url: &str, is_pull_request: bool) -> String {
         match self {
             AgentCli::Gh if is_pull_request => {
-                format!("gh pr view {url} --json title,body,author,comments")
+                format!("`gh pr view {url} --json title,body,author,comments`")
             }
-            AgentCli::Gh => format!("gh issue view {url} --json title,body,author,comments"),
+            AgentCli::Gh => format!("`gh issue view {url} --json title,body,author,comments`"),
+            AgentCli::Tea { login, .. } => {
+                let (repo, number) = numbered(url);
+                format!(
+                    "`tea api --login {login} repos/{repo}/issues/{number}` and \
+                     `tea api --login {login} repos/{repo}/issues/{number}/comments`"
+                )
+            }
         }
     }
 
@@ -78,22 +105,35 @@ impl AgentCli {
     pub fn comment_fields(&self) -> (&'static str, &'static str) {
         match self {
             AgentCli::Gh => ("author", "createdAt"),
+            AgentCli::Tea { .. } => ("user", "created_at"),
         }
     }
 
-    /// Read the conversation comments of the pull request at `url`.
+    /// Read the conversation comments and reviews of the pull request at `url`.
     pub fn read_pull_request_comments(&self, url: &str) -> String {
         match self {
-            AgentCli::Gh => format!("gh pr view {url} --comments"),
+            AgentCli::Gh => format!("`gh pr view {url} --comments`"),
+            AgentCli::Tea { login, .. } => {
+                let (repo, number) = numbered(url);
+                format!(
+                    "`tea api --login {login} repos/{repo}/issues/{number}/comments` and \
+                     `tea api --login {login} repos/{repo}/pulls/{number}/reviews`"
+                )
+            }
         }
     }
 
     /// Read the review threads of pull request `number` of `repository`.
     pub fn read_review_threads(&self, repository: &str, number: &str) -> String {
         match self {
-            AgentCli::Gh => {
-                format!("gh api --hostname github.com repos/{repository}/pulls/{number}/comments")
-            }
+            AgentCli::Gh => format!(
+                "`gh api --hostname github.com repos/{repository}/pulls/{number}/comments`"
+            ),
+            AgentCli::Tea { login, .. } => format!(
+                "`tea api --login {login} repos/{repo}/pulls/{number}/reviews/<review id>/\
+                 comments` for each review",
+                repo = self.repo(repository),
+            ),
         }
     }
 
@@ -101,8 +141,13 @@ impl AgentCli {
     pub fn reply_in_thread(&self, repository: &str, number: &str) -> String {
         match self {
             AgentCli::Gh => format!(
-                "gh api --hostname github.com repos/{repository}/pulls/{number}/comments/<id>/\
-                 replies -f body=<reply>"
+                "`gh api --hostname github.com repos/{repository}/pulls/{number}/comments/<id>/\
+                 replies -f body=<reply>`"
+            ),
+            AgentCli::Tea { login, .. } => format!(
+                "`tea api --login {login} --method POST repos/{repo}/pulls/{number}/comments/\
+                 <id>/replies -f body=<reply>`",
+                repo = self.repo(repository),
             ),
         }
     }
@@ -110,14 +155,21 @@ impl AgentCli {
     /// Open a pull request on `repository`, assigned to the user.
     pub fn create_pull_request(&self, repository: &str) -> String {
         match self {
-            AgentCli::Gh => format!("gh pr create --repo github.com/{repository} --assignee @me"),
+            AgentCli::Gh => {
+                format!("`gh pr create --repo github.com/{repository} --assignee @me`")
+            }
+            AgentCli::Tea { login, user, .. } => format!(
+                "`tea pr create --login {login} --repo {repo} --assignees {user}`",
+                repo = self.repo(repository),
+            ),
         }
     }
 
     /// The command that opens a pull request, without its arguments.
     pub fn pull_request_command(&self) -> &'static str {
         match self {
-            AgentCli::Gh => "gh pr create",
+            AgentCli::Gh => "`gh pr create`",
+            AgentCli::Tea { .. } => "`tea pr create`",
         }
     }
 
@@ -126,10 +178,17 @@ impl AgentCli {
         match self {
             AgentCli::Gh => (
                 format!(
-                    "gh api --hostname github.com repos/{repository}/collaborators/<login>/\
-                     permission"
+                    "`gh api --hostname github.com repos/{repository}/collaborators/<login>/\
+                     permission`"
                 ),
                 "admin, maintain or write",
+            ),
+            AgentCli::Tea { login, .. } => (
+                format!(
+                    "`tea api --login {login} repos/{repo}/collaborators/<login>/permission`",
+                    repo = self.repo(repository),
+                ),
+                "owner, admin or write",
             ),
         }
     }
@@ -141,6 +200,13 @@ impl AgentCli {
                 "See them with `gh pr checks {url}`, and the log of a failed run with \
                  `gh run view <run id> --log-failed`."
             ),
+            AgentCli::Tea { login, .. } => {
+                let (repo, _) = numbered(url);
+                format!(
+                    "See them with `tea api --login {login} repos/{repo}/commits/<head commit>/\
+                     status`; each failed status links its log as `target_url`."
+                )
+            }
         }
     }
 
@@ -148,8 +214,25 @@ impl AgentCli {
     pub fn host_name(&self) -> &'static str {
         match self {
             AgentCli::Gh => "GitHub",
+            AgentCli::Tea { .. } => "Gitea",
         }
     }
+
+    fn repo<'a>(&self, repository: &'a str) -> &'a str {
+        match self {
+            AgentCli::Tea { host_key, .. } => {
+                owner_name(repository, host_key).unwrap_or(repository)
+            }
+            AgentCli::Gh => repository,
+        }
+    }
+}
+
+fn numbered(url: &str) -> (String, String) {
+    issue_path(url).map_or_else(
+        || ("<owner>/<name>".to_string(), "<number>".to_string()),
+        |(repo, number)| (repo, number.to_string()),
+    )
 }
 
 /// Who is signed in to a host.
@@ -295,4 +378,63 @@ pub trait BoardHost: Send + Sync {
     /// Ask for a review of pull request `number` of `repository`.
     fn request_reviews(&self, repository: &str, number: u32, request: &ReviewRequest)
     -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login() -> TeaLogin {
+        TeaLogin {
+            name: "work".into(),
+            url: "https://git.example.com/gitea".into(),
+            user: "dev".into(),
+        }
+    }
+
+    #[test]
+    fn a_board_with_a_tea_login_lives_on_gitea_when_its_url_is_under_the_login() {
+        let mut settings = BoardSettings {
+            url: "https://git.example.com/gitea/acme/-/projects/3".into(),
+            tea: Some(login()),
+            ..BoardSettings::default()
+        };
+        assert_eq!(Host::of(&settings), Some(Host::Gitea(login())));
+        settings.url = "https://other.example.com/acme/-/projects/3".into();
+        assert_eq!(Host::of(&settings), None);
+        settings.tea = None;
+        settings.url = "https://github.com/orgs/acme/projects/3".into();
+        assert_eq!(Host::of(&settings), Some(Host::GitHub));
+        assert_eq!(Host::of_url("https://git.example.com/gitea/acme/-/projects/3"), None);
+    }
+
+    #[test]
+    fn tea_commands_name_the_login_and_the_repository_without_its_host() {
+        let cli = Host::Gitea(login()).cli();
+        let repository = "git.example.com/gitea/acme/app";
+        let issue = "https://git.example.com/gitea/acme/app/issues/5";
+        assert_eq!(
+            cli.read_item(issue, false),
+            "`tea api --login work repos/acme/app/issues/5` and \
+             `tea api --login work repos/acme/app/issues/5/comments`"
+        );
+        assert_eq!(cli.comment_fields(), ("user", "created_at"));
+        assert_eq!(
+            cli.create_pull_request(repository),
+            "`tea pr create --login work --repo acme/app --assignees dev`"
+        );
+        assert_eq!(cli.pull_request_command(), "`tea pr create`");
+        assert_eq!(
+            cli.reply_in_thread(repository, "7"),
+            "`tea api --login work --method POST repos/acme/app/pulls/7/comments/<id>/replies \
+             -f body=<reply>`"
+        );
+        let (check, writes) = cli.permission(repository);
+        assert_eq!(
+            check,
+            "`tea api --login work repos/acme/app/collaborators/<login>/permission`"
+        );
+        assert_eq!(writes, "owner, admin or write");
+        assert_eq!(cli.host_name(), "Gitea");
+    }
 }
