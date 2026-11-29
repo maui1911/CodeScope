@@ -16,6 +16,7 @@ use super::repair::Repair;
 use super::pull_request::{LinkedPullRequest, PostedPullRequest, PullRequestHead};
 use super::{Board, BoardItem, ColumnMapping, ColumnRole, ItemKind, ItemState, RoleKind};
 use super::{mapped_column, normalize_column_name};
+use super::start_failure::Unreachable;
 use crate::git::{parse_worktree_porcelain, run_git};
 use crate::projects::normalise_project_path;
 use crate::time::parse_iso8601_secs;
@@ -1407,7 +1408,7 @@ fn fetch(repo: &Path, remote: &str, refspec: &str) -> Result<()> {
                 attempt += 1;
                 std::thread::sleep(FETCH_RETRY_AFTER);
             }
-            fetched => return fetched.map(|_| ()),
+            fetched => return fetched.map(|_| ()).map_err(Unreachable::mark),
         }
     }
 }
@@ -1467,7 +1468,8 @@ fn has_changes(worktree: &Path) -> Result<bool> {
 }
 
 pub(crate) fn remote_default_branch(repo: &Path, remote: &str) -> Result<String> {
-    let output = run_git(repo, &["ls-remote", "--symref", remote, "HEAD"])?;
+    let output =
+        run_git(repo, &["ls-remote", "--symref", remote, "HEAD"]).map_err(Unreachable::mark)?;
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| {
@@ -3348,6 +3350,35 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         let err = add_dispatch_worktree(&repo, &foreign, "412-other", "origin").unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn a_start_that_can_t_reach_its_remote_may_pass_and_a_refused_one_needs_a_person() {
+        use crate::board::start_failure::StartFailure;
+        if no_window_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("upstream");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git(&upstream, &["-c", "init.defaultBranch=main", "init", "-q"]);
+        git(&upstream, &["config", "user.email", "test@example.invalid"]);
+        git(&upstream, &["config", "user.name", "Test"]);
+        git(&upstream, &["commit", "--allow-empty", "-m", "one", "-q"]);
+        git(dir.path(), &["clone", "-q", "upstream", "repo"]);
+
+        let taken = dir.path().join("repo.worktrees").join("411-taken");
+        std::fs::create_dir_all(&taken).unwrap();
+        let refused = add_dispatch_worktree(&repo, &taken, "411-taken", "origin").unwrap_err();
+        assert!(!StartFailure::of(&refused).transient, "{refused:#}");
+
+        std::fs::rename(&upstream, dir.path().join("moved")).unwrap();
+        let path = dir.path().join("repo.worktrees").join("412-offline");
+        let offline = add_dispatch_worktree(&repo, &path, "412-offline", "origin").unwrap_err();
+        assert!(StartFailure::of(&offline).transient, "{offline:#}");
+        let fetch = fetch_branch_head(&repo, "origin", "main").unwrap_err();
+        assert!(StartFailure::of(&fetch).transient, "{fetch:#}");
     }
 
     #[test]
