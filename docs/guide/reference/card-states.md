@@ -168,10 +168,11 @@ The card shows no line of CodeScope's.
 
 `Couldn't check whether @login can write: retrying`
 
-- **Means:** someone else moved an item assigned to you alone, and GitHub didn't answer whether
-  they can write to the repository.
+- **Means:** someone else moved an item assigned to you alone, and GitHub or Gitea didn't answer
+  whether they can write to the repository. Gitea answers that only to a repository's admins.
 - **Next:** the next board read asks again, and the item starts when they can.
-- **You can:** wait.
+- **You can:** wait, or move it yourself. On Gitea, unless you are an admin of the repository,
+  only your own move starts it.
 
 ### Already started
 

@@ -32,8 +32,9 @@ what it started with.
 
 | Label | Key in `settings.json` | Default | What it does |
 | --- | --- | --- | --- |
-| The sign-in banner | none | | Says whether `gh` is signed in and its token has the `project` scope. Without that scope, CodeScope can't move items. |
+| The sign-in banner | none | | Says whether `gh` is signed in and its token has the `project` scope. Without that scope, CodeScope can't move items. Shown while there is no board, or a GitHub board. |
 | Boards, *+ Add board*, *Remove* | `boards[].url`, `boards[].addedAt` | none | The boards CodeScope reads. Moves made before `addedAt` start nothing. |
+| The `tea` login of a Gitea board | `boards[].tea` | none | The `tea` login a Gitea board is read and moved with: its name, URL and user, never a token. *+ Add board* sets it. See [Add a Gitea board](../how-to/add-a-board.md#add-a-gitea-board). |
 | Dispatches at the same time | `dispatchLimit` | 3 | How many of your dispatches run at once. Items in Researching and In progress count. More [wait for a slot](card-states.md#waits-for-a-slot). |
 | Free space a start needs | `dispatchFreeSpaceGb` | 5 | GB a round needs free on the drive of its worktree, and of its repository when that is on another drive. With less, the item [waits for disk space](card-states.md#waits-for-disk-space). 0 turns the check off. |
 | Notify me when: Findings are ready | `notify.findings` | on | Rings [Findings are ready](notifications.md#findings-are-ready). |
