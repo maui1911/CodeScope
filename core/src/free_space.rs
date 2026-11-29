@@ -2,7 +2,7 @@
 //! of its worktree is short of it.
 
 use std::io;
-use std::path::{Component, Path, Prefix};
+use std::path::Path;
 
 /// The space this user can still write on the drive of a folder, and the drive's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,7 +10,7 @@ pub struct FreeSpace {
     /// Bytes this user can still write there; a disk quota counts.
     pub bytes: u64,
     /// The drive letter on Windows, such as `D:`, or a share as `\\server\share`; elsewhere the
-    /// folder that was read.
+    /// folder the drive is mounted at, such as `/home`.
     pub place: String,
 }
 
@@ -27,7 +27,10 @@ pub fn free_space(path: &Path) -> io::Result<FreeSpace> {
     })
 }
 
+#[cfg(windows)]
 fn place_name(folder: &Path) -> String {
+    use std::path::{Component, Prefix};
+
     let Some(Component::Prefix(prefix)) = folder.components().next() else {
         return folder.display().to_string();
     };
@@ -40,6 +43,19 @@ fn place_name(folder: &Path) -> String {
         }
         Prefix::Verbatim(_) | Prefix::DeviceNS(_) => folder.display().to_string(),
     }
+}
+
+/// The folder the drive of `folder` is mounted at: its highest ancestor on the same device.
+#[cfg(unix)]
+fn place_name(folder: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    let device = |path: &Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+    let Some(own) = device(folder) else {
+        return folder.display().to_string();
+    };
+    let mount = folder.ancestors().take_while(|up| device(up) == Some(own)).last();
+    mount.unwrap_or(folder).display().to_string()
 }
 
 #[cfg(windows)]
@@ -101,9 +117,20 @@ mod tests {
         assert_eq!(place_name(Path::new(r"\\nas\work\repos")), r"\\nas\work");
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     #[test]
-    fn elsewhere_the_folder_names_its_drive() {
-        assert_eq!(place_name(Path::new("/home/me/src")), "/home/me/src");
+    fn elsewhere_a_drive_is_named_by_the_folder_it_is_mounted_at() {
+        use std::os::unix::fs::MetadataExt;
+        let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        assert_eq!(place_name(Path::new("/")), "/");
+
+        let folder = tempfile::tempdir().unwrap();
+        let place = place_name(folder.path());
+        let mount = Path::new(&place);
+        assert!(folder.path().starts_with(mount), "{place} holds the folder");
+        assert_eq!(device(mount), device(folder.path()));
+        if let Some(above) = mount.parent() {
+            assert_ne!(device(above), device(mount), "{place} is where its drive starts");
+        }
     }
 }

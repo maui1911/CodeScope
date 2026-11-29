@@ -226,7 +226,8 @@ The card shows the line of the round that started.
 
 - **Means:** the drive of the item's worktree has less free space than *Free space a start needs*
   in *Settings → Boards*, 5 GB unless you changed it. When the repository is on another drive, the
-  drive with less free space counts. On macOS and Linux the card names the folder it read.
+  drive with less free space counts. On macOS and Linux the card names the folder the drive is
+  mounted at, such as `/home`.
 - **Next:** it starts at the first board read after there is room again. The bell rings once for the
   drive: see [A dispatch needs you](notifications.md#a-dispatch-needs-you).
 - **You can:** free space on that drive, or lower the setting. 0 turns the check off.
