@@ -933,6 +933,15 @@ board, each with their own CodeScope or another tool that follows the
   CodeScope, such as *Ready* in the needs-you dialog or *Move back to
   Todo* in the item drawer, is the user's own move. An item GitHub has
   moved to *Done* is left alone.
+  Setting up a round's worktree can take minutes, so once it is set up
+  CodeScope reads the item's column on GitHub again (#560). When a
+  person has moved the item out of the trigger column meanwhile, it
+  stays there, the session gets no task, and the card says so; the
+  worktree stays for the next move. GitHub has no conditional update,
+  so a short window remains: a person's move between that read and
+  CodeScope's move to the progress column, a second or two in which
+  the session gets its task and the item is assigned, is still
+  overwritten.
   If a board has the older "Pull request linked to
   issue" workflow on, the board panel warns: it can move *In review*
   back to *In progress*, and CodeScope then leaves it there. GitHub
