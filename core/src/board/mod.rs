@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod dispatch_settings;
 pub mod findings;
 pub mod forward;
+pub mod gitea;
 pub mod github;
 pub mod host;
 pub mod pull_request;
