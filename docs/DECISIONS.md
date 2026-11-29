@@ -1042,8 +1042,11 @@ board, each with their own CodeScope or another tool that follows the
   the answers reach the session with the prompt of the round that
   *Ready* starts, which lists each answer and who gave it. While the
   item waits in *Needs decision* the session gets nothing, so it does
-  not start implementing before *Ready*. Comments by others are shown
-  and start nothing.
+  not start implementing before *Ready*. Comments by others start
+  nothing, and CodeScope doesn't show their text, since it comes from
+  outside the repository. The item drawer counts the ones on the issue
+  or pull request since the round started ("2 comments by others") and
+  links to the first of them on GitHub.
 * **Manual testing decides what comes after the PR.** When the agent
   could test everything automatically, it opens a ready pull request
   and the item moves to *In review*. When something needs testing by
