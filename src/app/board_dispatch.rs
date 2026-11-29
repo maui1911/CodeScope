@@ -69,7 +69,7 @@ mod cleanup;
 mod details;
 mod drawer;
 mod turns;
-pub(crate) use details::{DetailsView, DrawerRead, FindingsView, MoveRow};
+pub(crate) use details::{DetailsView, DrawerRead, FindingsView, MoveRow, OthersView};
 pub(crate) use drawer::{ItemDrawer, Mark, Needs};
 pub(crate) use turns::{DispatchCount, TurnLabel};
 use crate::dialogs::confirm::ConfirmSpec;
@@ -1193,17 +1193,22 @@ fn discussion(
             check_write_access(repository, login, known, found);
         }
     }
-    let found: &[((String, String), Option<bool>)] = found;
-    let can_write = |login: &str| {
-        let key = access_key(repository, login);
-        known
-            .get(&key)
-            .copied()
-            .or_else(|| found.iter().find(|(k, _)| *k == key).and_then(|(_, can)| *can))
-            .unwrap_or(false)
-    };
+    let can_write = |login: &str| known_access(repository, login, known, found).unwrap_or(false);
     let answers = find_answers(comments, findings_url, since, &points, can_write);
     Discussion { points, answers }
+}
+
+fn known_access(
+    repository: &str,
+    login: &str,
+    known: &HashMap<(String, String), bool>,
+    found: &[((String, String), Option<bool>)],
+) -> Option<bool> {
+    let key = access_key(repository, login);
+    known
+        .get(&key)
+        .copied()
+        .or_else(|| found.iter().find(|(k, _)| *k == key).and_then(|(_, can)| *can))
 }
 
 /// The `## Answers` section of the task file of the round after research, read fresh from the
