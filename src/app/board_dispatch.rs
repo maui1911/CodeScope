@@ -490,6 +490,7 @@ fn review_step(
     review: &ReviewRound,
     reply: Option<Result<Option<String>, Vec<Problem>>>,
     session: ReviewSession,
+    parked: bool,
 ) -> ReviewStep {
     let reply = reply.filter(|_| review.reply_url.is_none());
     let pushed = review.start_head.as_deref().is_some_and(|start| start != pr.head_oid);
@@ -507,6 +508,7 @@ fn review_step(
         }
     };
     match reply {
+        Some(Err(_)) if parked => ReviewStep::Wait,
         Some(Err(problems)) => ReviewStep::FixReply(problems),
         Some(Ok(Some(body))) => ReviewStep::End {
             reply: Some(body),
@@ -2774,8 +2776,8 @@ impl AppShell {
                     cx,
                 );
             }
-            if record.round == Round::Review && !rests(role) {
-                self.check_review_round(&record, &path, claude, cx);
+            if record.round == Round::Review {
+                self.check_review_round(&record, &path, claude, rests(role), cx);
             }
             if record.awaits_findings() && !rests(role) {
                 self.check_research_round(&record, &path, claude, cx);
@@ -2840,6 +2842,7 @@ impl AppShell {
         record: &WorktreeDispatch,
         path: &Path,
         claude: bool,
+        parked: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(watch) = self.board.dispatch.watches.get(&record.item_id) else {
@@ -2880,7 +2883,7 @@ impl AppShell {
             }
         };
         let broken = matches!(reply, Some(Err(_)));
-        let step = review_step(&pr, &review, reply, session);
+        let step = review_step(&pr, &review, reply, session, parked);
         let held = match step {
             ReviewStep::Held(by) => Some(by),
             _ => None,
@@ -2949,6 +2952,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let current = self.dispatch_record(&key.0, cx).filter(|(_, _, _, r)| round_key(r) == key);
+        let parked = current
+            .as_ref()
+            .is_some_and(|(_, _, _, r)| rests(self.item_role(&r.board_url, &r.item_id)));
         let Some(watch) = self.board.dispatch.watches.get_mut(&key.0) else {
             return;
         };
@@ -2976,7 +2982,7 @@ impl AppShell {
             Ok(None) => {
                 watch.review_end_error = None;
                 watch.stop_without_result = stop;
-                let ring = watch.review_stop() == stop && watch.ring_once(stop);
+                let ring = !parked && watch.review_stop() == stop && watch.ring_once(stop);
                 if ring {
                     let bell_target = self.bell_target_at(&path, record.agent.as_deref());
                     self.ring_away(
@@ -4426,7 +4432,8 @@ fn handover_card(watch: &PullRequestWatch) -> Option<CardNote> {
 }
 
 /// Whether a column with `role` is one where nothing runs, such as Todo: a dispatch whose item
-/// sits there gets nothing typed into its session, posted for it or rung for it.
+/// sits there gets nothing typed into its session or rung for it, but what its round wrote is
+/// still posted.
 fn rests(role: Option<ColumnRole>) -> bool {
     role.map(ColumnRole::kind) == Some(RoleKind::Rest)
 }
@@ -5702,9 +5709,9 @@ mod tests {
     #[test]
     fn a_review_round_ends_once_its_stopped_session_pushed_or_wrote_a_reply() {
         let pr = open_pull_request(415, false, Checks::Passing);
-        assert_eq!(review_step(&pr, &review_from("c1"), None, STOPPED), end(None, false));
+        assert_eq!(review_step(&pr, &review_from("c1"), None, STOPPED, false), end(None, false));
         let reply = Some(Ok(Some("Kept it.".to_string())));
-        let step = review_step(&pr, &review_from("c415"), reply, STOPPED);
+        let step = review_step(&pr, &review_from("c415"), reply, STOPPED, false);
         assert_eq!(step, end(Some("Kept it."), false));
     }
 
@@ -5712,16 +5719,20 @@ mod tests {
     fn without_a_push_or_a_reply_each_stop_is_checked_once_for_thread_replies() {
         let pr = open_pull_request(415, false, Checks::Passing);
         let unpushed = review_from("c415");
-        assert_eq!(review_step(&pr, &unpushed, None, STOPPED), end(None, true));
+        assert_eq!(review_step(&pr, &unpushed, None, STOPPED, false), end(None, true));
         let blank = Some(Ok(None));
-        assert_eq!(review_step(&pr, &unpushed, blank, STOPPED), end(None, true), "blank");
+        assert_eq!(review_step(&pr, &unpushed, blank, STOPPED, false), end(None, true), "blank");
         let no_head = ReviewRound::default();
-        assert_eq!(review_step(&pr, &no_head, None, STOPPED), end(None, true), "no push to see");
+        assert_eq!(
+            review_step(&pr, &no_head, None, STOPPED, false),
+            end(None, true),
+            "no push to see"
+        );
         let checked = ReviewSession::Claude {
             stopped_after_work: true,
             stop_checked: true,
         };
-        assert_eq!(review_step(&pr, &unpushed, None, checked), ReviewStep::Wait);
+        assert_eq!(review_step(&pr, &unpushed, None, checked, false), ReviewStep::Wait);
     }
 
     #[test]
@@ -5733,12 +5744,16 @@ mod tests {
             stop_checked: false,
         };
         for session in [ReviewSession::Working, not_yet_at_work] {
-            assert_eq!(review_step(&pr, &pushed, None, session), ReviewStep::Wait);
+            assert_eq!(review_step(&pr, &pushed, None, session, false), ReviewStep::Wait);
         }
         let held = ReviewSession::Held(HeldBy::Program);
-        assert_eq!(review_step(&pr, &pushed, None, held), ReviewStep::Held(HeldBy::Program));
+        assert_eq!(review_step(&pr, &pushed, None, held, false), ReviewStep::Held(HeldBy::Program));
         let unpushed = review_from("c415");
-        assert_eq!(review_step(&pr, &unpushed, None, held), ReviewStep::Wait, "nothing to report");
+        assert_eq!(
+            review_step(&pr, &unpushed, None, held, false),
+            ReviewStep::Wait,
+            "nothing to report"
+        );
     }
 
     #[test]
@@ -5747,11 +5762,15 @@ mod tests {
         let settled = ReviewSession::Settled {
             stop_checked: false,
         };
-        assert_eq!(review_step(&pr, &review_from("c1"), None, settled), end(None, false));
+        assert_eq!(review_step(&pr, &review_from("c1"), None, settled, false), end(None, false));
         let unpushed = review_from("c415");
-        assert_eq!(review_step(&pr, &unpushed, None, settled), end(None, true), "thread replies");
+        assert_eq!(
+            review_step(&pr, &unpushed, None, settled, false),
+            end(None, true),
+            "thread replies"
+        );
         let checked = ReviewSession::Settled { stop_checked: true };
-        assert_eq!(review_step(&pr, &unpushed, None, checked), ReviewStep::Wait);
+        assert_eq!(review_step(&pr, &unpushed, None, checked, false), ReviewStep::Wait);
     }
 
     #[test]
@@ -5771,13 +5790,58 @@ mod tests {
     fn a_reply_to_fix_holds_the_end_and_a_posted_one_is_not_read_again() {
         let pr = open_pull_request(415, false, Checks::Passing);
         let broken = || Some(Err(vec![Problem::OpenFence]));
-        let step = review_step(&pr, &review_from("c1"), broken(), STOPPED);
+        let step = review_step(&pr, &review_from("c1"), broken(), STOPPED, false);
         assert_eq!(step, ReviewStep::FixReply(vec![Problem::OpenFence]));
         let replied = ReviewRound {
             reply_url: Some("r".into()),
             ..review_from("c415")
         };
-        assert_eq!(review_step(&pr, &replied, broken(), STOPPED), end(None, false));
+        assert_eq!(review_step(&pr, &replied, broken(), STOPPED, false), end(None, false));
+    }
+
+    #[test]
+    fn a_review_round_moved_to_todo_after_its_reply_still_reports_it() {
+        let pr = open_pull_request(415, false, Checks::Passing);
+        let unpushed = review_from("c415");
+        let reply = || Some(Ok(Some("Kept it.".to_string())));
+        let step = review_step(&pr, &unpushed, reply(), STOPPED, true);
+        assert_eq!(step, end(Some("Kept it."), false));
+        let settled = ReviewSession::Settled {
+            stop_checked: false,
+        };
+        let step = review_step(&pr, &unpushed, reply(), settled, true);
+        assert_eq!(step, end(Some("Kept it."), false), "another agent's tab");
+        assert_eq!(review_step(&pr, &review_from("c1"), None, STOPPED, true), end(None, false));
+        assert_eq!(
+            review_step(&pr, &unpushed, None, STOPPED, true),
+            end(None, true),
+            "thread replies"
+        );
+        let broken = Some(Err(vec![Problem::OpenFence]));
+        assert_eq!(
+            review_step(&pr, &unpushed, broken, STOPPED, true),
+            ReviewStep::Wait,
+            "no reminder goes into the session"
+        );
+    }
+
+    #[test]
+    fn a_review_round_moved_to_todo_while_it_works_reports_the_reply_once_it_stops() {
+        let pr = open_pull_request(415, false, Checks::Passing);
+        let unpushed = review_from("c415");
+        let reply = || Some(Ok(Some("Kept it.".to_string())));
+        let not_yet_at_work = ReviewSession::Claude {
+            stopped_after_work: false,
+            stop_checked: false,
+        };
+        for session in [ReviewSession::Working, not_yet_at_work] {
+            assert_eq!(review_step(&pr, &unpushed, reply(), session, true), ReviewStep::Wait);
+        }
+        let held = ReviewSession::Held(HeldBy::Program);
+        let step = review_step(&pr, &unpushed, reply(), held, true);
+        assert_eq!(step, ReviewStep::Held(HeldBy::Program));
+        let step = review_step(&pr, &unpushed, reply(), STOPPED, true);
+        assert_eq!(step, end(Some("Kept it."), false));
     }
 
     #[test]
