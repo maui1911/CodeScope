@@ -20,7 +20,7 @@ use codescope_core::{Settings, Theme};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::AppShell;
@@ -29,6 +29,7 @@ use crate::app::board_dispatch::{
     TurnLabel, read_boards,
 };
 use crate::dialogs::confirm::ConfirmSpec;
+use crate::guide::{CardState, learn_more};
 use crate::theme;
 
 pub(crate) const BOARD_READ_INTERVAL: Duration = Duration::from_secs(30);
@@ -1165,43 +1166,93 @@ fn render_card(
             };
             let line = div()
                 .min_w(px(0.0))
+                .flex_1()
                 .text_size(px(11.0))
                 .text_color(color)
                 .child(note.text.clone());
-            match note.action {
-                Some(action) => {
-                    let item_id = item.id.clone();
-                    let button = div()
-                        .id(("board-card-action", index))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme::signal_review())
-                        .text_size(px(11.0))
-                        .text_color(theme::canvas(theme))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.take_card_action(action, &item_id, window, cx);
-                            }),
-                        )
-                        .child(action.label());
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(line.flex_1())
-                        .child(button)
-                        .into_any_element()
-                }
-                None => line.into_any_element(),
-            }
+            let button = note.action.map(|action| {
+                let item_id = item.id.clone();
+                div()
+                    .id(("board-card-action", index))
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme::signal_review())
+                    .text_size(px(11.0))
+                    .text_color(theme::canvas(theme))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.take_card_action(action, &item_id, window, cx);
+                        }),
+                    )
+                    .child(action.label())
+            });
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(line)
+                .children(button)
+                .child(learn_more_mark(theme, index, note.state))
         }))
+}
+
+fn learn_more_mark(theme: &Arc<Theme>, index: usize, state: CardState) -> impl IntoElement {
+    let url = learn_more(state);
+    let accent = theme::accent(theme);
+    let tip = LearnMoreTip {
+        background: theme::elevated(theme),
+        border: theme::divider(theme),
+        text: theme::ink(theme),
+    };
+    div()
+        .id(("board-card-guide", index))
+        .flex_shrink_0()
+        .size(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(theme::frost_20(theme))
+        .text_size(px(9.0))
+        .text_color(theme::text_faint())
+        .cursor_pointer()
+        .hover(move |s| s.text_color(accent).border_color(accent))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            crate::sidebar::open_url_in_browser(&url);
+        })
+        .tooltip(move |_, cx| cx.new(|_| tip).into())
+        .child("?")
+}
+
+#[derive(Clone, Copy)]
+struct LearnMoreTip {
+    background: Hsla,
+    border: Hsla,
+    text: Hsla,
+}
+
+impl Render for LearnMoreTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(self.background)
+            .border_1()
+            .border_color(self.border)
+            .font(theme::font_sans())
+            .text_size(px(11.0))
+            .text_color(self.text)
+            .child("Learn more")
+    }
 }
 
 /// The dot that shows an item's kind and state, as its card has it.

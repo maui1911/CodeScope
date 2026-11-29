@@ -99,7 +99,7 @@ fn sign_in_banner(sign_in: &GhSignIn) -> (bool, String) {
 }
 
 /// The label and hint of each *Notify me when* box.
-fn notify_text(attention: Attention) -> (&'static str, &'static str) {
+pub(crate) fn notify_text(attention: Attention) -> (&'static str, &'static str) {
     match attention {
         Attention::Findings => (
             "Findings are ready",

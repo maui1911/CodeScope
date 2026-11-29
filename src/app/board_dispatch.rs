@@ -75,6 +75,7 @@ pub(crate) use details::{DetailsView, DrawerRead, FindingsView, MoveRow, OthersV
 pub(crate) use drawer::{ItemDrawer, Mark, Needs};
 pub(crate) use turns::{DispatchCount, TurnLabel};
 use crate::dialogs::confirm::ConfirmSpec;
+use crate::guide::{CardState, hold_state, round_state};
 use crate::dialogs::new_worktree::sanitize_branch_to_folder;
 use crate::notifications::{NotificationKind, NotificationTarget};
 
@@ -120,7 +121,7 @@ pub(crate) struct DispatchState {
     /// Rounds whose findings are being posted.
     posting: HashSet<RoundKey>,
     /// Round → when posting or saving its findings failed, and the card's line about it.
-    post_errors: HashMap<RoundKey, (Instant, String)>,
+    post_errors: HashMap<RoundKey, (Instant, PostError)>,
     /// Round → what is wrong with its findings and what the session was told.
     reminders: HashMap<RoundKey, Reminder>,
     /// Rounds whose findings wait for the user to free a tab on their worktree, and what holds it.
@@ -736,19 +737,27 @@ pub(crate) struct BoardFetch {
 
 /// A card's line about dispatch.
 pub(crate) struct CardNote {
+    /// Which line it is, as the guide explains it.
+    pub state: CardState,
     pub text: SharedString,
     pub tone: NoteTone,
     pub action: Option<CardAction>,
 }
 
 impl CardNote {
-    fn new(text: impl Into<SharedString>, tone: NoteTone) -> Self {
+    fn new(state: CardState, text: impl Into<SharedString>, tone: NoteTone) -> Self {
         Self {
+            state,
             text: text.into(),
             tone,
             action: None,
         }
     }
+}
+
+struct PostError {
+    state: CardState,
+    text: String,
 }
 
 /// A button on a card.
@@ -2539,9 +2548,12 @@ impl AppShell {
         let Posted { url, move_error } = match result {
             Ok(posted) => posted,
             Err(message) => {
-                let note = format!("Couldn't post the findings: {message}");
+                let error = PostError {
+                    state: CardState::CouldntPostFindings,
+                    text: format!("Couldn't post the findings: {message}"),
+                };
                 let errors = &mut self.board.dispatch.post_errors;
-                let first = errors.insert(key, (Instant::now(), note)).is_none();
+                let first = errors.insert(key, (Instant::now(), error)).is_none();
                 if first {
                     self.push_toast(
                         ToastKind::Err,
@@ -2583,8 +2595,11 @@ impl AppShell {
                 });
             }
             Err(err) => {
-                let note = format!("Findings posted, not saved: {err}");
-                self.board.dispatch.post_errors.insert(key, (Instant::now(), note));
+                let error = PostError {
+                    state: CardState::FindingsNotSaved,
+                    text: format!("Findings posted, not saved: {err}"),
+                };
+                self.board.dispatch.post_errors.insert(key, (Instant::now(), error));
             }
         }
         if !first_news && move_error.is_none() {
@@ -4141,14 +4156,19 @@ impl AppShell {
                         state.readied.contains(&r.item_id),
                         r.kind,
                     ),
-                    (Some(Outcome::Findings), _) => {
-                        CardNote::new("Findings posted · move it to Ready", NoteTone::NeedsYou)
-                    }
+                    (Some(Outcome::Findings), _) => CardNote::new(
+                        CardState::FindingsPosted,
+                        "Findings posted · move it to Ready",
+                        NoteTone::NeedsYou,
+                    ),
                     (None, Some(branch)) => CardNote::new(
+                        round_state(r.round),
                         format!("{} · {branch}", r.round.label()),
                         NoteTone::Working,
                     ),
-                    (None, None) => CardNote::new(r.round.label(), NoteTone::Working),
+                    (None, None) => {
+                        CardNote::new(round_state(r.round), r.round.label(), NoteTone::Working)
+                    }
                 };
                 let watched = state.watches.get(&r.item_id).and_then(|watch| {
                     let posted = r.pull_request.as_ref().or(watch.reported.as_ref());
@@ -4174,17 +4194,25 @@ impl AppShell {
             })
             .collect();
         for key in state.posting.iter().filter(|key| rounds.contains(*key)) {
-            notes.insert(key.0.clone(), CardNote::new("Posting the findings…", NoteTone::Working));
+            let note = CardNote::new(
+                CardState::PostingFindings,
+                "Posting the findings…",
+                NoteTone::Working,
+            );
+            notes.insert(key.0.clone(), note);
         }
         for (key, reminder) in state.reminders.iter().filter(|(key, _)| rounds.contains(*key)) {
             let text = format!("Findings incomplete: {}", reminder.problems);
-            notes.insert(key.0.clone(), CardNote::new(text, NoteTone::Failed));
+            let note = CardNote::new(CardState::FindingsIncomplete, text, NoteTone::Failed);
+            notes.insert(key.0.clone(), note);
         }
-        for (key, (_, note)) in state.post_errors.iter().filter(|(key, _)| rounds.contains(*key)) {
-            notes.insert(key.0.clone(), CardNote::new(note.clone(), NoteTone::Failed));
+        for (key, (_, error)) in state.post_errors.iter().filter(|(key, _)| rounds.contains(*key)) {
+            let note = CardNote::new(error.state, error.text.clone(), NoteTone::Failed);
+            notes.insert(key.0.clone(), note);
         }
         for (key, by) in state.findings_held.iter().filter(|(key, _)| rounds.contains(*key)) {
-            notes.insert(key.0.clone(), held_note("Findings written", "post them", *by));
+            let note = held_note(CardState::FindingsWritten, "Findings written", "post them", *by);
+            notes.insert(key.0.clone(), note);
         }
         for (item_id, hold) in &state.holds {
             if !hold.is_quiet() {
@@ -4194,16 +4222,18 @@ impl AppShell {
         }
         for (item_id, (_, message)) in &state.failed {
             let text = format!("Couldn't start: {message}");
-            notes.insert(item_id.clone(), CardNote::new(text, NoteTone::Failed));
+            let note = CardNote::new(CardState::CouldntStart, text, NoteTone::Failed);
+            notes.insert(item_id.clone(), note);
         }
         for (item_id, round) in &state.starting {
             let round = round.label().to_lowercase();
-            let text = if state.setting_up.contains(item_id) {
-                format!("Setting up its worktree for {round}…")
+            let note = if state.setting_up.contains(item_id) {
+                let text = format!("Setting up its worktree for {round}…");
+                CardNote::new(CardState::SettingUp, text, NoteTone::Working)
             } else {
-                format!("Starting {round}…")
+                CardNote::new(CardState::Starting, format!("Starting {round}…"), NoteTone::Working)
             };
-            notes.insert(item_id.clone(), CardNote::new(text, NoteTone::Working));
+            notes.insert(item_id.clone(), note);
         }
         notes
     }
@@ -4383,19 +4413,20 @@ fn repair_card(note: RepairNote) -> CardNote {
                 FaultKind::Behind => "Catching up with its base",
             };
             let text = format!("{doing} · {attempt} of {REPAIR_ATTEMPTS}");
-            CardNote::new(text, NoteTone::Working)
+            CardNote::new(CardState::Repairing, text, NoteTone::Working)
         }
         RepairNote::Waits(kind) => {
             let text = format!("{} · the repair waits for its session", kind.label());
-            CardNote::new(text, NoteTone::Waiting)
+            CardNote::new(CardState::RepairWaits, text, NoteTone::Waiting)
         }
         RepairNote::Stopped(_) => CardNote::new(
+            CardState::RepairStopped,
             "The repair stopped without a push · see its session",
             NoteTone::NeedsYou,
         ),
         RepairNote::GaveUp(kind) => {
             let text = format!("{} after {REPAIR_ATTEMPTS} repairs · it needs you", kind.label());
-            CardNote::new(text, NoteTone::NeedsYou)
+            CardNote::new(CardState::RepairGaveUp, text, NoteTone::NeedsYou)
         }
     }
 }
@@ -4431,23 +4462,30 @@ fn forward_card(watch: &PullRequestWatch) -> Option<CardNote> {
     let commented =
         |authors: &[String], how: &str| format!("{} commented · {how}", named(authors));
     let card = match watch.forward_note.as_ref()? {
-        ForwardNote::Waits(authors) => {
-            CardNote::new(commented(authors, "waits for its session"), NoteTone::Waiting)
-        }
-        ForwardNote::Working(authors) => {
-            CardNote::new(commented(authors, "handed to its session"), NoteTone::Working)
-        }
+        ForwardNote::Waits(authors) => CardNote::new(
+            CardState::CommentWaits,
+            commented(authors, "waits for its session"),
+            NoteTone::Waiting,
+        ),
+        ForwardNote::Working(authors) => CardNote::new(
+            CardState::CommentHandedOver,
+            commented(authors, "handed to its session"),
+            NoteTone::Working,
+        ),
         ForwardNote::Posting => match &watch.forward_post_error {
             Some((_, message)) => {
-                CardNote::new(format!("Couldn't post the reply: {message}"), NoteTone::Failed)
+                let text = format!("Couldn't post the reply: {message}");
+                CardNote::new(CardState::CouldntPostReply, text, NoteTone::Failed)
             }
-            None => CardNote::new("Posting the reply…", NoteTone::Working),
+            None => CardNote::new(CardState::PostingReply, "Posting the reply…", NoteTone::Working),
         },
         ForwardNote::FixReply => {
             let problems = watch.reply_reminder.as_ref().map_or("", |r| r.problems.as_str());
-            CardNote::new(format!("Reply incomplete: {problems}"), NoteTone::Failed)
+            let text = format!("Reply incomplete: {problems}");
+            CardNote::new(CardState::ReplyIncomplete, text, NoteTone::Failed)
         }
         ForwardNote::Stopped(authors) => CardNote::new(
+            CardState::CommentStopped,
             commented(authors, "its session stopped without a push or a reply"),
             NoteTone::NeedsYou,
         ),
@@ -4476,7 +4514,7 @@ fn rests(role: Option<ColumnRole>) -> bool {
 fn parked_note(role: Option<ColumnRole>) -> Option<CardNote> {
     let role = role.filter(|&role| rests(Some(role)))?;
     let text = format!("Moved to {} · nothing more runs until it moves again", role.label());
-    Some(CardNote::new(text, NoteTone::Waiting))
+    Some(CardNote::new(CardState::MovedToTodo, text, NoteTone::Waiting))
 }
 
 /// The card's line while its session waits, or may be waiting, for the user.
@@ -4487,7 +4525,7 @@ fn waiting_note(stall: Option<&Stall>, now: Instant) -> Option<CardNote> {
         Waiting::Certainly(_) => format!("Waiting for your answer in the tab for {span}"),
         Waiting::Maybe(_) => format!("May be waiting for you · nothing new for {span}"),
     };
-    Some(CardNote::new(text, NoteTone::NeedsYou))
+    Some(CardNote::new(CardState::MayBeWaiting, text, NoteTone::NeedsYou))
 }
 
 fn waiting_bell(waiting: Waiting, number: u32, title: &str) -> (String, String) {
@@ -4555,24 +4593,25 @@ fn choice_bell(choice: &Choice) -> (String, String) {
 
 /// The card line of an item that waits; `startable` when Start can count its move as the user's.
 fn hold_note(hold: &Hold, startable: bool) -> CardNote {
+    let note = |tone| CardNote::new(hold_state(hold), hold.label(), tone);
     match hold {
         _ if startable => CardNote {
             action: Some(CardAction::StartHeldMove),
-            ..CardNote::new(hold.label(), NoteTone::Waiting)
+            ..note(NoteTone::Waiting)
         },
         Hold::FromFork => CardNote {
             action: Some(CardAction::StartFromFork),
-            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+            ..note(NoteTone::NeedsYou)
         },
         Hold::SeveralProjects(_) => CardNote {
             action: Some(CardAction::PickProject),
-            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+            ..note(NoteTone::NeedsYou)
         },
         Hold::NoProject(_) => CardNote {
             action: Some(CardAction::CloneAndStart),
-            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+            ..note(NoteTone::NeedsYou)
         },
-        _ => CardNote::new(hold.label(), NoteTone::Waiting),
+        _ => note(NoteTone::Waiting),
     }
 }
 
@@ -4614,7 +4653,7 @@ fn decision_note(
 ) -> CardNote {
     let unanswered = || {
         let text = format!("Decision points posted · answer on the {}", kind.noun());
-        CardNote::new(text, NoteTone::NeedsYou)
+        CardNote::new(CardState::DecisionPointsPosted, text, NoteTone::NeedsYou)
     };
     let Some(discussion) = discussion else {
         return unanswered();
@@ -4626,6 +4665,7 @@ fn decision_note(
         }
         let points = if count == 1 { "decision point" } else { "decision points" };
         return CardNote {
+            state: CardState::DecisionPointsToDecide,
             text: format!("{count} {points} · decide here or on the {}", kind.noun()).into(),
             tone: NoteTone::NeedsYou,
             action: Some(CardAction::Decide),
@@ -4644,13 +4684,15 @@ fn decision_note(
     };
     if readied {
         let work = work_after_research(kind);
-        CardNote::new(format!("{answered} · {work} starts"), NoteTone::Working)
+        let text = format!("{answered} · {work} starts");
+        CardNote::new(CardState::AnsweredStarts, text, NoteTone::Working)
     } else {
-        CardNote::new(format!("{answered} · move it to Ready"), NoteTone::NeedsYou)
+        let text = format!("{answered} · move it to Ready");
+        CardNote::new(CardState::AnsweredMoveToReady, text, NoteTone::NeedsYou)
     }
 }
 
-fn held_note(done: &str, to: &str, by: HeldBy) -> CardNote {
+fn held_note(state: CardState, done: &str, to: &str, by: HeldBy) -> CardNote {
     let text = match by {
         HeldBy::Program => {
             format!("{done} · to {to}, quit what runs in its worktree's tab, or close the tab")
@@ -4663,7 +4705,7 @@ fn held_note(done: &str, to: &str, by: HeldBy) -> CardNote {
             "{done} · to {to}, type fg in its session's tab to resume it, or close the tab"
         ),
     };
-    CardNote::new(text, NoteTone::Waiting)
+    CardNote::new(state, text, NoteTone::Waiting)
 }
 
 fn review_note(
@@ -4673,25 +4715,27 @@ fn review_note(
     kind: ItemKind,
 ) -> Option<CardNote> {
     if watch.ending_review {
-        return Some(CardNote::new("Reporting the review…", NoteTone::Working));
+        let text = "Reporting the review…";
+        return Some(CardNote::new(CardState::ReportingReview, text, NoteTone::Working));
     }
     if let Some(reminder) = &watch.reply_reminder {
         let text = format!("Reply incomplete: {}", reminder.problems);
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::ReplyIncomplete, text, NoteTone::Failed));
     }
     if let Some((_, message)) = &watch.review_end_error {
         let text = format!("Couldn't report the review: {message}");
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::CouldntReportReview, text, NoteTone::Failed));
     }
     let open = watch.pull_request.as_ref().is_some_and(|pr| pr.state == PullRequestState::Open);
     if review.report_url.is_some() || !open {
         return pull_request_note(watch, posted, kind);
     }
     if let Some(by) = watch.review_held {
-        return Some(held_note("Review answered", "report it", by));
+        return Some(held_note(CardState::ReviewAnswered, "Review answered", "report it", by));
     }
     watch.stopped_without_result().then(|| {
         CardNote::new(
+            CardState::ReviewStopped,
             "Review stopped without a push or a reply · waiting for you in the tab",
             NoteTone::NeedsYou,
         )
@@ -4706,7 +4750,7 @@ fn research_note(watch: &PullRequestWatch) -> Option<CardNote> {
         ResearchStop::Gone(_) => "its tab is closed",
     };
     let text = format!("Research stopped without findings · {left}");
-    Some(CardNote::new(text, NoteTone::NeedsYou))
+    Some(CardNote::new(CardState::ResearchStopped, text, NoteTone::NeedsYou))
 }
 
 /// The card line of a round's pull request when it or the session has something to say; `None`
@@ -4717,52 +4761,60 @@ fn pull_request_note(
     kind: ItemKind,
 ) -> Option<CardNote> {
     if watch.reporting {
-        return Some(CardNote::new("Reporting the pull request…", NoteTone::Working));
+        let text = "Reporting the pull request…";
+        return Some(CardNote::new(CardState::ReportingPullRequest, text, NoteTone::Working));
     }
     if let Some((_, message)) = &watch.report_error {
         let text = format!("Couldn't report the pull request: {message}");
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::CouldntReportPullRequest, text, NoteTone::Failed));
     }
     if let Some((_, message)) = &watch.move_error {
         let text = format!("Couldn't move it to In review: {message}");
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::CouldntMoveToInReview, text, NoteTone::Failed));
     }
     let Some(pr) = &watch.pull_request else {
         if watch.waits_for_you() {
-            return Some(CardNote::new("Waiting for you in the tab", NoteTone::NeedsYou));
+            let text = "Waiting for you in the tab";
+            return Some(CardNote::new(CardState::ImplementationStopped, text, NoteTone::NeedsYou));
         }
         let unread = watch.read_ok_at.is_none();
-        return posted
-            .filter(|_| unread)
-            .map(|p| CardNote::new(format!("PR #{}", p.number), NoteTone::Waiting));
+        return posted.filter(|_| unread).map(|p| {
+            let text = format!("PR #{}", p.number);
+            CardNote::new(CardState::PullRequestNotReadYet, text, NoteTone::Waiting)
+        });
     };
     let number = pr.number;
     Some(match (pr.state, pr.is_draft) {
         (PullRequestState::Merged, _) => {
-            CardNote::new(format!("PR #{number} merged"), NoteTone::Waiting)
+            let text = format!("PR #{number} merged");
+            CardNote::new(CardState::PullRequestMerged, text, NoteTone::Waiting)
         }
         (PullRequestState::Open, true) if watch.marking_ready => CardNote::new(
+            CardState::MarkingReady,
             format!("Marking PR #{number} ready for review…"),
             NoteTone::Working,
         ),
         (PullRequestState::Open, true) if kind == ItemKind::PullRequest => CardNote {
+            state: CardState::DraftMovesOnceReady,
             text: format!("Draft PR #{number} · moves to In review once marked ready").into(),
             tone: NoteTone::Waiting,
             action: Some(CardAction::ReadyForReview),
         },
         (PullRequestState::Open, true) => CardNote {
+            state: CardState::DraftTestByHand,
             text: format!("Draft PR #{number} · test by hand").into(),
             tone: NoteTone::NeedsYou,
             action: Some(CardAction::ReadyForReview),
         },
         (PullRequestState::Open, false) => {
-            let (checks, tone) = match pr.checks {
-                Checks::None => ("no checks", NoteTone::Waiting),
-                Checks::Running => ("checks running", NoteTone::Waiting),
-                Checks::Passing => ("checks passing", NoteTone::Waiting),
-                Checks::Failing => ("checks failing", NoteTone::Failed),
+            let open = CardState::PullRequestOpen;
+            let (state, checks, tone) = match pr.checks {
+                Checks::None => (open, "no checks", NoteTone::Waiting),
+                Checks::Running => (open, "checks running", NoteTone::Waiting),
+                Checks::Passing => (open, "checks passing", NoteTone::Waiting),
+                Checks::Failing => (CardState::ChecksFailing, "checks failing", NoteTone::Failed),
             };
-            CardNote::new(format!("PR #{number} · {checks}"), tone)
+            CardNote::new(state, format!("PR #{number} · {checks}"), tone)
         }
     })
 }

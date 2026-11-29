@@ -18,6 +18,7 @@ use gpui::{App, AppContext as _, Context, SharedString};
 use super::details::{DetailsView, details_view};
 use super::{AppShell, CardAction, CardNote, NoteTone, ToastKind};
 use crate::board_panel::{BoardRead, MoveBack};
+use crate::guide::CardState;
 
 /// One board item, as the drawer shows it.
 pub(crate) struct ItemDrawer {
@@ -37,6 +38,8 @@ pub(crate) struct ItemDrawer {
     pub needs: Option<Needs>,
     /// The card's line, when it has no button.
     pub note: Option<(SharedString, NoteTone)>,
+    /// The guide's entry on the card's line, with or without a button.
+    pub guide: Option<CardState>,
     pub rows: Vec<Row>,
     /// Set when the item has a dispatch, whose tab *Open tab* opens.
     pub dispatched: bool,
@@ -67,6 +70,8 @@ pub(crate) struct Row {
     pub value: String,
     /// A word after the value in a colour of its own, such as "linked".
     pub mark: Option<(String, Mark)>,
+    /// The guide's entry on what the row says.
+    pub guide: Option<CardState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,11 +93,17 @@ impl Row {
             label,
             value: value.into(),
             mark: None,
+            guide: None,
         }
     }
 
     fn marked(mut self, mark: Option<(String, Mark)>) -> Self {
         self.mark = mark;
+        self
+    }
+
+    fn guided(mut self, state: CardState) -> Self {
+        self.guide = Some(state);
         self
     }
 }
@@ -121,7 +132,7 @@ impl AppShell {
         let mut rows = vec![Row::new("Assigned", assigned(&item.assignees, viewer))];
         if let Some(turn) = self.turn_labels(board_url).remove(item_id) {
             let needs = turn.yours.then(|| ("needs you".to_string(), Mark::Busy));
-            rows.push(Row::new("Turn", turn.text.to_string()).marked(needs));
+            rows.push(Row::new("Turn", turn.text.to_string()).marked(needs).guided(turn.state));
         }
         let mut needs_link = None;
         if let Some((project_id, path, branch, record)) = &dispatch {
@@ -210,6 +221,7 @@ impl AppShell {
             };
             Some(needs(action, item.kind, facts, &note.text))
         });
+        let guide = note.map(|note| note.state);
         let note = note
             .filter(|_| needs.is_none())
             .map(|note| (note.text.clone(), note.tone));
@@ -243,6 +255,7 @@ impl AppShell {
             url: item.url.clone(),
             needs,
             note,
+            guide,
             rows,
             dispatched: dispatch.is_some(),
             pull_request_url: dispatch.as_ref().and(read_pr).map(|pr| pr.url.clone()),
