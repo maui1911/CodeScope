@@ -2,7 +2,7 @@
 
 Every setting that changes how the board works. CodeScope keeps them in two files:
 
-- `settings.json` holds the boards, the dispatch limit and the bells.
+- `settings.json` holds the boards, the dispatch limit, the free space a start needs and the bells.
 - `projects.json` holds each project's settings and each dispatch's record on its worktree.
 
 | OS | Folder |
@@ -21,6 +21,7 @@ A dev build started with `CODESCOPE_DEV` uses a folder of its own, such as `Code
 | The sign-in banner | none | | Says whether `gh` is signed in and its token has the `project` scope. Without that scope, CodeScope can't move items. |
 | Boards, *+ Add board*, *Remove* | `boards[].url`, `boards[].addedAt` | none | The boards CodeScope reads. Moves made before `addedAt` start nothing. |
 | Dispatches at the same time | `dispatchLimit` | 3 | How many of your dispatches run at once. Items in Researching and In progress count. More [wait for a slot](card-states.md#waits-for-a-slot). |
+| Free space a start needs | `dispatchFreeSpaceGb` | 5 | GB a round needs free on the drive of its worktree, and of its repository when that is on another drive. With less, the item [waits for disk space](card-states.md#waits-for-disk-space). 0 turns the check off. |
 | Notify me when: Findings are ready | `notify.findings` | on | Rings [Findings are ready](notifications.md#findings-are-ready). |
 | Notify me when: A dispatch needs you | `notify.needsYou` | on | Rings [A dispatch needs you](notifications.md#a-dispatch-needs-you). |
 | Notify me when: A session may be waiting for you | `notify.mayBeWaiting` | on | Rings [A session may be waiting for you](notifications.md#a-session-may-be-waiting-for-you). |

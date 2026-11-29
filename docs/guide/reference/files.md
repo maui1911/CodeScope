@@ -45,7 +45,7 @@ worktree first, then in your home folder, where `<folder>` is one of `.claude`, 
 
 | File | What it holds |
 | --- | --- |
-| `settings.json` | The boards, *Dispatches at the same time*, the bells and the agent profiles. See [Settings](settings.md). |
+| `settings.json` | The boards, *Dispatches at the same time*, *Free space a start needs*, the bells and the agent profiles. See [Settings](settings.md). |
 | `projects.json` | The projects, each project's dispatch settings, and on each worktree the record of its dispatch: the item, the round, the findings and the pull request. |
 
 Where the folders are, per OS, is in [Settings](settings.md).

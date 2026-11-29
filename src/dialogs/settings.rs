@@ -34,7 +34,7 @@ use crate::theme;
 
 pub(crate) mod boards;
 
-use boards::{SignInRead, parse_dispatch_limit, step_limit};
+use boards::{SignInRead, parse_dispatch_limit, parse_free_space, step_limit};
 use codescope_core::board::attention::Attention;
 
 /// Which text-input field currently receives typed keystrokes. The
@@ -49,6 +49,7 @@ pub enum SettingsField {
     LineHeight,
     Scrollback,
     DispatchLimit,
+    FreeSpace,
 }
 
 /// A page of the Settings dialog, picked in its left column.
@@ -80,7 +81,7 @@ impl SettingsSection {
                 &[SettingsField::FontSize, SettingsField::LineHeight, SettingsField::Scrollback]
             }
             SettingsSection::Agents => &[],
-            SettingsSection::Boards => &[SettingsField::DispatchLimit],
+            SettingsSection::Boards => &[SettingsField::DispatchLimit, SettingsField::FreeSpace],
         }
     }
 }
@@ -130,6 +131,8 @@ pub struct SettingsDialogState {
     pub scrollback_field: TextField,
     /// Text of *Dispatches at the same time*.
     pub limit_field: TextField,
+    /// Text of *Free space a start needs*, in GB.
+    pub free_space_field: TextField,
     /// How `gh` is signed in, for the banner on the Boards page.
     pub sign_in: SignInRead,
     /// Inline validation error, rendered above the footer. Cleared on
@@ -163,6 +166,7 @@ impl SettingsDialogState {
             line_height_field: TextField::with_text(format_f32(settings.font.line_height_multiplier)),
             scrollback_field: TextField::with_text(settings.scrollback.to_string()),
             limit_field: TextField::with_text(settings.dispatch_limit.to_string()),
+            free_space_field: TextField::with_text(settings.dispatch_free_space_gb.to_string()),
             sign_in: SignInRead::NotAsked,
             draft,
             error: None,
@@ -187,6 +191,12 @@ impl SettingsDialogState {
         if self.limit_field.text() != self.draft.dispatch_limit.to_string() {
             self.draft.dispatch_limit =
                 parse_dispatch_limit(self.limit_field.text()).inspect_err(|_| {
+                    self.section = SettingsSection::Boards;
+                })?;
+        }
+        if self.free_space_field.text() != self.draft.dispatch_free_space_gb.to_string() {
+            self.draft.dispatch_free_space_gb =
+                parse_free_space(self.free_space_field.text()).inspect_err(|_| {
                     self.section = SettingsSection::Boards;
                 })?;
         }
@@ -298,6 +308,7 @@ impl SettingsDialogState {
             SettingsField::LineHeight => &mut self.line_height_field,
             SettingsField::Scrollback => &mut self.scrollback_field,
             SettingsField::DispatchLimit => &mut self.limit_field,
+            SettingsField::FreeSpace => &mut self.free_space_field,
         }
     }
 
@@ -1049,7 +1060,13 @@ impl AppShell {
                     "3",
                     SettingsField::DispatchLimit,
                 );
-                self.render_boards_page(state, limit_input, theme, cx)
+                let free_space_input = textbox(
+                    "settings-free-space",
+                    &state.free_space_field,
+                    "5",
+                    SettingsField::FreeSpace,
+                );
+                self.render_boards_page(state, limit_input, free_space_input, theme, cx)
             }
         };
 
@@ -1615,6 +1632,7 @@ fn take_dialog_fields(draft: &Settings, latest: &mut Settings) {
     latest.cursor = draft.cursor.clone();
     latest.default_agent = draft.default_agent.clone();
     latest.dispatch_limit = draft.dispatch_limit;
+    latest.dispatch_free_space_gb = draft.dispatch_free_space_gb;
     for attention in Attention::ALL {
         latest.notify.set(attention, draft.notify.wants(attention));
     }
@@ -1643,6 +1661,7 @@ mod tests {
             cursor: CursorSettings { shape: CursorShape::Beam, blinking: false },
             default_agent: "codex".into(),
             dispatch_limit: 2,
+            dispatch_free_space_gb: 0,
             notify: NotifySettings { may_be_waiting: false, ..Default::default() },
             ..Default::default()
         };
@@ -1666,6 +1685,7 @@ mod tests {
         assert!(!latest.cursor.blinking);
         assert_eq!(latest.default_agent, "codex");
         assert_eq!(latest.dispatch_limit, 2);
+        assert_eq!(latest.dispatch_free_space_gb, 0);
         assert!(!latest.notify.may_be_waiting && latest.notify.findings);
         assert_eq!(latest.boards.len(), 1, "a board added while the dialog was open");
         assert_eq!(latest.font.fallbacks, ["Hack Nerd Font"]);
@@ -1679,7 +1699,10 @@ mod tests {
             [SettingsField::FontSize, SettingsField::LineHeight, SettingsField::Scrollback]
         );
         assert!(order(SettingsSection::Agents).is_empty());
-        assert_eq!(order(SettingsSection::Boards), [SettingsField::DispatchLimit]);
+        assert_eq!(
+            order(SettingsSection::Boards),
+            [SettingsField::DispatchLimit, SettingsField::FreeSpace]
+        );
     }
 
     // `SettingsDialogState` holds a `FocusHandle` and so can't be
