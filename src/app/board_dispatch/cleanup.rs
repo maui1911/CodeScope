@@ -445,9 +445,9 @@ mod tests {
 
     #[test]
     fn cleanup_closes_only_tabs_where_nothing_works_or_waits_for_enter() {
-        use TabAtHandover::{Busy, Draft, IdleClaude, Other, Shell, Stopped};
+        use TabAtHandover::{Busy, Draft, Idle, Other, Shell, Stopped};
         assert!(tabs_free(&[]));
-        assert!(tabs_free(&[(Shell, Turn::Unknown, false), (IdleClaude, Turn::Ended, false)]));
+        assert!(tabs_free(&[(Shell, Turn::Unknown, false), (Idle, Turn::Ended, false)]));
         assert!(tabs_free(&[(Other, Turn::Ended, false)]), "an agent whose turn ended");
         assert!(!tabs_free(&[(Shell, Turn::Unknown, true)]), "a command typed in a shell");
         assert!(!tabs_free(&[(Draft, Turn::Ended, true)]), "a prompt not sent yet");
@@ -456,16 +456,16 @@ mod tests {
         assert!(!tabs_free(&[(Other, Turn::Quiet, false)]));
         assert!(!tabs_free(&[(Busy, Turn::Running, false)]));
         assert!(!tabs_free(&[(Stopped, Turn::Ended, false)]));
-        assert!(!tabs_free(&[(IdleClaude, Turn::Ended, false), (Busy, Turn::Running, false)]));
+        assert!(!tabs_free(&[(Idle, Turn::Ended, false), (Busy, Turn::Running, false)]));
     }
 
     #[test]
     fn only_a_program_it_can_t_read_waits_for_the_user_to_close_it() {
-        use TabAtHandover::{Busy, IdleClaude, Other};
+        use TabAtHandover::{Busy, Idle, Other};
         assert_eq!(unreadable_tab(&[(Busy, Turn::Running, false)]), None, "ends by itself");
         assert_eq!(unreadable_tab(&[(Other, Turn::Unknown, true)]), None, "the user is there");
         assert_eq!(unreadable_tab(&[(Other, Turn::Quiet, false)]), None);
-        let tabs = [(IdleClaude, Turn::Ended, false), (Other, Turn::Unknown, false)];
+        let tabs = [(Idle, Turn::Ended, false), (Other, Turn::Unknown, false)];
         assert_eq!(unreadable_tab(&tabs), Some(1));
         let waiting = Cleanup {
             waits_on: Some("Copilot CLI".into()),
