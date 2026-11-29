@@ -8,9 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codescope_core::board::github::{
-    LINKED_PULL_REQUEST_WORKFLOW, TriggerReads, moves_back_from_review,
-};
+use codescope_core::board::github::{LINKED_PULL_REQUEST_WORKFLOW, moves_back_from_review};
+use codescope_core::board::host::TriggerReads;
 use codescope_core::board::turn::OpenPullRequest;
 use codescope_core::board::{
     Board, BoardItem, BoardRef, BoardSettings, ColumnRole, ItemKind, ItemState, PanelColumn,

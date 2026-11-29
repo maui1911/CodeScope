@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ColumnRole;
 use super::dispatch::{FoundSkill, HandoverSession, TASK_FILE, WorktreeDispatch};
+use super::host::AgentCli;
 use super::pull_request::{Checks, FailedCheck, Mergeable, PullRequest, PullRequestState};
 
 /// How many repairs run in a row before the dispatch needs the user.
@@ -145,6 +146,7 @@ pub fn repair_message(number: u32) -> String {
 /// The task file of a repair of `pr`, which `dispatch` opened; `skill` is the project's repair
 /// skill when the agent will find it.
 pub fn repair_task(
+    cli: &AgentCli,
     dispatch: &WorktreeDispatch,
     pr: &PullRequest,
     fault: &Fault,
@@ -153,7 +155,8 @@ pub fn repair_task(
     let wrong = match fault {
         Fault::Conflict(base) => format!("It conflicts with `{base}`.\n"),
         Fault::Behind(base) => {
-            format!("GitHub asks it to catch up with `{base}` before it can merge.\n")
+            let host = cli.host_name();
+            format!("{host} asks it to catch up with `{base}` before it can merge.\n")
         }
         Fault::Checks(checks) => {
             let list: String = checks
@@ -165,9 +168,8 @@ pub fn repair_task(
                 .collect();
             format!(
                 "These checks failed on its last commit:\n\n{list}\n\
-                 See them with `gh pr checks {url}`, and the log of a failed run with \
-                 `gh run view <run id> --log-failed`.\n",
-                url = pr.url,
+                 {see}\n",
+                see = cli.failed_checks(&pr.url),
             )
         }
     };
@@ -410,7 +412,7 @@ mod tests {
     #[test]
     fn the_repair_task_says_what_is_wrong_and_keeps_to_it() {
         let checks = Fault::Checks(vec![check("build"), check("test")]);
-        let task = repair_task(&record(), &failing(), &checks, None);
+        let task = repair_task(&AgentCli::Gh, &record(), &failing(), &checks, None);
         for part in [
             "# Repair: #411\n\n",
             "Issue: https://github.com/maui1911/CodeScope/issues/411\n",
@@ -434,14 +436,16 @@ mod tests {
             assert!(task.contains(part), "missing {part:?} in\n{task}");
         }
 
-        let task = repair_task(&record(), &failing(), &Fault::Conflict("main".into()), None);
+        let fault = Fault::Conflict("main".into());
+        let task = repair_task(&AgentCli::Gh, &record(), &failing(), &fault, None);
         assert!(task.contains("## What is wrong\n\nIt conflicts with `main`.\n"), "{task}");
         assert!(
             task.contains("Merge the latest `main` into the branch and resolve the conflicts. \
                            Don't rebase: pushing a rebase needs force."),
             "{task}"
         );
-        let task = repair_task(&record(), &failing(), &Fault::Behind("main".into()), None);
+        let fault = Fault::Behind("main".into());
+        let task = repair_task(&AgentCli::Gh, &record(), &failing(), &fault, None);
         assert!(
             task.contains("GitHub asks it to catch up with `main` before it can merge.\n"),
             "{task}"
@@ -450,7 +454,7 @@ mod tests {
 
         let path = ".claude/skills/fix-ci/SKILL.md";
         let skill = Some(FoundSkill { name: "fix-ci", path });
-        let task = repair_task(&record(), &failing(), &checks, skill);
+        let task = repair_task(&AgentCli::Gh, &record(), &failing(), &checks, skill);
         assert!(
             task.contains("## Work\n\nUse the skill `fix-ci` in `.claude/skills/fix-ci/SKILL.md`."),
             "{task}"

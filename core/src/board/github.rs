@@ -12,6 +12,9 @@ use serde::de::DeserializeOwned;
 use super::answers::Comment;
 use super::dispatch::StatusChange;
 use super::dispatch_settings::ReviewRequest;
+use super::host::{
+    BeforePosting, BoardHost, ColumnMove, ItemDetails, NewComment, TriggerReads, Viewer,
+};
 use super::pull_request::{
     Checks, FailedCheck, Health, LinkedPullRequest, Mergeable, PullRequest, PullRequestComment,
     PullRequestHead, PullRequestState,
@@ -21,6 +24,114 @@ use super::{Board, BoardItem, BoardOwner, BoardRef, Column, ItemKind, ItemState}
 use crate::process::no_window_command;
 
 const MAX_PAGES_PER_READ: usize = 10;
+
+/// github.com through `gh`, signed in as `gh` is.
+pub struct GitHub;
+
+impl BoardHost for GitHub {
+    fn viewer(&self) -> Result<Viewer> {
+        fetch_viewer()
+    }
+
+    fn read_board(&self, url: &str) -> Result<Board> {
+        let board = BoardRef::parse_url(url)
+            .ok_or_else(|| anyhow!("this is not a GitHub Projects board URL"))?;
+        fetch_board(&board)
+    }
+
+    fn trigger_reads(&self, board: &Board, content_ids: &[String]) -> Result<TriggerReads> {
+        fetch_trigger_reads(&board.id, content_ids)
+    }
+
+    fn turn_reads(
+        &self,
+        content_ids: &[String],
+    ) -> Result<HashMap<String, Option<OpenPullRequest>>> {
+        fetch_turn_reads(content_ids)
+    }
+
+    fn enabled_workflows(&self, url: &str) -> Result<Vec<String>> {
+        let board = BoardRef::parse_url(url)
+            .ok_or_else(|| anyhow!("this is not a GitHub Projects board URL"))?;
+        fetch_enabled_workflows(&board)
+    }
+
+    fn can_write(&self, repository: &str, login: &str) -> Result<bool> {
+        can_write(repository, login)
+    }
+
+    fn comments(&self, content_ids: &[String]) -> Result<HashMap<String, Vec<Comment>>> {
+        fetch_comments(content_ids)
+    }
+
+    fn item_details(
+        &self,
+        board_id: &str,
+        content_id: &str,
+        pull_request: Option<(&str, u32)>,
+    ) -> Result<ItemDetails> {
+        fetch_item_details(board_id, content_id, pull_request)
+    }
+
+    fn pull_requests(&self, repository: &str, branch: &str) -> Result<Vec<PullRequest>> {
+        fetch_pull_requests(repository, branch)
+    }
+
+    fn pull_request(&self, id: &str) -> Result<Option<PullRequest>> {
+        fetch_pull_request(id)
+    }
+
+    fn last_thread_reply(&self, pull_request_id: &str) -> Result<Option<String>> {
+        fetch_last_thread_reply(pull_request_id)
+    }
+
+    fn before_posting(
+        &self,
+        item_id: &str,
+        subject_id: &str,
+        since: &str,
+        body: &str,
+    ) -> Result<BeforePosting> {
+        before_posting(item_id, subject_id, since, body)
+    }
+
+    fn item_column(&self, item_id: &str) -> Result<Option<String>> {
+        fetch_item_column(item_id)
+    }
+
+    fn move_item(&self, board: &Board, item_id: &str, column_id: &str) -> Result<()> {
+        set_status(board, item_id, column_id)
+    }
+
+    fn assign(&self, content_id: &str, viewer: &Viewer) -> Result<()> {
+        assign(content_id, &viewer.id)
+    }
+
+    fn add_comment(&self, subject_id: &str, body: &str) -> Result<NewComment> {
+        add_comment(subject_id, body)
+    }
+
+    fn links_branches(&self) -> bool {
+        true
+    }
+
+    fn create_linked_branch(&self, issue_id: &str, oid: &str, branch: &str) -> Result<()> {
+        create_linked_branch(issue_id, oid, branch)
+    }
+
+    fn mark_ready(&self, pull_request_id: &str) -> Result<()> {
+        mark_ready_for_review(pull_request_id)
+    }
+
+    fn request_reviews(
+        &self,
+        repository: &str,
+        number: u32,
+        request: &ReviewRequest,
+    ) -> Result<()> {
+        request_reviews(repository, number, request)
+    }
+}
 
 /// The query for one page of a board's items; `$cursor` is the previous page's end.
 pub fn board_query(owner_kind: BoardOwner) -> String {
@@ -204,14 +315,6 @@ pub fn parse_sign_in(json: &str) -> Option<GhSignIn> {
     Some(GhSignIn::Active { login: account.login.clone(), scopes })
 }
 
-/// The signed-in `gh` user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Viewer {
-    pub login: String,
-    /// The user's node id, which assigning needs.
-    pub id: String,
-}
-
 pub fn fetch_viewer() -> Result<Viewer> {
     let stdout = run_graphql(&["query={ viewer { login id } }".to_string()], &[])?;
     let data: ViewerData = parse_data(&stdout)?;
@@ -240,18 +343,6 @@ fragment change on ProjectV2ItemStatusChangedEvent {
 fragment linked on PullRequest {
   number state createdAt closedAt isCrossRepository headRefName
 }"#;
-
-/// What the board poll reads about the issues and pull requests in trigger columns, by content
-/// id.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TriggerReads {
-    /// The last status change on the board; items without one are left out.
-    pub changes: HashMap<String, StatusChange>,
-    /// Each issue's linked pull requests, open or not, up to ten.
-    pub linked: HashMap<String, Vec<LinkedPullRequest>>,
-    /// The branch each pull request merges from.
-    pub heads: HashMap<String, PullRequestHead>,
-}
 
 /// The last status change on board `board_id` of each issue or pull request in `content_ids`, the
 /// linked pull requests of each issue, and the branch of each pull request.
@@ -458,32 +549,6 @@ fn comment(node: IssueCommentNode) -> Comment {
     }
 }
 
-/// One move of an item between the columns of a board.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnMove {
-    /// The column it left; `None` when it had none.
-    pub from: Option<String>,
-    /// The column it moved into; `None` when its status was cleared.
-    pub to: Option<String>,
-    /// Login of who moved it; `None` for a deleted account and for some workflows.
-    pub actor: Option<String>,
-    /// Set when one of the board's workflows moved it, GitHub's built-in ones too.
-    pub was_automated: bool,
-    /// ISO 8601, as GitHub writes it.
-    pub at: String,
-}
-
-/// What the item drawer reads about an item when it opens.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ItemDetails {
-    /// Its moves on the board, oldest first, among its last 100 moves on any board.
-    pub moves: Vec<ColumnMove>,
-    /// Its last 50 comments, oldest first.
-    pub comments: Vec<Comment>,
-    /// The body of the pull request asked for; `None` when none was asked for or found.
-    pub pull_request_body: Option<String>,
-}
-
 const ITEM_DETAILS_FRAGMENTS: &str = r#"fragment move on ProjectV2ItemStatusChangedEvent {
   createdAt previousStatus status wasAutomated actor { login } project { id }
 }
@@ -623,15 +688,6 @@ pub fn add_comment(subject_id: &str, body: &str) -> Result<NewComment> {
     parse_new_comment(&stdout)
 }
 
-/// A comment [`add_comment`] posted.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewComment {
-    pub url: String,
-    /// ISO 8601 in UTC, by GitHub's clock.
-    pub created_at: String,
-}
-
 /// Parse [`add_comment`]'s response.
 pub fn parse_new_comment(json: &str) -> Result<NewComment> {
     let data: AddCommentData = parse_data(json)?;
@@ -650,15 +706,6 @@ const BEFORE_POSTING_QUERY: &str = r#"query($item: ID!, $subject: ID!) {
   }
 }
 fragment Posted on IssueCommentConnection { nodes { url createdAt viewerDidAuthor body } }"#;
-
-/// What posting a research round's findings checks on GitHub first.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BeforePosting {
-    /// The column the item is in now; `None` without a status or off the board.
-    pub column_id: Option<String>,
-    /// The URL of this very comment, when the signed-in user already posted it this round.
-    pub posted: Option<String>,
-}
 
 /// Read the board item `item_id`'s column, and look among the last 50 comments on the issue or
 /// pull request `subject_id` for `body` posted by the signed-in user after `since`.

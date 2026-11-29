@@ -83,7 +83,7 @@ impl AppShell {
             return HashMap::new();
         };
         let mapping = effective_mapping(board, &settings.columns);
-        let viewer = self.board.dispatch.viewer.as_ref().map(|v| v.login.as_str());
+        let viewer = self.viewer_on(board_url).map(|v| v.login.as_str());
         let now = codescope_core::time::parse_iso8601_secs(&codescope_core::time::now_iso8601())
             .unwrap_or(0.0);
         board
@@ -108,7 +108,7 @@ impl AppShell {
         let Some(board) = read.last_good.as_ref() else {
             return HashSet::new();
         };
-        let viewer = self.board.dispatch.viewer.as_ref().map(|v| v.login.as_str());
+        let viewer = self.viewer_on(board_url).map(|v| v.login.as_str());
         let dispatched: HashSet<String> = self
             .dispatch_records(cx)
             .into_iter()

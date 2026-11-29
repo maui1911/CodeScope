@@ -11,7 +11,7 @@ use codescope_core::board::findings::{
     DecisionPoint, Paragraph, PostedSummary, plain_paragraphs, plain_text, posted_findings,
     posted_summary,
 };
-use codescope_core::board::github::{self, ColumnMove};
+use codescope_core::board::host::{BoardHost, ColumnMove};
 use codescope_core::board::pull_request::test_by_hand;
 use codescope_core::time::{secs_since, span};
 use gpui::{App, AppContext as _, Context};
@@ -43,6 +43,7 @@ struct FoundFindings {
 }
 
 struct DetailsInput {
+    api: Result<Box<dyn BoardHost>, String>,
     board_id: String,
     content_id: String,
     repository: String,
@@ -103,6 +104,7 @@ impl AppShell {
             ItemKind::Draft => return None,
         };
         Some(DetailsInput {
+            api: self.board_api(board_url),
             board_id: board.id.clone(),
             content_id: item.content_id.clone()?,
             repository: item.repository.clone()?,
@@ -119,13 +121,17 @@ impl AppShell {
 
 fn read(input: DetailsInput) -> (Result<Found, String>, Checked) {
     let mut checked = Vec::new();
+    let api = match input.api {
+        Ok(api) => api,
+        Err(err) => return (Err(err), checked),
+    };
     let pull_request = input.pull_request.map(|number| (input.repository.as_str(), number));
-    let details =
-        match github::fetch_item_details(&input.board_id, &input.content_id, pull_request) {
-            Ok(details) => details,
-            Err(err) => return (Err(format!("{err:#}")), checked),
-        };
+    let details = match api.item_details(&input.board_id, &input.content_id, pull_request) {
+        Ok(details) => details,
+        Err(err) => return (Err(format!("{err:#}")), checked),
+    };
     let findings = found_findings(
+        api.as_ref(),
         &details.comments,
         &input.repository,
         input.findings_url.as_deref(),
@@ -134,7 +140,8 @@ fn read(input: DetailsInput) -> (Result<Found, String>, Checked) {
     );
     let comments = &details.comments;
     let urls_by_others = input.round_started.as_deref().map_or_else(Vec::new, |since| {
-        urls_by_others_since(comments, &input.repository, since, &input.known, &mut checked)
+        let repository = &input.repository;
+        urls_by_others_since(api.as_ref(), comments, repository, since, &input.known, &mut checked)
     });
     let found = Found {
         moves: details.moves,
@@ -146,6 +153,7 @@ fn read(input: DetailsInput) -> (Result<Found, String>, Checked) {
 }
 
 fn urls_by_others_since(
+    api: &dyn BoardHost,
     comments: &[Comment],
     repository: &str,
     since: &str,
@@ -154,7 +162,7 @@ fn urls_by_others_since(
 ) -> Vec<String> {
     for comment in by_people_since(comments, since) {
         if let Some(login) = comment.author.as_deref() {
-            check_write_access(repository, login, known, checked);
+            check_write_access(api, repository, login, known, checked);
         }
     }
     by_others(comments, since, |login| known_access(repository, login, known, checked))
@@ -164,6 +172,7 @@ fn urls_by_others_since(
 }
 
 fn found_findings(
+    api: &dyn BoardHost,
     comments: &[Comment],
     repository: &str,
     dispatched_url: Option<&str>,
@@ -185,7 +194,7 @@ fn found_findings(
     let has_points = posted_findings(&comment.body)
         .is_some_and(|findings| !findings.decision_points.is_empty());
     let Discussion { points, answers } = if has_points {
-        discussion(comments, repository, &comment.url, "", known, checked)
+        discussion(api, comments, repository, &comment.url, "", known, checked)
     } else {
         Discussion::default()
     };
@@ -546,7 +555,8 @@ mod tests {
         ]);
         let mut checked = Vec::new();
         let since = "2026-11-27T20:30:00Z";
-        let others = urls_by_others_since(&comments, "o/r", since, &known, &mut checked);
+        let api = &codescope_core::board::github::GitHub;
+        let others = urls_by_others_since(api, &comments, "o/r", since, &known, &mut checked);
         assert_eq!(others, ["https://c/3", "https://c/4"]);
         assert!(checked.is_empty());
         assert_eq!(
@@ -570,8 +580,10 @@ mod tests {
         ];
         let mut checked = Vec::new();
         let known = HashMap::new();
+        let api = &codescope_core::board::github::GitHub;
         let found =
-            found_findings(&comments, "o/r", Some("https://c/1"), &known, &mut checked).unwrap();
+            found_findings(api, &comments, "o/r", Some("https://c/1"), &known, &mut checked)
+                .unwrap();
         assert_eq!(found.url, "https://c/3");
         assert_eq!(found.summary.unwrap().cause, "The second round.");
         assert!(found.points.is_empty() && checked.is_empty());
@@ -582,9 +594,11 @@ mod tests {
         let comments = [comment("https://c/9", "B1 A")];
         let known = HashMap::new();
         let mut checked = Vec::new();
-        assert!(found_findings(&comments, "o/r", None, &known, &mut checked).is_none());
+        let api = &codescope_core::board::github::GitHub;
+        assert!(found_findings(api, &comments, "o/r", None, &known, &mut checked).is_none());
         let dispatched =
-            found_findings(&comments, "o/r", Some("https://c/f"), &known, &mut checked).unwrap();
+            found_findings(api, &comments, "o/r", Some("https://c/f"), &known, &mut checked)
+                .unwrap();
         assert_eq!(dispatched.url, "https://c/f");
         assert_eq!(dispatched.summary, None);
         assert!(dispatched.points.is_empty() && dispatched.answers.is_empty());

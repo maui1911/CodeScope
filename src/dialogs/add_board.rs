@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codescope_core::board::{Board, BoardRef, BoardSettings, github, suggest_mapping};
+use codescope_core::board::host::Host;
+use codescope_core::board::{Board, BoardRef, BoardSettings, suggest_mapping};
 use codescope_core::{Settings, Theme};
 use gpui::{
     AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -91,7 +92,8 @@ impl AppShell {
             let wanted = board.clone();
             let result = cx
                 .background_spawn(async move {
-                    github::fetch_board(&wanted).map_err(|err| format!("{err:#}"))
+                    let api = Host::GitHub.api();
+                    api.read_board(&wanted.url()).map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_add_board(read, board, result, cx));

@@ -1,6 +1,6 @@
 //! Boards on a host: the work intake for dispatch (ADR-0027, terms in
-//! `GLOSSARY.md`). This module is host-neutral; [`github`] reads a
-//! GitHub Projects board through `gh`.
+//! `GLOSSARY.md`). This module is host-neutral; [`host`] is the seam a host
+//! adapter fills, and [`github`] reads a GitHub Projects board through `gh`.
 
 pub mod answers;
 pub mod attention;
@@ -10,6 +10,7 @@ pub mod dispatch_settings;
 pub mod findings;
 pub mod forward;
 pub mod github;
+pub mod host;
 pub mod pull_request;
 pub mod repair;
 pub mod reply;

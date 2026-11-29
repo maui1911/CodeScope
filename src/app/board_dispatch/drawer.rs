@@ -6,7 +6,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use codescope_core::board::dispatch::Round;
-use codescope_core::board::github;
 use codescope_core::board::pull_request::{
     Checks, PullRequest, PullRequestState, moves_to_in_review,
 };
@@ -122,7 +121,7 @@ impl AppShell {
         let (board, mapping) = self.read_board(board_url)?;
         let item = board.items.iter().find(|item| item.id == item_id)?;
         let role = board.role_of(item, &mapping);
-        let viewer = self.board.dispatch.viewer.as_ref().map(|v| v.login.as_str());
+        let viewer = self.viewer_on(board_url).map(|v| v.login.as_str());
         let dispatch = self
             .dispatch_records(cx)
             .into_iter()
@@ -304,12 +303,13 @@ impl AppShell {
         };
         self.board.moved_back.insert(item_id.to_string(), back);
         cx.notify();
+        let api = self.board_api(board_url);
         let (board_url, item_id) = (board_url.to_string(), item_id.to_string());
         cx.spawn(async move |this, cx| {
             let (moved_id, target) = (item_id.clone(), column.clone());
             let result = cx
                 .background_spawn(async move {
-                    github::set_status(&board, &moved_id, &target).map_err(|err| format!("{err:#}"))
+                    api?.move_item(&board, &moved_id, &target).map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
