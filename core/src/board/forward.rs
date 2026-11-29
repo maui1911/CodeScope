@@ -88,8 +88,8 @@ pub struct ForwardFacts<'a> {
 }
 
 /// The next step for comments on `pr`, which a dispatch opened, given who can write to the
-/// repository (`None` while unchecked). A reply is posted before new comments are handed over,
-/// and neither happens while the item rests in a column such as Todo.
+/// repository (`None` while unchecked). A reply is posted before new comments are handed over.
+/// While the item rests in a column such as Todo, only a written reply is posted.
 pub fn forward_step(
     pr: &PullRequest,
     facts: ForwardFacts,
@@ -102,18 +102,22 @@ pub fn forward_step(
         reply,
         role,
     } = facts;
-    if pr.state != PullRequestState::Open || role.map(ColumnRole::kind) == Some(RoleKind::Rest) {
+    if pr.state != PullRequestState::Open {
         return ForwardStep::Nothing;
     }
     let unreplied = forwarded.is_some_and(|last| last.reply_url.is_none());
     let reply = reply.filter(|_| unreplied);
     let reply_waits = matches!(reply, Some(Ok(Some(_)) | Err(_)));
+    let rests = role.map(ColumnRole::kind) == Some(RoleKind::Rest);
     if session == HandoverSession::Stopped {
         match reply {
             Some(Ok(Some(body))) => return ForwardStep::PostReply(body),
-            Some(Err(problems)) => return ForwardStep::FixReply(problems),
-            Some(Ok(None)) | None => {}
+            Some(Err(problems)) if !rests => return ForwardStep::FixReply(problems),
+            Some(Err(_) | Ok(None)) | None => {}
         }
+    }
+    if rests {
+        return ForwardStep::Nothing;
     }
     let in_its_columns = matches!(role, Some(ColumnRole::InProgress | ColumnRole::InReview));
     let Some(since) = since else {
@@ -412,22 +416,69 @@ mod tests {
     }
 
     #[test]
-    fn an_item_moved_to_todo_gets_no_reply_posted_and_no_comment_handed_over() {
+    fn an_item_moved_to_todo_posts_the_reply_written_before_the_move_and_hands_nothing_over() {
         let first = comment(1, Some("sanne"), "2026-11-27T10:01:00Z");
         let second = comment(2, Some("piet"), "2026-11-27T10:07:00Z");
         let found = pr(vec![first, second]);
         let last = handed("2026-11-27T10:01:00Z", "c2");
-        let todo = Some(ColumnRole::Todo);
         let parked = |reply| ForwardFacts {
             reply,
-            role: todo,
+            role: Some(ColumnRole::Todo),
             ..facts(Some(&last), HandoverSession::Stopped)
         };
-        let written = Some(Ok(Some("Thanks @sanne, it is renamed.".to_string())));
-        assert_eq!(forward_step(&found, parked(written), writers), ForwardStep::Nothing);
+        let body = "Thanks @sanne, it is renamed.".to_string();
+        assert_eq!(
+            forward_step(&found, parked(Some(Ok(Some(body.clone())))), writers),
+            ForwardStep::PostReply(body)
+        );
         let broken = Some(Err(vec![Problem::OpenFence]));
-        assert_eq!(forward_step(&found, parked(broken), writers), ForwardStep::Nothing);
-        assert_eq!(forward_step(&found, parked(None), writers), ForwardStep::Nothing);
+        assert_eq!(
+            forward_step(&found, parked(broken), writers),
+            ForwardStep::Nothing,
+            "no reminder goes into the session"
+        );
+        assert_eq!(
+            forward_step(&found, parked(None), writers),
+            ForwardStep::Nothing,
+            "piet's comment isn't handed over"
+        );
+        let merged = PullRequest {
+            state: PullRequestState::Merged,
+            ..found.clone()
+        };
+        let written = Some(Ok(Some("Thanks @sanne, it is renamed.".to_string())));
+        assert_eq!(forward_step(&merged, parked(written), writers), ForwardStep::Nothing);
+    }
+
+    #[test]
+    fn an_item_moved_to_todo_while_its_session_works_posts_the_reply_once_it_stops() {
+        let found = pr(vec![
+            comment(1, Some("sanne"), "2026-11-27T10:01:00Z"),
+            comment(2, Some("piet"), "2026-11-27T10:07:00Z"),
+        ]);
+        let last = handed("2026-11-27T10:01:00Z", "c2");
+        let body = "Thanks @sanne, it is renamed.".to_string();
+        let parked = |session| ForwardFacts {
+            reply: Some(Ok(Some(body.clone()))),
+            role: Some(ColumnRole::Todo),
+            ..facts(Some(&last), session)
+        };
+        for session in [HandoverSession::Busy, HandoverSession::Idle] {
+            assert_eq!(
+                forward_step(&found, parked(session), writers),
+                ForwardStep::Nothing,
+                "{session:?}"
+            );
+        }
+        assert_eq!(
+            forward_step(&found, parked(HandoverSession::Stopped), writers),
+            ForwardStep::PostReply(body.clone())
+        );
+        let fresh = ForwardFacts {
+            role: Some(ColumnRole::Todo),
+            ..facts(None, HandoverSession::Idle)
+        };
+        assert_eq!(forward_step(&found, fresh, writers), ForwardStep::Nothing);
     }
 
     #[test]
