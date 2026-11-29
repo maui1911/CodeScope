@@ -7,7 +7,7 @@
 //! teammate with write access writes on it, and post the agent's answer. A review round on it
 //! posts the agent's reply on the pull request and reports it again once its session is done.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,11 +20,11 @@ use codescope_core::board::dispatch::{
     ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
     add_dispatch_worktree, add_fork_worktree, add_pull_request_worktree, branch_base, branch_name,
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
-    fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, is_plain_branch,
-    launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, project_for_item,
-    projects_for_repository, remote_branch_tip, set_fork_push, start_offer, start_still_wanted,
-    task_file, task_message, track_remote_branch, tracks_same_name, trigger_content_ids,
-    write_task_file,
+    fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, gigabytes,
+    is_plain_branch, launch_with_task, mover_to_check, moves_to_needs_decision, opened_by,
+    project_for_item, projects_for_repository, remote_branch_tip, set_fork_push, space_hold,
+    start_offer, start_still_wanted, task_file, task_message, track_remote_branch,
+    tracks_same_name, trigger_content_ids, write_task_file,
 };
 use codescope_core::board::attention::{Attention, Look, Stall, Waiting, is_mid_turn};
 use codescope_core::board::answers::{
@@ -57,6 +57,7 @@ use codescope_core::board::{
     Board, BoardItem, BoardRef, ColumnMapping, ColumnRole, ItemKind, RoleKind, effective_mapping,
     mapped_column,
 };
+use codescope_core::free_space::{FreeSpace, free_space};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::{AgentProfile, SessionState, Settings, TelemetrySnapshot};
@@ -146,6 +147,8 @@ pub(crate) struct DispatchState {
     stalls: HashMap<String, Stall>,
     /// Item id → the move whose choice the bell rang for.
     choices_rung: HashMap<String, String>,
+    /// The drives the bell rang for while starts wait for space on them.
+    space_rung: HashSet<String>,
 }
 
 /// A start that failed.
@@ -1680,6 +1683,9 @@ impl AppShell {
         let mut starts = Vec::new();
         let mut choices = Vec::new();
         let mut retrying = Vec::new();
+        let mut short_of_space: BTreeMap<String, SpaceWait> = BTreeMap::new();
+        let mut roomy = HashSet::new();
+        let needed_gb = self.settings.dispatch_free_space_gb;
         let clock = Instant::now();
         let state = &self.board.dispatch;
         for settings in &self.settings.boards {
@@ -1779,6 +1785,27 @@ impl AppShell {
                             holds.insert(item.id.clone(), hold);
                             continue;
                         }
+                        let free = place
+                            .as_ref()
+                            .filter(|_| needed_gb > 0)
+                            .and_then(|place| self.free_space_at(place, cx));
+                        if let Some(free) = free {
+                            match space_hold(&free, needed_gb) {
+                                None => {
+                                    roomy.insert(free.place);
+                                }
+                                Some(hold) => {
+                                    let card = (settings.url.clone(), item.id.clone(), item.number);
+                                    short_of_space
+                                        .entry(free.place.clone())
+                                        .or_insert_with(|| SpaceWait::new(&free))
+                                        .cards
+                                        .push(card);
+                                    holds.insert(item.id.clone(), hold);
+                                    continue;
+                                }
+                            }
+                        }
                         running += 1;
                         starts.push(Start {
                             board: board.clone(),
@@ -1806,6 +1833,10 @@ impl AppShell {
             decided.contains(id) || !seen.contains(id) || starting.contains_key(id)
         });
         let choices = new_choices(&mut state.choices_rung, choices, &seen);
+        if needed_gb == 0 {
+            state.space_rung.clear();
+        }
+        let space_waits = new_space_waits(&mut state.space_rung, short_of_space, &roomy);
         for start in starts {
             self.start_dispatch(start, &viewer, window, cx);
         }
@@ -1818,6 +1849,24 @@ impl AppShell {
             let kind = NotificationKind::SessionWaiting;
             self.ring_away(Attention::NeedsYou, kind, title, detail, Some(card), cx);
         }
+        for wait in space_waits {
+            let (title, detail) = space_bell(&wait, self.settings.dispatch_free_space_gb);
+            let card = wait.cards.into_iter().next().map(|(board_url, item_id, _)| {
+                NotificationTarget::BoardItem { board_url, item_id }
+            });
+            let kind = NotificationKind::SessionWaiting;
+            self.ring_away(Attention::NeedsYou, kind, title, detail, card, cx);
+        }
+    }
+
+    /// The free space a start at `place` has: on the drive of its worktree, or of its repository
+    /// when that has less; `None` when neither can be read.
+    fn free_space_at(&self, place: &Place, cx: &App) -> Option<FreeSpace> {
+        let project = self.current_projects(cx).project(&place.project_id);
+        std::iter::once(place.path.clone())
+            .chain(project.map(|project| PathBuf::from(&project.path)))
+            .filter_map(|path| free_space(&path).ok())
+            .min_by_key(|free| free.bytes)
     }
 
     /// Keep why the start of `item_id` for the move at `trigger_at` failed. One that may pass
@@ -4695,6 +4744,52 @@ fn choice_bell(choice: &Choice) -> (String, String) {
     (title, format!("{}. {ask}.", choice.title))
 }
 
+/// The starts that wait for space on one drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpaceWait {
+    place: String,
+    /// Bytes free there.
+    free: u64,
+    /// The cards that wait: board URL, item id and number.
+    cards: Vec<(String, String, Option<u32>)>,
+}
+
+impl SpaceWait {
+    fn new(free: &FreeSpace) -> Self {
+        Self {
+            place: free.place.clone(),
+            free: free.bytes,
+            cards: Vec::new(),
+        }
+    }
+}
+
+/// The drives the bell hasn't rung for yet while starts wait for space on them: once, and again
+/// only after a start found room there, one of the `roomy` drives.
+fn new_space_waits(
+    rung: &mut HashSet<String>,
+    waits: BTreeMap<String, SpaceWait>,
+    roomy: &HashSet<String>,
+) -> Vec<SpaceWait> {
+    rung.retain(|place| !roomy.contains(place));
+    waits.into_values().filter(|wait| rung.insert(wait.place.clone())).collect()
+}
+
+/// The bell's title and line for the starts that wait for space on a drive, while a start needs
+/// `needed_gb` GB there.
+fn space_bell(wait: &SpaceWait, needed_gb: u64) -> (String, String) {
+    let tags: Vec<String> =
+        wait.cards.iter().filter_map(|(_, _, n)| *n).map(|n| format!("#{n}")).collect();
+    let who = match tags.split_last() {
+        Some((last, [])) => format!("{last} starts"),
+        Some((last, rest)) => format!("{} and {last} start", rest.join(", ")),
+        None => "Its round starts".to_string(),
+    };
+    let title = format!("Starts wait for space on {}", wait.place);
+    let free = gigabytes(wait.free);
+    (title, format!("{free} free, {needed_gb} GB needed. {who} once there is room."))
+}
+
 /// The card line of an item whose start failed, with *Try again*.
 fn failed_note(failed: &FailedStart) -> CardNote {
     let text = format!("Couldn't start: {}", failed.line());
@@ -4965,6 +5060,46 @@ mod tests {
 
         new_choices(&mut rung, Vec::new(), &HashSet::new());
         assert!(rung.is_empty(), "taken off the board");
+    }
+
+    #[test]
+    fn a_drive_short_of_space_rings_once_until_no_start_waits_there() {
+        let waits = |cards: &[(&str, u32)]| {
+            let free = FreeSpace {
+                bytes: 2_260_000_000,
+                place: "D:".into(),
+            };
+            let mut wait = SpaceWait::new(&free);
+            let board = "https://github.com/users/octo/projects/1";
+            wait.cards = cards
+                .iter()
+                .map(|(id, number)| (board.to_string(), id.to_string(), Some(*number)))
+                .collect();
+            BTreeMap::from([("D:".to_string(), wait)])
+        };
+        let mut rung = HashSet::new();
+        let none = HashSet::new();
+
+        let first = new_space_waits(&mut rung, waits(&[("PVTI_1", 523), ("PVTI_2", 525)]), &none);
+        assert_eq!(first.len(), 1);
+        let (title, detail) = space_bell(&first[0], 5);
+        assert_eq!(title, "Starts wait for space on D:");
+        assert_eq!(detail, "2.1 GB free, 5 GB needed. #523 and #525 start once there is room.");
+        let next = waits(&[("PVTI_1", 523), ("PVTI_2", 525), ("PVTI_3", 527)]);
+        assert!(new_space_waits(&mut rung, next, &none).is_empty(), "the next read, same drive");
+        let at_the_limit = BTreeMap::new();
+        assert!(new_space_waits(&mut rung, at_the_limit, &none).is_empty());
+        let later = waits(&[("PVTI_3", 527)]);
+        assert!(new_space_waits(&mut rung, later, &none).is_empty(), "no start found room yet");
+
+        let room = HashSet::from(["D:".to_string()]);
+        assert!(new_space_waits(&mut rung, BTreeMap::new(), &room).is_empty(), "room again");
+        let again = new_space_waits(&mut rung, waits(&[("PVTI_3", 527)]), &none);
+        let (_, detail) = space_bell(&again[0], 5);
+        assert_eq!(detail, "2.1 GB free, 5 GB needed. #527 starts once there is room.");
+        let three = waits(&[("PVTI_1", 1), ("PVTI_2", 2), ("PVTI_3", 3)]);
+        let (_, detail) = space_bell(&three["D:"], 8);
+        assert_eq!(detail, "2.1 GB free, 8 GB needed. #1, #2 and #3 start once there is room.");
     }
 
     #[test]
