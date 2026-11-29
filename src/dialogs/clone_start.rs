@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codescope_core::Theme;
+use codescope_core::board::host::Host;
 use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, SharedString,
@@ -50,10 +51,10 @@ impl CloneStartDialogState {
     }
 }
 
-/// The URL to clone `owner/name` from, and the folder name it gets by default.
-fn clone_source(repository: &str) -> (String, String) {
+/// The URL to clone `repository` from on `host`, and the folder name it gets by default.
+fn clone_source(host: &Host, repository: &str) -> (String, String) {
     let name = repository.rsplit('/').next().unwrap_or(repository);
-    (format!("https://github.com/{repository}.git"), name.to_string())
+    (host.clone_url(repository), name.to_string())
 }
 
 /// `name`, or `name-2`, `name-3`, … when `parent` already has a folder of that name.
@@ -119,7 +120,7 @@ impl AppShell {
         let item = board.items.iter().find(|item| item.id == item_id)?;
         let repository = item.repository.clone()?;
         let column = item.column_id.as_deref().and_then(|id| board.column(id))?;
-        let (url, name) = clone_source(&repository);
+        let (url, name) = clone_source(&Host::of(settings)?, &repository);
         let projects = self.current_projects(cx);
         let paths: Vec<&str> = projects.projects.iter().map(|p| p.path.as_str()).collect();
         let home = codescope_core::paths::home_dir();
@@ -611,7 +612,7 @@ mod tests {
 
     #[test]
     fn a_repository_clones_from_github_into_a_folder_of_its_name() {
-        let (url, name) = clone_source("maui1911/notes-sync");
+        let (url, name) = clone_source(&Host::GitHub, "maui1911/notes-sync");
         assert_eq!(url, "https://github.com/maui1911/notes-sync.git");
         assert_eq!(name, "notes-sync");
     }

@@ -833,6 +833,48 @@ pub fn repository_from_remote(url: &str) -> Option<String> {
     valid.then(|| format!("{owner}/{name}"))
 }
 
+/// The repository a remote URL names, spelled as a board item names it: `owner/name` on
+/// github.com, `host/owner/name` on another host, without scheme, user or port; `None` for a
+/// local path.
+pub fn remote_repository(url: &str) -> Option<String> {
+    if let Some(repository) = repository_from_remote(url) {
+        return Some(repository);
+    }
+    let url = url.trim();
+    let after_scheme = ["https://", "http://", "ssh://", "git://"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme));
+    let (authority, path) = match after_scheme {
+        Some(rest) => rest.split_once('/')?,
+        None => url
+            .split_once(':')
+            .filter(|(authority, _)| authority.len() > 1 && !authority.contains(['/', '\\']))?,
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = host.split(':').next().filter(|host| !host.is_empty())?.to_ascii_lowercase();
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let segments = path.split('/').filter(|s| !s.is_empty()).count();
+    (segments >= 2 && !path.contains("//")).then(|| format!("{host}/{path}"))
+}
+
+/// Whether the remote at `url` holds `repository`; on a host other than github.com, the host and
+/// the last two path segments decide, so an SSH remote matches a host with a sub-path too.
+pub fn remote_holds(url: &str, repository: &str) -> bool {
+    let Some(remote) = remote_repository(url) else {
+        return false;
+    };
+    let host_and_name = |repository: &str| {
+        let segments: Vec<&str> = repository.split('/').collect();
+        (segments.len() >= 3).then(|| {
+            let name = segments[segments.len() - 2..].join("/");
+            (segments[0].to_ascii_lowercase(), name.to_ascii_lowercase())
+        })
+    };
+    remote.eq_ignore_ascii_case(repository)
+        || host_and_name(&remote).is_some_and(|remote| host_and_name(repository) == Some(remote))
+}
+
 /// A local project and its git remotes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRemotes {
@@ -853,10 +895,7 @@ pub fn projects_for_repository<'a>(
             project
                 .remotes
                 .iter()
-                .find(|(_, url)| {
-                    repository_from_remote(url)
-                        .is_some_and(|r| r.eq_ignore_ascii_case(repository))
-                })
+                .find(|(_, url)| remote_holds(url, repository))
                 .map(|(name, _)| (project, name.as_str()))
         })
         .collect()
@@ -3091,6 +3130,40 @@ mod tests {
         ] {
             assert_eq!(repository_from_remote(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn a_remote_on_another_host_names_its_repository_with_the_host() {
+        for url in [
+            "https://git.example.com/acme/app.git",
+            "http://dev:token@Git.Example.com:3000/acme/app",
+            "git@git.example.com:acme/app.git",
+            "ssh://git@git.example.com:2222/acme/app.git",
+        ] {
+            assert_eq!(
+                remote_repository(url).as_deref(),
+                Some("git.example.com/acme/app"),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            remote_repository("git@github.com:maui1911/CodeScope.git").as_deref(),
+            Some("maui1911/CodeScope")
+        );
+        for url in ["D:/repos/CodeScope", "C:\\repos\\CodeScope", "https://git.example.com/acme"] {
+            assert_eq!(remote_repository(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_gitea_repository_is_found_through_https_and_ssh_remotes() {
+        let repository = "git.example.com/gitea/acme/App";
+        assert!(remote_holds("https://git.example.com/gitea/acme/app.git", repository));
+        assert!(remote_holds("git@git.example.com:acme/app.git", repository));
+        assert!(!remote_holds("git@other.example.com:acme/app.git", repository));
+        assert!(!remote_holds("https://github.com/acme/app.git", repository));
+        assert!(!remote_holds("https://git.example.com/acme/app.git", "acme/app"));
+        assert!(remote_holds("https://github.com/acme/app.git", "ACME/app"));
     }
 
     #[test]

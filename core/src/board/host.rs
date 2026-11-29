@@ -55,6 +55,17 @@ impl Host {
         }
     }
 
+    /// The HTTPS URL to clone `repository` from, spelled as a board item spells it.
+    pub fn clone_url(&self, repository: &str) -> String {
+        match self {
+            Host::GitHub => format!("https://github.com/{repository}.git"),
+            Host::Gitea(login) => {
+                let repo = owner_name(repository, &host_key(&login.url)).unwrap_or(repository);
+                format!("{}/{repo}.git", login.url.trim_end_matches('/'))
+            }
+        }
+    }
+
     /// The command line the agent uses on this host.
     pub fn cli(&self) -> AgentCli {
         match self {
@@ -436,5 +447,17 @@ mod tests {
         );
         assert_eq!(writes, "owner, admin or write");
         assert_eq!(cli.host_name(), "Gitea");
+    }
+
+    #[test]
+    fn a_repository_clones_from_its_host() {
+        assert_eq!(
+            Host::Gitea(login()).clone_url("git.example.com/gitea/acme/app"),
+            "https://git.example.com/gitea/acme/app.git"
+        );
+        assert_eq!(
+            Host::GitHub.clone_url("maui1911/notes-sync"),
+            "https://github.com/maui1911/notes-sync.git"
+        );
     }
 }
