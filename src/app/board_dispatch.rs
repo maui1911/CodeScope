@@ -36,8 +36,8 @@ use codescope_core::board::findings::{
     problems_message, read_findings,
 };
 use codescope_core::board::forward::{
-    ForwardFacts, ForwardStep, Forwarded, authors, comments_since, forward_message, forward_step,
-    forward_task, new_comments,
+    ForwardFacts, ForwardStep, Forwarded, authors, forward_message, forward_step, forward_task,
+    new_comments, round_comments_since,
 };
 use codescope_core::board::github::{self, NewComment, TriggerReads, Viewer, moves_back_from_review};
 use codescope_core::board::pull_request::{
@@ -462,6 +462,15 @@ fn review_round(record: &WorktreeDispatch, watch: &PullRequestWatch) -> ReviewRo
     review.reply_url = review.reply_url.or_else(|| watch.review_reply_url.clone());
     review.report_url = review.report_url.or_else(|| watch.review_report_url.clone());
     review
+}
+
+fn takes_handovers(record: &WorktreeDispatch, watch: &PullRequestWatch) -> bool {
+    record.kind == ItemKind::Issue
+        && match record.round {
+            Round::Implementation => true,
+            Round::Review => review_round(record, watch).report_url.is_some(),
+            Round::Research => false,
+        }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2782,9 +2791,9 @@ impl AppShell {
             watch.follow(&record.trigger_at, seen_from_start);
             watch.track(session);
             let posted = record.pull_request.as_ref().or(watch.reported.as_ref());
-            let forwards = record.kind == ItemKind::Issue && record.round == Round::Implementation;
+            let forwards = takes_handovers(&record, watch);
             let reported_at = posted.and_then(|p| p.reported_at.as_deref());
-            let comments_from = comments_since(reported_at, record.forwarded.as_ref())
+            let comments_from = round_comments_since(&record, reported_at)
                 .filter(|_| forwards)
                 .map(String::from);
             let read = watches_pull_request(&record) && watch.read_due(role, posted.is_some());
@@ -3603,10 +3612,11 @@ impl AppShell {
     }
 
     pub(crate) fn run_handovers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let watches = &self.board.dispatch.watches;
         let records: Vec<_> = self
             .dispatch_records(cx)
             .into_iter()
-            .filter(|(_, _, _, r)| r.kind == ItemKind::Issue && r.round == Round::Implementation)
+            .filter(|(_, _, _, r)| watches.get(&r.item_id).is_some_and(|w| takes_handovers(r, w)))
             .collect();
         for (project_id, path, branch, record) in records {
             let Some(branch) = branch else {
@@ -3722,7 +3732,7 @@ impl AppShell {
         let posted = record.pull_request.as_ref().or(watch.reported.as_ref())?;
         let pr = watch.pull_request.clone()?;
         let forwarded = record.forwarded.as_ref();
-        let since = comments_since(posted.reported_at.as_deref(), forwarded).map(String::from);
+        let since = round_comments_since(record, posted.reported_at.as_deref()).map(String::from);
         let unreplied = forwarded.is_some_and(|last| last.reply_url.is_none());
         let reply = read_reply(path).filter(|_| unreplied);
         let open = forwarded.is_some_and(|last| last.is_open(&pr));
@@ -5476,6 +5486,61 @@ mod tests {
             kept: None,
             linked_at: None,
         }
+    }
+
+    fn reported_review_round() -> WorktreeDispatch {
+        WorktreeDispatch {
+            round: Round::Review,
+            review: Some(ReviewRound {
+                report_url: Some("https://github.com/maui1911/CodeScope/issues/426#c2".into()),
+                ..ReviewRound::default()
+            }),
+            ..record_with(Some(posted(415)))
+        }
+    }
+
+    #[test]
+    fn a_review_round_takes_repairs_and_comments_once_reported_and_only_on_an_issue() {
+        let unread = PullRequestWatch::default();
+        assert!(takes_handovers(&record_with(Some(posted(415))), &unread));
+        let running = WorktreeDispatch {
+            review: Some(ReviewRound::default()),
+            ..reported_review_round()
+        };
+        assert!(!takes_handovers(&running, &unread), "its own session handles them");
+        let reported_unsaved = PullRequestWatch {
+            review_report_url: Some("https://github.com/maui1911/CodeScope/issues/426#c2".into()),
+            ..PullRequestWatch::default()
+        };
+        assert!(takes_handovers(&running, &reported_unsaved));
+        assert!(takes_handovers(&reported_review_round(), &unread));
+        let pull_request_item = WorktreeDispatch {
+            kind: ItemKind::PullRequest,
+            ..reported_review_round()
+        };
+        assert!(!takes_handovers(&pull_request_item, &unread));
+        let research = WorktreeDispatch {
+            round: Round::Research,
+            ..record_with(Some(posted(415)))
+        };
+        assert!(!takes_handovers(&research, &unread));
+    }
+
+    #[test]
+    fn a_red_check_after_a_review_round_without_a_submitted_review_starts_a_repair() {
+        let record = reported_review_round();
+        assert!(takes_handovers(&record, &PullRequestWatch::default()));
+        let red = open_pull_request(415, false, Checks::Failing);
+        let in_review = Some(ColumnRole::InReview);
+        let step = repair_step(&red, record.repair.as_ref(), HandoverSession::Idle, in_review);
+        assert!(
+            matches!(step, RepairStep::Start { fault: Fault::Checks(_), attempt: 1 }),
+            "{step:?}"
+        );
+        let mut reviewed = red;
+        reviewed.health.reviewed = true;
+        let step = repair_step(&reviewed, None, HandoverSession::Idle, in_review);
+        assert_eq!(step, RepairStep::Nothing, "a push after a review invalidates approvals");
     }
 
     #[test]
