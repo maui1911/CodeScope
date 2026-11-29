@@ -410,6 +410,12 @@ fn needs(action: CardAction, kind: ItemKind, facts: Facts, note: &str) -> Needs 
              once you say so."
                 .to_string(),
         ),
+        (CardAction::StartHeldMove, _) => (
+            "Waits for your move".to_string(),
+            note.to_string(),
+            "Start counts that move as yours, so the round starts as if you had made it."
+                .to_string(),
+        ),
         (CardAction::CloneAndStart, _) => (
             "Clone it first".to_string(),
             note.to_string(),
@@ -671,6 +677,13 @@ mod tests {
         );
         let fork = needs(CardAction::StartFromFork, ItemKind::PullRequest, facts(None), "Fork");
         assert_eq!(fork.text, "Fork");
+        let by_workflow = "Moved by a workflow: move it yourself to start";
+        let held = needs(CardAction::StartHeldMove, ItemKind::Issue, facts(None), by_workflow);
+        assert_eq!((held.title.as_str(), held.text.as_str()), ("Waits for your move", by_workflow));
+        assert_eq!(
+            held.hint,
+            "Start counts that move as yours, so the round starts as if you had made it."
+        );
         let several = "Several projects have maui1911/CodeScope as a remote";
         let pick = needs(CardAction::PickProject, ItemKind::Issue, facts(None), several);
         assert_eq!((pick.title.as_str(), pick.text.as_str()), ("Which project?", several));
