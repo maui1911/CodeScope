@@ -3,7 +3,9 @@
 A dispatched Claude Code session asks for permission the same way as any session you start
 yourself. CodeScope doesn't change its permission mode. An unanswered permission prompt stops the
 round until you answer it in the tab; the card then says
-[May be waiting for you](../reference/card-states.md#may-be-waiting-for-you) after 3 minutes.
+[Waiting for your answer](../reference/card-states.md#waiting-for-your-answer) within seconds, or
+[May be waiting for you](../reference/card-states.md#may-be-waiting-for-you) after 3 minutes when
+CodeScope can't read Claude Code's terminal title, such as inside tmux.
 
 To let dispatched sessions do more on their own, set the mode in Claude Code's own settings.
 

@@ -38,8 +38,10 @@ board read starts implementation, or a review round on a pull request item.
 ## Who may answer
 
 A conversation comment after the findings counts as an answer when its author has write access to
-the repository, so a designer or a teammate can answer as well. Comments by others show in the
-drawer but start nothing. When several answers choose for the same point, the latest one counts.
+the repository, so a designer or a teammate can answer as well. Comments by others start nothing.
+The drawer's *COMMENTS* section counts them since the round started, such as *2 comments by
+others*, and links the first on GitHub. When several answers choose for the same point, the latest
+one counts.
 
 The card then says [Answered, move it to Ready](../reference/card-states.md#answered-move-it-to-ready).
 While the item waits in Needs decision, the session gets nothing. Moving it to Ready sends the

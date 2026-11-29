@@ -31,6 +31,11 @@ with write access to the repository counts when the item is assigned to you alon
 someone without write access, or by a workflow, starts nothing: otherwise anyone who can edit the
 board, or set off a workflow, could put text in front of your agent.
 
+The same goes for comments. A comment by someone without write access answers no decision point,
+reaches no session and starts nothing. CodeScope doesn't show its text either, since it comes from
+outside the repository: the item drawer only counts such comments since the round started and links
+the first on GitHub.
+
 ## Start is your consent
 
 Some items wait only because of who moved them, or when: moved by someone else, by a workflow,

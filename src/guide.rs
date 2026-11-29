@@ -68,6 +68,7 @@ card_states! {
     ResearchRuns => "research-runs",
     ImplementationRuns => "implementation-runs",
     ReviewRuns => "review-runs",
+    WaitingForAnswer => "waiting-for-your-answer",
     MayBeWaiting => "may-be-waiting-for-you",
 
     PostingFindings => "posting-the-findings",

@@ -55,10 +55,17 @@ be told what to fix. When a draft item has no number, the title reads *An item w
 
 | Title | Text |
 | --- | --- |
+| #N is waiting for you | `<title>`. Its session asks you something: a question or a permission prompt. |
 | #N may be waiting for you | `<title>`. Nothing new in its session for 3 min: maybe a question or a permission prompt. |
 
-Rings once per stall: a dispatched session mid-turn with nothing new in its transcript for 3
-minutes. The card shows [May be waiting for you](card-states.md#may-be-waiting-for-you).
+Each rings once per wait:
+
+- *Is waiting* rings at once when a Claude Code session's terminal title stops mid-turn. The card
+  shows [Waiting for your answer](card-states.md#waiting-for-your-answer). It adds a bell entry
+  only: the tab's own *Needs attention* already raises the OS notification for that stop.
+- *May be waiting* rings when a dispatched session has gone 3 minutes mid-turn with nothing new,
+  for agents other than Claude Code and for a Claude Code session without a title to read. The
+  card shows [May be waiting for you](card-states.md#may-be-waiting-for-you).
 
 ### Pull requests
 

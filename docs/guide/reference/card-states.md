@@ -367,14 +367,27 @@ are open for it: add one to the board to work on it`
   `.codescope/reply.md`, and its session is idle.
 - **You can:** open its tab and steer it.
 
+### Waiting for your answer
+
+`Waiting for your answer in the tab for 1 min`
+
+- **Means:** a Claude Code session's terminal title has said `✳` for 2 seconds in a turn that goes
+  on: it asks you a question or a permission.
+- **Next:** the line goes once the session works again or its turn ends, which is normally once
+  you answer.
+- **You can:** open its tab and answer. See
+  [how CodeScope tells an agent waits on you](../explanation/waiting-on-you.md).
+
 ### May be waiting for you
 
 `May be waiting for you · nothing new for 4 min`
 
-- **Means:** the session has been mid-turn for 3 minutes or more with nothing new in its
-  transcript. Claude Code writes a question or a permission prompt to its transcript only once it
-  is answered, so this is often one of those, but a long build looks the same.
-- **Next:** the line goes once something new reaches the transcript.
+- **Means:** the session has been mid-turn for 3 minutes or more with nothing new: no write to its
+  transcript, nor, for Claude Code, to its subagents' transcripts. This is the rule for agents
+  other than Claude Code, and for a Claude Code session whose terminal title CodeScope can't read,
+  such as inside tmux. It is often a question or a permission prompt, but a long build looks the
+  same.
+- **Next:** the line goes once something new reaches a transcript.
 - **You can:** open its tab and look. See
   [how CodeScope tells an agent waits on you](../explanation/waiting-on-you.md).
 
@@ -776,7 +789,7 @@ Otherwise the dispatch's own line, in this order:
 1. Cleanup.
 2. Moved to Todo.
 3. A repair or a comment on the pull request.
-4. May be waiting for you.
+4. Waiting for your answer, or may be waiting for you.
 5. The round's pull request, its review, or research that stopped.
 6. The findings and the decision points, or the round that runs.
 

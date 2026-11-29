@@ -4521,11 +4521,17 @@ fn parked_note(role: Option<ColumnRole>) -> Option<CardNote> {
 fn waiting_note(stall: Option<&Stall>, now: Instant) -> Option<CardNote> {
     let waiting = stall?.waiting(now)?;
     let span = codescope_core::time::span(now.duration_since(waiting.since()).as_secs_f64());
-    let text = match waiting {
-        Waiting::Certainly(_) => format!("Waiting for your answer in the tab for {span}"),
-        Waiting::Maybe(_) => format!("May be waiting for you · nothing new for {span}"),
+    let (state, text) = match waiting {
+        Waiting::Certainly(_) => (
+            CardState::WaitingForAnswer,
+            format!("Waiting for your answer in the tab for {span}"),
+        ),
+        Waiting::Maybe(_) => (
+            CardState::MayBeWaiting,
+            format!("May be waiting for you · nothing new for {span}"),
+        ),
     };
-    Some(CardNote::new(CardState::MayBeWaiting, text, NoteTone::NeedsYou))
+    Some(CardNote::new(state, text, NoteTone::NeedsYou))
 }
 
 fn waiting_bell(waiting: Waiting, number: u32, title: &str) -> (String, String) {

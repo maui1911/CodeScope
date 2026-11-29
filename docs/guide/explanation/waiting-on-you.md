@@ -33,12 +33,24 @@ shows `✳` while it works too. The glyphs are not a documented interface: if Cl
 them, or `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` is set, CodeScope falls back to the transcript alone.
 Other agents keep the transcript's state.
 
-## The three-minute rule on the board
+## What the board reads
 
-The board's *may be waiting* is older than the title and doesn't use it yet. It looks at the
-transcript only: a dispatched session mid-turn, with nothing new in its transcript for 3 minutes,
-[may be waiting for you](../reference/card-states.md#may-be-waiting-for-you). The card turns amber,
-and the bell rings once per stall when *A session may be waiting for you* is on.
+The board reads a dispatched session mid-turn in this order
+([ADR-0027](../../DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)):
+
+1. **The terminal title**, for Claude Code, from the same watch as the tab bell, so the two can't
+   disagree. While the title spins, the session works, a subagent or a long tool call included, and
+   nothing rings however long its transcript stays quiet. Once the title has said `✳` for 2
+   seconds, the card says [Waiting for your answer](../reference/card-states.md#waiting-for-your-answer)
+   and the bell rings *#N is waiting for you*.
+2. **Its subagents' transcripts**, for a Claude Code session whose title says nothing: a write to
+   one of them is something new, as a write to its own transcript is. That covers a terminal without
+   the title, and a subagent that works on in the background after the main turn ended.
+3. **Three minutes with nothing new**, for every other session: the card says
+   [may be waiting for you](../reference/card-states.md#may-be-waiting-for-you).
+
+Either way the card turns amber, and the bell rings once per wait when *A session may be waiting
+for you* is on.
 
 Three minutes is a trade-off. Shorter, and every long test run rings. Longer, and a question waits
 unseen. The line says *may* because a build that runs for four minutes looks exactly like a
