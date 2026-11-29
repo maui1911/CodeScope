@@ -80,6 +80,10 @@ its own:
   session, which handles it in a round of its own and may reply through `.codescope/reply.md`. It
   also resets the count of repairs.
 
+A review round you start before anyone submits a review handles the comments written before your
+move, and what is red or conflicting then. Once CodeScope reports the round, repairs start again,
+and so do forwarded comments, from the ones written after your move.
+
 After the first review, both stop. A push after a review would invalidate its approvals, so review
 comments are yours: handle them in the tab, or move the item to Ready for a review round. That round
 handles the review and repairs whatever is red or conflicting too.
