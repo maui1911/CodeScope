@@ -108,6 +108,8 @@ pub(crate) struct DispatchState {
     setting_up: HashSet<String>,
     /// Item id → the move that failed to start, and why.
     failed: HashMap<String, (String, String)>,
+    /// Item id → the round a person's move out of its trigger column kept from starting.
+    moved_in_setup: HashMap<String, MovedInSetup>,
     /// Item id → the move of a fork's pull request the user confirmed starting.
     fork_confirmed: HashMap<String, String>,
     /// Item id → the move that Start on its card counts as the user's own.
@@ -813,6 +815,53 @@ struct Start {
     trigger_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovedInSetup {
+    round: Round,
+    trigger_at: String,
+    trigger_column_id: String,
+    column_id: Option<String>,
+    column_name: String,
+}
+
+impl MovedInSetup {
+    fn check(
+        board: &Board,
+        round: Round,
+        trigger_at: &str,
+        trigger_column_id: &str,
+        column_now: Option<&str>,
+    ) -> Option<Self> {
+        if column_now == Some(trigger_column_id) {
+            return None;
+        }
+        let column_name = column_now.and_then(|id| board.column(id)).map(|c| c.name.clone());
+        Some(Self {
+            round,
+            trigger_at: trigger_at.to_string(),
+            trigger_column_id: trigger_column_id.to_string(),
+            column_id: column_now.map(str::to_string),
+            column_name: column_name.unwrap_or_else(|| "No status".to_string()),
+        })
+    }
+
+    fn blocks_start_on(&self, moved_at: &str) -> bool {
+        self.trigger_at == moved_at
+    }
+
+    fn still_shown(&self, column_id: Option<&str>, last_move: Option<&StatusChange>) -> bool {
+        let read_before_the_move = column_id == Some(self.trigger_column_id.as_str())
+            && last_move.is_none_or(|change| self.blocks_start_on(&change.created_at));
+        column_id == self.column_id.as_deref() || read_before_the_move
+    }
+
+    fn note(&self) -> CardNote {
+        let round = self.round.label().to_lowercase();
+        let text = format!("Moved to {} during setup · {round} didn't start", self.column_name);
+        CardNote::new(CardState::MovedInSetup, text, NoteTone::Waiting)
+    }
+}
+
 struct Job {
     repo: PathBuf,
     path: PathBuf,
@@ -824,6 +873,7 @@ struct Job {
     record: WorktreeDispatch,
     assign_to: Option<String>,
     board: Board,
+    trigger_column_id: String,
     progress_column_id: String,
     answers_from: Option<AnswersFrom>,
     known_access: HashMap<(String, String), bool>,
@@ -1371,6 +1421,17 @@ fn refresh_start_head(job: &mut Job) {
     }
 }
 
+fn column_now(job: &Job) -> Result<Option<String>, String> {
+    github::fetch_item_column(&job.record.item_id)
+        .map_err(|err| format!("couldn't read its column on the board: {err:#}"))
+}
+
+fn left_trigger_column(job: &Job, column_now: Option<&str>) -> Option<MovedInSetup> {
+    let record = &job.record;
+    let (round, trigger_at) = (record.round, &record.trigger_at);
+    MovedInSetup::check(&job.board, round, trigger_at, &job.trigger_column_id, column_now)
+}
+
 fn claim_on_board(job: &Job, viewer_id: &str) -> Vec<String> {
     let mut errors = Vec::new();
     if let Some(content_id) = &job.assign_to
@@ -1634,6 +1695,7 @@ impl AppShell {
         let mut startable = HashMap::new();
         let mut seen = HashSet::new();
         let mut decided = HashSet::new();
+        let mut still_moved = HashSet::new();
         let mut starts = Vec::new();
         let mut choices = Vec::new();
         let state = &self.board.dispatch;
@@ -1661,6 +1723,11 @@ impl AppShell {
                     .and_then(|id| triggers.linked.get(id))
                     .map_or(&[][..], Vec::as_slice);
                 let head = item.content_id.as_ref().and_then(|id| triggers.heads.get(id));
+                let moved_in_setup = state.moved_in_setup.get(&item.id);
+                let column_id = item.column_id.as_deref();
+                if moved_in_setup.is_some_and(|m| m.still_shown(column_id, change)) {
+                    still_moved.insert(item.id.clone());
+                }
                 let dispatches = records.iter().map(|(_, _, branch, r)| (branch.as_deref(), r));
                 let opener = opened_by(item, head, dispatches);
                 let mover_can_write = change
@@ -1721,7 +1788,9 @@ impl AppShell {
                             .failed
                             .get(&item.id)
                             .is_some_and(|(at, _)| *at == change.created_at);
-                        if failed_before {
+                        let moved_before =
+                            moved_in_setup.is_some_and(|m| m.blocks_start_on(&change.created_at));
+                        if failed_before || moved_before {
                             continue;
                         }
                         let target = self.place_of(&settings.url, item, head, cx).map(|place| {
@@ -1752,6 +1821,7 @@ impl AppShell {
         state.startable.retain(|id, _| !seen.contains(id));
         state.startable.extend(startable);
         state.failed.retain(|id, _| decided.contains(id) || !seen.contains(id));
+        state.moved_in_setup.retain(|id, _| still_moved.contains(id) || !seen.contains(id));
         let choices = new_choices(&mut state.choices_rung, choices, &seen);
         for start in starts {
             self.start_dispatch(start, &viewer, window, cx);
@@ -1845,6 +1915,9 @@ impl AppShell {
         let Some(progress_column_id) =
             mapped_column(&board, &mapping, round.progress_role()).map(|c| c.id.clone())
         else {
+            return;
+        };
+        let Some(trigger_column_id) = item.column_id.clone() else {
             return;
         };
 
@@ -1961,6 +2034,7 @@ impl AppShell {
             },
             assign_to: item.assignees.is_empty().then_some(content_id),
             board,
+            trigger_column_id,
             progress_column_id,
             answers_from,
             known_access: fresh_access(&self.board.dispatch.access),
@@ -1974,6 +2048,7 @@ impl AppShell {
         self.board.dispatch.project_picked.remove(&item.id);
         self.board.dispatch.starting.insert(item.id.clone(), round);
         self.board.dispatch.failed.remove(&item.id);
+        self.board.dispatch.moved_in_setup.remove(&item.id);
         cx.notify();
 
         let viewer_id = viewer.id.clone();
@@ -1992,7 +2067,9 @@ impl AppShell {
             };
             let set_up = on_own_thread(move || {
                 let mut job = job;
-                let prepared = set_up_worktree(&mut job).map_err(|err| format!("{err:#}"));
+                let prepared = set_up_worktree(&mut job)
+                    .map_err(|err| format!("{err:#}"))
+                    .and_then(|()| column_now(&job));
                 (job, prepared)
             })
             .await;
@@ -2063,7 +2140,12 @@ impl AppShell {
         (!wanted).then_some("It moved or closed while its round was being prepared.")
     }
 
-    fn drop_start(&mut self, record: &WorktreeDispatch, why: &'static str, cx: &mut Context<Self>) {
+    fn drop_start(
+        &mut self,
+        record: &WorktreeDispatch,
+        why: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.board.dispatch.starting.remove(&record.item_id);
         let round = record.round.label().to_lowercase();
         let title = format!("Didn't start {round} on #{}", record.number);
@@ -2071,20 +2153,43 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Keep the started round on the worktree's row and hand the session its task; the job comes
-    /// back to be claimed on the board only once that is saved.
+    fn leave_moved_in_setup(
+        &mut self,
+        record: &WorktreeDispatch,
+        moved: MovedInSetup,
+        cx: &mut Context<Self>,
+    ) {
+        let why = format!(
+            "It was moved to {} while its worktree was set up, so it stays there. The worktree \
+             stays for its next move.",
+            moved.column_name
+        );
+        self.board.dispatch.moved_in_setup.insert(record.item_id.clone(), moved);
+        self.drop_start(record, why, cx);
+    }
+
+    /// Keep the started round on the worktree's row and hand the session its task, while GitHub
+    /// still shows the item in its trigger column; the job comes back to be claimed on the board
+    /// only once that is saved.
     fn record_dispatch_start(
         &mut self,
         job: Job,
         launch: Launch,
-        prepared: Result<(), String>,
+        prepared: Result<Option<String>, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Job> {
         let record = &job.record;
         self.board.dispatch.setting_up.remove(&record.item_id);
-        if let Err(message) = prepared {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+        let column_now = match prepared {
+            Ok(column_now) => column_now,
+            Err(message) => {
+                self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+                return None;
+            }
+        };
+        if let Some(moved) = left_trigger_column(&job, column_now.as_deref()) {
+            self.leave_moved_in_setup(record, moved, cx);
             return None;
         }
         if let Some(why) = self.unwanted_start(record) {
@@ -4226,6 +4331,9 @@ impl AppShell {
                 notes.insert(item_id.clone(), hold_note(hold, startable));
             }
         }
+        for (item_id, moved) in &state.moved_in_setup {
+            notes.insert(item_id.clone(), moved.note());
+        }
         for (item_id, (_, message)) in &state.failed {
             let text = format!("Couldn't start: {message}");
             let note = CardNote::new(CardState::CouldntStart, text, NoteTone::Failed);
@@ -6076,5 +6184,60 @@ mod tests {
         assert!(reminder.note(&[Problem::OpenFence], stamp(2), true));
         assert!(reminder.note(&[Problem::OpenFence], stamp(3), true));
         assert!(!reminder.note(&[Problem::OpenFence], stamp(4), true), "three is enough");
+    }
+
+    fn board_with_columns(names: &[&str]) -> Board {
+        let columns = names
+            .iter()
+            .map(|name| codescope_core::board::Column {
+                id: format!("opt-{}", name.to_lowercase().replace(' ', "-")),
+                name: (*name).into(),
+            })
+            .collect();
+        Board {
+            id: "PVT_1".into(),
+            status_field_id: "PVTSSF_1".into(),
+            title: "Work".into(),
+            url: "https://github.com/users/octo/projects/1".into(),
+            closed: false,
+            columns,
+            items: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn a_move_away_during_setup_leaves_the_item_where_it_was_put_and_starts_nothing() {
+        let board = board_with_columns(&["Todo", "Ready", "In progress"]);
+        let check = |column_now: Option<&str>| {
+            MovedInSetup::check(&board, Round::Implementation, "T1", "opt-ready", column_now)
+        };
+        assert_eq!(check(Some("opt-ready")), None, "still in Ready, so the round starts");
+
+        let moved = check(Some("opt-todo")).expect("moved to Todo while its worktree was set up");
+        let note = moved.note();
+        assert_eq!(note.state, CardState::MovedInSetup);
+        assert_eq!(note.text.as_ref(), "Moved to Todo during setup · implementation didn't start");
+        let no_status = check(None).expect("its status cleared");
+        let text = "Moved to No status during setup · implementation didn't start";
+        assert_eq!(no_status.note().text.as_ref(), text);
+
+        assert!(moved.blocks_start_on("T1"), "a board read from before the person's move");
+        assert!(!moved.blocks_start_on("T2"), "moved into Ready again: that starts it");
+
+        let last_move = |created_at: &str| StatusChange {
+            actor: Some("sanne".into()),
+            was_automated: false,
+            status: "Ready".into(),
+            created_at: created_at.into(),
+        };
+        let shown = |column_id, last_move: Option<StatusChange>| {
+            moved.still_shown(Some(column_id), last_move.as_ref())
+        };
+        assert!(shown("opt-todo", None), "still where the person put it");
+        assert!(shown("opt-ready", Some(last_move("T1"))), "a read from before the move");
+        assert!(shown("opt-ready", None), "its moves unread");
+        assert!(!shown("opt-ready", Some(last_move("T2"))), "moved into Ready again");
+        assert!(!shown("opt-in-progress", None), "moved on by hand");
     }
 }
