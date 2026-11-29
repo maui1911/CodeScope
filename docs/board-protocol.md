@@ -99,9 +99,11 @@ A comment that carries a result ends with a marker on its own line:
 are rounds of the implementation phase. The tool working on the item
 posts these comments, on its issue, or on the pull request when the
 item is one; a `reply` always goes on the pull request. An agent posts
-no comments of its own there: they would look like its person's. In a
-review round it may reply in the review threads it handles; the tool
-posts any other reply of the agent's as a `reply`.
+no comments of its own on GitHub, not even its findings: they would
+look like its person's. Opening the pull request of the implementation
+round is no comment, so the agent does that itself. In a review round
+it may reply in the review threads it handles; the tool posts any
+other reply of the agent's as a `reply`.
 `by` names the tool, for example `codescope`; nothing depends on it.
 The line before the marker starts with `**Next step:**` and says what
 a person does next.
