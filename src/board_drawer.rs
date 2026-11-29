@@ -94,6 +94,9 @@ impl AppShell {
                     }))
                     .into_any_element()
             }))
+            .children(drawer.failure.as_deref().map(|failure| {
+                section("WHAT WENT WRONG").child(code_block(theme, failure.lines()))
+            }))
             .children(test_by_hand.map(|paragraphs| {
                 section("TEST BY HAND").child(render_paragraphs(theme, paragraphs))
             }))
@@ -627,19 +630,22 @@ fn render_paragraphs(theme: &Arc<Theme>, paragraphs: &[Paragraph]) -> impl IntoE
             if !run[0].code {
                 return div().child(run[0].text.clone()).into_any_element();
             }
-            div()
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(4.0))
-                .bg(theme::frost_10(theme))
-                .font(theme::font_mono())
-                .text_size(px(11.0))
-                .text_color(theme::ink_muted(theme))
-                .children(run.iter().map(|line| match line.text.as_str() {
-                    "" => div().child(" "),
-                    text => div().child(text.to_string()),
-                }))
-                .into_any_element()
+            code_block(theme, run.iter().map(|line| line.text.as_str())).into_any_element()
+        }))
+}
+
+fn code_block<'a>(theme: &Arc<Theme>, lines: impl IntoIterator<Item = &'a str>) -> gpui::Div {
+    div()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(4.0))
+        .bg(theme::frost_10(theme))
+        .font(theme::font_mono())
+        .text_size(px(11.0))
+        .text_color(theme::ink_muted(theme))
+        .children(lines.into_iter().map(|line| match line {
+            "" => div().child(" "),
+            text => div().child(text.to_string()),
         }))
 }
 

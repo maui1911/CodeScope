@@ -7,9 +7,9 @@
 //! teammate with write access writes on it, and post the agent's answer. A review round on it
 //! posts the agent's reply on the pull request and reports it again once its session is done.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use codescope_core::agents::claude::live_session;
@@ -20,11 +20,11 @@ use codescope_core::board::dispatch::{
     ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
     add_dispatch_worktree, add_fork_worktree, add_pull_request_worktree, branch_base, branch_name,
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
-    fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, is_plain_branch,
-    launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, project_for_item,
-    projects_for_repository, remote_branch_tip, set_fork_push, start_offer, start_still_wanted,
-    task_file,
-    task_message, track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
+    fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, gigabytes,
+    is_plain_branch, launch_with_task, mover_to_check, moves_to_needs_decision, opened_by,
+    project_for_item, projects_for_repository, remote_branch_tip, set_fork_push, space_hold,
+    start_offer, start_still_wanted, task_file, task_message, track_remote_branch,
+    tracks_same_name, trigger_content_ids, write_task_file,
 };
 use codescope_core::board::attention::{Attention, Look, Stall, Waiting, is_mid_turn};
 use codescope_core::board::answers::{
@@ -46,6 +46,7 @@ use codescope_core::board::pull_request::{
 };
 use codescope_core::board::dispatch_settings::{DispatchSettings, ReviewRequest};
 use codescope_core::board::setup::run_setup;
+use codescope_core::board::start_failure::StartFailure;
 use codescope_core::board::turn::{OpenPullRequest, reads_pull_request};
 use codescope_core::board::reply::{read_reply, reply_problems_message};
 use codescope_core::board::repair::{
@@ -56,6 +57,7 @@ use codescope_core::board::{
     Board, BoardItem, BoardRef, ColumnMapping, ColumnRole, ItemKind, RoleKind, effective_mapping,
     mapped_column,
 };
+use codescope_core::free_space::{FreeSpace, free_space};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::{AgentProfile, SessionState, Settings, TelemetrySnapshot};
@@ -92,6 +94,8 @@ const POST_RETRY: Duration = Duration::from_secs(120);
 const PULL_REQUEST_READ_EVERY: Duration = Duration::from_secs(30);
 /// GitHub registers a push's checks and works out its mergeability a while after the push.
 const HEALTHY_BEFORE_REPAIRS_RESET: Duration = Duration::from_secs(120);
+const START_RETRY: Duration = Duration::from_secs(120);
+const START_RETRIES: u32 = 3;
 
 #[derive(Default)]
 pub(crate) struct DispatchState {
@@ -106,8 +110,10 @@ pub(crate) struct DispatchState {
     starting: HashMap<String, Round>,
     /// Items of `starting` whose new worktree runs its setup.
     setting_up: HashSet<String>,
-    /// Item id → the move that failed to start, and why.
-    failed: HashMap<String, (String, String)>,
+    /// Item id → the start that failed, for the move it was made for.
+    failed: HashMap<String, FailedStart>,
+    /// Item id → the move whose start tries again by itself, and how often it did so far.
+    retried: HashMap<String, (String, u32)>,
     /// Item id → the round a person's move out of its trigger column kept from starting.
     moved_in_setup: HashMap<String, MovedInSetup>,
     /// Item id → the move of a fork's pull request the user confirmed starting.
@@ -143,6 +149,44 @@ pub(crate) struct DispatchState {
     stalls: HashMap<String, Stall>,
     /// Item id → the move whose choice the bell rang for.
     choices_rung: HashMap<String, String>,
+    /// The drives the bell rang for while starts wait for space on them.
+    space_rung: HashSet<String>,
+}
+
+/// A start that failed.
+struct FailedStart {
+    /// The move it was made for.
+    trigger_at: String,
+    failure: StartFailure,
+    /// When it tries again by itself, and that time as the card shows it.
+    retry: Option<(Instant, SharedString)>,
+}
+
+impl FailedStart {
+    fn retry_due(&self, now: Instant) -> bool {
+        self.retry.as_ref().is_some_and(|(at, _)| *at <= now)
+    }
+
+    /// What went wrong, and when it tries again.
+    fn line(&self) -> String {
+        match &self.retry {
+            Some((_, at)) => format!("{} · tries again at {at}", self.failure.line),
+            None => self.failure.line.clone(),
+        }
+    }
+}
+
+/// How long until a start that failed with `failure` tries again by itself, after `tries` such
+/// retries for its move; `None` when it waits for *Try again*.
+fn retry_after(failure: &StartFailure, tries: u32) -> Option<Duration> {
+    (failure.transient && tries < START_RETRIES).then_some(START_RETRY)
+}
+
+/// The local time `wait` from now, as `14:32`.
+fn clock_after(wait: Duration) -> SharedString {
+    let at = SystemTime::now() + wait;
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    crate::notifications::format_hhmm(secs)
 }
 
 /// What the board poll knows about a round's session, and about the pull request of an
@@ -782,6 +826,7 @@ pub(crate) enum CardAction {
     StartHeldMove,
     PickProject,
     CloneAndStart,
+    TryAgain,
 }
 
 impl CardAction {
@@ -793,6 +838,7 @@ impl CardAction {
             CardAction::StartFromFork | CardAction::PickProject => "Start…",
             CardAction::StartHeldMove => "Start",
             CardAction::CloneAndStart => "Clone and start",
+            CardAction::TryAgain => "Try again",
         }
     }
 }
@@ -1707,6 +1753,11 @@ impl AppShell {
         let mut still_moved = HashSet::new();
         let mut starts = Vec::new();
         let mut choices = Vec::new();
+        let mut retrying = Vec::new();
+        let mut short_of_space: BTreeMap<String, SpaceWait> = BTreeMap::new();
+        let mut roomy = HashSet::new();
+        let needed_gb = self.settings.dispatch_free_space_gb;
+        let clock = Instant::now();
         let state = &self.board.dispatch;
         for settings in &self.settings.boards {
             let Some(read) = self.board.reads_by_url.get(&settings.url) else {
@@ -1793,16 +1844,18 @@ impl AppShell {
                     }
                     Some(Ok(round)) => {
                         let Some(change) = change else { continue };
-                        let failed_before = state
-                            .failed
-                            .get(&item.id)
-                            .is_some_and(|(at, _)| *at == change.created_at);
-                        let moved_before =
-                            moved_in_setup.is_some_and(|m| m.blocks_start_on(&change.created_at));
-                        if failed_before || moved_before {
+                        if moved_in_setup.is_some_and(|m| m.blocks_start_on(&change.created_at)) {
                             continue;
                         }
-                        let target = self.place_of(&settings.url, item, head, cx).map(|place| {
+                        let failed = state.failed.get(&item.id);
+                        if let Some(failed) = failed.filter(|f| f.trigger_at == change.created_at) {
+                            if !failed.retry_due(clock) {
+                                continue;
+                            }
+                            retrying.push(item.id.clone());
+                        }
+                        let place = self.place_of(&settings.url, item, head, cx);
+                        let target = place.as_ref().map(|place| {
                             let agent = self.round_agent_of(&place.project_id, round, cx);
                             let wanted = agent.as_ref().map(|profile| profile.id.as_str());
                             self.handover_target(&place.path, wanted, cx)
@@ -1810,6 +1863,27 @@ impl AppShell {
                         if let Some(HandoverTarget::Wait(hold)) = target {
                             holds.insert(item.id.clone(), hold);
                             continue;
+                        }
+                        let free = place
+                            .as_ref()
+                            .filter(|_| needed_gb > 0)
+                            .and_then(|place| self.free_space_at(place, cx));
+                        if let Some(free) = free {
+                            match space_hold(&free, needed_gb) {
+                                None => {
+                                    roomy.insert(free.place);
+                                }
+                                Some(hold) => {
+                                    let card = (settings.url.clone(), item.id.clone(), item.number);
+                                    short_of_space
+                                        .entry(free.place.clone())
+                                        .or_insert_with(|| SpaceWait::new(&free))
+                                        .cards
+                                        .push(card);
+                                    holds.insert(item.id.clone(), hold);
+                                    continue;
+                                }
+                            }
                         }
                         running += 1;
                         starts.push(Start {
@@ -1829,9 +1903,20 @@ impl AppShell {
         state.holds.extend(holds);
         state.startable.retain(|id, _| !seen.contains(id));
         state.startable.extend(startable);
+        for item_id in &retrying {
+            state.failed.remove(item_id);
+        }
         state.failed.retain(|id, _| decided.contains(id) || !seen.contains(id));
+        let starting = &state.starting;
+        state.retried.retain(|id, _| {
+            decided.contains(id) || !seen.contains(id) || starting.contains_key(id)
+        });
         state.moved_in_setup.retain(|id, _| still_moved.contains(id) || !seen.contains(id));
         let choices = new_choices(&mut state.choices_rung, choices, &seen);
+        if needed_gb == 0 {
+            state.space_rung.clear();
+        }
+        let space_waits = new_space_waits(&mut state.space_rung, short_of_space, &roomy);
         for start in starts {
             self.start_dispatch(start, &viewer, window, cx);
         }
@@ -1844,28 +1929,72 @@ impl AppShell {
             let kind = NotificationKind::SessionWaiting;
             self.ring_away(Attention::NeedsYou, kind, title, detail, Some(card), cx);
         }
+        for wait in space_waits {
+            let (title, detail) = space_bell(&wait, self.settings.dispatch_free_space_gb);
+            let card = wait.cards.into_iter().next().map(|(board_url, item_id, _)| {
+                NotificationTarget::BoardItem { board_url, item_id }
+            });
+            let kind = NotificationKind::SessionWaiting;
+            self.ring_away(Attention::NeedsYou, kind, title, detail, card, cx);
+        }
     }
 
+    /// The free space a start at `place` has: on the drive of its worktree, or of its repository
+    /// when that has less; `None` when neither can be read.
+    fn free_space_at(&self, place: &Place, cx: &App) -> Option<FreeSpace> {
+        let project = self.current_projects(cx).project(&place.project_id);
+        std::iter::once(place.path.clone())
+            .chain(project.map(|project| PathBuf::from(&project.path)))
+            .filter_map(|path| free_space(&path).ok())
+            .min_by_key(|free| free.bytes)
+    }
+
+    /// Keep why the start of `item_id` for the move at `trigger_at` failed. One that may pass
+    /// tries again by itself after [`START_RETRY`], at most [`START_RETRIES`] times a move; the
+    /// toast tells of the first failure and of the one nothing tries again after.
     fn fail_dispatch(
         &mut self,
         item_id: &str,
         number: u32,
         trigger_at: &str,
-        message: String,
+        failure: StartFailure,
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.board.dispatch;
         state.starting.remove(item_id);
         state.setting_up.remove(item_id);
-        state
-            .failed
-            .insert(item_id.to_string(), (trigger_at.to_string(), message.clone()));
-        self.push_toast(
-            ToastKind::Err,
-            format!("Couldn't start #{number}"),
-            Some(message.into()),
-            cx,
-        );
+        let tries = state
+            .retried
+            .get(item_id)
+            .filter(|(at, _)| at == trigger_at)
+            .map_or(0, |(_, tries)| *tries);
+        let retry = retry_after(&failure, tries).map(|wait| {
+            state.retried.insert(item_id.to_string(), (trigger_at.to_string(), tries + 1));
+            (Instant::now() + wait, clock_after(wait))
+        });
+        let failed = FailedStart {
+            trigger_at: trigger_at.to_string(),
+            failure,
+            retry,
+        };
+        let told = tries == 0 || failed.retry.is_none();
+        let detail = failed.line();
+        state.failed.insert(item_id.to_string(), failed);
+        if told {
+            let title = format!("Couldn't start #{number}");
+            self.push_toast(ToastKind::Err, title, Some(detail.into()), cx);
+        }
+        cx.notify();
+    }
+
+    /// Forget what the user chose for the start of `item_id`, once it started or was dropped.
+    fn forget_start_choices(&mut self, item_id: &str) {
+        let state = &mut self.board.dispatch;
+        state.readied.remove(item_id);
+        state.fork_confirmed.remove(item_id);
+        state.started.remove(item_id);
+        state.project_picked.remove(item_id);
+        state.retried.remove(item_id);
     }
 
     fn start_dispatch(
@@ -1941,7 +2070,7 @@ impl AppShell {
                 "{agent} can't be handed a task yet. Claude Code, Codex, Gemini CLI, Copilot \
                  and Pi can."
             );
-            self.fail_dispatch(&item.id, number, &trigger_at, message, cx);
+            self.fail_dispatch(&item.id, number, &trigger_at, StartFailure::new(message), cx);
             return;
         };
 
@@ -1959,7 +2088,8 @@ impl AppShell {
             match begun {
                 Ok(id) => Some(id),
                 Err(err) => {
-                    self.fail_dispatch(&item.id, number, &trigger_at, err.to_string(), cx);
+                    let failure = StartFailure::transient(err.to_string());
+                    self.fail_dispatch(&item.id, number, &trigger_at, failure, cx);
                     return;
                 }
             }
@@ -2051,10 +2181,6 @@ impl AppShell {
             link_error: None,
             settings: project.dispatch.clone(),
         };
-        self.board.dispatch.readied.remove(&item.id);
-        self.board.dispatch.fork_confirmed.remove(&item.id);
-        self.board.dispatch.started.remove(&item.id);
-        self.board.dispatch.project_picked.remove(&item.id);
         self.board.dispatch.starting.insert(item.id.clone(), round);
         self.board.dispatch.failed.remove(&item.id);
         self.board.dispatch.moved_in_setup.remove(&item.id);
@@ -2065,7 +2191,7 @@ impl AppShell {
         cx.spawn_in(window, async move |this, cx| {
             let (job, created) = cx
                 .background_spawn(async move {
-                    let created = create_worktree(&job).map_err(|err| format!("{err:#}"));
+                    let created = create_worktree(&job).map_err(|err| StartFailure::of(&err));
                     (job, created)
                 })
                 .await;
@@ -2077,15 +2203,15 @@ impl AppShell {
             let set_up = on_own_thread(move || {
                 let mut job = job;
                 let prepared = set_up_worktree(&mut job)
-                    .map_err(|err| format!("{err:#}"))
-                    .and_then(|()| column_now(&job));
+                    .map_err(|err| StartFailure::of(&err))
+                    .and_then(|()| column_now(&job).map_err(StartFailure::new));
                 (job, prepared)
             })
             .await;
             let Some((job, prepared)) = set_up else {
                 let _ = this.update(cx, |this, cx| {
-                    let message = "its setup stopped unexpectedly".to_string();
-                    this.fail_dispatch(&item_id, number, &trigger_at, message, cx);
+                    let failure = StartFailure::new("its setup stopped unexpectedly");
+                    this.fail_dispatch(&item_id, number, &trigger_at, failure, cx);
                 });
                 return;
             };
@@ -2110,7 +2236,7 @@ impl AppShell {
     fn record_worktree_created(
         &mut self,
         mut job: Job,
-        created: Result<(), String>,
+        created: Result<(), StartFailure>,
         cx: &mut Context<Self>,
     ) -> Option<Job> {
         if let Some(id) = job.pending.take() {
@@ -2121,8 +2247,8 @@ impl AppShell {
             });
         }
         let record = &job.record;
-        if let Err(message) = created {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+        if let Err(failure) = created {
+            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
             return None;
         }
         if let Some(why) = self.unwanted_start(record) {
@@ -2156,6 +2282,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.board.dispatch.starting.remove(&record.item_id);
+        self.forget_start_choices(&record.item_id);
         let round = record.round.label().to_lowercase();
         let title = format!("Didn't start {round} on #{}", record.number);
         self.push_toast(ToastKind::Info, title, Some(why.into()), cx);
@@ -2184,7 +2311,7 @@ impl AppShell {
         &mut self,
         job: Job,
         launch: Launch,
-        prepared: Result<Option<String>, String>,
+        prepared: Result<Option<String>, StartFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Job> {
@@ -2192,8 +2319,8 @@ impl AppShell {
         self.board.dispatch.setting_up.remove(&record.item_id);
         let column_now = match prepared {
             Ok(column_now) => column_now,
-            Err(message) => {
-                self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+            Err(failure) => {
+                self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
                 return None;
             }
         };
@@ -2219,10 +2346,12 @@ impl AppShell {
         let saved =
             self.save_record(&launch.project_id, &job.path, &job.branch, record.clone(), cx);
         if let Err(message) = saved {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+            let failure = StartFailure::new(message);
+            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
             return None;
         }
         self.board.dispatch.starting.remove(&record.item_id);
+        self.forget_start_choices(&record.item_id);
         self.board.dispatch.seen_from_start.insert(round_key(record));
         let task = task_message(record.kind, record.number);
         self.hand_over(&job.path, terminal, launch, task, window, cx);
@@ -3616,7 +3745,21 @@ impl AppShell {
             CardAction::StartHeldMove => self.start_held_move(item_id, window, cx),
             CardAction::PickProject => self.open_pick_project_dialog(item_id, window, cx),
             CardAction::CloneAndStart => self.open_clone_start_dialog(item_id, window, cx),
+            CardAction::TryAgain => self.try_start_again(item_id, window, cx),
         }
+    }
+
+    /// Start the round whose start failed again, on the same move, counted as the user's own as
+    /// *Start* counts it.
+    fn try_start_again(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.board.dispatch;
+        let Some(failed) = state.failed.remove(item_id) else {
+            return;
+        };
+        state.retried.remove(item_id);
+        state.started.insert(item_id.to_string(), failed.trigger_at);
+        self.run_dispatch(window, cx);
+        cx.notify();
     }
 
     /// Start the item of `pick` with the project picked for it, kept for its repository on the
@@ -4344,10 +4487,8 @@ impl AppShell {
         for (item_id, moved) in &state.moved_in_setup {
             notes.insert(item_id.clone(), moved.note());
         }
-        for (item_id, (_, message)) in &state.failed {
-            let text = format!("Couldn't start: {message}");
-            let note = CardNote::new(CardState::CouldntStart, text, NoteTone::Failed);
-            notes.insert(item_id.clone(), note);
+        for (item_id, failed) in &state.failed {
+            notes.insert(item_id.clone(), failed_note(failed));
         }
         for (item_id, round) in &state.starting {
             let round = round.label().to_lowercase();
@@ -4722,6 +4863,61 @@ fn choice_bell(choice: &Choice) -> (String, String) {
     (title, format!("{}. {ask}.", choice.title))
 }
 
+/// The starts that wait for space on one drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpaceWait {
+    place: String,
+    /// Bytes free there.
+    free: u64,
+    /// The cards that wait: board URL, item id and number.
+    cards: Vec<(String, String, Option<u32>)>,
+}
+
+impl SpaceWait {
+    fn new(free: &FreeSpace) -> Self {
+        Self {
+            place: free.place.clone(),
+            free: free.bytes,
+            cards: Vec::new(),
+        }
+    }
+}
+
+/// The drives the bell hasn't rung for yet while starts wait for space on them: once, and again
+/// only after a start found room there, one of the `roomy` drives.
+fn new_space_waits(
+    rung: &mut HashSet<String>,
+    waits: BTreeMap<String, SpaceWait>,
+    roomy: &HashSet<String>,
+) -> Vec<SpaceWait> {
+    rung.retain(|place| !roomy.contains(place));
+    waits.into_values().filter(|wait| rung.insert(wait.place.clone())).collect()
+}
+
+/// The bell's title and line for the starts that wait for space on a drive, while a start needs
+/// `needed_gb` GB there.
+fn space_bell(wait: &SpaceWait, needed_gb: u64) -> (String, String) {
+    let tags: Vec<String> =
+        wait.cards.iter().filter_map(|(_, _, n)| *n).map(|n| format!("#{n}")).collect();
+    let who = match tags.split_last() {
+        Some((last, [])) => format!("{last} starts"),
+        Some((last, rest)) => format!("{} and {last} start", rest.join(", ")),
+        None => "Its round starts".to_string(),
+    };
+    let title = format!("Starts wait for space on {}", wait.place);
+    let free = gigabytes(wait.free);
+    (title, format!("{free} free, {needed_gb} GB needed. {who} once there is room."))
+}
+
+/// The card line of an item whose start failed, with *Try again*.
+fn failed_note(failed: &FailedStart) -> CardNote {
+    let text = format!("Couldn't start: {}", failed.line());
+    CardNote {
+        action: Some(CardAction::TryAgain),
+        ..CardNote::new(CardState::CouldntStart, text, NoteTone::Failed)
+    }
+}
+
 /// The card line of an item that waits; `startable` when Start can count its move as the user's.
 fn hold_note(hold: &Hold, startable: bool) -> CardNote {
     let note = |tone| CardNote::new(hold_state(hold), hold.label(), tone);
@@ -4983,6 +5179,82 @@ mod tests {
 
         new_choices(&mut rung, Vec::new(), &HashSet::new());
         assert!(rung.is_empty(), "taken off the board");
+    }
+
+    #[test]
+    fn a_drive_short_of_space_rings_once_until_no_start_waits_there() {
+        let waits = |cards: &[(&str, u32)]| {
+            let free = FreeSpace {
+                bytes: 2_260_000_000,
+                place: "D:".into(),
+            };
+            let mut wait = SpaceWait::new(&free);
+            let board = "https://github.com/users/octo/projects/1";
+            wait.cards = cards
+                .iter()
+                .map(|(id, number)| (board.to_string(), id.to_string(), Some(*number)))
+                .collect();
+            BTreeMap::from([("D:".to_string(), wait)])
+        };
+        let mut rung = HashSet::new();
+        let none = HashSet::new();
+
+        let first = new_space_waits(&mut rung, waits(&[("PVTI_1", 523), ("PVTI_2", 525)]), &none);
+        assert_eq!(first.len(), 1);
+        let (title, detail) = space_bell(&first[0], 5);
+        assert_eq!(title, "Starts wait for space on D:");
+        assert_eq!(detail, "2.1 GB free, 5 GB needed. #523 and #525 start once there is room.");
+        let next = waits(&[("PVTI_1", 523), ("PVTI_2", 525), ("PVTI_3", 527)]);
+        assert!(new_space_waits(&mut rung, next, &none).is_empty(), "the next read, same drive");
+        let at_the_limit = BTreeMap::new();
+        assert!(new_space_waits(&mut rung, at_the_limit, &none).is_empty());
+        let later = waits(&[("PVTI_3", 527)]);
+        assert!(new_space_waits(&mut rung, later, &none).is_empty(), "no start found room yet");
+
+        let room = HashSet::from(["D:".to_string()]);
+        assert!(new_space_waits(&mut rung, BTreeMap::new(), &room).is_empty(), "room again");
+        let again = new_space_waits(&mut rung, waits(&[("PVTI_3", 527)]), &none);
+        let (_, detail) = space_bell(&again[0], 5);
+        assert_eq!(detail, "2.1 GB free, 5 GB needed. #527 starts once there is room.");
+        let three = waits(&[("PVTI_1", 1), ("PVTI_2", 2), ("PVTI_3", 3)]);
+        let (_, detail) = space_bell(&three["D:"], 8);
+        assert_eq!(detail, "2.1 GB free, 8 GB needed. #1, #2 and #3 start once there is room.");
+    }
+
+    #[test]
+    fn a_card_that_couldn_t_start_shows_one_line_and_offers_to_try_again() {
+        let failure = StartFailure::new(
+            "git worktree add --no-track -B x D:\\x base exited 128: Preparing worktree\n\
+             fatal: cannot create directory at 'src': No space left on device",
+        );
+        let failed = FailedStart {
+            trigger_at: "t1".into(),
+            failure,
+            retry: None,
+        };
+        let note = failed_note(&failed);
+        let line = "Couldn't start: git worktree add: cannot create directory at 'src': No space \
+                    left on device";
+        assert_eq!(note.text.as_ref(), line);
+        assert!(note.state == CardState::CouldntStart && note.tone == NoteTone::Failed);
+        assert!(note.action == Some(CardAction::TryAgain));
+        assert_eq!(CardAction::TryAgain.label(), "Try again");
+
+        let at = Instant::now() + START_RETRY;
+        let retrying = FailedStart {
+            retry: Some((at, "14:32".into())),
+            ..failed
+        };
+        assert_eq!(failed_note(&retrying).text.as_ref(), format!("{line} · tries again at 14:32"));
+        assert!(!retrying.retry_due(Instant::now()) && retrying.retry_due(at));
+    }
+
+    #[test]
+    fn a_start_that_may_pass_tries_again_three_times_a_move() {
+        let offline = StartFailure::transient("git fetch: unable to access");
+        let tries: Vec<_> = (0..=START_RETRIES).map(|tries| retry_after(&offline, tries)).collect();
+        assert_eq!(tries, [Some(START_RETRY), Some(START_RETRY), Some(START_RETRY), None]);
+        assert_eq!(retry_after(&StartFailure::new("D:\\x already exists"), 0), None);
     }
 
     fn tab(running: Option<&[u32]>, claude_idle: Option<bool>, typed: bool) -> TabAtHandover {

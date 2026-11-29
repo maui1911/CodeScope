@@ -16,6 +16,8 @@ use super::repair::Repair;
 use super::pull_request::{LinkedPullRequest, PostedPullRequest, PullRequestHead};
 use super::{Board, BoardItem, ColumnMapping, ColumnRole, ItemKind, ItemState, RoleKind};
 use super::{mapped_column, normalize_column_name};
+use super::start_failure::Unreachable;
+use crate::free_space::FreeSpace;
 use crate::git::{parse_worktree_porcelain, run_git};
 use crate::projects::normalise_project_path;
 use crate::time::parse_iso8601_secs;
@@ -28,7 +30,10 @@ pub const FINDINGS_FILE: &str = ".codescope/findings.md";
 pub const REPLY_FILE: &str = ".codescope/reply.md";
 /// How many of a user's dispatches run at once when `settings.json` names no limit.
 pub const DEFAULT_DISPATCH_LIMIT: usize = 3;
+/// How many GB a start needs free on its worktree's drive when `settings.json` names no number.
+pub const DEFAULT_FREE_SPACE_GB: u64 = 5;
 
+const GIB: u64 = 1 << 30;
 const SLUG_LENGTH: usize = 40;
 const TIMELINE_LAG_SECS: f64 = 120.0;
 const SKILL_FOLDERS: [&str; 6] = [
@@ -274,6 +279,8 @@ pub enum Hold {
     /// Something other than an idle Claude Code runs in a tab on the item's worktree, or what
     /// runs there can't be read; only the user can free that tab.
     OtherProgram,
+    /// The drive of the item's worktree has `free` bytes, less than a start needs.
+    LowDiskSpace { free: u64, place: String },
 }
 
 impl Hold {
@@ -291,6 +298,7 @@ impl Hold {
                 | Hold::UnsentInput
                 | Hold::SessionStopped
                 | Hold::OtherProgram
+                | Hold::LowDiskSpace { .. }
                 | Hold::LimitReached(_)
                 | Hold::MoveNotShownYet
                 | Hold::AccessUnknown(_)
@@ -372,8 +380,26 @@ impl Hold {
             Hold::OtherProgram => {
                 "Waits: quit what runs in its worktree's tab, or close the tab".into()
             }
+            Hold::LowDiskSpace { free, place } => {
+                format!("Waits: {} free on {place}", gigabytes(*free))
+            }
         }
     }
+}
+
+/// What holds a start that has `free` on its worktree's drive while it needs `needed_gb` GB
+/// there; 0 needs nothing.
+pub fn space_hold(free: &FreeSpace, needed_gb: u64) -> Option<Hold> {
+    (free.bytes < needed_gb.saturating_mul(GIB)).then(|| Hold::LowDiskSpace {
+        free: free.bytes,
+        place: free.place.clone(),
+    })
+}
+
+/// `bytes` in GB of 2^30 bytes, as Windows Explorer counts them, rounded down to a tenth.
+pub fn gigabytes(bytes: u64) -> String {
+    let tenths = u128::from(bytes) * 10 / u128::from(GIB);
+    format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
 fn listed(numbers: &[u32]) -> String {
@@ -1407,7 +1433,7 @@ fn fetch(repo: &Path, remote: &str, refspec: &str) -> Result<()> {
                 attempt += 1;
                 std::thread::sleep(FETCH_RETRY_AFTER);
             }
-            fetched => return fetched.map(|_| ()),
+            fetched => return fetched.map(|_| ()).map_err(Unreachable::mark),
         }
     }
 }
@@ -1467,7 +1493,8 @@ fn has_changes(worktree: &Path) -> Result<bool> {
 }
 
 pub(crate) fn remote_default_branch(repo: &Path, remote: &str) -> Result<String> {
-    let output = run_git(repo, &["ls-remote", "--symref", remote, "HEAD"])?;
+    let output =
+        run_git(repo, &["ls-remote", "--symref", remote, "HEAD"]).map_err(Unreachable::mark)?;
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| {
@@ -2748,6 +2775,26 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_short_of_space_holds_the_start_until_there_is_room() {
+        let free = |gb_tenths: u64| FreeSpace {
+            bytes: gb_tenths * (1 << 30) / 10 + 1,
+            place: "D:".into(),
+        };
+        let hold = space_hold(&free(21), 5).expect("2.1 GB is less than 5");
+        assert_eq!(hold.label(), "Waits: 2.1 GB free on D:");
+        assert!(hold.starts_later() && !hold.needs_choice() && !hold.is_quiet());
+        assert_eq!(space_hold(&free(50), 5), None, "5 GB is enough");
+        assert_eq!(space_hold(&free(0), 0), None, "0 turns the check off");
+    }
+
+    #[test]
+    fn gigabytes_round_down_to_a_tenth() {
+        assert_eq!(gigabytes(0), "0.0 GB");
+        assert_eq!(gigabytes((1 << 30) * 5 - 1), "4.9 GB");
+        assert_eq!(gigabytes(44 * (1 << 30)), "44.0 GB");
+    }
+
+    #[test]
     fn a_round_waiting_for_its_session_says_so() {
         assert!(!Hold::SessionBusy.is_quiet());
         assert_eq!(
@@ -3348,6 +3395,35 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         let err = add_dispatch_worktree(&repo, &foreign, "412-other", "origin").unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn a_start_that_can_t_reach_its_remote_may_pass_and_a_refused_one_needs_a_person() {
+        use crate::board::start_failure::StartFailure;
+        if no_window_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("upstream");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git(&upstream, &["-c", "init.defaultBranch=main", "init", "-q"]);
+        git(&upstream, &["config", "user.email", "test@example.invalid"]);
+        git(&upstream, &["config", "user.name", "Test"]);
+        git(&upstream, &["commit", "--allow-empty", "-m", "one", "-q"]);
+        git(dir.path(), &["clone", "-q", "upstream", "repo"]);
+
+        let taken = dir.path().join("repo.worktrees").join("411-taken");
+        std::fs::create_dir_all(&taken).unwrap();
+        let refused = add_dispatch_worktree(&repo, &taken, "411-taken", "origin").unwrap_err();
+        assert!(!StartFailure::of(&refused).transient, "{refused:#}");
+
+        std::fs::rename(&upstream, dir.path().join("moved")).unwrap();
+        let path = dir.path().join("repo.worktrees").join("412-offline");
+        let offline = add_dispatch_worktree(&repo, &path, "412-offline", "origin").unwrap_err();
+        assert!(StartFailure::of(&offline).transient, "{offline:#}");
+        let fetch = fetch_branch_head(&repo, "origin", "main").unwrap_err();
+        assert!(StartFailure::of(&fetch).transient, "{fetch:#}");
     }
 
     #[test]

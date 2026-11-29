@@ -23,6 +23,7 @@ pub mod bots;
 pub mod command_palette;
 pub mod crash_log;
 pub mod diff;
+pub mod free_space;
 pub mod git;
 pub mod layout;
 pub mod memory_watchdog;

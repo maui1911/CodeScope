@@ -36,6 +36,7 @@ text ends with *Couldn't move it to Needs decision:* and the reason.
 | #N waits for you | `<title>`. No project has owner/name as a remote: clone it to start. | [No project for its repository](card-states.md#no-project-for-its-repository) |
 | #N waits for you | `<title>`. Several projects have owner/name as a remote: pick the one that works on it. | [Several projects for its repository](card-states.md#several-projects-for-its-repository) |
 | #N waits for you | `<title>`. From a fork: look at what its branch changes, then start it. | [Pull request from a fork](card-states.md#pull-request-from-a-fork) |
+| Starts wait for space on D: | 2.1 GB free, 5 GB needed. #N starts once there is room. (or *#N and #M start*) | [Waits for disk space](card-states.md#waits-for-disk-space) |
 | #N waits for you | Research stopped without findings. (or *…, and its tab is closed.*) | [Research stopped without findings](card-states.md#research-stopped-without-findings) |
 | #N waits for you | Implementation stopped without a pull request. | [Implementation stopped without a pull request](card-states.md#implementation-stopped-without-a-pull-request) |
 | #N waits for you | Review stopped without a push or a reply. | [Review stopped without a push or a reply](card-states.md#review-stopped-without-a-push-or-a-reply) |
@@ -47,7 +48,8 @@ text ends with *Couldn't move it to Needs decision:* and the reason.
 | Findings on #N can't be posted yet | `<problems>`. Fix .codescope/findings.md, or have its session fix it. | [Findings incomplete](card-states.md#findings-incomplete) |
 | The reply on #N can't be posted yet | `<problems>`. Fix .codescope/reply.md, or have its session fix it. | [Reply incomplete](card-states.md#reply-incomplete) |
 
-A choice before a round can start (the first three rows) rings once per move. A round that stops
+A choice before a round can start (the first three rows) rings once per move. *Starts wait for
+space* rings once for a drive, and again only after a start found room there. A round that stops
 rings once per stop. The last two ring only when no idle Claude Code session on the worktree could
 be told what to fix. When a draft item has no number, the title reads *An item waits for you*.
 
@@ -91,7 +93,7 @@ attention in a tab, and a new CodeScope release. See
 | --- | --- |
 | Research started on #N | The item's title. Also *Implementation started*, *Review started*. When assigning or moving the item failed: *The board isn't up to date:* and what failed. |
 | Didn't start research on #N | *Its board was removed.* or *It moved or closed while its round was being prepared.* |
-| Couldn't start #N | The reason. The card shows [Couldn't start](card-states.md#couldnt-start). |
+| Couldn't start #N | What went wrong, and *· tries again at 14:32* when it tries again by itself. A start that tries again by itself shows this toast only the first time, and again when it stops trying. The card shows [Couldn't start](card-states.md#couldnt-start). |
 | Cloned owner/name | *Clone and start* cloned the repository as a new project. |
 
 ### Findings and answers

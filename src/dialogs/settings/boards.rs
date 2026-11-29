@@ -20,6 +20,8 @@ use crate::theme;
 
 /// The most dispatches the dialog lets run at once.
 pub(super) const MAX_DISPATCH_LIMIT: usize = 20;
+/// The most GB the dialog lets a start ask to be free.
+pub(super) const MAX_FREE_SPACE_GB: u64 = 1000;
 
 /// What the Boards page knows of how `gh` is signed in.
 pub enum SignInRead {
@@ -43,6 +45,20 @@ pub(super) fn parse_dispatch_limit(text: &str) -> Result<usize, String> {
         return Err(message());
     }
     Ok(limit)
+}
+
+/// Parse the *Free space a start needs* field, in GB.
+pub(super) fn parse_free_space(text: &str) -> Result<u64, String> {
+    let message = || {
+        format!(
+            "Free space a start needs must be a whole number of GB from 0 to {MAX_FREE_SPACE_GB}."
+        )
+    };
+    let gigabytes: u64 = text.trim().parse().map_err(|_| message())?;
+    if gigabytes > MAX_FREE_SPACE_GB {
+        return Err(message());
+    }
+    Ok(gigabytes)
 }
 
 /// The limit one step up or down from `text`, kept from 1 to [`MAX_DISPATCH_LIMIT`]; text that
@@ -148,6 +164,7 @@ impl AppShell {
         &self,
         state: &SettingsDialogState,
         limit_input: impl IntoElement,
+        free_space_input: impl IntoElement,
         theme: &Arc<Theme>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -382,6 +399,26 @@ impl AppShell {
                     .into(),
             ));
 
+        let space_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("Free space a start needs"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(56.0)).child(free_space_input))
+                    .child(div().text_size(px(13.0)).text_color(muted).child("GB")),
+            )
+            .child(note(
+                "A start waits while the drive of its worktree has less free, and starts once \
+                 there is room. 0 turns the check off."
+                    .into(),
+            ));
+
         let notify_rows = Attention::ALL.into_iter().map(|attention| {
             let (label, hint) = notify_text(attention);
             let on = state.draft.notify.wants(attention);
@@ -445,6 +482,7 @@ impl AppShell {
             .children(banner)
             .child(boards_section)
             .child(limit_section)
+            .child(space_section)
             .child(notify_section)
             .into_any_element()
     }
@@ -461,6 +499,17 @@ mod tests {
         for wrong in ["0", "21", "three", "2.5", ""] {
             let err = parse_dispatch_limit(wrong).unwrap_err();
             assert!(err.contains("Dispatches at the same time"), "{wrong}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_free_space_is_a_whole_number_of_gigabytes_up_to_the_maximum() {
+        assert_eq!(parse_free_space(" 5 "), Ok(5));
+        assert_eq!(parse_free_space("0"), Ok(0), "0 turns the check off");
+        assert_eq!(parse_free_space("1000"), Ok(1000));
+        for wrong in ["", "2.5", "-1", "1001", "lots"] {
+            let err = parse_free_space(wrong).unwrap_err();
+            assert!(err.contains("from 0 to 1000"), "{wrong:?}: {err}");
         }
     }
 

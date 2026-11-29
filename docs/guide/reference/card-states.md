@@ -220,6 +220,18 @@ The card shows the line of the round that started.
 - **Next:** it starts at a board read once one of yours leaves those columns.
 - **You can:** wait, or raise the limit.
 
+### Waits for disk space
+
+`Waits: 2.1 GB free on D:`
+
+- **Means:** the drive of the item's worktree has less free space than *Free space a start needs*
+  in *Settings → Boards*, 5 GB unless you changed it. When the repository is on another drive, the
+  drive with less free space counts. On macOS and Linux the card names the folder the drive is
+  mounted at, such as `/home`.
+- **Next:** it starts at the first board read after there is room again. The bell rings once for the
+  drive: see [A dispatch needs you](notifications.md#a-dispatch-needs-you).
+- **You can:** free space on that drive, or lower the setting. 0 turns the check off.
+
 ### Pull request open elsewhere
 
 `Pull request #N is open for it: add that to the board to work on it`, or `Pull requests #N and #M
@@ -331,12 +343,17 @@ are open for it: add one to the board to work on it`
 
 ### Couldn't start
 
-`Couldn't start: <message>`
+`Couldn't start: <what went wrong>`, or `Couldn't start: <what went wrong> · tries again at 14:32`
 
-- **Means:** the round failed to start, for example because the setup failed or `gh` refused a
-  step. The toast *Couldn't start #N* said the same. The worktree stays.
-- **Next:** nothing; this move doesn't try again.
-- **You can:** fix the cause, then move the item again.
+- **Means:** the round failed to start, for example because the setup failed, git couldn't create
+  the worktree or `gh` refused a step. Of a failed git command the card shows the command and the
+  line where git says what went wrong. The toast *Couldn't start #N* says the same. When the message
+  is longer, the drawer shows all of it under *What went wrong*. The worktree stays.
+- **Next:** when CodeScope couldn't reach the remote, or the same worktree was still being created,
+  it tries again by itself 2 minutes later, at most 3 times for the move. Otherwise nothing.
+- **You can:** fix the cause, then click *Try again* on the card or in the drawer. It starts the
+  round on the same move, counted as yours the way *Start* counts it. Moving the item again does
+  the same.
 
 ### Moved during setup
 
@@ -820,3 +837,4 @@ When the card has a button, the drawer explains it in an amber callout:
 | Waits for your move | *Start* | [Moved before the board was added](#moved-before-the-board-was-added), [before its column was remapped](#moved-before-its-column-was-remapped), [by a workflow](#moved-by-a-workflow), [by someone else](#moved-by-someone-else) |
 | Clone it first | *Clone and start* | [No project for its repository](#no-project-for-its-repository) |
 | Which project? | *Start…* | [Several projects for its repository](#several-projects-for-its-repository) |
+| Couldn't start | *Try again* | [Couldn't start](#couldnt-start) |

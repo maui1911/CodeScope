@@ -2,7 +2,8 @@
 
 Every setting that changes how the board works. CodeScope keeps them in two files:
 
-- `settings.json` holds the agents, the boards, the dispatch limit and the bells.
+- `settings.json` holds the agents, the boards, the dispatch limit, the free space a start needs
+  and the bells.
 - `projects.json` holds each project's settings and each dispatch's record on its worktree.
 
 | OS | Folder |
@@ -34,6 +35,7 @@ what it started with.
 | The sign-in banner | none | | Says whether `gh` is signed in and its token has the `project` scope. Without that scope, CodeScope can't move items. |
 | Boards, *+ Add board*, *Remove* | `boards[].url`, `boards[].addedAt` | none | The boards CodeScope reads. Moves made before `addedAt` start nothing. |
 | Dispatches at the same time | `dispatchLimit` | 3 | How many of your dispatches run at once. Items in Researching and In progress count. More [wait for a slot](card-states.md#waits-for-a-slot). |
+| Free space a start needs | `dispatchFreeSpaceGb` | 5 | GB a round needs free on the drive of its worktree, and of its repository when that is on another drive. With less, the item [waits for disk space](card-states.md#waits-for-disk-space). 0 turns the check off. |
 | Notify me when: Findings are ready | `notify.findings` | on | Rings [Findings are ready](notifications.md#findings-are-ready). |
 | Notify me when: A dispatch needs you | `notify.needsYou` | on | Rings [A dispatch needs you](notifications.md#a-dispatch-needs-you). |
 | Notify me when: A session may be waiting for you | `notify.mayBeWaiting` | on | Rings [A session may be waiting for you](notifications.md#a-session-may-be-waiting-for-you). |
@@ -96,7 +98,8 @@ A built-in profile you only gave arguments keeps following CodeScope.
 | Value | |
 | --- | --- |
 | 30 s | How often CodeScope reads each board, while it runs. |
-| 2 min | How long a move may take to show on the item's timeline before the card says [No move on its timeline](card-states.md#no-move-on-its-timeline). Also how long CodeScope waits before it tries a failed post, report or move again. |
+| 2 min | How long a move may take to show on the item's timeline before the card says [No move on its timeline](card-states.md#no-move-on-its-timeline). Also how long CodeScope waits before it tries a failed post, report or move again, or a start that couldn't reach its remote. |
+| 3 | How often a start that couldn't reach its remote tries again by itself, for one move. |
 | 2 s | How long Claude Code's terminal title says `✳` mid-turn before the session is [waiting for your answer](card-states.md#waiting-for-your-answer). |
 | 3 min | How long a session goes mid-turn with nothing new before it [may be waiting for you](card-states.md#may-be-waiting-for-you). |
 | 2 | Repairs in a row before the card says [Failed after two repairs](card-states.md#failed-after-two-repairs). |

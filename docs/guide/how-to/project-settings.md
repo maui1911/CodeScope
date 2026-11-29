@@ -33,7 +33,8 @@ the first failing command; pwsh 7.4 and later also stop at a failing program. A 
 shebang runs with `sh -e`.
 
 A setup that fails, or runs longer than 30 minutes, stops the round: the card says
-[Couldn't start](../reference/card-states.md#couldnt-start), and the next move runs it again.
+[Couldn't start](../reference/card-states.md#couldnt-start), and *Try again* on the card, or the
+next move, runs it again.
 Make sure what the script creates is ignored by git, or cleanup keeps the worktree for it.
 
 ## Or set a setup command for yourself
