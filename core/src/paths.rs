@@ -307,15 +307,12 @@ mod tests {
     }
 
     #[test]
-    fn detect_observes_current_dev_env_var() {
-        // detect() reads CODESCOPE_DEV. We deliberately do *not* mutate
-        // the process env here — that would race with other tests under
-        // parallel `cargo test`. Instead, just check the contract:
-        // detect() must produce app_folder == "CodeScope" when dev_mode
-        // is false, and "CodeScope.Dev" when dev_mode is true,
-        // regardless of which mode the test runner happens to be in.
-        let paths = AppPaths::detect();
-        let expected_folder = if paths.dev_mode { "CodeScope.Dev" } else { "CodeScope" };
-        assert_eq!(paths.app_folder, expected_folder);
+    fn detect_resolves_the_dev_slot_the_process_was_started_in() {
+        let value = std::env::var_os("CODESCOPE_DEV");
+        let value = value.as_deref().map(|v| v.to_string_lossy());
+        let started_in = slot(value.as_deref());
+        let detected = AppPaths::detect();
+        assert_eq!(detected.app_folder, started_in.app_folder);
+        assert_eq!(detected.dev_name, started_in.dev_name);
     }
 }
