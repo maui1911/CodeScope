@@ -13,7 +13,7 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::app::board_dispatch::{
-    DetailsView, FindingsView, ItemDrawer, Mark, MoveRow, Needs, NoteTone,
+    DetailsView, FindingsView, ItemDrawer, Mark, MoveRow, Needs, NoteTone, OthersView,
 };
 use crate::theme;
 
@@ -427,6 +427,9 @@ fn render_details(theme: &Arc<Theme>, details: &DetailsView) -> Vec<AnyElement> 
             .findings
             .iter()
             .map(|findings| render_findings(theme, findings).into_any_element())
+            .chain(read.others.iter().map(|others| {
+                render_others(theme, others).into_any_element()
+            }))
             .chain([render_moves(theme, &read.moves).into_any_element()])
             .collect(),
     }
@@ -510,6 +513,33 @@ fn render_findings(theme: &Arc<Theme>, findings: &FindingsView) -> impl IntoElem
                 .child(div().text_color(theme::ink(theme)).child(point.choice.clone()))
                 .child(by)
         }))
+}
+
+fn render_others(theme: &Arc<Theme>, others: &OthersView) -> impl IntoElement {
+    let accent = theme::accent(theme);
+    let url = others.url.clone();
+    section("COMMENTS")
+        .child(
+            div()
+                .id("item-drawer-others")
+                .text_size(px(12.0))
+                .text_color(theme::ink_muted(theme))
+                .cursor_pointer()
+                .hover(move |s| s.text_color(accent))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    crate::sidebar::open_url_in_browser(&url);
+                })
+                .child(format!("{} ↗", others.text)),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme::text_faint())
+                .child(
+                    "Since this round started, by people without write access. They answer \
+                     nothing and start nothing.",
+                ),
+        )
 }
 
 fn render_moves(theme: &Arc<Theme>, moves: &[MoveRow]) -> impl IntoElement {

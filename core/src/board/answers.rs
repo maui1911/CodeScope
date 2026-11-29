@@ -107,11 +107,30 @@ pub fn after_findings<'a>(
         .iter()
         .position(|c| c.url == findings_url)
         .map_or(0, |index| index + 1);
-    comments[start..]
+    by_people_since(&comments[start..], since)
+}
+
+/// The comments newer than `since` that a person wrote: without a dispatch marker, and not by a
+/// bot or a deleted account. Oldest first.
+pub fn by_people_since<'a>(comments: &'a [Comment], since: &str) -> Vec<&'a Comment> {
+    comments
         .iter()
         .filter(|c| c.created_at.as_str() > since)
         .filter(|c| !c.body.lines().any(is_marker_line))
         .filter(|c| c.author.as_deref().is_some_and(|a| !a.ends_with("[bot]")))
+        .collect()
+}
+
+/// The comments of [`by_people_since`] whose author `can_write` says can't write to the
+/// repository; an author whose access is unknown is not among them.
+pub fn by_others<'a>(
+    comments: &'a [Comment],
+    since: &str,
+    can_write: impl Fn(&str) -> Option<bool>,
+) -> Vec<&'a Comment> {
+    by_people_since(comments, since)
+        .into_iter()
+        .filter(|c| c.author.as_deref().is_some_and(|a| can_write(a) == Some(false)))
         .collect()
 }
 
@@ -300,6 +319,46 @@ mod tests {
         ];
         let found = after_findings(&comments, "https://gone", "T10:00");
         assert_eq!(found, vec![&comments[1]]);
+    }
+
+    #[test]
+    fn others_are_people_without_write_access_who_wrote_since_the_round_started() {
+        let comments = vec![
+            comment(1, "outsider", "Earlier talk.", "T09:00"),
+            comment(2, "maui1911", "## Cause\n\nX.\n<!-- dispatch v=1 -->", "T10:05"),
+            comment(3, "dependabot[bot]", "Bump.", "T10:06"),
+            comment(4, "maui1911", "B1 B", "T10:07"),
+            comment(5, "outsider", "Why not B?", "T10:08"),
+            comment(6, "unchecked", "Me too.", "T10:09"),
+            Comment {
+                author: None,
+                ..comment(7, "", "Gone.", "T10:10")
+            },
+            comment(8, "designer", "+1", "T10:11"),
+        ];
+        let can_write = |login: &str| match login {
+            "maui1911" => Some(true),
+            "unchecked" => None,
+            _ => Some(false),
+        };
+        let urls = |found: Vec<&Comment>| -> Vec<String> {
+            found.into_iter().map(|c| c.url.clone()).collect()
+        };
+        assert_eq!(
+            urls(by_others(&comments, "T10:00", can_write)),
+            [comments[4].url.clone(), comments[7].url.clone()]
+        );
+    }
+
+    #[test]
+    fn a_new_round_leaves_no_others_until_someone_writes_again() {
+        let comments = vec![
+            comment(1, "outsider", "Why not B?", "T10:08"),
+            comment(2, "designer", "+1", "T10:11"),
+        ];
+        let can_write = |_: &str| Some(false);
+        assert_eq!(by_others(&comments, "T10:00", can_write).len(), 2);
+        assert!(by_others(&comments, "T10:11", can_write).is_empty());
     }
 
     #[test]

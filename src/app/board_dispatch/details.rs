@@ -1,11 +1,12 @@
 //! What the item drawer reads when it opens (ADR-0027): the item's moves on the board, the
-//! research findings on it with their answers, and its pull request's Test by hand.
+//! research findings on it with their answers, its pull request's Test by hand, and how many
+//! comments others wrote since the round started.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use codescope_core::board::ItemKind;
-use codescope_core::board::answers::{Answer, Comment, chosen};
+use codescope_core::board::answers::{Answer, Comment, by_others, by_people_since, chosen};
 use codescope_core::board::findings::{
     DecisionPoint, Paragraph, PostedSummary, plain_paragraphs, plain_text, posted_findings,
     posted_summary,
@@ -15,7 +16,7 @@ use codescope_core::board::pull_request::test_by_hand;
 use codescope_core::time::{secs_since, span};
 use gpui::{App, AppContext as _, Context};
 
-use super::{AppShell, Discussion, discussion, fresh_access};
+use super::{AppShell, Discussion, check_write_access, discussion, fresh_access, known_access};
 
 type Checked = Vec<((String, String), Option<bool>)>;
 
@@ -31,6 +32,7 @@ struct Found {
     moves: Vec<ColumnMove>,
     test_by_hand: Option<String>,
     findings: Option<FoundFindings>,
+    urls_by_others: Vec<String>,
 }
 
 struct FoundFindings {
@@ -46,6 +48,7 @@ struct DetailsInput {
     repository: String,
     pull_request: Option<u32>,
     findings_url: Option<String>,
+    round_started: Option<String>,
     known: HashMap<(String, String), bool>,
 }
 
@@ -104,7 +107,11 @@ impl AppShell {
             content_id: item.content_id.clone()?,
             repository: item.repository.clone()?,
             pull_request,
-            findings_url: record.and_then(|r| r.findings).map(|posted| posted.comment_url),
+            findings_url: record
+                .as_ref()
+                .and_then(|r| r.findings.as_ref())
+                .map(|posted| posted.comment_url.clone()),
+            round_started: record.map(|r| r.trigger_at),
             known: fresh_access(&self.board.dispatch.access),
         })
     }
@@ -125,12 +132,35 @@ fn read(input: DetailsInput) -> (Result<Found, String>, Checked) {
         &input.known,
         &mut checked,
     );
+    let comments = &details.comments;
+    let urls_by_others = input.round_started.as_deref().map_or_else(Vec::new, |since| {
+        urls_by_others_since(comments, &input.repository, since, &input.known, &mut checked)
+    });
     let found = Found {
         moves: details.moves,
         test_by_hand: details.pull_request_body.as_deref().and_then(test_by_hand),
         findings,
+        urls_by_others,
     };
     (Ok(found), checked)
+}
+
+fn urls_by_others_since(
+    comments: &[Comment],
+    repository: &str,
+    since: &str,
+    known: &HashMap<(String, String), bool>,
+    checked: &mut Checked,
+) -> Vec<String> {
+    for comment in by_people_since(comments, since) {
+        if let Some(login) = comment.author.as_deref() {
+            check_write_access(repository, login, known, checked);
+        }
+    }
+    by_others(comments, since, |login| known_access(repository, login, known, checked))
+        .into_iter()
+        .map(|comment| comment.url.clone())
+        .collect()
 }
 
 fn found_findings(
@@ -180,8 +210,19 @@ pub(crate) struct ReadView {
     /// The Test by hand section of its pull request's body, or of the dispatch's.
     pub test_by_hand: Option<Vec<Paragraph>>,
     pub findings: Option<FindingsView>,
+    /// `None` when nobody without write access wrote since the round started.
+    pub others: Option<OthersView>,
     /// Oldest first.
     pub moves: Vec<MoveRow>,
+}
+
+/// Comments by others since the round started, counted and linked; their text is not shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OthersView {
+    /// `2 comments by others`.
+    pub text: String,
+    /// The first of them on GitHub.
+    pub url: String,
 }
 
 pub(crate) struct FindingsView {
@@ -238,7 +279,17 @@ pub(crate) fn details_view(
             .map(plain_paragraphs)
             .filter(|paragraphs| !paragraphs.is_empty()),
         findings,
+        others: others_view(&found.urls_by_others),
         moves: move_rows(&found.moves, viewer, now),
+    })
+}
+
+fn others_view(urls: &[String]) -> Option<OthersView> {
+    let first = urls.first()?;
+    let noun = if urls.len() == 1 { "comment" } else { "comments" };
+    Some(OthersView {
+        text: format!("{} {noun} by others", urls.len()),
+        url: first.clone(),
     })
 }
 
@@ -452,6 +503,7 @@ mod tests {
                 points: Vec::new(),
                 answers: Vec::new(),
             }),
+            urls_by_others: Vec::new(),
         };
         let read = DrawerRead {
             item_id: "PVTI_1".into(),
@@ -471,6 +523,41 @@ mod tests {
         let (cause, approach) = view.findings.unwrap().summary.unwrap();
         assert_eq!(texts(&cause), ["Nothing reads the file."]);
         assert_eq!(texts(&approach), ["Post it."]);
+    }
+
+    #[test]
+    fn others_since_the_round_started_show_as_a_count_and_a_link_to_the_first() {
+        let by = |author: &str, url: &str, at: &str| Comment {
+            author: Some(author.into()),
+            created_at: at.into(),
+            ..comment(url, "Words CodeScope doesn't show.")
+        };
+        let comments = [
+            by("outsider", "https://c/1", "2026-11-27T20:00:00Z"),
+            by("maui1911", "https://c/2", "2026-11-27T21:00:00Z"),
+            by("outsider", "https://c/3", "2026-11-27T21:01:00Z"),
+            by("designer", "https://c/4", "2026-11-27T21:02:00Z"),
+        ];
+        let access = |login: &str, can_write| (("o/r".to_string(), login.to_string()), can_write);
+        let known = HashMap::from([
+            access("maui1911", true),
+            access("outsider", false),
+            access("designer", false),
+        ]);
+        let mut checked = Vec::new();
+        let since = "2026-11-27T20:30:00Z";
+        let others = urls_by_others_since(&comments, "o/r", since, &known, &mut checked);
+        assert_eq!(others, ["https://c/3", "https://c/4"]);
+        assert!(checked.is_empty());
+        assert_eq!(
+            others_view(&others),
+            Some(OthersView {
+                text: "2 comments by others".into(),
+                url: "https://c/3".into(),
+            })
+        );
+        assert_eq!(others_view(&others[1..]).unwrap().text, "1 comment by others");
+        assert_eq!(others_view(&[]), None);
     }
 
     #[test]
