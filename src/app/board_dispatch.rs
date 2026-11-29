@@ -128,8 +128,8 @@ pub(crate) struct DispatchState {
     discussions: HashMap<String, Discussion>,
     /// Items the Decide dialog moved to Ready, until their implementation round starts.
     readied: HashSet<String>,
-    /// Item id → the pull request and session of its implementation or review round, or of a
-    /// research round on an item with a pull request.
+    /// Item id → the session of its round, and the pull request of an implementation or review
+    /// round or of research on an item with one.
     watches: HashMap<String, PullRequestWatch>,
     seen_from_start: HashSet<RoundKey>,
     /// Item id → the cleanup of a dispatch whose work ended.
@@ -140,8 +140,8 @@ pub(crate) struct DispatchState {
     choices_rung: HashMap<String, String>,
 }
 
-/// What the board poll knows about the pull request of an implementation or review round, and
-/// about the round's session.
+/// What the board poll knows about a round's session, and about the pull request of an
+/// implementation or review round.
 #[derive(Default)]
 struct PullRequestWatch {
     round: Option<String>,
@@ -159,8 +159,10 @@ struct PullRequestWatch {
     turns: Option<u32>,
     /// When the session last stopped; `None` while it works or has no tab.
     idle_since: Option<Instant>,
-    /// The stop the bell rang for.
+    /// The stop the bell rang for since the session last worked.
     rang_for: Option<Instant>,
+    /// The research round's stop without a findings file.
+    research_stop: Option<ResearchStop>,
     reporting: bool,
     /// Reported on the issue but not saved to `projects.json`.
     reported: Option<PostedPullRequest>,
@@ -237,10 +239,12 @@ impl PullRequestWatch {
             SessionState::Busy | SessionState::PendingToolUse => {
                 self.busy_seen = true;
                 self.idle_since = None;
+                self.rang_for = None;
             }
             SessionState::Idle if new_turn => {
                 self.busy_seen = true;
                 self.idle_since = Some(Instant::now());
+                self.rang_for = None;
             }
             SessionState::Idle => {
                 self.idle_since.get_or_insert_with(Instant::now);
@@ -309,6 +313,69 @@ impl PullRequestWatch {
     fn stopped_without_result(&self) -> bool {
         self.stop_without_result.is_some() && self.stop_without_result == self.review_stop()
     }
+
+    /// Whether to ring for `stop`: once per stop.
+    fn ring_once(&mut self, stop: Option<Instant>) -> bool {
+        let first = stop.is_some() && self.rang_for != stop;
+        if first {
+            self.rang_for = stop;
+        }
+        first
+    }
+
+    /// Take where a research round's sessions stand, with `gone` set while no tab of its own is
+    /// left on its worktree, and tell whether to ring. A closed tab rings only when the stop
+    /// before it didn't.
+    fn note_research(&mut self, session: ResearchSession, gone: bool) -> bool {
+        if session == ResearchSession::Settled {
+            self.settled_since.get_or_insert_with(Instant::now);
+        } else {
+            self.settled_since = None;
+        }
+        let at = match session {
+            ResearchSession::NoStop => None,
+            ResearchSession::Followed => self.idle_since.filter(|_| self.busy_seen),
+            ResearchSession::Settled => self.settled_since,
+        };
+        self.research_stop =
+            at.map(|at| if gone { ResearchStop::Gone(at) } else { ResearchStop::Idle(at) });
+        match self.research_stop {
+            Some(ResearchStop::Gone(_)) if self.rang_for.is_some() => false,
+            stop => self.ring_once(stop.map(ResearchStop::at)),
+        }
+    }
+}
+
+/// Where a research round's sessions stand while its findings file is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResearchSession {
+    /// Nothing stopped short: its findings are written, or a session there works or is held.
+    NoStop,
+    /// Every session there is done, and the agent's transcript tells its turns apart.
+    Followed,
+    /// Every session there is done, and nothing tells its turns: no tab of its own, or a bare
+    /// shell.
+    Settled,
+}
+
+/// When a research round stopped without findings, and how its tab was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResearchStop {
+    Idle(Instant),
+    Gone(Instant),
+}
+
+impl ResearchStop {
+    fn at(self) -> Instant {
+        match self {
+            ResearchStop::Idle(at) | ResearchStop::Gone(at) => at,
+        }
+    }
+}
+
+/// Whether the round's pull request is read: a research round has none of its own to look for.
+fn watches_pull_request(record: &WorktreeDispatch) -> bool {
+    record.round != Round::Research || record.pull_request.is_some()
 }
 
 #[derive(Default)]
@@ -2628,16 +2695,13 @@ impl AppShell {
         self.push_notification(kind, title, detail, bell_target, cx);
     }
 
-    /// Watch the pull request of every implementation and review round, and of research on an
-    /// item that has one: read it; report it on the issue once per round, an implementation's as
-    /// soon as it is open and a review's once its session is done; then move the item to In
-    /// review once it is ready. Ring the bell when a session stopped without a result.
+    /// Follow the session of every round, and watch the pull request of every implementation and
+    /// review round, and of research on an item that has one: read it; report it on the issue
+    /// once per round, an implementation's as soon as it is open and a review's once its session
+    /// is done; then move the item to In review once it is ready. Ring the bell when a session
+    /// stopped without a result.
     pub(crate) fn watch_pull_requests(&mut self, cx: &mut Context<Self>) {
-        let records: Vec<_> = self
-            .dispatch_records(cx)
-            .into_iter()
-            .filter(|(_, _, _, r)| r.round != Round::Research || r.pull_request.is_some())
-            .collect();
+        let records = self.dispatch_records(cx);
         self.board
             .dispatch
             .watches
@@ -2666,7 +2730,7 @@ impl AppShell {
             let comments_from = comments_since(reported_at, record.forwarded.as_ref())
                 .filter(|_| forwards)
                 .map(String::from);
-            let read = watch.read_due(role, posted.is_some());
+            let read = watches_pull_request(&record) && watch.read_due(role, posted.is_some());
             watch.reading |= read;
             let found = watch
                 .pull_request
@@ -2689,10 +2753,7 @@ impl AppShell {
             let ring = record.round == Round::Implementation
                 && !rests(role)
                 && watch.waits_for_you()
-                && watch.rang_for != watch.idle_since;
-            if ring {
-                watch.rang_for = watch.idle_since;
-            }
+                && watch.ring_once(watch.idle_since);
             if read {
                 self.read_pull_request(&record, branch, comments_from, cx);
             }
@@ -2716,7 +2777,62 @@ impl AppShell {
             if record.round == Round::Review && !rests(role) {
                 self.check_review_round(&record, &path, claude, cx);
             }
+            if record.awaits_findings() && !rests(role) {
+                self.check_research_round(&record, &path, claude, cx);
+            }
         }
+    }
+
+    /// Ring once per stop of a research round whose sessions are done without a findings file;
+    /// the card says so until the file is written or the session works again.
+    fn check_research_round(
+        &mut self,
+        record: &WorktreeDispatch,
+        path: &Path,
+        claude: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = record.agent.as_deref();
+        let session = if read_findings(path).is_some() {
+            ResearchSession::NoStop
+        } else {
+            match self.session_at(path, agent, cx) {
+                SessionAt::Working | SessionAt::Held(_) => ResearchSession::NoStop,
+                SessionAt::Done(remind) if claude || matches!(remind, Remind::Typing(_)) => {
+                    ResearchSession::Followed
+                }
+                SessionAt::Done(_) => ResearchSession::Settled,
+            }
+        };
+        let gone = self.round_tab_at(path, agent).is_none();
+        let Some(watch) = self.board.dispatch.watches.get_mut(&record.item_id) else {
+            return;
+        };
+        let before = watch.research_stop;
+        let ring = watch.note_research(session, gone);
+        if watch.research_stop != before {
+            cx.notify();
+        }
+        if !ring {
+            return;
+        }
+        let (detail, bell_target) = if gone {
+            let card = NotificationTarget::BoardItem {
+                board_url: record.board_url.clone(),
+                item_id: record.item_id.clone(),
+            };
+            ("Research stopped without findings, and its tab is closed.", Some(card))
+        } else {
+            ("Research stopped without findings.", self.bell_target_at(path, agent))
+        };
+        self.ring_away(
+            Attention::NeedsYou,
+            NotificationKind::SessionWaiting,
+            format!("#{} waits for you", record.number),
+            detail,
+            bell_target,
+            cx,
+        );
     }
 
     fn check_review_round(
@@ -2860,9 +2976,8 @@ impl AppShell {
             Ok(None) => {
                 watch.review_end_error = None;
                 watch.stop_without_result = stop;
-                let ring = stop.is_some() && watch.review_stop() == stop && watch.rang_for != stop;
+                let ring = watch.review_stop() == stop && watch.ring_once(stop);
                 if ring {
-                    watch.rang_for = stop;
                     let bell_target = self.bell_target_at(&path, record.agent.as_deref());
                     self.ring_away(
                         Attention::NeedsYou,
@@ -3998,7 +4113,7 @@ impl AppShell {
                 let watched = state.watches.get(&r.item_id).and_then(|watch| {
                     let posted = r.pull_request.as_ref().or(watch.reported.as_ref());
                     match r.round {
-                        Round::Research => None,
+                        Round::Research => research_note(watch).filter(|_| r.awaits_findings()),
                         Round::Implementation => pull_request_note(watch, posted, r.kind),
                         Round::Review => {
                             review_note(watch, &review_round(&r, watch), posted, r.kind)
@@ -4522,6 +4637,17 @@ fn review_note(
             NoteTone::NeedsYou,
         )
     })
+}
+
+/// The card line of a research round that stopped without findings; `None` leaves the round's
+/// own line.
+fn research_note(watch: &PullRequestWatch) -> Option<CardNote> {
+    let left = match watch.research_stop? {
+        ResearchStop::Idle(_) => "waiting for you in the tab",
+        ResearchStop::Gone(_) => "its tab is closed",
+    };
+    let text = format!("Research stopped without findings · {left}");
+    Some(CardNote::new(text, NoteTone::NeedsYou))
 }
 
 /// The card line of a round's pull request when it or the session has something to say; `None`
@@ -5324,6 +5450,109 @@ mod tests {
         assert!(note.tone == NoteTone::NeedsYou);
         watch.track(None);
         assert!(!watch.waits_for_you(), "the tab is closed");
+    }
+
+    #[test]
+    fn a_research_session_that_worked_and_stopped_without_findings_needs_you() {
+        use ResearchSession::{Followed, NoStop};
+        let mut watch = PullRequestWatch::default();
+        watch.track(Some((SessionState::Idle, 3)));
+        assert!(!watch.note_research(Followed, false), "it never worked while watched");
+        assert!(research_note(&watch).is_none());
+        watch.track(Some((SessionState::Busy, 4)));
+        watch.track(Some((SessionState::Idle, 4)));
+        let stopped = watch.idle_since.unwrap();
+        assert!(watch.note_research(Followed, false));
+        assert_eq!(watch.research_stop, Some(ResearchStop::Idle(stopped)));
+        assert!(!watch.note_research(Followed, false), "once per stop");
+        let note = research_note(&watch).unwrap();
+        assert_eq!(
+            note.text.as_ref(),
+            "Research stopped without findings · waiting for you in the tab"
+        );
+        assert!(note.tone == NoteTone::NeedsYou && note.action.is_none());
+        assert!(!watch.note_research(NoStop, false), "its findings are written");
+        assert!(research_note(&watch).is_none());
+    }
+
+    #[test]
+    fn each_stop_of_a_research_session_without_findings_rings_once() {
+        use ResearchSession::{Followed, NoStop};
+        let mut watch = PullRequestWatch::default();
+        watch.track(Some((SessionState::Busy, 1)));
+        watch.track(Some((SessionState::Idle, 1)));
+        assert!(watch.note_research(Followed, false));
+        watch.track(Some((SessionState::Busy, 2)));
+        assert!(!watch.note_research(NoStop, false), "the user answered in the tab");
+        assert!(research_note(&watch).is_none(), "the round's own line again");
+        watch.track(Some((SessionState::Idle, 2)));
+        assert!(watch.note_research(Followed, false), "a new stop");
+        std::thread::sleep(Duration::from_millis(2));
+        watch.track(Some((SessionState::Idle, 3)));
+        assert!(watch.note_research(Followed, false), "a turn between two looks");
+    }
+
+    #[test]
+    fn a_research_tab_closed_without_findings_needs_you_and_rings_unless_its_stop_did() {
+        use ResearchSession::{Followed, NoStop, Settled};
+        let mut watch = PullRequestWatch::default();
+        watch.track(Some((SessionState::Busy, 1)));
+        watch.track(None);
+        assert!(watch.note_research(Settled, true), "closed mid-turn, so nobody was told");
+        let closed = watch.settled_since.unwrap();
+        assert_eq!(watch.research_stop, Some(ResearchStop::Gone(closed)));
+        assert!(!watch.note_research(Settled, true), "once");
+        let note = research_note(&watch).unwrap();
+        assert_eq!(note.text.as_ref(), "Research stopped without findings · its tab is closed");
+        assert!(note.tone == NoteTone::NeedsYou);
+
+        let mut watch = PullRequestWatch::default();
+        watch.track(Some((SessionState::Busy, 1)));
+        watch.track(Some((SessionState::Idle, 1)));
+        assert!(watch.note_research(Followed, false));
+        watch.track(None);
+        assert!(!watch.note_research(Settled, true), "the stop before the close rang");
+        assert!(matches!(watch.research_stop, Some(ResearchStop::Gone(_))));
+        watch.track(Some((SessionState::Busy, 2)));
+        assert!(!watch.note_research(NoStop, false), "reopened and at work");
+        watch.track(None);
+        assert!(watch.note_research(Settled, true), "it worked since that ring");
+    }
+
+    #[test]
+    fn a_research_tab_back_at_its_shell_is_a_stop_of_its_own() {
+        use ResearchSession::{NoStop, Settled};
+        let mut watch = PullRequestWatch::default();
+        assert!(watch.note_research(Settled, false));
+        let settled = watch.settled_since.unwrap();
+        assert_eq!(watch.research_stop, Some(ResearchStop::Idle(settled)));
+        assert!(!watch.note_research(Settled, false));
+        assert!(!watch.note_research(NoStop, false));
+        assert_eq!(watch.settled_since, None);
+        assert!(research_note(&watch).is_none());
+    }
+
+    #[test]
+    fn the_bell_rings_once_per_stop_until_the_session_works_again() {
+        let mut watch = PullRequestWatch::default();
+        assert!(!watch.ring_once(None), "no stop");
+        let stop = Instant::now();
+        assert!(watch.ring_once(Some(stop)));
+        assert!(!watch.ring_once(Some(stop)));
+        assert!(watch.ring_once(Some(stop + Duration::from_secs(1))), "the next stop");
+        watch.track(Some((SessionState::Busy, 1)));
+        assert_eq!(watch.rang_for, None, "work forgets the ring");
+    }
+
+    #[test]
+    fn research_reads_a_pull_request_only_on_an_item_that_has_one() {
+        let research = |pull_request| WorktreeDispatch {
+            round: Round::Research,
+            ..record_with(pull_request)
+        };
+        assert!(!watches_pull_request(&research(None)));
+        assert!(watches_pull_request(&research(Some(posted(415)))));
+        assert!(watches_pull_request(&record_with(None)), "implementation opens one");
     }
 
     #[test]
