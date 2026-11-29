@@ -11,14 +11,15 @@ This guide uses the words the app shows: *Ready*, *Needs decision*, *Start*, *ne
 ## Where to start
 
 New to CodeScope? Read [Projects, worktrees, tabs and agents](basics.md) first. Then
-[add a board](how-to/add-a-board.md), [set up a project](how-to/project-settings.md), and move
-an issue into Research.
+[prepare a repository for the board](how-to/prepare-a-repository.md): a checklist from an empty
+repository to a first dispatch.
 
 A card says something you don't understand? Click the `?` at the end of its line, or *Learn more*
 in its drawer. Both open its entry in [Card states](reference/card-states.md).
 
 ## How-to guides
 
+- [Prepare a repository for the board](how-to/prepare-a-repository.md)
 - [Add a board and map its columns](how-to/add-a-board.md)
 - [Set up a project for dispatch](how-to/project-settings.md)
 - [Answer decision points](how-to/answer-decision-points.md)
