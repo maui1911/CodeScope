@@ -24,9 +24,12 @@ mod app;
 mod assets;
 mod command_palette;
 mod dialogs;
+mod board_panel;
+mod board_drawer;
 mod bots_inbox;
 mod diff_viewer;
 mod empty_state;
+mod guide;
 mod idle_notifier;
 mod notifications;
 mod overview;
@@ -258,7 +261,7 @@ fn main() -> Result<()> {
     write_boot_phase(&paths, "state_loaded:settings+projects+layout+window");
     // Captured before `paths` moves into the window closure — the OS
     // window title has to be decided up front, at `open_window`.
-    let window_title = window_title(paths.dev_mode);
+    let window_title = window_title(paths.dev_marker().as_deref());
     let paths = Arc::new(paths);
 
     // `with_assets` registers our static SVG icon set so
@@ -279,6 +282,11 @@ fn main() -> Result<()> {
         // `Sidebar::select` / `add_project` — selection changes are
         // user-driven and slow, no debounce needed.
 
+        cx.on_app_quit(|_| {
+            codescope_core::board::setup::stop_running_setups();
+            async {}
+        })
+        .detach();
         cx.spawn(async move |cx| {
             cx.open_window(
                 WindowOptions {
@@ -323,11 +331,10 @@ fn main() -> Result<()> {
 /// tell apart in the taskbar, which is exactly the confusion this
 /// avoids. The visible wordmark carries the same marker; see the brand
 /// cluster in [`crate::app::AppShell`]'s render.
-fn window_title(dev_mode: bool) -> &'static str {
-    if dev_mode {
-        "CodeScope [dev]"
-    } else {
-        "CodeScope"
+fn window_title(dev_marker: Option<&str>) -> String {
+    match dev_marker {
+        Some(marker) => format!("CodeScope {marker}"),
+        None => "CodeScope".to_string(),
     }
 }
 
@@ -393,9 +400,9 @@ mod tests {
     fn dev_runs_are_distinguishable_in_the_taskbar() {
         // The whole point: an installed build and a dev build run side
         // by side, so the titles must differ.
-        assert_eq!(window_title(false), "CodeScope");
-        assert_eq!(window_title(true), "CodeScope [dev]");
-        assert_ne!(window_title(true), window_title(false));
+        assert_eq!(window_title(None), "CodeScope");
+        assert_eq!(window_title(Some("[dev]")), "CodeScope [dev]");
+        assert_eq!(window_title(Some("[dev dogfood]")), "CodeScope [dev dogfood]");
     }
 
     #[test]
@@ -403,8 +410,8 @@ mod tests {
         // Nothing in the tree matches on the window title, so this
         // guards the user-facing side only: an installed build must
         // never leak dev chrome into alt-tab.
-        assert!(!window_title(false).contains("dev"));
-        assert!(!window_title(false).contains('['));
+        assert!(!window_title(None).contains("dev"));
+        assert!(!window_title(None).contains('['));
     }
 }
 

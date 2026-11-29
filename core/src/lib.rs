@@ -18,10 +18,12 @@ pub mod agent_registry;
 pub mod agents;
 pub mod atomic_write;
 pub mod attachments;
+pub mod board;
 pub mod bots;
 pub mod command_palette;
 pub mod crash_log;
 pub mod diff;
+pub mod free_space;
 pub mod git;
 pub mod layout;
 pub mod memory_watchdog;
@@ -49,8 +51,8 @@ pub mod worktree_create;
 
 pub use agent::{AgentId, agent_id_from_auto_type};
 pub use agent_registry::{
-    AgentProfile, AgentRegistry, build_new_session_auto_type, build_resume_auto_type,
-    built_in_defaults,
+    AgentOverride, AgentProfile, AgentRegistry, CLAUDE_PERMISSION_MODES,
+    build_new_session_auto_type, build_resume_auto_type, built_in_defaults,
 };
 pub use agents::claude::discovery::POLL_INTERVAL_MS as CLAUDE_DISCOVERY_POLL_MS;
 pub use agents::claude::telemetry::{ClaudeTranscriptTail, encode_cwd, model_display_name};
@@ -82,7 +84,9 @@ pub use session::{
 pub use session_title::{
     SessionTitle, TitleSource, normalize_title, session_label, terminal_title_candidate,
 };
-pub use settings::{CursorSettings, CursorShape, DEFAULT_AGENT_ID, FontSettings, Settings};
+pub use settings::{
+    CursorSettings, CursorShape, DEFAULT_AGENT_ID, FontSettings, NotifySettings, Settings,
+};
 pub use tab_drag::{TabRect, compute_drop_index};
 pub use tab_title::{TAB_TITLE_SEPARATOR, TabTitle};
 pub use telemetry::{

@@ -1,0 +1,55 @@
+# Files
+
+The files CodeScope and the agent use in a dispatch's worktree, and in CodeScope's own folders.
+
+## In the worktree
+
+| File | Written by | Read by | What it holds |
+| --- | --- | --- | --- |
+| `.codescope/dispatch.md` | CodeScope, when a round starts | the agent | The round's task: the item, the findings and answers, and the handover rules. |
+| `.codescope/findings.md` | the agent, in the research round | CodeScope | The findings. CodeScope checks their sections and posts them on the issue, or on the pull request for a pull request item. |
+| `.codescope/reply.md` | the agent, in a review round or after a forwarded comment | CodeScope | A reply that CodeScope posts on the pull request, and then removes. |
+| `.codescope/setup.log` | the setup | you | The output of the setup script or the setup command. |
+| `.codescope/.setup.ps1`, `.codescope/.setup.sh` | CodeScope | PowerShell or `sh` | The copy of the setup script that runs. |
+
+CodeScope adds all of these to the worktree's `.git/info/exclude`, so they don't make the worktree
+dirty and never end up in a commit.
+
+Findings follow a fixed shape: `## Cause` before `## Approach`, both with text, and when there are
+choices to make a last section `## Decision points`, with each point as `### B1 <question>`,
+lettered options and a line `Advice: <letter>, <reason>`. When the shape is off, the card says
+[Findings incomplete](card-states.md#findings-incomplete). The task in `.codescope/dispatch.md`
+spells the shape out for the agent, and the [board protocol](../../board-protocol.md) defines it.
+
+## In the repository
+
+| File | What it does |
+| --- | --- |
+| `.codescope/setup.ps1` | The setup script on Windows. Runs with PowerShell in each new worktree before the agent starts. |
+| `.codescope/setup.sh` | The setup script on macOS and Linux. Runs with `sh -e`, or with the interpreter its shebang names. |
+
+The setup script always comes from the remote's default branch, never from the item's branch, so a
+pull request can't change what runs on your computer. It runs with `CODESCOPE_PROJECT` and
+`CODESCOPE_WORKTREE` set. A worktree that already ran the same script at the same commit doesn't
+run it again. What the script makes should be ignored by git, or cleanup keeps the worktree for
+it. See [Set up a project for dispatch](../how-to/project-settings.md).
+
+## Skills
+
+Each round tells the agent to use a skill, `research`, `implement`, `address-review` or `repair`
+unless the project names another. The agent looks for `<folder>/skills/<name>/SKILL.md` in the
+worktree first, then in your home folder, where `<folder>` is one of `.claude`, `.agents`,
+`.codex`, `.gemini`, `.opencode` and `.github`. Without one, CodeScope's own prompt runs.
+
+A skill replaces only the *Work* paragraph of `.codescope/dispatch.md`, CodeScope's own work for
+the round. The item and the handover rules stay. See
+[Write a skill per round](../how-to/prepare-a-repository.md#write-a-skill-per-round).
+
+## In CodeScope's folders
+
+| File | What it holds |
+| --- | --- |
+| `settings.json` | The boards, *Dispatches at the same time*, *Free space a start needs*, the bells and the agent profiles. See [Settings](settings.md). |
+| `projects.json` | The projects, each project's dispatch settings, and on each worktree the record of its dispatch: the item, the round, the findings and the pull request. |
+
+Where the folders are, per OS, is in [Settings](settings.md).

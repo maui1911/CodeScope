@@ -25,7 +25,8 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 # `K32GetProcessMemoryInfo` for the dev-only memory watchdog, ToolHelp
-# for `process_tree`. Mirrors the version pinned by the binary crate's
+# for `process_tree`, `GetDiskFreeSpaceExW` for the free space a
+# dispatch's start needs. Mirrors the version pinned by the binary crate's
 # `Cargo.toml` so we're not pulling two copies of `windows` into the
 # workspace.
 windows = { workspace = true, features = [
@@ -33,7 +34,13 @@ windows = { workspace = true, features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# `statvfs` for the free space a dispatch's start needs on its worktree's drive. gpui and
+# alacritty_terminal already build it into the app.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

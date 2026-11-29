@@ -393,20 +393,31 @@ idiom mirrors the in-app modals (`new_project_dialog.rs`,
 
 **Consequences:**
 - The Rust port ships `src/settings_dialog.rs` with no C# counterpart.
-- Saves go through [`Settings::save`] — the existing settings-file watcher
-  in `app.rs` picks up the change on its next tick, and `apply_settings`
-  is also called inline so the swap is instant.
+- The dialog has a page per section, picked in a left column, after the
+  *Settings* design of ADR-0027: *Appearance* (theme, font, scrollback,
+  cursor), *Agents* (default agent, an agent's extra arguments and
+  Claude Code's permission mode, ADR-0031) and *Boards* (how `gh` is
+  signed in, each board with *Map columns* and *Remove*, the dispatch
+  limit, and which board events notify). A section appears once it has a setting,
+  so the design's *General* and *Updates* aren't there yet. The design's
+  *Project for draft issues* is left out: a draft issue is not
+  dispatched (ADR-0027), so there is nothing for it to pick.
+- Saves go through [`Settings::update`]: the dialog writes its own fields
+  onto the file as it is at Save, so a board added, mapped or removed
+  while the dialog is open stays. `apply_settings` is also called inline
+  so the swap is instant.
 - The dialog can preview the theme live as the user clicks through the
-  list; Cancel explicitly reapplies the snapshot of `Settings` captured
-  when the dialog opened, reverting any in-flight preview (the file-watch
-  poller cannot do this on its own because `settings.json` is untouched
-  during a preview). Font + scrollback edits only take effect for
+  list; Cancel puts back the theme of the settings in use, reverting any
+  in-flight preview (the file-watch poller cannot do this on its own
+  because `settings.json` is untouched during a preview). Font +
+  scrollback edits only take effect for
   newly-spawned tabs (running terminals keep their baked-in palette /
   scrollback); the dialog surfaces a small "Applies to new tabs only."
   hint to make this explicit.
-- No new schema fields — anything not yet representable in `Settings`
-  (e.g. per-theme overrides for an external theme bundle) stays out of
-  reach of the dialog until the underlying struct grows the capability.
+- The dialog edits what `Settings` holds; a page grows only when the
+  struct does (`notify` came with the *Boards* page). Anything not yet
+  representable (e.g. per-theme overrides for an external theme bundle)
+  stays out of reach until then.
 
 ---
 
@@ -575,7 +586,7 @@ question on every change.
 
 The Rust port is also platform-portable in a way WPF is not. Velopack
 feeds now ship for Windows, macOS arm64/x64, and Linux x64 from one
-pipeline ([ADR-0019](#adr-0019), [PRs #201 / #202](https://github.com/maui1911/CodeScope/pulls)).
+pipeline ([ADR-0019](#adr-0019--rust-port-uses-cargo-dist--velopack-rs-for-its-own-release-pipeline), [PRs #201 / #202](https://github.com/maui1911/CodeScope/pulls)).
 
 Earlier ADRs in this file describe the C# stack as canonical
 (ADR-0001 .NET 10, ADR-0002 WPF, ADR-0003 EasyWindowsTerminalControl,
@@ -610,7 +621,7 @@ record:
   fully removed in cutover-2; the workspace is flattened and the
   Velopack pack id is renamed to `codescope` in cutover-3.
 * Historical `v0.2.X` GitHub releases stay published; the
-  `update_check` floor filter (see [ADR-0020](#adr-0020) and PR #206)
+  `update_check` floor filter (see [ADR-0020](#adr-0020--rust-empty-state-clone-from-git-url-cta-is-interactive-forced-deviation) and PR #206)
   keeps them out of the live update flow.
 * Solo dogfooding: no preflight migration release is shipped. Users
   (= the developer) reinstall once between the `codescope-rs` and
@@ -869,7 +880,705 @@ blunt way to restart them all.
   exiting, the restart gives up with one error toast per tab and
   build. Nothing is killed by CodeScope either way.
 
-## ADR-0027 — Status bar shows Claude plan usage from the CLI's OAuth endpoint
+## ADR-0027 — A board on the host drives dispatch
+
+**Date:** 2026-11-25
+**Status:** Accepted
+
+A project is a local folder, and work on it starts when the user opens
+a tab. To move towards a software factory, work should come from a
+board on the host, and CodeScope should carry it out as far as it can
+on its own, in tabs the user can open and steer at any time. The terms
+below (board, board item, trigger and progress column, dispatch,
+phase, round, findings, decision point, needs you, turn, review round,
+repair, board protocol) are defined in [GLOSSARY.md](../GLOSSARY.md).
+
+**Decision:** a GitHub Projects board is CodeScope's control panel.
+The user moves items into trigger columns; CodeScope dispatches them
+and reports progress back on the board. Several people can share one
+board, each with their own CodeScope or another tool that follows the
+[board protocol](board-protocol.md).
+
+* **Board, not repository, is the intake.** A board is its own
+  concept, added by pasting its URL, not a property of a project: one
+  board spans several repositories, and one repository can sit on
+  several boards. An item finds its project through its repository; a
+  project belongs to every repository any of its remotes points to
+  (`origin` is often a fork, the issues live on `upstream`). When
+  several projects match, the user picks once per board. When none
+  does, the item *needs you*: *Clone and start* clones the repository
+  as a new project, and the next board read starts the round. A draft issue
+  is not dispatched: it has no repository and no timeline that says
+  who moved it. It waits, with that reason shown on it in the board
+  panel, until a person converts it to an issue and moves it again.
+* **Columns.** Two trigger columns, *Research* and *Ready*, are queues
+  the user fills. CodeScope moves an item out of the queue into a
+  progress column when it starts: *Researching*, *Needs decision*,
+  *In progress*, *In review*. *Done* is left to GitHub's built-in
+  workflows (item closed, pull request merged), which are on by
+  default on a new board. Columns take their roles by name, the way
+  the board protocol matches them; a board that no other tool works on
+  can map other names in CodeScope's settings. Research is optional: an
+  item moved straight to *Ready* skips it. The board panel names every
+  role that has no column yet; the user adds it on GitHub, because
+  rewriting the options of the status field through the API can
+  regenerate their ids.
+* **Writing rule.** CodeScope moves an item on its own in two ways
+  only: out of a trigger column into the progress column of the round
+  a person's move started, and on from the progress column CodeScope
+  moved it into (*Researching* to *Needs decision*, *In progress* to
+  *In review*), once per round. A person's move into a trigger column
+  hands the item to CodeScope again; a move to any other column ends
+  CodeScope's moves for that round. A move the user makes through
+  CodeScope, such as *Ready* in the needs-you dialog or *Move back to
+  Todo* in the item drawer, is the user's own move. An item GitHub has
+  moved to *Done* is left alone.
+  Setting up a round's worktree can take minutes, so once it is set up
+  CodeScope reads the item's column on GitHub again (#560). When a
+  person has moved the item out of the trigger column meanwhile, it
+  stays there, the session gets no task, and the card says so; the
+  worktree stays for the next move. GitHub has no conditional update,
+  so a short window remains: a person's move between that read and
+  CodeScope's move to the progress column, a second or two in which
+  the session gets its task and the item is assigned, is still
+  overwritten.
+  If a board has the older "Pull request linked to
+  issue" workflow on, the board panel warns: it can move *In review*
+  back to *In progress*, and CodeScope then leaves it there. GitHub
+  shows a board's workflows only to whoever may change them, so only
+  they, who can also turn it off, see the warning.
+* **Several people, one board.** Each person's CodeScope works only
+  for that person. Whatever others need to see lives on GitHub; only
+  sessions and worktrees stay local. The assignee says who works on an
+  item: on dispatch CodeScope assigns the issue or pull request to its
+  user if nobody is, and the agent opens its pull request assigned to
+  the user, so another person's tool leaves it alone. It never
+  dispatches an item assigned only to others. With several assignees,
+  only the tool of the assignee who moved the item starts; a move by
+  anyone else waits, with that reason shown. A person runs one tool
+  per board: two CodeScopes of the same person (on two computers, or
+  an installed and a dev build) would both take the same moves,
+  because GitHub shows both as that person. Another tool shares the
+  board by following the same rules. The
+  [board protocol](board-protocol.md) describes what a tool does to
+  share a board: column roles, the assignee, the comment marker (named
+  after no tool), draft PR means testing by hand, the linked branch.
+  CodeScope reads the results of any tool that writes that marker.
+* **Who starts a dispatch.** An automatic dispatch on a person's
+  CodeScope starts only when the `ProjectV2ItemStatusChangedEvent` on
+  the item's issue or pull request is not `wasAutomated` and either
+  names that person as actor, or names someone with write access to
+  the repository while the item is assigned to that person alone (a
+  lead hands out work by assigning it and moving it to *Ready*). Only
+  moves made after the board was added count: an item that already
+  sits in a trigger column then waits until it is moved again, or
+  started with *Start*. Anything else waits in its column with the
+  reason shown; it *needs you* only when a choice of the user's is all
+  that is missing, such as which of several projects. A dispatch hands
+  issue text to an agent that can push and post as the user; a
+  workflow or an outsider must not be able to start one.
+  Where who moved the item, or when, is all that keeps it waiting (a
+  move by someone else or by a workflow, or one made before the board
+  was added or before its column was remapped), its card and the item
+  drawer offer *Start*. Start is the user's consent: it counts that
+  move, and no later one, as the user's own, so the item is dispatched
+  as the user's own move into that column would dispatch it, with the
+  same round, dispatch limit, project pick and other holds. It is not
+  offered where an own move would not start the item either, such as
+  an issue with an open pull request from elsewhere. The item only
+  waits; it does not *need you*, and nothing rings for it. Start is
+  never offered for a draft issue, an item assigned only to others, or
+  a fork's pull request, which has a confirm of its own. So a workflow
+  or an outsider still starts nothing: the user's own move or Start
+  does.
+* **One item, one worktree, two phases.** *Research* ends when the
+  agent has written its findings to `.codescope/findings.md` in the
+  worktree and the session is idle. CodeScope adds that file to
+  `.git/info/exclude`, as it does for attachments, so it neither makes
+  the worktree dirty nor ends up in a commit. CodeScope checks that
+  the findings have the expected sections, tells the session what is
+  missing if they don't, and posts them itself: a comment with a
+  marker and a closing *Next step* line, on the issue or, for a pull
+  request item, on the PR. Open choices are *decision points* (B1, B2,
+  …, each with lettered options and the agent's advice). Posted
+  findings move the item to *Needs decision*: the user answers the
+  decision points, if there are any, and decides whether it goes to
+  *Ready*. For an issue, the *implementation* phase starts with the
+  implementation round, which ends when the agent's pull request is
+  open; for a pull request item it starts with a review round. It goes
+  on through review rounds, and repairs on a pull request the dispatch
+  opened, until the pull request is merged or closed. Moving an item
+  to *Ready* after research starts the next round in the same session,
+  resumed if its tab was closed. A new session starts in the same
+  worktree from the findings when the session is lost, or when the
+  user chose a different CLI for implementation. That holds for Claude
+  Code and Codex. The dispatch keeps the session each round was handed
+  to. The round is typed where its agent waits for a prompt. When the
+  agent quit, the round is typed with its resume line
+  (`claude --resume <id>`, `codex resume <id>`) at the shell it left.
+  When the tab was closed, the session is reopened in a new tab. A
+  session is lost when its transcript is gone. Other CLIs start a new
+  session. Repairs and forwarded comments reach the session the same
+  way.
+* **What a move starts.** A pull request item that one of the user's
+  dispatches opened starts nothing in either trigger column: that
+  dispatch already works on it, and its issue is the item to move.
+  Otherwise a move into *Research* starts the research round, on an
+  issue or a pull request, and a move into *Ready* starts the round
+  that fits the item:
+  * an issue without an open pull request: the *implementation round*
+    (`implement`), which ends when the agent's pull request is open;
+  * an issue whose open pull request this dispatch opened, or a pull
+    request item that no dispatch of the user's opened: a *review
+    round* (`address-review`) on that pull request, which ends when
+    the agent has handled the review and its session is idle: it has
+    pushed, replied in the review threads it handles, or written a
+    reply to `.codescope/reply.md`, which CodeScope excludes from git
+    as it does the findings; when the round ends, CodeScope posts that
+    reply on the pull request, with the marker, and removes the file;
+  * an issue with an open pull request from elsewhere: nothing starts,
+    and the item waits with that pull request shown until it is moved
+    again. To work on that pull request, a person adds it to the board
+    and moves it to *Ready*.
+
+  Both rounds move the item to *In progress* when they start, and on
+  to *In review* once their pull request is ready: when the round ends
+  with a ready pull request, or when its draft is marked ready later,
+  by anyone. That is the round's one move on. A round that stops
+  without its result (findings, a pull request, a push, a reply)
+  leaves its session idle, and the dispatch *needs you* until the user
+  steers it in the tab. Each stop rings once. A research round whose
+  tab is closed without findings needs you too; that rings only when
+  the stop before it didn't, so closing the tab after a ring stays
+  quiet.
+* **Answers.** The needs-you dialog shows decision points as choices
+  with the advice selected. The answer is posted as a comment where
+  the findings are ("B1 A, B2 B"), and the dialog can move the item to
+  *Ready* afterwards. A conversation comment there after the findings,
+  by anyone with write access to the repository, is an answer too, so
+  a designer or a teammate can answer from GitHub. The findings and
+  the answers reach the session with the prompt of the round that
+  *Ready* starts, which lists each answer and who gave it. While the
+  item waits in *Needs decision* the session gets nothing, so it does
+  not start implementing before *Ready*. Comments by others start
+  nothing, and CodeScope doesn't show their text, since it comes from
+  outside the repository. The item drawer counts the ones on the issue
+  or pull request since the round started ("2 comments by others") and
+  links to the first of them on GitHub.
+* **Manual testing decides what comes after the PR.** When the agent
+  could test everything automatically, it opens a ready pull request
+  and the item moves to *In review*. When something needs testing by
+  hand (UI, another OS), it opens a draft with a test instruction in
+  the body; the item stays in *In progress* and needs the user. *Ready
+  for review* in the item drawer marks the PR ready; the item then
+  moves to *In review* as it does for any draft marked ready. When
+  CodeScope moves an item on to *In review*, it asks the reviewers from
+  the project's settings to review the pull request the dispatch
+  opened: people by login, and teams as `org/team` of the organisation
+  that owns the repository, since GitHub would take a team of another
+  one for the owner's team of the same name. The pull request's author
+  is never asked; GitHub refuses that. That happens each time a round
+  moves it there, so a review round asks them again, the way GitHub's
+  *Re-request review* does. A person who moves the item there asks whom
+  they like.
+* **Turn.** Every dispatched item shows whose turn it is and since
+  when, worked out from what is on GitHub alone, so it is the same on
+  every teammate's screen: an agent (and whose), CI, a person (*you*,
+  or a GitHub login), the reviewers, or nobody. *Needs you* adds what
+  only the user's own CodeScope knows, such as a session waiting for
+  input, so it shows only to them. The board panel filters on *Mine*,
+  *All* or *Needs you*, and the *Board* button and the status bar
+  count what needs the user on every board; the toast and the bell
+  fire only for the user's own dispatches.
+* **Branch and link.** The branch is `<number>-<slug>`, the `gh issue
+  develop` default. Research uses it as a local branch. When
+  implementation starts, CodeScope creates it on GitHub as a linked
+  branch on the same commit
+  (`createLinkedBranch`), so the PR links to the issue and merging it
+  into the default branch closes the issue. GitHub ignores the link
+  and `Closes #N` for a pull request into any other branch, so a
+  stacked pull request leaves its issue open, and the item waits in
+  *In review* until a person closes it. The worktree row in
+  `projects.json` also records the item, so CodeScope knows the link
+  without a query and after GitHub drops the branch link once the PR
+  exists. A pull request item is worked on in a worktree on its own
+  branch.
+* **Skills, not prompt files.** Each round (the research round, the
+  implementation round, a review round, a repair) runs a skill, named
+  per project and by default
+  `research`, `implement`, `address-review` and `repair`, in the open
+  Agent Skills format (`SKILL.md`) that Claude Code, Codex, Gemini CLI,
+  OpenCode and Copilot read. The agent finds it the way it finds any
+  skill: in the worktree's repository skills, or in the user's
+  personal skills for repositories that are not the user's to commit
+  to. Without one, CodeScope's built-in prompt runs. A team shares how
+  it researches and implements through its skills, whichever tool
+  starts the session. CodeScope always appends its own handover rules
+  (where the findings go, the decision-point format, when to open a
+  draft, `Closes #N` and the user as assignee in the pull request, and
+  no comments of the agent's own on the issue or the pull request,
+  because CodeScope posts what a round produces; in a review round
+  the agent may reply in the review threads it handles, and writes any
+  other reply to `.codescope/reply.md`, as it does its answer to a
+  forwarded comment), so a skill describes the work
+  and cannot break the handover.
+  CodeScope sets no agent per phase: agent definitions in the
+  repository (such as `.claude/agents/`) reach the session through the
+  worktree, as skills do, so a skill can hand work to them. The CLI
+  per phase stays local, because it depends on what the user has
+  installed: a project can set one CLI for research and one for
+  implementation, which also runs the review rounds and the repairs,
+  and each defaults to the project's agent. A round keeps the agent it
+  started with, so a changed setting applies from the next round. A
+  handover passes over a tab started with another agent once nothing
+  works or waits there, so the first round of a phase with another CLI
+  starts a new session in the same worktree, from the findings, and the
+  earlier session stays as it is. While that tab still works, the round
+  waits for it; a CLI whose turns CodeScope can't read counts as working
+  until its tab is closed.
+* **Setup command.** A worktree the dispatch creates first runs the
+  repository's setup script, before the session gets its task:
+  `.codescope/setup.ps1` on Windows (with PowerShell) and
+  `.codescope/setup.sh` on macOS and Linux, one per OS so each is
+  written for its own shell. The script comes from the remote's default
+  branch, never from the item's branch, so a pull request cannot change
+  what runs; a link there is refused. A copy of it runs from
+  `.codescope/` in the worktree, so it finds the worktree next to
+  itself, with `CODESCOPE_PROJECT` and `CODESCOPE_WORKTREE` set, and
+  its output goes to `.codescope/setup.log`; both stay out of git like
+  the handover files. PowerShell runs it with
+  `$ErrorActionPreference = 'Stop'` and
+  `$PSNativeCommandUseErrorActionPreference`, so pwsh 7.4 and later
+  stop at the first failing command or program; Windows PowerShell 5.1
+  and older pwsh stop at a failing command, but see a failing program
+  only when it is the last to run. A script without a shebang runs
+  with `sh -e`; one with a shebang decides that itself. What the script
+  makes should be ignored by git, or cleanup keeps the worktree for it.
+  A setup that fails, or runs longer than 30 minutes, stops the round,
+  with its exit and the end of its log on the card; the worktree stays,
+  and the next move runs the setup again. A worktree that already ran
+  the same script successfully at the same commit doesn't run it again.
+  A reused worktree is first brought up to what was just fetched,
+  unless it has changes of its own, which it keeps. A repository
+  without a script can get a setup command in the project's settings
+  instead. It runs the same way, but only in that user's CodeScope, and
+  runs again once it changes. When the default branch has a script, the
+  script runs and the command doesn't, so one user's command never
+  replaces a team's setup.
+* **Project settings.** *Project settings…* in a repository project's
+  context menu holds what one user's CodeScope sets for that project:
+  the setup command, the CLI per phase, the name of each round's skill
+  and the reviewers. The CLIs to choose from are the agents CodeScope
+  can hand a task to; one that is gone, or can no longer be handed a
+  task, runs the project's agent. They live in `projects.json` with the
+  project, not in the repository: the CLIs depend on what the user has
+  installed, and the reviewers are whom this user asks. A build from
+  before these settings drops them when it saves that file. The dialog
+  refuses a name that isn't a skill name (lowercase letters, digits and
+  single hyphens), or a reviewer that isn't a GitHub login or
+  `org/team`; such a value written into `projects.json` by hand gets
+  the default, or is left out.
+* **Skills come from the item's branch.** The agent loads skills and
+  `CLAUDE.md` from the worktree, so a branch can change them for its
+  own dispatch. A pull request item from a fork therefore needs the
+  user before it is dispatched.
+* **Polling, not push.** Each board is read every 30 s while the app
+  runs, panel open or not, with a hand-written `gh api graphql` query
+  (about 1 point per 100 items). The latest comments, mergeability and
+  check status are read only for dispatched items: asking them for
+  every item makes the query several times as expensive.
+  `gh project item-list` fetches every field value
+  and costs about 101 points per 100 items, so polling it once a
+  minute would exceed the 5,000-point hourly limit. There is no push
+  for a desktop app: the `projects_v2_item` webhook is organisation
+  only, in preview, and needs a public URL. Triggers made while
+  CodeScope is closed are dispatched at the next launch.
+* **Limits and attention.** At most three of a user's dispatches run at
+  once (a setting); the rest wait in their trigger column. The existing OS
+  toast (`idle_notifier`) and an entry in the in-app bell fire when
+  findings are ready, when a dispatch *needs you*, and when a session
+  waits, or may be waiting, on the user. Each of the three can be
+  turned off in *Settings → Boards* (`notify`). A choice before a round
+  can start rings once per move. `notify_rust` cannot route a click on
+  a Windows toast, so the bell entry is what opens the tab, or, while
+  there is no tab yet or no more, the item's card on the board.
+  Claude Code writes a question or a permission prompt to its transcript only once
+  it is answered, so while it waits the session reads as busy, not as
+  in a pending tool call, and its transcript cannot tell it apart from
+  a long tool call, a long think or a subagent at work
+  (`agents::claude::telemetry`, `agents::codex::telemetry`). The board
+  reads a session mid-turn in this order (`board::attention`, #530):
+
+  1. A Claude Code session's terminal title, from the same watch the
+     bell keeps
+     ([ADR-0028](#adr-0028--claude-codes-terminal-title-tells-when-it-waits-on-the-user)),
+     so the two can't disagree. While it spins the session works, a
+     subagent or a long tool call included, and nothing rings. Once it
+     has said `✳` for 2 s of a turn that goes on, the session *is
+     waiting*, and its card and the bell say so at once. The tab's own
+     *Needs attention* raises the OS notification for that stop, so
+     the board adds only its bell entry.
+  2. When the title says nothing about the turn, a write to one of the
+     session's subagent transcripts
+     (`<session-id>/subagents/agent-*.jsonl`) is something new, as a
+     write to its own transcript is. That covers a terminal without
+     the title (tmux, screen, zellij,
+     `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`), and a background subagent
+     that works on after the main turn ended: the title then says `✳`
+     and isn't read (#284). Claude Code v2.1.332 runs every subagent
+     in the background, so this is the case of #530.
+  3. A session that has gone three minutes mid-turn with nothing new
+     *may be waiting*. This is the rule for other CLIs, and for a
+     Claude Code session without a title to read.
+
+  The permission mode comes from the phase's agent profile; CodeScope
+  does not override it.
+* **Repair.** On a red check, a merge conflict, or a base branch the
+  pull request must catch up with, CodeScope sends the repair skill
+  into the session. A repair handles only that and leaves review
+  comments alone. At most two attempts in a row; a comment by someone
+  else with write access starts the count again. The session stops and
+  the dispatch *needs you* when a conflict involves a functional
+  choice, or when the
+  failure does not come from its branch (the base is red too, a flaky
+  test). Repairs run only while the pull request has no submitted
+  review, because a push after a review invalidates approvals.
+* **After review.** Review comments are the user's to handle in the
+  tab, or to hand back by moving the item to *Ready*, which starts a
+  review round in the same session; it repairs whatever is red or
+  conflicting as well. Until the first review is submitted, a
+  conversation comment on the agent's pull request by someone else
+  with write access is sent into the session. After that, every
+  comment waits for *Ready*, because a push after a review invalidates
+  approvals. "Someone else" leaves out the user: the agent posts as
+  them, and they steer their own session in its tab. Repairs and
+  forwarded comments are only for the pull request the dispatch
+  opened: a pull request item that no dispatch of the user's opened is
+  worked on only in the rounds a person's move starts.
+* **Cleanup.** Once the pull request is merged, or the issue is closed
+  without that, and no tab on the worktree works or holds typed text:
+  its tabs close, so the session goes to the history
+  ([ADR-0015](#adr-0015--closed-session-retention-policy-100-per-worktree-90-day-ttl)),
+  and the worktree and its local branch are removed. That happens only
+  when nothing there is its own: no uncommitted changes, and no commits,
+  on the branch or where the worktree stands, that neither the merged
+  head nor the remote's default branch holds. Otherwise nothing is
+  removed, and the row is marked with the reason. The branch CodeScope
+  linked on GitHub goes too while nothing was pushed to it; once
+  something was, it is left to the pull request. When GitHub refuses
+  that, the toast says the branch stays there. A worktree the user
+  removes by hand keeps both branches, as any removed worktree does.
+  When git refuses the removal, the card says why and the tabs are not
+  closed again. Moved by the user to a column that is not a trigger
+  column: no round starts, nothing more is sent into the session and
+  nothing is removed; what the round already produced is still
+  posted. CodeScope never stops an agent that is working. A tab running
+  a program whose turns CodeScope can't read, such as an agent CLI
+  without telemetry, counts as working until the user closes it; the
+  card asks for that.
+* **GitHub first, other hosts behind one seam.** The first version
+  supports GitHub through `gh` only. Board access (read a board, move
+  an item, link an item to a branch) sits behind one seam that does
+  not assume GitHub's *Done* workflow, linked branches, or a status
+  field with option ids. Gitea 28 and later has a REST API for boards
+  at repository, organisation and user level
+  ([release notes](https://blog.gitea.com/release-of-28.0.0/)).
+  Forgejo has no board API in a release yet. GitLab CE boards are
+  label lists. Gitea became the second host in
+  [ADR-0029](#adr-0029--gitea-is-a-second-board-host-through-tea).
+
+**Consequences:**
+
+* CodeScope writes to GitHub for the first time: statuses, assignees,
+  linked branches, findings, answers to decision points, the comment
+  that reports a pull request, a review round's reply on the pull
+  request, marking a draft ready, and asking the reviewers. Pull
+  requests and pushes come from the agent, so implementation needs an
+  agent that can run `gh`; research works with any agent that can
+  write a file.
+* A repository's skills steer every dispatch on it, for everyone on
+  the board, whichever tool starts the session.
+* Tools share a board safely as long as each follows the board
+  protocol, so working together with another tool starts with
+  agreeing on it.
+* Linked branches are in public preview. If they change, the worktree
+  row still holds the link, and the pull request says `Closes #N`
+  anyway, which other hosts understand as well. Either way only a
+  merge into the default branch closes the issue.
+* Every added board costs one GraphQL call per 30 s for as long as the
+  app runs.
+* The Bots inbox
+  ([ADR-0023](#adr-0023--bots-inbox-is-a-read-only-view-of-the-lab-control-plane))
+  stays as it is and is not part of this; a bot that takes board items
+  would be a decision of its own.
+* Screens are designed before any of this is built.
+
+## ADR-0028 — Claude Code's terminal title tells when it waits on the user
+
+**Date:** 2026-11-28
+**Status:** Accepted
+
+CodeScope reads a session's activity from its transcript. Claude Code
+(v2.1.332) doesn't always write a question to its transcript before it
+is answered: seen in auto mode after a tool call, the transcript stops
+at an `api-request` line, so the session reads as busy for as long as
+the question is open (#505). And every tool call is a pending tool
+call there, so the bell's *Needs attention* rang for a build running in
+a background tab, but not for that question.
+
+**Decision:** for a Claude Code tab, its terminal title decides a turn
+that its transcript says goes on (`agents::claude::title`,
+`apply_activity_notifications`).
+
+* Claude Code leads its title with `◐`/`◑` while it works, a running
+  tool included, and with `✳` once it stops: at the end of a turn, at a
+  question, at a permission prompt.
+* A busy session or a pending tool call whose title has said `✳` for
+  2 s of that turn waits on the user: the bell's *Needs attention*
+  rings for it, and while CodeScope isn't the active window an OS
+  notification does too. While the title spins it works, and nothing
+  rings. The 2 s pass over the end of a turn whose transcript hasn't
+  been read yet. They count from when the turn goes on, so a prompt
+  sent while `✳` is still up doesn't ring.
+* A question the transcript does have (the idle of #293) waits on the
+  user the same way, so both kinds ring alike. Its dot stays idle.
+* The title counts once it has spun in that session: inside tmux,
+  screen or zellij Claude Code leads with `✳` while it works too. It
+  doesn't count while only background agents work after the turn
+  ended (#284).
+* Other agents, and a title without one of these glyphs, keep the
+  transcript's state. Only their end of turn raises an OS
+  notification, because their pending tool call is every tool call.
+
+**Alternatives:**
+
+* *OSC 7501*, Claude Code's program-status sequence
+  (`state=working|blocked|…`): Claude Code sends it only to a terminal
+  that answers `OSC 7501 ; ?`. Under Windows' ConPTY that answer never
+  reaches it (`programStatus=no (probe: no reply to OSC 7501 ; ?)` in
+  its debug log), while CSI and DCS answers do.
+* *BEL:* with `preferredNotifChannel` at its default `auto`, Claude
+  Code sends nothing to a terminal it doesn't know. Changing that
+  setting is the user's, not CodeScope's, and `terminal_bell` would
+  ring at the end of every turn too.
+* *Busy with nothing new for some minutes*, like the board's *may be
+  waiting*: rings for every long build or long think, and minutes late.
+* *Reading the screen* for "Do you want to proceed?": text that changes
+  with Claude Code's releases.
+
+**Consequences:**
+
+* Relies on undocumented Claude Code details: the glyphs, and that it
+  titles its terminal at all (`CLAUDE_CODE_DISABLE_TERMINAL_TITLE`
+  turns that off). If they change, the title reads as unknown and the
+  bell falls back to the transcript: a question it doesn't have rings
+  nothing again, and every tool call rings.
+* *Needs attention* rings 2 s later than before for a permission
+  prompt.
+* A question the transcript doesn't have still shows a busy dot.
+* The board reads the same watch (ADR-0027, #530): a dispatched
+  session whose title stopped mid-turn *is waiting* at once, and one
+  whose title spins isn't, however long its transcript stays quiet.
+  Its three-minute rule is left for sessions without a title to read.
+
+## ADR-0029 — Gitea is a second board host, through `tea`
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+ADR-0027 put board access behind one seam so a second host could
+follow GitHub. Gitea 28 has a REST API for project boards at
+repository, organisation and user level; the research for #522 read
+Gitea 28.4.0 and `tea` 0.16.0 to see what it gives and what it lacks.
+The decision points of that research (B1 to B5) were answered A.
+
+**Decision:** a Gitea 28 board is a board CodeScope dispatches from,
+through the `BoardHost` seam (`board::host`) and its Gitea adapter
+(`board::gitea`).
+
+* **Sign-in (B1).** CodeScope calls the API with `tea api --login
+  <name>`, one process per call, as it calls `gh api` for GitHub. The
+  user signs in with `tea login add`; the board's settings keep the
+  login's name, URL and user (`BoardSettings.tea`), never a token. A
+  pasted board URL belongs to the login whose URL it starts with. The
+  agent works with the same login: `tea pr create --login <name>`, and
+  `tea api` for comments, reviews and permissions.
+* **Who moved an item (B2).** Gitea's timeline says who moved an item
+  on which board and when (`project_board`), not into which column. A
+  move is the newest `project_board` comment on that board, into the
+  column the board read finds the item in. There is none while the
+  item is in the board's default column, where Gitea puts items
+  without a comment, or when a `project` comment (put on or taken off
+  the board) is newer. Gitea 29's workflows will post their moves as
+  the person who triggered them, so on 29 and later every move counts
+  as a workflow's and starts nothing.
+* **Write access (B3).** Gitea tells only repository admins what
+  another user may do. Its refusal is an unknown, so a teammate's move
+  waits as *access unknown*, and their answers and comments are not
+  read, unless the user is an admin of the repository.
+* **Done (B4).** Gitea 28 moves nothing to Done; a person does. The
+  panel says so, and cleanup goes by the item's state, as it does on
+  GitHub.
+* **Versions (B5).** Gitea 28.0 and later. Forgejo, which has no API
+  for columns, and Gitea before 28 are refused with that reason.
+* **Ids.** A board is its API path (`orgs/<org>/projects/<id>`), an
+  item the API URL of its issue on that board, an issue or pull
+  request its web URL. A repository is `host/owner/name`, so a project
+  is found by a remote on that host whose path ends in `owner/name`.
+* **Times.** Gitea writes times in its own zone; the adapter turns
+  every one into UTC, or comparing them as text fails.
+* **Pull requests.** A draft is a title that starts with `WIP:` or
+  `[WIP]`; *mark ready* takes that off. Gitea says "not mergeable"
+  for every draft and while it checks, so that is a conflict only on a
+  pull request that is no draft and was not touched for two minutes.
+  Checks are the commit's combined status. *Behind* is never set:
+  Gitea shows the branch protection that asks for it to admins only.
+  Gitea links no branch to an issue, so the worktree row is the only
+  link, and `Closes #N` closes the issue on a merge into any branch.
+
+**Alternatives:**
+
+* *`reqwest` in-process with the token from `tea`'s `config.yml`*
+  (B1 B): faster, but needs a YAML parser and the system's
+  certificates, and fails for OAuth logins. It can replace the
+  transport later without touching the seam.
+* *A token of CodeScope's own in the OS credential store* (B1 C): a
+  second sign-in, and the agent still needs `tea`.
+* *Count a move only when CodeScope saw the item outside that column
+  first* (B2 B): safer against silent moves, but a move made while
+  CodeScope was closed would never start, unlike on GitHub.
+* *Wait until Gitea names the column in the timeline* (B2 C): a small
+  upstream change, but Gitea support would wait for a release with it.
+* *A list of trusted logins per board* (B3 B), and *anyone who can be
+  assigned* (B3 C), which in an organisation includes teams that can
+  only read.
+* *CodeScope moves its items to Done* (B4 B): a third kind of move in
+  the writing rule, for one host.
+
+**Consequences:**
+
+* A Gitea board costs one call per column (per 50 items) every 30 s,
+  plus a timeline read per item in a trigger column and about four
+  calls per dispatched pull request, each a `tea` process.
+* On Gitea 29 nothing dispatches until CodeScope reads its project
+  workflows and holds only moves into columns a workflow fills.
+* A pull request from a fork can't be pushed to: forks are matched for
+  github.com remotes only.
+* None of this was run against a live Gitea yet; the adapter is tested
+  against recorded API shapes from the 28.4.0 source.
+
+## ADR-0030 — Dev builds carry line tables, dependencies no debug info
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+Every dispatch worktree builds its own `target`, and with the default
+dev profile (`debug = 2` for every crate) a debug build of this
+repository took 8 to 9 GB. Three parallel dispatches with their live
+tests filled drive D: and broke dispatch starts and builds (#549,
+#550). Half of each target was debug info: `libgpui` alone is 220 MB
+with it and 45 MB without, and the incremental caches of the three
+workspace crates are full of it too.
+
+**Decision:** `[profile.dev]` has `debug = "line-tables-only"`, and
+`[profile.dev.package."*"]` has `debug = false`. Incremental builds
+stay on.
+
+Measured on Windows (#550), `cargo build --bin codescope` plus
+`cargo test --workspace --no-run` from an empty target:
+
+| Dev profile | Cold time | Size | Rebuild after an edit in `src/` / `core/` |
+|---|---|---|---|
+| `debug = 2` everywhere | 6:46 | 5.7 GB | 16 s / 79 s |
+| This decision | 5:10 | 2.8 GB | 10 s / 60 s |
+| `debug = false` everywhere | 5:00 | 2.6 GB | 13 s / 59 s |
+
+**Alternatives:**
+
+* *No debug info at all:* 0.2 GB smaller, but a panic's backtrace loses
+  the file and line in our own code.
+* *Full debug info in the workspace only:* 3.7 GB.
+* *No incremental builds:* saves another 0.9 GB per worktree after a
+  cold build, and more as the caches grow, but a rebuild after an edit
+  takes 30 to 50 s longer, and a dispatch session builds 5 to 13 times.
+* *sccache:* each worktree still holds its own copy of every rlib, so
+  it can't shrink `target`; it only saves time.
+* *One shared `build.build-dir`:* cargo locks it per build, so parallel
+  dispatches would wait for each other.
+
+**Consequences:**
+
+* A debugger shows no local variables. A backtrace keeps file and line
+  for our own frames, and for generic code that our crates instantiate;
+  code compiled inside a dependency shows its name only. Release and
+  `dist` builds have profiles of their own and don't change.
+* A `CARGO_PROFILE_DEV_*` variable or `--config profile…` on one
+  command gives the crates new hashes, so cargo builds them again next
+  to the first copy. `CLAUDE.md` says to leave the profile to
+  `Cargo.toml`.
+
+## ADR-0031 — Settings keeps per-agent overrides beside the profiles
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+ADR-0027 leaves a round's permission mode to the phase's agent profile,
+but nothing in CodeScope could set it (#529). `settings.agents` held
+whole `AgentProfile`s that replaced every built-in profile as soon as
+it held one, so passing `--permission-mode` meant writing out all six,
+and a fix to a built-in profile no longer reached that user. A resume
+never got `newSessionArgs`, so a resumed session lost the flag.
+
+**Decision:** *Settings → Agents* writes what the user changes per
+agent id to a root key of its own, `agentOverrides`
+(`{ "<id>": { "args": [...], "permissionMode": "<mode>" } }`), and
+`AgentRegistry::from_settings` lays it over the profiles.
+
+* `agents` merges by id: a profile with a built-in id replaces that
+  built-in, one with a new id is a custom agent next to them. An old
+  full list loads to the same profiles.
+* An override becomes the profile's `launch_args`: its `args`, then
+  `--permission-mode <mode>` when the profile's program is Claude Code.
+  Both command builders append `launch_args`, after the resume tokens
+  and the id on a resume, so every launch site carries them.
+* `newSessionArgs` stays new-session-only: a custom agent's init
+  arguments must not reach a resume.
+* An `isDefault` flag in the user's own `agents` list beats a
+  `defaultAgent` that the list leaves out, which is what an older
+  build did when the list replaced the built-ins. Picking a default in
+  the dialog clears the other flags in that list.
+* *Not set* passes no flag, so Claude Code's own `defaultMode` applies.
+  The chips offer `default`, `acceptEdits`, `auto`, `plan` and
+  `bypassPermissions`; Claude Code 2.1.332 lists `manual` and `dontAsk`
+  too, and still takes `default`.
+
+**Alternatives:**
+
+* *Partial entries in `agents`* (only `id` and the changed fields):
+  one list, but an older build can't parse such an entry, starts on
+  default settings without its boards, and `Settings::update` then
+  refuses to save. The dogfood slot runs builds from branches that can
+  be older than the file they read.
+* *The overrides written onto the profiles in `agents`*: that pins
+  every other field of a built-in profile again, and an older build
+  drops a field it doesn't know from a nested profile when it saves
+  anything; only the root, the boards and `notify` keep unknown keys.
+  `launchArgs` is a profile field for a hand-written profile; the
+  dialog never writes it.
+* *Reading the mode back out of free-text arguments*: fragile, and
+  can't tell *Not set* from a mode the user typed.
+
+**Consequences:**
+
+* A hand-written list that names only some agents now shows the
+  built-in ones it left out as well.
+* A list that still repeats `--permission-mode` and a mode picked in
+  Settings give Claude Code the flag twice; the guide says to remove
+  the list.
+* The extra arguments are typed into the shell as they are, so quotes
+  follow the shell's rules (PowerShell on Windows, `sh` elsewhere).
+
+## ADR-0032 — Status bar shows Claude plan usage from the CLI's OAuth endpoint
 
 **Date:** 2026-11-18
 **Status:** Accepted

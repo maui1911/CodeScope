@@ -79,9 +79,6 @@ pub struct ConfirmSpec {
     pub cancel_label: SharedString,
 }
 
-#[allow(dead_code)] // `confirm` + `with_cancel_label` exist on the API surface
-                    // for future callers; today every destructive site is a
-                    // `Destructive`-flavor dialog with the default "Cancel" label.
 impl ConfirmSpec {
     /// Shorthand for a reversible "Confirm" prompt.
     pub fn confirm(
@@ -191,6 +188,8 @@ impl AppShell {
         }
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+        // gpui hands the focus to the root's `track_focus` on the click that opened this.
+        window.prevent_default();
         self.confirm_dialog = Some(ConfirmDialogState::new(spec, tx, focus_handle));
         cx.notify();
         rx
@@ -384,6 +383,7 @@ impl AppShell {
             .items_center()
             .justify_center()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

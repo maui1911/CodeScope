@@ -477,6 +477,8 @@ pub fn process_new_lines(
             last_turn_duration,
             state,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             title,
         });
     }

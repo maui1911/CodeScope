@@ -1,0 +1,107 @@
+# Settings
+
+Every setting that changes how the board works. CodeScope keeps them in two files:
+
+- `settings.json` holds the agents, the boards, the dispatch limit, the free space a start needs
+  and the bells.
+- `projects.json` holds each project's settings and each dispatch's record on its worktree.
+
+| OS | Folder |
+| --- | --- |
+| Windows | `%APPDATA%\CodeScope\` |
+| macOS | `~/Library/Application Support/CodeScope/` |
+| Linux | `~/.config/CodeScope/` |
+
+A dev build started with `CODESCOPE_DEV` uses a folder of its own, such as `CodeScope.Dev`. See
+[Run a dev build next to the installed one](../how-to/second-dev-build.md).
+
+## Settings → Agents
+
+The page lists the agents. Click one to show its settings next to the list.
+
+| Label | Key in `settings.json` | Default | What it does |
+| --- | --- | --- | --- |
+| Default agent | `defaultAgent` | Claude Code | The agent a new session starts, and a project that doesn't pick one. |
+| Extra arguments | `agentOverrides.<id>.args` | none | Added to every new and resumed session of that agent, after its own arguments. CodeScope types the command into the shell, so quotes work the way the shell reads them. |
+| Permission mode | `agentOverrides.<id>.permissionMode` | Not set | Claude Code only. Adds `--permission-mode <mode>` to every new and resumed session. *Not set* leaves the mode to Claude Code's own settings. See [Set Claude Code's permission mode](../how-to/permission-mode.md). |
+
+A changed agent applies from the next session that starts or resumes; a session that runs keeps
+what it started with.
+
+## Settings → Boards
+
+| Label | Key in `settings.json` | Default | What it does |
+| --- | --- | --- | --- |
+| The sign-in banner | none | | Says whether `gh` is signed in and its token has the `project` scope. Without that scope, CodeScope can't move items. Shown while there is no board, or a GitHub board. |
+| Boards, *+ Add board*, *Remove* | `boards[].url`, `boards[].addedAt` | none | The boards CodeScope reads. Moves made before `addedAt` start nothing. |
+| The `tea` login of a Gitea board | `boards[].tea` | none | The `tea` login a Gitea board is read and moved with: its name, URL and user, never a token. *+ Add board* sets it. See [Add a Gitea board](../how-to/add-a-board.md#add-a-gitea-board). |
+| Dispatches at the same time | `dispatchLimit` | 3 | How many of your dispatches run at once. Items in Researching and In progress count. More [wait for a slot](card-states.md#waits-for-a-slot). |
+| Free space a start needs | `dispatchFreeSpaceGb` | 5 | GB a round needs free on the drive of its worktree, and of its repository when that is on another drive. With less, the item [waits for disk space](card-states.md#waits-for-disk-space). 0 turns the check off. |
+| Notify me when: Findings are ready | `notify.findings` | on | Rings [Findings are ready](notifications.md#findings-are-ready). |
+| Notify me when: A dispatch needs you | `notify.needsYou` | on | Rings [A dispatch needs you](notifications.md#a-dispatch-needs-you). |
+| Notify me when: A session may be waiting for you | `notify.mayBeWaiting` | on | Rings [A session may be waiting for you](notifications.md#a-session-may-be-waiting-for-you). |
+
+## Board settings
+
+*Board settings* in the board panel's header, per board:
+
+| Label | Key in `settings.json` | Default | What it does |
+| --- | --- | --- | --- |
+| Map columns | `boards[].columns`, `boards[].remappedAt` | by name | The column each role uses. See [Columns](columns.md#board-settings). |
+| Projects | `boards[].projects` | Ask every time | The project that works on items of a repository that several projects have a remote for. |
+
+## Project settings
+
+*Project settings…* in a repository project's context menu in the sidebar. These are yours, not
+the repository's: they live in `projects.json`, under the project's `dispatch` key. A field left
+empty keeps the default.
+
+| Section | Label | Key | Default | What it does |
+| --- | --- | --- | --- | --- |
+| SETUP | Setup command | `setupCommand` | Nothing runs | Runs in each new worktree whose default branch has no setup script, before the agent starts: with PowerShell on Windows, `sh -e` elsewhere. |
+| AGENTS | Research | `agents.research` | Project's agent | The CLI that runs the research round. |
+| AGENTS | Implementation | `agents.implementation` | Project's agent | The CLI that runs implementation, the review rounds and the repairs. |
+| SKILLS | Research | `skills.research` | `research` | The skill the research round tells the agent to use. |
+| SKILLS | Implementation | `skills.implement` | `implement` | The skill of the implementation round. |
+| SKILLS | Review | `skills.addressReview` | `address-review` | The skill of a review round. |
+| SKILLS | Repair | `skills.repair` | `repair` | The skill of a repair. |
+| REVIEWERS | Reviewers | `reviewers` | Nobody is asked | GitHub logins, or the repository's teams as `org/team`. Asked to review the pull request a dispatch opened each time CodeScope moves its item on to In review. |
+
+A skill name is lowercase letters, digits and single hyphens. A round keeps the agent it started
+with, so a changed agent applies from the next round. See
+[Set up a project for dispatch](../how-to/project-settings.md).
+
+## Agent profiles
+
+An agent profile is the command a tab runs, such as `claude`. CodeScope has six built in, and
+*Settings → Agents* keeps what you change per agent under `agentOverrides`, on top of the profile.
+A built-in profile you only gave arguments keeps following CodeScope.
+
+`settings.json` can also hold whole profiles under `agents`, which has no dialog:
+
+- A profile with the id of a built-in one replaces it whole, so later fixes to that built-in
+  profile no longer reach you.
+- A profile with a new id is a custom agent next to the built-in ones.
+- `isDefault` on a profile there makes it the default agent when `defaultAgent` names an agent the
+  list leaves out.
+
+| Key | What it does |
+| --- | --- |
+| `id` | The name `defaultAgent`, `agentOverrides` and a project's agents use. |
+| `command` | The program, such as `claude`. |
+| `newSessionArgs` | Arguments for a new session. A resumed session doesn't get them. |
+| `resumeArgs` | Arguments to resume when CodeScope knows no session id, such as `--continue`. |
+| `resumeByIdArgs` | Arguments to resume a session by id, such as `--resume`; the id follows the last one. |
+| `launchArgs` | Arguments for every session, new or resumed, after the ones above. *Extra arguments* and *Permission mode* come after these. |
+
+## Fixed values
+
+| Value | |
+| --- | --- |
+| 30 s | How often CodeScope reads each board, while it runs. |
+| 2 min | How long a move may take to show on the item's timeline before the card says [No move on its timeline](card-states.md#no-move-on-its-timeline). Also how long CodeScope waits before it tries a failed post, report or move again, or a start that couldn't reach its remote. |
+| 3 | How often a start that couldn't reach its remote tries again by itself, for one move. |
+| 2 s | How long Claude Code's terminal title says `✳` mid-turn before the session is [waiting for your answer](card-states.md#waiting-for-your-answer). |
+| 3 min | How long a session goes mid-turn with nothing new before it [may be waiting for you](card-states.md#may-be-waiting-for-you). |
+| 2 | Repairs in a row before the card says [Failed after two repairs](card-states.md#failed-after-two-repairs). |
+| 30 min | How long a setup may run before it stops the round. |

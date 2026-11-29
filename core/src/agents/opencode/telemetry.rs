@@ -366,6 +366,8 @@ fn build_snapshot(read: &SessionRead, title: Option<SessionTitle>) -> Option<Tel
         last_turn_duration,
         state,
         quiet_timeout: false,
+        busy_in_background: false,
+        awaiting_answer: false,
         title,
     })
 }

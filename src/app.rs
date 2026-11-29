@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use codescope_core::agents::claude::title as claude_title;
 use codescope_core::{
     AppPaths, FontSettings, LayoutState, ProjectsConfig, Session, SessionManager, Settings, Theme,
     WindowState, now_iso8601,
@@ -64,6 +65,7 @@ use crate::sidebar::{
 };
 use crate::theme;
 
+pub(crate) mod board_dispatch;
 mod claude_update;
 
 /// Pixel height of the bottom status bar. Shared between
@@ -270,6 +272,8 @@ struct Tab {
     /// as "this tab's session". Mirrors the `since` arg of
     /// `ClaudeSessionDiscovery.Watch`.
     spawned_at: SystemTime,
+    /// The same moment on the monotonic clock, for how long ago it was.
+    spawned_instant: Instant,
     /// Adopted agent session id, set once the agent-specific discovery
     /// scan returns a fresh transcript / message dir / session dir for
     /// this tab. `None` until the agent has written its first
@@ -305,6 +309,7 @@ struct Tab {
     /// dispatch — mirrors the `agentId` string the C#
     /// `MainViewModel.RegisterAgentTelemetry` branches on.
     agent_id: Option<codescope_core::AgentId>,
+    agent_profile_id: Option<String>,
 }
 
 impl Tab {
@@ -1024,7 +1029,7 @@ pub struct AppShell {
     /// Loaded user settings. Cloned into each new tab spawn so a
     /// future "reload settings" can swap this without disturbing
     /// already-running tabs.
-    settings: Arc<Settings>,
+    pub(crate) settings: Arc<Settings>,
     /// Active theme — chrome reads from this on every render. Kept
     /// in an `Arc` so swapping themes is a single pointer write.
     theme: Arc<Theme>,
@@ -1074,8 +1079,9 @@ pub struct AppShell {
     /// after each telemetry tick to match `telemetry_tails`, so a
     /// rotated/closed session doesn't leak.
     last_session_state: HashMap<String, codescope_core::SessionState>,
-    /// Cross-platform OS-toast notifier for the "turn complete"
-    /// signal. Port of C# `WindowsIdleToastNotifier`. Owns its own
+    claude_title_watches: HashMap<String, claude_title::TitleWatch>,
+    /// Cross-platform OS-toast notifier for the "turn complete" and
+    /// "needs attention" signals. Port of C# `WindowsIdleToastNotifier`. Owns its own
     /// 2 s per-session de-dupe so the FS-watcher and poll-fallback
     /// re-fires don't stack two toasts. Actual `Notification::show()`
     /// runs on the background executor in [`Self::apply_activity_notifications`]
@@ -1190,6 +1196,17 @@ pub struct AppShell {
     /// control plane. Kept fresh by the poll loop whether or not the
     /// panel is visible, so the sidebar badge stays current.
     pub(crate) bots: crate::bots_inbox::BotsInboxState,
+    pub(crate) show_board: bool,
+    pub(crate) board: crate::board_panel::BoardPanelState,
+    pub(crate) add_board_dialog: Option<crate::dialogs::add_board::AddBoardDialogState>,
+    pub(crate) project_settings_dialog:
+        Option<crate::dialogs::project_settings::ProjectSettingsDialogState>,
+    pub(crate) decide_dialog: Option<crate::dialogs::decide::DecideDialogState>,
+    pub(crate) pick_project_dialog:
+        Option<crate::dialogs::pick_project::PickProjectDialogState>,
+    pub(crate) clone_start_dialog: Option<crate::dialogs::clone_start::CloneStartDialogState>,
+    pub(crate) board_settings_dialog:
+        Option<crate::dialogs::board_settings::BoardSettingsDialogState>,
     /// Monotonic sequence for diff-viewer background requests, so a
     /// stale `git diff` result can never clobber a newer one.
     pub(crate) diff_request_seq: u64,
@@ -1268,10 +1285,12 @@ impl AppShell {
         // stop dispatching entirely until the user clicks something
         // (#270). Catch that here and hand focus back to the active
         // tab's terminal, falling back to the AppShell root handle so
-        // the chords keep working when no tab is open.
+        // the chords keep working when no tab is open or the board
+        // panel stands in for the tabs.
         cx.on_focus_lost(window, |this: &mut AppShell, window, cx| {
             let handle = this
                 .focused_tab_terminal_handle(cx)
+                .filter(|_| !this.show_board)
                 .unwrap_or_else(|| this.focus_handle.clone());
             handle.focus(window);
         })
@@ -1373,60 +1392,8 @@ impl AppShell {
                     //      unconditionally for explicit "New
                     //      session" / "New <agent> session" menu
                     //      rows).
-                    if !*force_new {
-                        // Tier 1: focus an already-open tab.
-                        let mut focus_target: Option<(usize, usize)> = None;
-                        for (g_idx, group) in this.groups.iter().enumerate() {
-                            for (t_idx, tab) in group.tabs.iter().enumerate() {
-                                if tab.working_directory.as_deref() == Some(working_directory.as_path()) {
-                                    focus_target = Some((g_idx, t_idx));
-                                    break;
-                                }
-                            }
-                            if focus_target.is_some() {
-                                break;
-                            }
-                        }
-                        if let Some((g_idx, t_idx)) = focus_target {
-                            this.activate_tab(g_idx, t_idx, window, cx);
-                            return;
-                        }
-
-                        // Tier 2: reopen the most-recent closed
-                        // session for this worktree. Path matching
-                        // goes through `paths_match` so a `\\`-vs-`/`
-                        // mismatch between the spawn event and the
-                        // persisted `worktree_path` doesn't drop the
-                        // history hit (same reason
-                        // `locate_project_for_path` uses it). Sort
-                        // by `closed_at` desc — newest first —
-                        // mirroring the sidebar's history disclosure
-                        // ordering so a double-click and the visible
-                        // top-of-history row stay in lockstep. ISO-
-                        // 8601 sorts lexicographically the same way
-                        // it sorts chronologically, so a plain str
-                        // cmp is enough.
-                        let wd_str = working_directory.to_string_lossy();
-                        let most_recent_closed = this
-                            .projects
-                            .projects
-                            .iter()
-                            .flat_map(|p| p.sessions.iter())
-                            .filter(|s| s.closed_at.is_some())
-                            .filter(|s| {
-                                codescope_core::path_canon::paths_match(
-                                    &s.worktree_path,
-                                    &wd_str,
-                                )
-                            })
-                            .max_by(|a, b| {
-                                a.closed_at.as_deref().cmp(&b.closed_at.as_deref())
-                            })
-                            .map(|s| s.id.clone());
-                        if let Some(session_id) = most_recent_closed {
-                            this.reopen_session(session_id, window, cx);
-                            return;
-                        }
+                    if !*force_new && this.focus_or_reopen(working_directory, window, cx) {
+                        return;
                     }
 
                     // Tier 3: spawn a fresh session. Reached when
@@ -1496,6 +1463,13 @@ impl AppShell {
                     let next = !this.show_bots;
                     this.set_show_bots(next, cx);
                 }
+                SidebarEvent::OpenBoard => {
+                    let next = !this.show_board;
+                    this.set_show_board(next, cx);
+                }
+                SidebarEvent::OpenBoardItem { board_url, item_id } => {
+                    this.open_board_item(board_url.clone(), item_id, cx);
+                }
                 SidebarEvent::ReopenSession { session_id } => {
                     this.reopen_session(session_id.clone(), window, cx);
                 }
@@ -1556,6 +1530,9 @@ impl AppShell {
                         window,
                         cx,
                     );
+                }
+                SidebarEvent::OpenProjectSettings { project_id } => {
+                    this.open_project_settings_dialog(project_id, window, cx);
                 }
                 SidebarEvent::OpenSettings => {
                     // Opened from the sidebar project context menu's
@@ -1907,6 +1884,7 @@ impl AppShell {
             text_blink_phase: true,
             notifications: crate::notifications::Notifications::new(),
             last_session_state: HashMap::new(),
+            claude_title_watches: HashMap::new(),
             idle_notifier: crate::idle_notifier::IdleNotifier::new(),
             window_active_cached: true,
             telemetry_tails: HashMap::new(),
@@ -1925,6 +1903,14 @@ impl AppShell {
             show_overview: false,
             show_bots: false,
             bots: crate::bots_inbox::BotsInboxState::default(),
+            show_board: false,
+            board: crate::board_panel::BoardPanelState::default(),
+            add_board_dialog: None,
+            project_settings_dialog: None,
+            decide_dialog: None,
+            pick_project_dialog: None,
+            clone_start_dialog: None,
+            board_settings_dialog: None,
             diff_viewer: None,
             diff_request_seq: 0,
             settings_dialog: None,
@@ -1939,6 +1925,7 @@ impl AppShell {
         shell.start_telemetry_poll(cx);
         shell.start_status_poll(cx);
         shell.start_bots_poll(cx);
+        shell.start_board_poll(window, cx);
         shell.start_agent_discovery_poll(cx);
         shell.schedule_taskbar_badge_init(cx);
         shell.start_text_blink(cx);
@@ -2294,6 +2281,9 @@ impl AppShell {
     /// re-paint nothing.
     fn any_text_input_visible(&self) -> bool {
         self.rename_dialog.is_some()
+            || self.add_board_dialog.is_some()
+            || self.project_settings_dialog.is_some()
+            || self.decide_dialog.is_some()
             || self.settings_dialog.is_some()
             || self.command_palette.is_some()
     }
@@ -3857,12 +3847,58 @@ impl AppShell {
         self.mirror_projects_to_sidebar(cx);
     }
 
+    fn focus_or_reopen(
+        &mut self,
+        working_directory: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let wanted = working_directory.to_string_lossy();
+        let open = self.groups.iter().enumerate().find_map(|(g_idx, group)| {
+            group
+                .tabs
+                .iter()
+                .position(|tab| {
+                    tab.working_directory.as_deref().is_some_and(|wd| {
+                        codescope_core::path_canon::paths_match(&wd.to_string_lossy(), &wanted)
+                    })
+                })
+                .map(|t_idx| (g_idx, t_idx))
+        });
+        if let Some((g_idx, t_idx)) = open {
+            self.activate_tab(g_idx, t_idx, window, cx);
+            return true;
+        }
+        let closed = SessionManager::last_closed_on(&self.projects, &wanted).map(|s| s.id.clone());
+        let Some(session_id) = closed else {
+            return false;
+        };
+        self.reopen_session(session_id, window, cx);
+        true
+    }
+
+    fn show_workspace(&mut self, cx: &mut Context<Self>) {
+        self.set_show_board(false, cx);
+        self.set_show_bots(false, cx);
+        self.set_show_overview(false, cx);
+    }
+
     pub(crate) fn reopen_session(
         &mut self,
         session_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reopen_session_with(session_id, None, window, cx);
+    }
+
+    fn reopen_session_with(
+        &mut self,
+        session_id: String,
+        launch: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         // Reload-then-mutate-then-save mirrors the pattern around
         // `allocate_session_id` / `soft_close_session`: a sidebar
         // write between two of ours can otherwise clobber the
@@ -3890,7 +3926,7 @@ impl AppShell {
                     ))),
                     cx,
                 );
-                return;
+                return None;
             }
         }
         let restored = match SessionManager::reopen(
@@ -3901,7 +3937,7 @@ impl AppShell {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("warning: SessionManager::reopen failed: {err:#}");
-                return;
+                return None;
             }
         };
         // Legacy / pre-PR-#223 rows come back with `agent_id = None`
@@ -4033,10 +4069,9 @@ impl AppShell {
             .agent_id
             .clone()
             .or_else(|| default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string()));
-        let auto_type: Option<SharedString> = resolved_agent_id
-            .as_deref()
-            .and_then(|id| self.agent_registry.get_by_id(id))
-            .and_then(|profile| {
+        let auto_type: Option<SharedString> = launch
+            .or_else(|| {
+                let profile = self.agent_registry.get_by_id(resolved_agent_id.as_deref()?)?;
                 codescope_core::build_resume_auto_type(
                     profile,
                     restored.agent_session_id.as_deref(),
@@ -4053,7 +4088,7 @@ impl AppShell {
             None,
             window,
             cx,
-        );
+        )
     }
 
     fn focused_group(&self) -> &Group {
@@ -4110,6 +4145,7 @@ impl AppShell {
         if value {
             self.close_diff_viewer(cx);
             self.set_show_bots(false, cx);
+            self.set_show_board(false, cx);
         }
         self.show_overview = value;
         // Push the new state into the sidebar so its footer
@@ -4193,6 +4229,7 @@ impl AppShell {
         let font_changed = self.settings.font != settings.font;
         self.settings = Arc::new(settings);
         self.theme = theme.clone();
+        self.agent_registry = agent_registry.clone();
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.apply_theme(theme, cx);
             sidebar.apply_agent_registry(agent_registry, cx);
@@ -4418,12 +4455,8 @@ impl AppShell {
         remote: Option<RemoteShellLaunch>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let mut env = HashMap::new();
-        env.insert("TERM".into(), "xterm-256color".into());
-        env.insert("COLORTERM".into(), "truecolor".into());
-        env.insert("TERM_PROGRAM".into(), "CodeScope".into());
-        env.insert("TERM_PROGRAM_VERSION".into(), "0.0.1".into());
+    ) -> Option<String> {
+        let env = tab_env();
 
         // Resolve working directory + tab title. Explicit args win;
         // otherwise pull project context from the sidebar — clone the
@@ -4545,7 +4578,7 @@ impl AppShell {
             Ok(b) => b,
             Err(err) => {
                 eprintln!("failed to spawn terminal backend: {err:#}");
-                return;
+                return None;
             }
         };
 
@@ -4644,16 +4677,18 @@ impl AppShell {
         group.tabs.push(Tab {
             id,
             remote_project_id,
-            session_id,
+            session_id: session_id.clone(),
             title,
             title_parts,
             terminal,
             working_directory: working_directory_for_tab,
             spawned_at: SystemTime::now(),
+            spawned_instant: Instant::now(),
             adopted_session_id,
             fired_session_ids: std::collections::HashSet::new(),
             adopted_by_guess: false,
             agent_id,
+            agent_profile_id: persist_agent_id.map(|id| id.to_string()),
         });
         let new_idx = group.tabs.len() - 1;
         self.activate_tab(group_idx, new_idx, window, cx);
@@ -4687,6 +4722,7 @@ impl AppShell {
             })
             .detach();
         }
+        Some(session_id)
     }
 
     /// Close the tab at `(group_idx, tab_idx)`. When the group's last
@@ -5237,6 +5273,7 @@ impl AppShell {
                     .child(
                         div()
                             .flex_grow()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -5419,7 +5456,13 @@ impl AppShell {
                     };
                     let title = entry.title.clone();
                     let detail = entry.detail.clone();
-                    let session_title = entry.session_title.clone();
+                    let session_title = match &entry.target {
+                        Some(crate::notifications::NotificationTarget::Tab(title)) => {
+                            Some(title.clone())
+                        }
+                        Some(crate::notifications::NotificationTarget::BoardItem { .. })
+                        | None => None,
+                    };
                     let timestamp =
                         crate::notifications::format_hhmm(entry.timestamp);
                     let has_divider = i > 0;
@@ -5466,23 +5509,29 @@ impl AppShell {
                                 // read. This is what the footer hint
                                 // ("Click an entry to jump to its
                                 // session.") promises.
-                                if let Some(session_title) =
-                                    this.notifications.activate(id)
-                                {
-                                    let target = this
-                                        .groups
-                                        .iter()
-                                        .enumerate()
-                                        .find_map(|(g_idx, group)| {
-                                            group
-                                                .tabs
-                                                .iter()
-                                                .position(|t| t.title == session_title)
-                                                .map(|t_idx| (g_idx, t_idx))
-                                        });
-                                    if let Some((g_idx, t_idx)) = target {
-                                        this.activate_tab(g_idx, t_idx, window, cx);
+                                use crate::notifications::NotificationTarget;
+                                match this.notifications.activate(id) {
+                                    Some(NotificationTarget::Tab(session_title)) => {
+                                        let target = this
+                                            .groups
+                                            .iter()
+                                            .enumerate()
+                                            .find_map(|(g_idx, group)| {
+                                                group
+                                                    .tabs
+                                                    .iter()
+                                                    .position(|t| t.title == session_title)
+                                                    .map(|t_idx| (g_idx, t_idx))
+                                            });
+                                        if let Some((g_idx, t_idx)) = target {
+                                            this.show_workspace(cx);
+                                            this.activate_tab(g_idx, t_idx, window, cx);
+                                        }
                                     }
+                                    Some(NotificationTarget::BoardItem { board_url, item_id }) => {
+                                        this.open_board_item(board_url, &item_id, cx);
+                                    }
+                                    None => {}
                                 }
                                 this.notifications.set_open(false);
                                 cx.notify();
@@ -5505,6 +5554,7 @@ impl AppShell {
                                 .flex()
                                 .flex_col()
                                 .flex_grow()
+                                .min_w(px(0.0))
                                 .child(
                                     div()
                                         .text_size(px(12.0))
@@ -5569,7 +5619,7 @@ impl AppShell {
             .pb(px(8.0))
             .text_size(px(10.5))
             .text_color(ink_dim)
-            .child("Click an entry to jump to its session.");
+            .child("Click an entry to go to its tab or card.");
 
         // Outer panel — 360 px wide, max-height 420 px, anchored
         // bottom-right above the status bar (mirroring the Popup
@@ -6439,6 +6489,24 @@ impl AppShell {
             row
         });
 
+        let board_segment = self.boards_count(cx).map(|count| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(ink_dim)
+                .child(div().child(count.running_text()))
+                .children(count.need_you_text().map(|text| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(div().child("·"))
+                        .child(div().text_color(theme::signal_review()).child(text))
+                }))
+        });
+
         // Empty-state tagline — `StatusEmptyVisible` in C# is
         // `Projects.Count == 0`, regardless of whether a tab is
         // focused. The session cluster yields to it below so the
@@ -6645,6 +6713,9 @@ impl AppShell {
                 clusters.push(usage_pieces);
             }
             if let Some(seg) = agent_segment {
+                clusters.push(vec![seg.into_any_element()]);
+            }
+            if let Some(seg) = board_segment {
                 clusters.push(vec![seg.into_any_element()]);
             }
             if let Some(gl) = group_label {
@@ -7315,9 +7386,14 @@ impl AppShell {
     ///
     /// - `* → PendingToolUse` (where previous state ≠ `PendingToolUse`)
     ///   → `SessionWaiting` "Needs attention" / "Agent paused on a tool
-    ///   prompt."
+    ///   prompt." For a Claude Code tab, its terminal title decides a
+    ///   turn that goes on, and a question in its transcript counts as
+    ///   waiting too (#505, `claude::title::TitleWatch`).
     /// - `(Busy | PendingToolUse) → Idle` → `SessionReady` "Ready" /
     ///   "Turn complete[ · <turn-duration>]".
+    ///
+    /// While the window isn't active, the end of a turn and a wait the
+    /// title or the transcript confirms also raise an OS toast.
     ///
     /// Suppresses the notification when the tab is the one the user is
     /// currently looking at (focused group's active tab) — bell noise
@@ -7354,6 +7430,8 @@ impl AppShell {
         // The String clone of the session id only happens on a real
         // transition, not on the 4× per second no-op poll.
         let mut state_updates: Vec<(String, codescope_core::SessionState)> = Vec::new();
+        let mut watch_updates: Vec<(String, claude_title::TitleWatch)> = Vec::new();
+        let now = Instant::now();
 
         for group in &self.groups {
             for tab in &group.tabs {
@@ -7364,7 +7442,17 @@ impl AppShell {
                     .get(sid)
                     .copied()
                     .unwrap_or(codescope_core::SessionState::Unknown);
-                let state = notified_state(&snap);
+                let title = tab
+                    .agent_id
+                    .filter(|agent| *agent == codescope_core::AgentId::Claude)
+                    .and_then(|_| tab.terminal.read(cx).title())
+                    .and_then(claude_title::title_activity);
+                let watch_before = self.claude_title_watches.get(sid).copied().unwrap_or_default();
+                let mut watch = watch_before;
+                let state = tracked_state(&snap, title, &mut watch, now);
+                if watch != watch_before {
+                    watch_updates.push((sid.to_string(), watch));
+                }
                 if prev == state {
                     continue;
                 }
@@ -7374,30 +7462,16 @@ impl AppShell {
                 // the immutable `&self.groups` borrow).
                 state_updates.push((sid.to_string(), state));
 
-                // OS-level "turn complete" toast: fires on
-                // `(Busy | PendingToolUse) → Idle` regardless of which
-                // tab is currently focused. The gate is "user is not
-                // looking at the app window" — there's no point
-                // pinging the OS if the user is already staring at
-                // CodeScope. Matches the C# `IdleNotifier` placement
-                // *before* the SelectedTab suppression check.
+                // OS-level toast for a finished turn or a confirmed
+                // wait, regardless of which tab is currently focused.
+                // The gate is "user is not looking at the app window" —
+                // there's no point pinging the OS if the user is
+                // already staring at CodeScope. Matches the C#
+                // `IdleNotifier` placement *before* the SelectedTab
+                // suppression check.
                 if !self.window_active_cached
-                    && matches!(
-                        (prev, state),
-                        (
-                            codescope_core::SessionState::Busy
-                                | codescope_core::SessionState::PendingToolUse,
-                            codescope_core::SessionState::Idle
-                        )
-                    )
+                    && let Some(detail) = os_toast_detail(prev, state, &snap, &watch)
                 {
-                    let detail = match snap.last_turn_duration {
-                        Some(d) => format!(
-                            "Turn complete · {}",
-                            codescope_core::ClaudeTranscriptTail::format_duration(d)
-                        ),
-                        None => "Turn complete.".to_string(),
-                    };
                     pending_toasts.push((
                         sid.to_string(),
                         tab.title.to_string(),
@@ -7412,7 +7486,7 @@ impl AppShell {
                     continue;
                 }
                 if let Some((kind, title, detail)) =
-                    classify_activity_transition(prev, &snap)
+                    classify_activity_transition(prev, state, snap.last_turn_duration)
                 {
                     pending.push(Pending {
                         kind,
@@ -7444,14 +7518,24 @@ impl AppShell {
         for (sid, state) in state_updates {
             self.last_session_state.insert(sid, state);
         }
+        for (sid, watch) in watch_updates {
+            if watch == claude_title::TitleWatch::default() {
+                self.claude_title_watches.remove(&sid);
+            } else {
+                self.claude_title_watches.insert(sid, watch);
+            }
+        }
         // Reap entries whose tail no longer exists (session closed or
         // rotated). Keeps the map bounded and resets first-observation
         // semantics for a re-adopted session.
         self.last_session_state
             .retain(|sid, _| self.telemetry_tails.contains_key(sid));
+        self.claude_title_watches
+            .retain(|sid, _| self.telemetry_tails.contains_key(sid));
 
         for p in pending {
-            self.push_notification(p.kind, p.title, p.detail, Some(p.session_title), cx);
+            let tab = crate::notifications::NotificationTarget::Tab(p.session_title);
+            self.push_notification(p.kind, p.title, p.detail, Some(tab), cx);
         }
     }
 
@@ -7466,10 +7550,10 @@ impl AppShell {
         kind: crate::notifications::NotificationKind,
         title: impl Into<SharedString>,
         detail: impl Into<SharedString>,
-        session_title: Option<SharedString>,
+        target: Option<crate::notifications::NotificationTarget>,
         cx: &mut Context<Self>,
     ) -> u64 {
-        let id = self.notifications.push(kind, title, detail, session_title);
+        let id = self.notifications.push(kind, title, detail, target);
         cx.notify();
         id
     }
@@ -7828,6 +7912,13 @@ impl AppShell {
         // Cmd on macOS, Ctrl elsewhere — gpui already maps `platform`
         // to the right modifier per OS, so we just check both.
         let app_mod = mods.control || mods.platform;
+
+        let plain = !app_mod && !mods.alt && !mods.shift;
+        if plain && key == "escape" && self.show_board && self.board.drawer.is_some() {
+            cx.stop_propagation();
+            self.close_item_drawer(cx);
+            return;
+        }
 
         // Alt-only chords drive group-focus navigation (Alt+Left /
         // Right cycle, Alt+1..9 jump). Mirrors C#'s
@@ -8545,7 +8636,7 @@ impl Render for AppShell {
             // this is the one label you want to catch at a glance. The
             // OS window title carries the same marker, see
             // `crate::window_title`.
-            .when(self.paths.dev_mode, |row| {
+            .when_some(self.paths.dev_marker(), |row, marker| {
                 row.child(
                     div()
                         .font(theme::font_mono())
@@ -8553,7 +8644,7 @@ impl Render for AppShell {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::accent(&theme))
                         .flex_none()
-                        .child("[dev]"),
+                        .child(marker),
                 )
             })
             // Flex filler so the version slug pushes to the right edge
@@ -8583,7 +8674,10 @@ impl Render for AppShell {
         // target (the group grid below) is hidden. Render an empty
         // placeholder so the caption row keeps the same layout
         // footprint but doesn't surface stale tab affordances.
-        let tab_strip_inline = if self.show_overview || self.show_bots || self.diff_viewer.is_some()
+        let tab_strip_inline = if self.show_overview
+            || self.show_bots
+            || self.show_board
+            || self.diff_viewer.is_some()
         {
             div()
                 .flex()
@@ -8662,6 +8756,8 @@ impl Render for AppShell {
             self.render_overview(&theme, cx).into_any_element()
         } else if self.show_bots {
             self.render_bots_inbox(&theme, cx).into_any_element()
+        } else if self.show_board {
+            self.render_board_panel(&theme, cx)
         } else if projects_empty {
             // First-run hero takes over the work area whenever no
             // projects are registered. Mirrors the C# `Sidebar.IsEmpty`
@@ -8793,6 +8889,12 @@ impl Render for AppShell {
             .children(self.render_command_palette(window, &theme, cx))
             .children(self.render_settings_dialog(window, &theme, cx))
             .children(self.render_rename_dialog(window, &theme, cx))
+            .children(self.render_add_board_dialog(window, &theme, cx))
+            .children(self.render_project_settings_dialog(window, &theme, cx))
+            .children(self.render_decide_dialog(window, &theme, cx))
+            .children(self.render_pick_project_dialog(window, &theme, cx))
+            .children(self.render_clone_start_dialog(window, &theme, cx))
+            .children(self.render_board_settings_dialog(window, &theme, cx))
             .children(self.render_confirm_dialog(window, &theme, cx))
     }
 }
@@ -8998,11 +9100,13 @@ impl AppShell {
                 // Live-apply: rewrite settings.theme, persist, and
                 // re-resolve through `apply_settings` so the chrome
                 // and the sidebar repaint immediately.
-                let mut next = (*self.settings).clone();
-                next.theme = id.clone();
-                if let Err(err) = next.save(&self.paths) {
-                    eprintln!("warning: failed to persist theme change: {err:#}");
-                }
+                let next = Settings::update(&self.paths, |settings| settings.theme = id.clone())
+                    .unwrap_or_else(|err| {
+                        eprintln!("warning: failed to persist theme change: {err:#}");
+                        let mut next = (*self.settings).clone();
+                        next.theme = id.clone();
+                        next
+                    });
                 self.apply_settings(next, cx);
                 self.push_toast(
                     ToastKind::Ok,
@@ -9029,6 +9133,10 @@ impl AppShell {
                 BuiltInCommand::ToggleBotsInbox => {
                     let next = !self.show_bots;
                     self.set_show_bots(next, cx);
+                }
+                BuiltInCommand::ToggleBoard => {
+                    let next = !self.show_board;
+                    self.set_show_board(next, cx);
                 }
                 BuiltInCommand::ToggleSidebar => {
                     self.toggle_sidebar(cx);
@@ -9102,6 +9210,7 @@ impl AppShell {
             BuiltInCommand::ToggleOverview,
             BuiltInCommand::ToggleDiffViewer,
             BuiltInCommand::ToggleBotsInbox,
+            BuiltInCommand::ToggleBoard,
             BuiltInCommand::NewProject,
             BuiltInCommand::OpenSettings,
             BuiltInCommand::ReloadTheme,
@@ -10206,41 +10315,85 @@ fn notified_state(snap: &codescope_core::TelemetrySnapshot) -> codescope_core::S
     if snap.quiet_timeout { codescope_core::SessionState::Busy } else { snap.state }
 }
 
+fn tab_env() -> HashMap<String, String> {
+    HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        ("TERM_PROGRAM".into(), "CodeScope".into()),
+        ("TERM_PROGRAM_VERSION".into(), "0.0.1".into()),
+        ("CODESCOPE_DEV".into(), String::new()),
+    ])
+}
+
+fn tracked_state(
+    snap: &codescope_core::TelemetrySnapshot,
+    title: Option<claude_title::TitleActivity>,
+    watch: &mut claude_title::TitleWatch,
+    now: Instant,
+) -> codescope_core::SessionState {
+    let state = if snap.awaiting_answer {
+        codescope_core::SessionState::PendingToolUse
+    } else {
+        notified_state(snap)
+    };
+    let title = title.filter(|_| snap.awaiting_answer || !snap.busy_in_background);
+    watch.state_at(state, title, now)
+}
+
+fn os_toast_detail(
+    prev: codescope_core::SessionState,
+    state: codescope_core::SessionState,
+    snap: &codescope_core::TelemetrySnapshot,
+    watch: &claude_title::TitleWatch,
+) -> Option<String> {
+    use codescope_core::SessionState::*;
+    let waits_on_user = snap.awaiting_answer || watch.saw_stop();
+    match (prev, state) {
+        (Busy | PendingToolUse, Idle) => Some(turn_complete_detail(snap.last_turn_duration)),
+        (p, PendingToolUse) if p != PendingToolUse && waits_on_user => {
+            Some("Needs attention.".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn turn_complete_detail(last_turn_duration: Option<Duration>) -> String {
+    match last_turn_duration {
+        Some(d) => format!(
+            "Turn complete · {}",
+            codescope_core::ClaudeTranscriptTail::format_duration(d)
+        ),
+        None => "Turn complete.".to_string(),
+    }
+}
+
 /// Pure transition classifier for the bell notification — extracted so
 /// the small state machine can be unit-tested without an `AppShell`.
 ///
-/// Returns `Some((kind, title, detail))` when the `prev → snap.state`
+/// Returns `Some((kind, title, detail))` when the `prev → state`
 /// transition warrants a bell entry, `None` otherwise. The set of
 /// firing transitions mirrors C#
 /// `MainViewModel.PushActivityNotification`.
 fn classify_activity_transition(
     prev: codescope_core::SessionState,
-    snap: &codescope_core::TelemetrySnapshot,
+    state: codescope_core::SessionState,
+    last_turn_duration: Option<Duration>,
 ) -> Option<(crate::notifications::NotificationKind, &'static str, String)> {
     use codescope_core::SessionState::*;
-    if prev == snap.state {
+    if prev == state {
         return None;
     }
-    match (prev, snap.state) {
+    match (prev, state) {
         (p, PendingToolUse) if p != PendingToolUse => Some((
             crate::notifications::NotificationKind::SessionWaiting,
             "Needs attention",
             "Agent paused on a tool prompt.".to_string(),
         )),
-        (Busy | PendingToolUse, Idle) => {
-            let detail = match snap.last_turn_duration {
-                Some(d) => format!(
-                    "Turn complete · {}",
-                    codescope_core::ClaudeTranscriptTail::format_duration(d)
-                ),
-                None => "Turn complete.".to_string(),
-            };
-            Some((
-                crate::notifications::NotificationKind::SessionReady,
-                "Ready",
-                detail,
-            ))
-        }
+        (Busy | PendingToolUse, Idle) => Some((
+            crate::notifications::NotificationKind::SessionReady,
+            "Ready",
+            turn_complete_detail(last_turn_duration),
+        )),
         _ => None,
     }
 }
@@ -10899,6 +11052,7 @@ mod tests {
                 new_session_args: vec!["--init".into(), "fresh".into()],
                 session_id_flag: None,
                 resume_by_id_args: vec![],
+                launch_args: vec![],
                 is_default: true,
                 icon: None,
                 context_window_tokens: 0,
@@ -10939,25 +11093,23 @@ mod tests {
             last_turn_duration: None,
             state,
             quiet_timeout: false,
+            busy_in_background: false,
+            awaiting_answer: false,
             title: None,
         }
     }
 
     #[test]
     fn classify_activity_transition_returns_none_when_state_unchanged() {
-        let snap = snap_with_state(codescope_core::SessionState::Busy);
-        assert!(classify_activity_transition(codescope_core::SessionState::Busy, &snap).is_none());
+        use codescope_core::SessionState::*;
+        assert!(classify_activity_transition(Busy, Busy, None).is_none());
     }
 
     #[test]
     fn classify_activity_transition_fires_waiting_on_entry_to_pending_tool_use() {
-        let snap = snap_with_state(codescope_core::SessionState::PendingToolUse);
-        for prev in [
-            codescope_core::SessionState::Unknown,
-            codescope_core::SessionState::Idle,
-            codescope_core::SessionState::Busy,
-        ] {
-            let out = classify_activity_transition(prev, &snap);
+        use codescope_core::SessionState::*;
+        for prev in [Unknown, Idle, Busy] {
+            let out = classify_activity_transition(prev, PendingToolUse, None);
             let (kind, title, detail) = out.expect("should fire SessionWaiting");
             assert_eq!(kind, crate::notifications::NotificationKind::SessionWaiting);
             assert_eq!(title, "Needs attention");
@@ -10967,20 +11119,15 @@ mod tests {
 
     #[test]
     fn classify_activity_transition_does_not_re_fire_pending_to_pending() {
-        let snap = snap_with_state(codescope_core::SessionState::PendingToolUse);
-        // Same state ⇒ None (state-unchanged guard covers it).
-        assert!(
-            classify_activity_transition(codescope_core::SessionState::PendingToolUse, &snap)
-                .is_none()
-        );
+        use codescope_core::SessionState::*;
+        assert!(classify_activity_transition(PendingToolUse, PendingToolUse, None).is_none());
     }
 
     #[test]
     fn classify_activity_transition_fires_ready_on_busy_to_idle() {
-        let snap = snap_with_state(codescope_core::SessionState::Idle);
+        use codescope_core::SessionState::*;
         let (kind, title, detail) =
-            classify_activity_transition(codescope_core::SessionState::Busy, &snap)
-                .expect("should fire SessionReady");
+            classify_activity_transition(Busy, Idle, None).expect("should fire SessionReady");
         assert_eq!(kind, crate::notifications::NotificationKind::SessionReady);
         assert_eq!(title, "Ready");
         assert_eq!(detail, "Turn complete.");
@@ -11003,44 +11150,36 @@ mod tests {
         // still there, so "Ready" fires.
         let prev = notified_state(&timed_out);
         assert_ne!(prev, notified_state(&ended));
-        let (kind, _, _) =
-            classify_activity_transition(prev, &ended).expect("should fire SessionReady");
+        let (kind, _, _) = classify_activity_transition(prev, notified_state(&ended), None)
+            .expect("should fire SessionReady");
         assert_eq!(kind, crate::notifications::NotificationKind::SessionReady);
     }
 
     #[test]
     fn classify_activity_transition_fires_ready_on_pending_to_idle() {
-        let snap = snap_with_state(codescope_core::SessionState::Idle);
-        let out = classify_activity_transition(
-            codescope_core::SessionState::PendingToolUse,
-            &snap,
-        );
+        use codescope_core::SessionState::*;
+        let out = classify_activity_transition(PendingToolUse, Idle, None);
         let (kind, _, _) = out.expect("should fire SessionReady");
         assert_eq!(kind, crate::notifications::NotificationKind::SessionReady);
     }
 
     #[test]
     fn classify_activity_transition_appends_turn_duration_when_available() {
-        let mut snap = snap_with_state(codescope_core::SessionState::Idle);
-        snap.last_turn_duration = Some(std::time::Duration::from_secs(75));
-        let (_, _, detail) =
-            classify_activity_transition(codescope_core::SessionState::Busy, &snap).unwrap();
+        use codescope_core::SessionState::*;
+        let turn = Some(Duration::from_secs(75));
+        let (_, _, detail) = classify_activity_transition(Busy, Idle, turn).unwrap();
         // 75 s → "1m 15s" per `ClaudeTranscriptTail::format_duration`.
         assert_eq!(detail, "Turn complete · 1m 15s");
     }
 
     #[test]
     fn classify_activity_transition_unknown_to_idle_or_busy_is_silent() {
+        use codescope_core::SessionState::*;
         // First observation in Idle / Busy must NOT fire — only
         // PendingToolUse on first observation is loud (matches C#).
-        for st in [
-            codescope_core::SessionState::Idle,
-            codescope_core::SessionState::Busy,
-        ] {
-            let snap = snap_with_state(st);
+        for st in [Idle, Busy] {
             assert!(
-                classify_activity_transition(codescope_core::SessionState::Unknown, &snap)
-                    .is_none(),
+                classify_activity_transition(Unknown, st, None).is_none(),
                 "Unknown → {:?} should be silent",
                 st
             );
@@ -11049,9 +11188,165 @@ mod tests {
 
     #[test]
     fn classify_activity_transition_idle_to_busy_is_silent() {
-        let snap = snap_with_state(codescope_core::SessionState::Busy);
-        assert!(
-            classify_activity_transition(codescope_core::SessionState::Idle, &snap).is_none()
-        );
+        use codescope_core::SessionState::*;
+        assert!(classify_activity_transition(Idle, Busy, None).is_none());
+    }
+
+    #[test]
+    fn a_tab_s_shell_starts_outside_the_dev_slot_codescope_runs_in() {
+        let env = tab_env();
+        assert_eq!(env.get("CODESCOPE_DEV").map(String::as_str), Some(""));
+        assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("CodeScope"));
+    }
+
+    fn notices(steps: &[(codescope_core::TelemetrySnapshot, &str, u64)]) -> Vec<String> {
+        let start = Instant::now();
+        let mut watch = claude_title::TitleWatch::default();
+        let mut prev = codescope_core::SessionState::Unknown;
+        let mut notices = Vec::new();
+        for (snap, title, secs) in steps {
+            let title = claude_title::title_activity(title);
+            let now = start + Duration::from_secs(*secs);
+            let state = tracked_state(snap, title, &mut watch, now);
+            if let Some((_, bell, _)) = classify_activity_transition(prev, state, None) {
+                notices.push(format!("bell {bell}"));
+            }
+            if prev != state
+                && let Some(toast) = os_toast_detail(prev, state, snap, &watch)
+            {
+                notices.push(format!("toast {toast}"));
+            }
+            prev = state;
+        }
+        notices
+    }
+
+    const WAITS: [&str; 4] =
+        ["bell Needs attention", "toast Needs attention.", "bell Ready", "toast Turn complete."];
+    const ENDS: [&str; 2] = ["bell Ready", "toast Turn complete."];
+
+    #[test]
+    fn a_question_claude_code_keeps_out_of_its_transcript_needs_attention() {
+        use codescope_core::SessionState::*;
+        let timed_out = codescope_core::TelemetrySnapshot {
+            quiet_timeout: true,
+            ..snap_with_state(Idle)
+        };
+        let steps = [
+            (snap_with_state(Busy), "◐ Red or blue question", 0),
+            (snap_with_state(Busy), "✳ Red or blue question", 5),
+            (snap_with_state(Busy), "✳ Red or blue question", 6),
+            (snap_with_state(Busy), "✳ Red or blue question", 7),
+            (timed_out.clone(), "✳ Red or blue question", 60),
+            (timed_out, "✳ Red or blue question", 120),
+            (snap_with_state(Busy), "◑ Red or blue question", 121),
+            (snap_with_state(Idle), "✳ Red or blue question", 130),
+        ];
+        assert_eq!(notices(&steps), WAITS);
+    }
+
+    #[test]
+    fn a_question_in_the_transcript_needs_attention_too() {
+        use codescope_core::SessionState::*;
+        let asks = codescope_core::TelemetrySnapshot {
+            awaiting_answer: true,
+            ..snap_with_state(Idle)
+        };
+        let steps = [
+            (snap_with_state(Busy), "◐ Red or blue question", 0),
+            (asks.clone(), "✳ Red or blue question", 3),
+            (asks, "✳ Red or blue question", 5),
+            (snap_with_state(Busy), "◑ Red or blue question", 30),
+            (snap_with_state(Idle), "✳ Red or blue question", 40),
+        ];
+        assert_eq!(notices(&steps), WAITS);
+    }
+
+    #[test]
+    fn a_tool_that_runs_while_the_title_spins_does_not_need_attention() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "◐ Create note.txt file", 0),
+            (snap_with_state(PendingToolUse), "◑ Create note.txt file", 1),
+            (snap_with_state(PendingToolUse), "◐ Create note.txt file", 25),
+            (snap_with_state(Busy), "◑ Create note.txt file", 26),
+            (snap_with_state(Busy), "✳ Create note.txt file", 30),
+            (snap_with_state(Idle), "✳ Create note.txt file", 31),
+        ];
+        assert_eq!(notices(&steps), ENDS);
+    }
+
+    #[test]
+    fn a_prompt_sent_after_a_long_idle_does_not_need_attention() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "◐ Create note.txt file", 0),
+            (snap_with_state(Idle), "✳ Create note.txt file", 10),
+            (snap_with_state(Busy), "✳ Create note.txt file", 300),
+            (snap_with_state(Busy), "◐ Create note.txt file", 301),
+            (snap_with_state(Idle), "✳ Create note.txt file", 320),
+        ];
+        assert_eq!(notices(&steps), [ENDS, ENDS].concat());
+    }
+
+    #[test]
+    fn a_permission_prompt_needs_attention_once_the_title_has_stopped() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "◐ Create note.txt file", 0),
+            (snap_with_state(PendingToolUse), "✳ Create note.txt file", 4),
+            (snap_with_state(PendingToolUse), "✳ Create note.txt file", 5),
+            (snap_with_state(PendingToolUse), "✳ Create note.txt file", 6),
+            (snap_with_state(Busy), "◐ Create note.txt file", 40),
+            (snap_with_state(Idle), "✳ Create note.txt file", 50),
+        ];
+        assert_eq!(notices(&steps), WAITS);
+    }
+
+    #[test]
+    fn background_agents_that_outlive_the_turn_do_not_need_attention() {
+        use codescope_core::SessionState::*;
+        let in_background = codescope_core::TelemetrySnapshot {
+            busy_in_background: true,
+            ..snap_with_state(Busy)
+        };
+        let steps = [
+            (snap_with_state(Busy), "◐ Review the branch", 0),
+            (in_background.clone(), "✳ Review the branch", 10),
+            (in_background, "✳ Review the branch", 300),
+            (snap_with_state(Busy), "✳ Review the branch", 301),
+            (snap_with_state(Busy), "◑ Review the branch", 302),
+            (snap_with_state(Idle), "✳ Review the branch", 320),
+        ];
+        assert_eq!(notices(&steps), ENDS);
+    }
+
+    #[test]
+    fn background_agents_that_outlive_the_turn_leave_the_board_to_their_transcripts() {
+        use codescope_core::SessionState::*;
+        let in_background = codescope_core::TelemetrySnapshot {
+            busy_in_background: true,
+            ..snap_with_state(Busy)
+        };
+        let start = Instant::now();
+        let mut watch = claude_title::TitleWatch::default();
+        let spins = claude_title::title_activity("◐ Review the branch");
+        tracked_state(&snap_with_state(Busy), spins, &mut watch, start);
+        assert_eq!(watch.turn(), Some(claude_title::TitleTurn::Works));
+        let stopped = claude_title::title_activity("✳ Review the branch");
+        let later = start + Duration::from_secs(300);
+        tracked_state(&in_background, stopped, &mut watch, later);
+        assert_eq!(watch.turn(), None);
+    }
+
+    #[test]
+    fn an_agent_without_a_title_glyph_rings_on_its_transcript_and_toasts_only_its_end() {
+        use codescope_core::SessionState::*;
+        let steps = [
+            (snap_with_state(Busy), "codex", 0),
+            (snap_with_state(PendingToolUse), "codex", 1),
+            (snap_with_state(Idle), "codex", 30),
+        ];
+        assert_eq!(notices(&steps), ["bell Needs attention", ENDS[0], ENDS[1]]);
     }
 }

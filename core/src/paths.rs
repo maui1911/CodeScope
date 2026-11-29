@@ -7,7 +7,8 @@
 //!
 //! Dev mode (`CODESCOPE_DEV=1`) shifts every directory to a
 //! `*.Dev`-suffixed sibling so a developer running `cargo run` doesn't
-//! step on the v0.x C# build's `projects.json` or `layout.json`. The
+//! step on the installed build's `projects.json` or `layout.json`, and
+//! `CODESCOPE_DEV=<name>` to a `*.Dev.<name>` sibling of its own. The
 //! Claude telemetry tail at `~/.claude/projects/…` is shared by design
 //! — two FSWatchers, no state conflict.
 
@@ -18,10 +19,14 @@ use std::path::{Path, PathBuf};
 /// them).
 #[derive(Debug, Clone)]
 pub struct AppPaths {
-    /// `true` if the process was launched with `CODESCOPE_DEV=1`.
+    /// `true` if the process was launched with `CODESCOPE_DEV` set to
+    /// anything but empty or `0`.
     pub dev_mode: bool,
-    /// The folder name we stamp into `%APPDATA%` / `%LOCALAPPDATA%`.
-    /// Either `CodeScope` or `CodeScope.Dev`.
+    /// The dev slot's name when `CODESCOPE_DEV` holds one rather than `1`, with every character
+    /// but ASCII letters, digits, `-` and `_` turned into `-`, at most 32 long.
+    pub dev_name: Option<String>,
+    /// The folder name we stamp into `%APPDATA%` / `%LOCALAPPDATA%`:
+    /// `CodeScope`, `CodeScope.Dev`, or `CodeScope.Dev.<dev_name>`.
     pub app_folder: String,
     /// `%APPDATA%\<app_folder>` on Windows;
     /// `~/.config/<app_folder>` on Linux;
@@ -40,17 +45,35 @@ impl AppPaths {
     /// Resolve once, against the current process env. Idempotent — call
     /// from `main()` and pass the result around.
     pub fn detect() -> Self {
-        let dev_mode = std::env::var_os("CODESCOPE_DEV")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false);
-        let app_folder = if dev_mode { "CodeScope.Dev" } else { "CodeScope" }.to_string();
-        let config_dir = config_root().join(&app_folder);
-        let state_dir = state_root().join(&app_folder);
+        let value = std::env::var_os("CODESCOPE_DEV");
+        let value = value.as_deref().map(|v| v.to_string_lossy());
+        Self::resolve(value.as_deref(), &config_root(), &state_root())
+    }
+
+    fn resolve(dev_value: Option<&str>, config_root: &Path, state_root: &Path) -> Self {
+        let dev_mode = dev_value.is_some_and(|v| !v.is_empty() && v != "0");
+        let dev_name = dev_value.filter(|v| dev_mode && *v != "1").map(slot_name);
+        let app_folder = match (&dev_name, dev_mode) {
+            (Some(name), _) => format!("CodeScope.Dev.{name}"),
+            (None, true) => "CodeScope.Dev".to_string(),
+            (None, false) => "CodeScope".to_string(),
+        };
         Self {
             dev_mode,
+            dev_name,
+            config_dir: config_root.join(&app_folder),
+            state_dir: state_root.join(&app_folder),
             app_folder,
-            config_dir,
-            state_dir,
+        }
+    }
+
+    /// The marker a dev build shows in its window title and next to its wordmark: `[dev]`, or
+    /// `[dev <name>]` for a named slot; `None` for the installed build.
+    pub fn dev_marker(&self) -> Option<String> {
+        match (&self.dev_name, self.dev_mode) {
+            (Some(name), _) => Some(format!("[dev {name}]")),
+            (None, true) => Some("[dev]".to_string()),
+            (None, false) => None,
         }
     }
 
@@ -77,11 +100,8 @@ impl AppPaths {
     /// C# build used `Global\`, which was system-wide; the `Local\`
     /// scope matches the stated per-session intent.)
     pub fn single_instance_mutex(&self) -> String {
-        if self.dev_mode {
-            "Local\\CodeScope.SingleInstance.Dev".to_string()
-        } else {
-            "Local\\CodeScope.SingleInstance".to_string()
-        }
+        let slot = self.app_folder.strip_prefix("CodeScope").unwrap_or_default();
+        format!("Local\\CodeScope.SingleInstance{slot}")
     }
 
     /// Make sure the config + state directories exist. Cheap;
@@ -131,11 +151,23 @@ fn state_root() -> PathBuf {
         .unwrap_or_else(|| home_or_temp().join(".local").join("state"))
 }
 
+fn slot_name(value: &str) -> String {
+    value
+        .chars()
+        .take(32)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect()
+}
+
 fn home_or_temp() -> PathBuf {
+    home_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+/// The user's home folder: `HOME`, else `USERPROFILE`.
+pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// Test helper: build an `AppPaths` rooted at an arbitrary directory.
@@ -143,15 +175,7 @@ fn home_or_temp() -> PathBuf {
 /// `%APPDATA%`.
 #[doc(hidden)]
 pub fn rooted_for_tests(dev_mode: bool, root: &Path) -> AppPaths {
-    let app_folder = if dev_mode { "CodeScope.Dev" } else { "CodeScope" }.to_string();
-    let config_dir = root.join("config").join(&app_folder);
-    let state_dir = root.join("state").join(&app_folder);
-    AppPaths {
-        dev_mode,
-        app_folder,
-        config_dir,
-        state_dir,
-    }
+    AppPaths::resolve(dev_mode.then_some("1"), &root.join("config"), &root.join("state"))
 }
 
 #[cfg(test)]
@@ -230,16 +254,65 @@ mod tests {
         paths.ensure_dirs().expect("ensure_dirs is idempotent");
     }
 
+    fn slot(value: Option<&str>) -> AppPaths {
+        AppPaths::resolve(value, Path::new("config"), Path::new("state"))
+    }
+
     #[test]
-    fn detect_observes_current_dev_env_var() {
-        // detect() reads CODESCOPE_DEV. We deliberately do *not* mutate
-        // the process env here — that would race with other tests under
-        // parallel `cargo test`. Instead, just check the contract:
-        // detect() must produce app_folder == "CodeScope" when dev_mode
-        // is false, and "CodeScope.Dev" when dev_mode is true,
-        // regardless of which mode the test runner happens to be in.
-        let paths = AppPaths::detect();
-        let expected_folder = if paths.dev_mode { "CodeScope.Dev" } else { "CodeScope" };
-        assert_eq!(paths.app_folder, expected_folder);
+    fn one_is_the_dev_slot_it_always_was() {
+        let dev = slot(Some("1"));
+        assert!(dev.dev_mode);
+        assert_eq!(dev.dev_name, None);
+        assert_eq!(dev.app_folder, "CodeScope.Dev");
+        assert_eq!(dev.config_dir, Path::new("config").join("CodeScope.Dev"));
+        assert_eq!(dev.state_dir, Path::new("state").join("CodeScope.Dev"));
+        assert_eq!(dev.single_instance_mutex(), "Local\\CodeScope.SingleInstance.Dev");
+        assert_eq!(dev.dev_marker().as_deref(), Some("[dev]"));
+    }
+
+    #[test]
+    fn a_name_is_a_dev_slot_of_its_own() {
+        let dogfood = slot(Some("dogfood"));
+        assert!(dogfood.dev_mode);
+        assert_eq!(dogfood.dev_name.as_deref(), Some("dogfood"));
+        assert_eq!(dogfood.app_folder, "CodeScope.Dev.dogfood");
+        assert_eq!(dogfood.config_dir, Path::new("config").join("CodeScope.Dev.dogfood"));
+        assert_eq!(dogfood.state_dir, Path::new("state").join("CodeScope.Dev.dogfood"));
+        assert_eq!(
+            dogfood.single_instance_mutex(),
+            "Local\\CodeScope.SingleInstance.Dev.dogfood"
+        );
+        assert_eq!(dogfood.dev_marker().as_deref(), Some("[dev dogfood]"));
+    }
+
+    #[test]
+    fn a_name_keeps_only_what_a_folder_and_a_mutex_name_take() {
+        assert_eq!(slot(Some("my slot/2:b\\c")).app_folder, "CodeScope.Dev.my-slot-2-b-c");
+        assert_eq!(slot(Some("../up")).app_folder, "CodeScope.Dev.---up");
+        assert_eq!(slot(Some("Test_run-3")).app_folder, "CodeScope.Dev.Test_run-3");
+        let long = slot(Some(&"x".repeat(100)));
+        assert_eq!(long.dev_name.map(|name| name.len()), Some(32));
+    }
+
+    #[test]
+    fn unset_empty_or_zero_is_the_installed_build() {
+        for value in [None, Some(""), Some("0")] {
+            let installed = slot(value);
+            assert!(!installed.dev_mode);
+            assert_eq!(installed.dev_name, None);
+            assert_eq!(installed.app_folder, "CodeScope");
+            assert_eq!(installed.single_instance_mutex(), "Local\\CodeScope.SingleInstance");
+            assert_eq!(installed.dev_marker(), None);
+        }
+    }
+
+    #[test]
+    fn detect_resolves_the_dev_slot_the_process_was_started_in() {
+        let value = std::env::var_os("CODESCOPE_DEV");
+        let value = value.as_deref().map(|v| v.to_string_lossy());
+        let started_in = slot(value.as_deref());
+        let detected = AppPaths::detect();
+        assert_eq!(detected.app_folder, started_in.app_folder);
+        assert_eq!(detected.dev_name, started_in.dev_name);
     }
 }

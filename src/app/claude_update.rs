@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use codescope_core::agents::claude::live_session::{self, LiveProcess};
 use codescope_core::agents::claude::restart::{self, ClaudeState, StopStep};
 use codescope_core::agents::claude::version::{self, ClaudeVersion};
+use codescope_core::process_tree::is_stopped;
 use gpui::{Context, SharedString};
 
 use super::{AppShell, ToastKind};
@@ -37,6 +38,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often a restart looks whether the tab's `claude` has exited.
 /// Each look is a process snapshot (a `ps` spawn on Unix).
 const EXIT_POLL: Duration = Duration::from_millis(100);
+const RELAUNCH_REMEMBERED: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
 pub(super) struct ClaudeUpdates {
@@ -46,6 +48,8 @@ pub(super) struct ClaudeUpdates {
     outdated: HashMap<u64, LiveProcess>,
     /// Tabs with a restart in flight.
     restarting: HashSet<u64>,
+    /// When a restart last typed the relaunch command, by tab id.
+    relaunched: HashMap<u64, Instant>,
     /// The build each tab was last restarted towards. A tab is
     /// restarted on its own once per installed build: if it comes back
     /// still outdated (its shell resolves `claude` to another install
@@ -59,6 +63,16 @@ impl ClaudeUpdates {
     /// the tab menu's restart row.
     pub(super) fn is_outdated(&self, tab_id: u64) -> bool {
         self.outdated.contains_key(&tab_id) && !self.restarting.contains(&tab_id)
+    }
+
+    /// Whether a restart is driving the tab's `claude` now.
+    pub(super) fn is_restarting(&self, tab_id: u64) -> bool {
+        self.restarting.contains(&tab_id)
+    }
+
+    /// When a restart last typed `claude --resume` into the tab; the new `claude` starts after.
+    pub(super) fn relaunched_at(&self, tab_id: u64) -> Option<Instant> {
+        self.relaunched.get(&tab_id).copied()
     }
 }
 
@@ -88,7 +102,7 @@ fn claude_state(shell: u32, pid: u32, sessions_dir: &std::path::Path, cwd: &str)
         return ClaudeState::Gone;
     }
     match live_session::process_for_pids(sessions_dir, &[pid], cwd) {
-        Some(live) if !live.is_idle() => ClaudeState::Busy,
+        Some(live) if !live.is_idle() || is_stopped(live.pid) => ClaudeState::Busy,
         // Idle, or the pid file is already gone mid-shutdown.
         _ => ClaudeState::Idle,
     }
@@ -152,7 +166,7 @@ impl AppShell {
                 !updates.restarting.contains(tab_id)
                     && updates.attempted.get(tab_id) != updates.installed.as_ref()
                     && restart::may_auto_restart(
-                        live.is_idle(),
+                        live.is_idle() && !is_stopped(live.pid),
                         self.tab_may_have_draft(*tab_id, cx),
                         in_view.contains(tab_id),
                     )
@@ -253,6 +267,15 @@ impl AppShell {
             );
             return;
         }
+        if is_stopped(live.pid) {
+            self.push_toast(
+                ToastKind::Info,
+                "Claude is stopped in this tab",
+                Some("Type fg in the tab to resume it, then restart it.".into()),
+                cx,
+            );
+            return;
+        }
         // Resume when the conversation exists: on disk, or known to the
         // adoption tick (which only adopts transcripts it saw) — so a
         // missed path lookup can't swap a conversation for a blank one.
@@ -337,6 +360,8 @@ impl AppShell {
                 match outcome {
                     Outcome::Relaunched => {
                         updates.outdated.remove(&tab_id);
+                        updates.relaunched.retain(|_, at| at.elapsed() < RELAUNCH_REMEMBERED);
+                        updates.relaunched.insert(tab_id, Instant::now());
                     }
                     Outcome::Aborted => {
                         updates.attempted.remove(&tab_id);

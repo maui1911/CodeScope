@@ -951,6 +951,7 @@ name = "codescope-core"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "libc",
  "reqwest",
  "rusqlite",
  "self_update",
