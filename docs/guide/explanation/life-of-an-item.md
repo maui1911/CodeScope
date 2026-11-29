@@ -60,10 +60,10 @@ When implementation starts on an issue, CodeScope creates its branch on GitHub, 
 so the issue lists it under *Development* before the pull request exists. The agent opens the pull
 request assigned to you, with `Closes #N`. Merging it into the default branch closes the issue.
 GitHub ignores both for a pull request into another branch, so a stacked pull request leaves its
-issue open, and the item waits in In review until someone closes it.
+issue open, and the item waits in *In review* until someone closes it.
 
 The agent opens a ready pull request when it could test everything, and the item moves to In
-review. When something needs testing by hand, it opens a draft, and the item stays in In progress
+review. When something needs testing by hand, it opens a draft, and the item stays in *In progress*
 until the draft is [marked ready](../how-to/test-by-hand.md). Each time CodeScope moves the item
 to In review, it asks the project's reviewers.
 

@@ -2,7 +2,7 @@
 
 When the agent can't test everything itself, such as how a screen looks or another operating
 system, it opens its pull request as a draft with a `## Test by hand` section in the body. The item
-stays in In progress, and the card says
+stays in *In progress*, and the card says
 [Draft PR #N · test by hand](../reference/card-states.md#draft-pull-request-to-test-by-hand). The
 bell rings *Draft PR #N for #M*.
 
@@ -22,8 +22,8 @@ its own.
 Click *Ready for review* on the card or in the drawer. CodeScope marks the pull request ready on
 GitHub, and then:
 
-- moves the item to In review, when the pull request is the dispatch's own and the item is in In
-  progress;
+- moves the item to In review, when the pull request is the dispatch's own and the item hasn't left
+  In progress;
 - asks the reviewers from the project's settings to review it, each time it moves the item there.
 
 The drawer says beforehand what will happen, for example *Ready for review marks the PR ready,

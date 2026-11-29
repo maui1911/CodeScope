@@ -13,7 +13,7 @@ answers, the branch and the pull request. Only the sessions and the worktrees st
 computer.
 
 That is why CodeScope writes so much to GitHub. It assigns the issue to you when nobody has it, so
-another person's tool leaves it alone. It posts the findings as a comment, not as a local file, so
+another person's tool leaves it alone. It posts the findings as a comment on the issue, where
 anyone with write access can answer them. It moves the item through the progress columns, so the
 board shows how far each dispatch is.
 
@@ -21,7 +21,7 @@ The price is that CodeScope acts on GitHub as you. A dispatch hands an issue's t
 that can push and post with your account, which makes [who can start a dispatch](who-can-start.md)
 a security question.
 
-## A board, not a repository
+## The board is the intake
 
 You add a board by its URL, apart from any project. One board can hold issues from several
 repositories, and one repository can be on several boards. An item finds its project through its

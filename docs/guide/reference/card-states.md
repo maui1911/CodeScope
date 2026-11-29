@@ -33,7 +33,7 @@ and the item then needs you.
 
 `Your agent · 6 min`, `@sanne's agent · 6 min`, `An agent · 6 min`
 
-- **Means:** an agent works on the item. That is the case in Researching, in In progress before
+- **Means:** an agent works on the item. That is the case in Researching, in *In progress* before
   the pull request is open, and on a pull request with failing checks or a conflict that nobody
   has reviewed yet. `Your agent` when you are the only assignee, `@login's agent` for one other
   assignee, `An agent` otherwise.
@@ -354,7 +354,7 @@ are open for it: add one to the board to work on it`
 - **Means:** the agent changes the code on `<branch>`. For an issue, CodeScope created that branch
   on GitHub, linked to the issue.
 - **Next:** the round ends when the agent's pull request is open. A ready pull request moves the
-  item to In review; a draft keeps it in In progress for you to test by hand.
+  item to In review; a draft keeps it in *In progress* for you to test by hand.
 - **You can:** open its tab and steer it.
 
 ### Review runs
@@ -494,7 +494,7 @@ post them, type fg in its session's tab to resume it, or close the tab`
 
 - **Means:** the agent opened its pull request. CodeScope reports it on the issue and moves the
   item on.
-- **Next:** a ready pull request moves the item to In review; a draft stays in In progress.
+- **Next:** a ready pull request moves the item to In review; a draft leaves it where it is.
 - **You can:** wait.
 
 ### Couldn't report the pull request
