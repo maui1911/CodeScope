@@ -2,7 +2,8 @@
 
 Every setting that changes how the board works. CodeScope keeps them in two files:
 
-- `settings.json` holds the boards, the dispatch limit, the free space a start needs and the bells.
+- `settings.json` holds the agents, the boards, the dispatch limit, the free space a start needs
+  and the bells.
 - `projects.json` holds each project's settings and each dispatch's record on its worktree.
 
 | OS | Folder |
@@ -13,6 +14,19 @@ Every setting that changes how the board works. CodeScope keeps them in two file
 
 A dev build started with `CODESCOPE_DEV` uses a folder of its own, such as `CodeScope.Dev`. See
 [Run a dev build next to the installed one](../how-to/second-dev-build.md).
+
+## Settings → Agents
+
+The page lists the agents. Click one to show its settings next to the list.
+
+| Label | Key in `settings.json` | Default | What it does |
+| --- | --- | --- | --- |
+| Default agent | `defaultAgent` | Claude Code | The agent a new session starts, and a project that doesn't pick one. |
+| Extra arguments | `agentOverrides.<id>.args` | none | Added to every new and resumed session of that agent, after its own arguments. CodeScope types the command into the shell, so quotes work the way the shell reads them. |
+| Permission mode | `agentOverrides.<id>.permissionMode` | Not set | Claude Code only. Adds `--permission-mode <mode>` to every new and resumed session. *Not set* leaves the mode to Claude Code's own settings. See [Set Claude Code's permission mode](../how-to/permission-mode.md). |
+
+A changed agent applies from the next session that starts or resumes; a session that runs keeps
+what it started with.
 
 ## Settings → Boards
 
@@ -58,15 +72,26 @@ with, so a changed agent applies from the next round. See
 
 ## Agent profiles
 
-An agent profile is the command a tab runs, such as `claude`. Profiles live in `settings.json` under
-`agents`, which has no dialog. A non-empty `agents` list replaces the built-in profiles, so it must
-list every agent you use.
+An agent profile is the command a tab runs, such as `claude`. CodeScope has six built in, and
+*Settings → Agents* keeps what you change per agent under `agentOverrides`, on top of the profile.
+A built-in profile you only gave arguments keeps following CodeScope.
+
+`settings.json` can also hold whole profiles under `agents`, which has no dialog:
+
+- A profile with the id of a built-in one replaces it whole, so later fixes to that built-in
+  profile no longer reach you.
+- A profile with a new id is a custom agent next to the built-in ones.
+- `isDefault` on a profile there makes it the default agent when `defaultAgent` names an agent the
+  list leaves out.
 
 | Key | What it does |
 | --- | --- |
+| `id` | The name `defaultAgent`, `agentOverrides` and a project's agents use. |
 | `command` | The program, such as `claude`. |
 | `newSessionArgs` | Arguments for a new session. A resumed session doesn't get them. |
+| `resumeArgs` | Arguments to resume when CodeScope knows no session id, such as `--continue`. |
 | `resumeByIdArgs` | Arguments to resume a session by id, such as `--resume`; the id follows the last one. |
+| `launchArgs` | Arguments for every session, new or resumed, after the ones above. *Extra arguments* and *Permission mode* come after these. |
 
 ## Fixed values
 

@@ -65,6 +65,7 @@ card_states! {
     Starting => "starting",
     SettingUp => "setting-up-its-worktree",
     CouldntStart => "couldnt-start",
+    MovedInSetup => "moved-during-setup",
 
     ResearchRuns => "research-runs",
     ImplementationRuns => "implementation-runs",

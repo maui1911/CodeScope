@@ -52,6 +52,3 @@ scratch/
 .claude/*
 !.claude/skills/
 .playwright-cli/
-
-# Dev build output (separate target dir used for side-by-side dev runs)
-/target-dev/

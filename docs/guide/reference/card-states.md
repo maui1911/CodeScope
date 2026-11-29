@@ -323,8 +323,9 @@ are open for it: add one to the board to work on it`
 
 `Starting research…`, `Starting implementation…`, `Starting review…`
 
-- **Means:** CodeScope creates or reuses the worktree, assigns the item to you if nobody is, moves
-  it to its progress column and hands the task to the session.
+- **Means:** CodeScope creates or reuses the worktree, checks on GitHub that the item is still in
+  its trigger column, hands the task to the session, assigns the item to you if nobody is and moves
+  it to its progress column.
 - **Next:** the round's own line, such as [Research runs](#research-runs).
 - **You can:** wait.
 
@@ -334,7 +335,8 @@ are open for it: add one to the board to work on it`
 
 - **Means:** the repository's setup script, or the project's setup command, runs in the new
   worktree before the session gets its task. Its output goes to `.codescope/setup.log`.
-- **Next:** the round starts when the setup ends well. A setup that fails, or runs longer than 30
+- **Next:** the round starts when the setup ends well, unless someone moved the item meanwhile:
+  see [Moved during setup](#moved-during-setup). A setup that fails, or runs longer than 30
   minutes, stops the round.
 - **You can:** read `.codescope/setup.log` in the worktree. See
   [Set up a project for dispatch](../how-to/project-settings.md).
@@ -352,6 +354,17 @@ are open for it: add one to the board to work on it`
 - **You can:** fix the cause, then click *Try again* on the card or in the drawer. It starts the
   round on the same move, counted as yours the way *Start* counts it. Moving the item again does
   the same.
+
+### Moved during setup
+
+`Moved to Todo during setup · implementation didn't start` (or another column and round)
+
+- **Means:** someone moved the item out of its trigger column while CodeScope set up the round's
+  worktree. Right before it would move the item to its progress column, CodeScope reads the
+  item's column on GitHub. It leaves the item where it was put, and the session gets no task. The
+  toast *Didn't start implementation on #N* said the same. The worktree stays.
+- **Next:** nothing; this move doesn't try again.
+- **You can:** move it to Research or Ready to start the round, in the same worktree.
 
 ## While a round runs
 
@@ -795,11 +808,12 @@ A card shows one line. Before a round starts, the first of these that applies wi
 
 1. Starting, or setting up its worktree.
 2. Couldn't start.
-3. Why it waits to start.
-4. Findings written, tab busy.
-5. Couldn't post the findings, or findings posted, not saved.
-6. Findings incomplete.
-7. Posting the findings.
+3. Moved during setup.
+4. Why it waits to start.
+5. Findings written, tab busy.
+6. Couldn't post the findings, or findings posted, not saved.
+7. Findings incomplete.
+8. Posting the findings.
 
 Otherwise the dispatch's own line, in this order:
 
