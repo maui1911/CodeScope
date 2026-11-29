@@ -716,6 +716,48 @@ pub fn parse_before_posting(json: &str, since: &str, body: &str) -> Result<Befor
     })
 }
 
+const ITEM_COLUMN_QUERY: &str = r#"query($item: ID!) {
+  item: node(id: $item) {
+    ... on ProjectV2Item {
+      isArchived
+      fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } }
+    }
+  }
+}"#;
+
+/// The column the board item `item_id` is in now; `None` without a status, archived or off the
+/// board.
+pub fn fetch_item_column(item_id: &str) -> Result<Option<String>> {
+    let args = graphql_args(
+        &[format!("query={ITEM_COLUMN_QUERY}"), format!("item={item_id}")],
+        &[],
+    );
+    let (stdout, failure) = gh_output(&args, None)?;
+    parse_item_column(&String::from_utf8_lossy(&stdout)).map_err(|err| match failure {
+        Some(message) => anyhow!(message),
+        None => err,
+    })
+}
+
+/// Parse [`fetch_item_column`]'s response, in which an item off the board is `NOT_FOUND`.
+pub fn parse_item_column(json: &str) -> Result<Option<String>> {
+    let response: Response<ItemColumnData> =
+        serde_json::from_str(json).context("parse the gh response")?;
+    let unexpected: Vec<String> = response
+        .errors
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|error| !error.is_not_found("item"))
+        .map(|error| error.message)
+        .collect();
+    if !unexpected.is_empty() {
+        bail!("{}", unexpected.join("; "));
+    }
+    let data = response.data.ok_or_else(|| anyhow!("the response has no data"))?;
+    let item = data.item.filter(|item| !item.is_archived);
+    Ok(item.and_then(|item| item.field_value_by_name?.option_id))
+}
+
 /// Whether `login` can push to `repository` (`owner/name`): admin, maintain or write. False too
 /// when GitHub won't say, which it does unless the signed-in user can push.
 pub fn can_write(repository: &str, login: &str) -> Result<bool> {
@@ -1226,6 +1268,19 @@ struct BeforePostingData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemStatus {
+    field_value_by_name: Option<StatusValue>,
+}
+
+#[derive(Deserialize)]
+struct ItemColumnData {
+    item: Option<ItemColumn>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemColumn {
+    #[serde(default)]
+    is_archived: bool,
     field_value_by_name: Option<StatusValue>,
 }
 
@@ -2226,6 +2281,36 @@ mod tests {
             "type": "FORBIDDEN", "path": ["item"], "message": "Resource not accessible",
         });
         let err = parse_before_posting(&response(forbidden), since, "D.").unwrap_err();
+        assert_eq!(err.to_string(), "Resource not accessible");
+    }
+
+    #[test]
+    fn reads_the_column_an_item_is_in_now_and_none_once_it_left_the_board() {
+        let item = |item: serde_json::Value| {
+            serde_json::json!({ "data": { "item": item } }).to_string()
+        };
+        let in_todo = item(serde_json::json!({
+            "isArchived": false, "fieldValueByName": { "optionId": "opt-todo" },
+        }));
+        assert_eq!(parse_item_column(&in_todo).unwrap().as_deref(), Some("opt-todo"));
+        let no_status = item(serde_json::json!({ "isArchived": false, "fieldValueByName": null }));
+        assert_eq!(parse_item_column(&no_status).unwrap(), None);
+        let archived = item(serde_json::json!({
+            "isArchived": true, "fieldValueByName": { "optionId": "opt-todo" },
+        }));
+        assert_eq!(parse_item_column(&archived).unwrap(), None, "the board read leaves it out");
+
+        let failed = |error: serde_json::Value| {
+            serde_json::json!({ "data": { "item": null }, "errors": [error] }).to_string()
+        };
+        let removed = failed(serde_json::json!({
+            "type": "NOT_FOUND", "path": ["item"], "message": "Could not resolve to a node",
+        }));
+        assert_eq!(parse_item_column(&removed).unwrap(), None);
+        let forbidden = failed(serde_json::json!({
+            "type": "FORBIDDEN", "path": ["item"], "message": "Resource not accessible",
+        }));
+        let err = parse_item_column(&forbidden).unwrap_err();
         assert_eq!(err.to_string(), "Resource not accessible");
     }
 
