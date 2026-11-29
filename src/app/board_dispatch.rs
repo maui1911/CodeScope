@@ -1666,7 +1666,6 @@ impl AppShell {
         state.holds.extend(holds);
         state.startable.retain(|id, _| !seen.contains(id));
         state.startable.extend(startable);
-        state.started.retain(|id, _| seen.contains(id));
         state.failed.retain(|id, _| decided.contains(id) || !seen.contains(id));
         let choices = new_choices(&mut state.choices_rung, choices, &seen);
         for start in starts {
@@ -3302,7 +3301,6 @@ impl AppShell {
         .detach();
     }
 
-    /// Count the move the card of `item_id` offered Start for as the user's own, and start it.
     fn start_held_move(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.board.dispatch;
         let Some(moved_at) = state.startable.remove(item_id) else {

@@ -2426,6 +2426,8 @@ mod tests {
         assert_eq!(run_decide(issue_in("y"), &after), Some(Err(Hold::Handled)));
     }
 
+    const BEFORE_ADDED: &str = "2026-11-25T08:59:59Z";
+    const BEFORE_REMAP: &str = "2026-11-25T09:15:00Z";
     const REMAPPED: &str = "2026-11-25T09:30:00Z";
 
     fn remapped_triggers() -> BTreeMap<ColumnRole, String> {
@@ -2435,8 +2437,6 @@ mod tests {
         ])
     }
 
-    /// Moves into `status` that hold an item only for who made them or when, each with its hold,
-    /// on a board whose trigger columns were remapped at [`REMAPPED`].
     fn moves_not_counted(status: &str) -> [(StatusChange, Hold); 5] {
         let own = moved_by(VIEWER, status);
         [
@@ -2457,14 +2457,14 @@ mod tests {
             ),
             (
                 StatusChange {
-                    created_at: "2026-11-25T08:59:59Z".into(),
+                    created_at: BEFORE_ADDED.into(),
                     ..own.clone()
                 },
                 Hold::MovedBeforeAdded,
             ),
             (
                 StatusChange {
-                    created_at: "2026-11-25T09:15:00Z".into(),
+                    created_at: BEFORE_REMAP.into(),
                     ..own
                 },
                 Hold::MovedBeforeRemap,
