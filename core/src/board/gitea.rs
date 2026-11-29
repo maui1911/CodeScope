@@ -816,6 +816,7 @@ impl BoardHost for Gitea {
             moves,
             comments,
             pull_request_body,
+            unnamed_moves: true,
         })
     }
 

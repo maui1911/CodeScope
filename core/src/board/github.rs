@@ -633,6 +633,7 @@ pub fn parse_item_details(json: &str, board_id: &str) -> Result<ItemDetails> {
         moves,
         comments,
         pull_request_body: data.repository.and_then(|r| r.pull_request).map(|pr| pr.body),
+        unnamed_moves: false,
     })
 }
 

@@ -30,6 +30,7 @@ pub(crate) struct DrawerRead {
 
 struct Found {
     moves: Vec<ColumnMove>,
+    unnamed_moves: bool,
     test_by_hand: Option<String>,
     findings: Option<FoundFindings>,
     urls_by_others: Vec<String>,
@@ -145,6 +146,7 @@ fn read(input: DetailsInput) -> (Result<Found, String>, Checked) {
     });
     let found = Found {
         moves: details.moves,
+        unnamed_moves: details.unnamed_moves,
         test_by_hand: details.pull_request_body.as_deref().and_then(test_by_hand),
         findings,
         urls_by_others,
@@ -289,7 +291,7 @@ pub(crate) fn details_view(
             .filter(|paragraphs| !paragraphs.is_empty()),
         findings,
         others: others_view(&found.urls_by_others),
-        moves: move_rows(&found.moves, viewer, now),
+        moves: move_rows(&found.moves, found.unnamed_moves, viewer, now),
     })
 }
 
@@ -339,7 +341,12 @@ fn point_views(
         .collect()
 }
 
-fn move_rows(moves: &[ColumnMove], viewer: Option<&str>, now: f64) -> Vec<MoveRow> {
+fn move_rows(
+    moves: &[ColumnMove],
+    unnamed: bool,
+    viewer: Option<&str>,
+    now: f64,
+) -> Vec<MoveRow> {
     moves
         .iter()
         .map(|change| {
@@ -349,7 +356,11 @@ fn move_rows(moves: &[ColumnMove], viewer: Option<&str>, now: f64) -> Vec<MoveRo
                 who(change.actor.as_deref(), viewer)
             };
             MoveRow {
-                column: change.to.clone().unwrap_or_else(|| "No status".to_string()),
+                column: match &change.to {
+                    Some(column) => column.clone(),
+                    None if unnamed => "Moved".to_string(),
+                    None => "No status".to_string(),
+                },
                 by: match secs_since(&change.at, now) {
                     Some(secs) => format!("{by} · {} ago", span(secs)),
                     None => by,
@@ -467,13 +478,18 @@ mod tests {
             by: by.into(),
         };
         assert_eq!(
-            move_rows(&moves, Some("maui1911"), now()),
+            move_rows(&moves, false, Some("maui1911"), now()),
             vec![
                 row("Ready", "you · 6 min ago"),
                 row("In review", "@sanne · 6 min ago"),
                 row("Done", "a workflow · 6 min ago"),
                 row("No status", "ghost · 6 min ago"),
             ]
+        );
+        let gitea = [change(None, Some("sanne"), false)];
+        assert_eq!(
+            move_rows(&gitea, true, Some("maui1911"), now()),
+            vec![row("Moved", "@sanne · 6 min ago")]
         );
     }
 
@@ -502,6 +518,7 @@ mod tests {
     fn a_read_shows_test_by_hand_and_the_findings_as_plain_paragraphs() {
         let found = Found {
             moves: Vec::new(),
+            unnamed_moves: false,
             test_by_hand: Some("- Open the board.\n- Click **the** card.".into()),
             findings: Some(FoundFindings {
                 url: "https://c/f".into(),

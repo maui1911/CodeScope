@@ -315,6 +315,9 @@ pub struct ItemDetails {
     pub comments: Vec<Comment>,
     /// The body of the pull request asked for; `None` when none was asked for or found.
     pub pull_request_body: Option<String>,
+    /// Set when the host says who moved the item and when, but not between which columns, so
+    /// `from` and `to` of every move are `None`.
+    pub unnamed_moves: bool,
 }
 
 /// A comment [`BoardHost::add_comment`] posted.
