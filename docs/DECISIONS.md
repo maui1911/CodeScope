@@ -395,9 +395,10 @@ idiom mirrors the in-app modals (`new_project_dialog.rs`,
 - The Rust port ships `src/settings_dialog.rs` with no C# counterpart.
 - The dialog has a page per section, picked in a left column, after the
   *Settings* design of ADR-0027: *Appearance* (theme, font, scrollback,
-  cursor), *Agents* (default agent) and *Boards* (how `gh` is signed in,
-  each board with *Map columns* and *Remove*, the dispatch limit, and
-  which board events notify). A section appears once it has a setting,
+  cursor), *Agents* (default agent, an agent's extra arguments and
+  Claude Code's permission mode, ADR-0029) and *Boards* (how `gh` is
+  signed in, each board with *Map columns* and *Remove*, the dispatch
+  limit, and which board events notify). A section appears once it has a setting,
   so the design's *General* and *Updates* aren't there yet. The design's
   *Project for draft issues* is left out: a draft issue is not
   dispatched (ADR-0027), so there is nothing for it to pick.
@@ -1361,3 +1362,64 @@ that its transcript says goes on (`agents::claude::title`,
   session whose title stopped mid-turn *is waiting* at once, and one
   whose title spins isn't, however long its transcript stays quiet.
   Its three-minute rule is left for sessions without a title to read.
+
+## ADR-0029 — Settings keeps per-agent overrides beside the profiles
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+ADR-0027 leaves a round's permission mode to the phase's agent profile,
+but nothing in CodeScope could set it (#529). `settings.agents` held
+whole `AgentProfile`s that replaced every built-in profile as soon as
+it held one, so passing `--permission-mode` meant writing out all six,
+and a fix to a built-in profile no longer reached that user. A resume
+never got `newSessionArgs`, so a resumed session lost the flag.
+
+**Decision:** *Settings → Agents* writes what the user changes per
+agent id to a root key of its own, `agentOverrides`
+(`{ "<id>": { "args": [...], "permissionMode": "<mode>" } }`), and
+`AgentRegistry::from_settings` lays it over the profiles.
+
+* `agents` merges by id: a profile with a built-in id replaces that
+  built-in, one with a new id is a custom agent next to them. An old
+  full list loads to the same profiles.
+* An override becomes the profile's `launch_args`: its `args`, then
+  `--permission-mode <mode>` when the profile's program is Claude Code.
+  Both command builders append `launch_args`, after the resume tokens
+  and the id on a resume, so every launch site carries them.
+* `newSessionArgs` stays new-session-only: a custom agent's init
+  arguments must not reach a resume.
+* An `isDefault` flag in the user's own `agents` list beats a
+  `defaultAgent` that the list leaves out, which is what an older
+  build did when the list replaced the built-ins. Picking a default in
+  the dialog clears the other flags in that list.
+* *Not set* passes no flag, so Claude Code's own `defaultMode` applies.
+  The chips offer `default`, `acceptEdits`, `auto`, `plan` and
+  `bypassPermissions`; Claude Code 2.1.332 lists `manual` and `dontAsk`
+  too, and still takes `default`.
+
+**Alternatives:**
+
+* *Partial entries in `agents`* (only `id` and the changed fields):
+  one list, but an older build can't parse such an entry, starts on
+  default settings without its boards, and `Settings::update` then
+  refuses to save. The dogfood slot runs builds from branches that can
+  be older than the file they read.
+* *The overrides written onto the profiles in `agents`*: that pins
+  every other field of a built-in profile again, and an older build
+  drops a field it doesn't know from a nested profile when it saves
+  anything; only the root, the boards and `notify` keep unknown keys.
+  `launchArgs` is a profile field for a hand-written profile; the
+  dialog never writes it.
+* *Reading the mode back out of free-text arguments*: fragile, and
+  can't tell *Not set* from a mode the user typed.
+
+**Consequences:**
+
+* A hand-written list that names only some agents now shows the
+  built-in ones it left out as well.
+* A list that still repeats `--permission-mode` and a mode picked in
+  Settings give Claude Code the flag twice; the guide says to remove
+  the list.
+* The extra arguments are typed into the shell as they are, so quotes
+  follow the shell's rules (PowerShell on Windows, `sh` elsewhere).

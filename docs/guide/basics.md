@@ -34,8 +34,9 @@ drawer jumps to it.
 ## Agents
 
 An agent is a CLI that runs in a tab: `claude`, `codex`, `copilot`, `opencode`, `pi` and `gemini`
-are built in. *Settings* picks the default agent, and each project can pick another. *Project
-settings…* can pick a CLI per phase for dispatches; see
+are built in. *Settings → Agents* picks the default agent, and gives an agent extra arguments,
+such as Claude Code's [permission mode](how-to/permission-mode.md). Each project can pick another
+agent. *Project settings…* can pick a CLI per phase for dispatches; see
 [Set up a project for dispatch](how-to/project-settings.md).
 
 CodeScope reads each agent's own session files for the tab's state, model and token use. That is
