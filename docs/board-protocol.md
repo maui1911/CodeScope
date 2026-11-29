@@ -1,7 +1,7 @@
 # Board protocol
 
-What a tool does to share a GitHub Projects board with CodeScope and
-with the people on it. Version 1, set in
+What a tool does to share a GitHub Projects board, or a Gitea board
+(see [Gitea](#gitea)), with CodeScope and with the people on it. Version 1, set in
 [ADR-0027](DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch).
 The terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
@@ -154,6 +154,32 @@ free text. Free text alone is an answer too.
   only while the pull request has no submitted review, at most twice
   in a row; a comment by someone other than the tool's person, with
   write access, starts the count again.
+
+## Gitea
+
+The protocol is the same on a Gitea 28 board
+([ADR-0029](DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea)),
+with these differences, because Gitea records less than GitHub:
+
+- The columns are the board's columns; their names take the roles
+  above. Gitea moves nothing to Done: a person does.
+- A status change is the newest move of the item on that board in its
+  timeline (`project_board`), into the column the item is in now.
+  Gitea doesn't record the column, and it moves items into the board's
+  default column without a timeline entry, so a tool starts nothing
+  for an item in the default column, or for one put on or taken off
+  the board after its last move (`project`). From Gitea 29 on, a
+  workflow's move looks like a person's, so a tool starts nothing
+  from a move until it can tell them apart.
+- Write access is the collaborator permission `write`, `admin` or
+  `owner`. Gitea answers that about another user only to repository
+  admins; when it doesn't answer, the move or comment counts as not
+  made by someone with write access.
+- A draft pull request is one whose title starts with `WIP:` or
+  `[WIP]`. Marking it ready means taking that off the title.
+- Gitea links no branch to an issue. `Closes #<number>` closes the
+  issue on a merge into any branch, so a pull request into another
+  branch than the default one leaves it out.
 
 ## Skills
 

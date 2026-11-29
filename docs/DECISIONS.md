@@ -1284,7 +1284,8 @@ board, each with their own CodeScope or another tool that follows the
   at repository, organisation and user level
   ([release notes](https://blog.gitea.com/release-of-28.0.0/)).
   Forgejo has no board API in a release yet. GitLab CE boards are
-  label lists.
+  label lists. Gitea became the second host in
+  [ADR-0029](#adr-0029--gitea-is-a-second-board-host-through-tea).
 
 **Consequences:**
 
@@ -1379,6 +1380,92 @@ that its transcript says goes on (`agents::claude::title`,
   session whose title stopped mid-turn *is waiting* at once, and one
   whose title spins isn't, however long its transcript stays quiet.
   Its three-minute rule is left for sessions without a title to read.
+
+## ADR-0029 — Gitea is a second board host, through `tea`
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+ADR-0027 put board access behind one seam so a second host could
+follow GitHub. Gitea 28 has a REST API for project boards at
+repository, organisation and user level; the research for #522 read
+Gitea 28.4.0 and `tea` 0.16.0 to see what it gives and what it lacks.
+The decision points of that research (B1 to B5) were answered A.
+
+**Decision:** a Gitea 28 board is a board CodeScope dispatches from,
+through the `BoardHost` seam (`board::host`) and its Gitea adapter
+(`board::gitea`).
+
+* **Sign-in (B1).** CodeScope calls the API with `tea api --login
+  <name>`, one process per call, as it calls `gh api` for GitHub. The
+  user signs in with `tea login add`; the board's settings keep the
+  login's name, URL and user (`BoardSettings.tea`), never a token. A
+  pasted board URL belongs to the login whose URL it starts with. The
+  agent works with the same login: `tea pr create --login <name>`, and
+  `tea api` for comments, reviews and permissions.
+* **Who moved an item (B2).** Gitea's timeline says who moved an item
+  on which board and when (`project_board`), not into which column. A
+  move is the newest `project_board` comment on that board, into the
+  column the board read finds the item in. There is none while the
+  item is in the board's default column, where Gitea puts items
+  without a comment, or when a `project` comment (put on or taken off
+  the board) is newer. Gitea 29's workflows will post their moves as
+  the person who triggered them, so on 29 and later every move counts
+  as a workflow's and starts nothing.
+* **Write access (B3).** Gitea tells only repository admins what
+  another user may do. Its refusal is an unknown, so a teammate's move
+  waits as *access unknown*, and their answers and comments are not
+  read, unless the user is an admin of the repository.
+* **Done (B4).** Gitea 28 moves nothing to Done; a person does. The
+  panel says so, and cleanup goes by the item's state, as it does on
+  GitHub.
+* **Versions (B5).** Gitea 28.0 and later. Forgejo, which has no API
+  for columns, and Gitea before 28 are refused with that reason.
+* **Ids.** A board is its API path (`orgs/<org>/projects/<id>`), an
+  item the API URL of its issue on that board, an issue or pull
+  request its web URL. A repository is `host/owner/name`, so a project
+  is found by a remote on that host whose path ends in `owner/name`.
+* **Times.** Gitea writes times in its own zone; the adapter turns
+  every one into UTC, or comparing them as text fails.
+* **Pull requests.** A draft is a title that starts with `WIP:` or
+  `[WIP]`; *mark ready* takes that off. Gitea says "not mergeable"
+  for every draft and while it checks, so that is a conflict only on a
+  pull request that is no draft and was not touched for two minutes.
+  Checks are the commit's combined status. *Behind* is never set:
+  Gitea shows the branch protection that asks for it to admins only.
+  Gitea links no branch to an issue, so the worktree row is the only
+  link, and `Closes #N` closes the issue on a merge into any branch.
+
+**Alternatives:**
+
+* *`reqwest` in-process with the token from `tea`'s `config.yml`*
+  (B1 B): faster, but needs a YAML parser and the system's
+  certificates, and fails for OAuth logins. It can replace the
+  transport later without touching the seam.
+* *A token of CodeScope's own in the OS credential store* (B1 C): a
+  second sign-in, and the agent still needs `tea`.
+* *Count a move only when CodeScope saw the item outside that column
+  first* (B2 B): safer against silent moves, but a move made while
+  CodeScope was closed would never start, unlike on GitHub.
+* *Wait until Gitea names the column in the timeline* (B2 C): a small
+  upstream change, but Gitea support would wait for a release with it.
+* *A list of trusted logins per board* (B3 B), and *anyone who can be
+  assigned* (B3 C), which in an organisation includes teams that can
+  only read.
+* *CodeScope moves its items to Done* (B4 B): a third kind of move in
+  the writing rule, for one host.
+
+**Consequences:**
+
+* A Gitea board costs one call per column (per 50 items) every 30 s,
+  plus a timeline read per item in a trigger column and about four
+  calls per dispatched pull request, each a `tea` process.
+* On Gitea 29 nothing dispatches until CodeScope reads its project
+  workflows and holds only moves into columns a workflow fills.
+* A pull request from a fork can't be pushed to: forks are matched for
+  github.com remotes only.
+* None of this was run against a live Gitea yet; the adapter is tested
+  against recorded API shapes from the 28.4.0 source.
 
 ## ADR-0030 — Dev builds carry line tables, dependencies no debug info
 
