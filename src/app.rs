@@ -3792,6 +3792,16 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reopen_session_with(session_id, None, window, cx);
+    }
+
+    fn reopen_session_with(
+        &mut self,
+        session_id: String,
+        launch: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         // Reload-then-mutate-then-save mirrors the pattern around
         // `allocate_session_id` / `soft_close_session`: a sidebar
         // write between two of ours can otherwise clobber the
@@ -3819,7 +3829,7 @@ impl AppShell {
                     ))),
                     cx,
                 );
-                return;
+                return None;
             }
         }
         let restored = match SessionManager::reopen(
@@ -3830,7 +3840,7 @@ impl AppShell {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("warning: SessionManager::reopen failed: {err:#}");
-                return;
+                return None;
             }
         };
         // Legacy / pre-PR-#223 rows come back with `agent_id = None`
@@ -3962,10 +3972,9 @@ impl AppShell {
             .agent_id
             .clone()
             .or_else(|| default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string()));
-        let auto_type: Option<SharedString> = resolved_agent_id
-            .as_deref()
-            .and_then(|id| self.agent_registry.get_by_id(id))
-            .and_then(|profile| {
+        let auto_type: Option<SharedString> = launch
+            .or_else(|| {
+                let profile = self.agent_registry.get_by_id(resolved_agent_id.as_deref()?)?;
                 codescope_core::build_resume_auto_type(
                     profile,
                     restored.agent_session_id.as_deref(),
@@ -3982,7 +3991,7 @@ impl AppShell {
             None,
             window,
             cx,
-        );
+        )
     }
 
     fn focused_group(&self) -> &Group {
@@ -4349,7 +4358,7 @@ impl AppShell {
         remote: Option<RemoteShellLaunch>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         let env = tab_env();
 
         // Resolve working directory + tab title. Explicit args win;
@@ -4472,7 +4481,7 @@ impl AppShell {
             Ok(b) => b,
             Err(err) => {
                 eprintln!("failed to spawn terminal backend: {err:#}");
-                return;
+                return None;
             }
         };
 
@@ -4571,7 +4580,7 @@ impl AppShell {
         group.tabs.push(Tab {
             id,
             remote_project_id,
-            session_id,
+            session_id: session_id.clone(),
             title,
             title_parts,
             terminal,
@@ -4616,6 +4625,7 @@ impl AppShell {
             })
             .detach();
         }
+        Some(session_id)
     }
 
     /// Close the tab at `(group_idx, tab_idx)`. When the group's last

@@ -395,6 +395,7 @@ mod tests {
             round: Round::Implementation,
             trigger_at: "2026-11-27T10:00:00Z".into(),
             agent: None,
+            session: None,
             findings: None,
             pull_request: None,
             review: None,

@@ -467,6 +467,12 @@ pub fn build_resume_auto_type(
     Some(argv.join(" "))
 }
 
+/// A session id safe to type into a shell: UUID-shaped (ASCII alphanumerics and dashes, at most
+/// 64). Ids come from files any process can write, and resume lines are typed at a prompt.
+pub fn is_plain_session_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Build the auto-type command string used to launch a brand-new
 /// session for `profile`. Mirrors C#
 /// `SessionManager.CreateAgentSession` with `resume = false`:

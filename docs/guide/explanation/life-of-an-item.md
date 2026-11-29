@@ -52,9 +52,17 @@ A move into Ready starts the round that fits the item:
 | A pull request that no dispatch of yours opened | a review round on it |
 | An issue with a pull request open from elsewhere | nothing; see [Pull request open elsewhere](../reference/card-states.md#pull-request-open-elsewhere) |
 
-After research, Ready continues in the same session, resumed if its tab was closed, with the
-findings and the answers in its task. A new session starts in the same worktree, from the findings,
-when the old one is lost or when implementation runs another CLI than research.
+After research, Ready continues in the same session, with the findings and the answers in its task.
+For Claude Code and Codex, that holds even when the session ended:
+
+- A Claude Code or Codex that waits for a prompt gets the task typed.
+- When the session ended but its tab is still open at the shell, CodeScope types the resume command
+  there, such as `claude --resume <id> '<task>'` or `codex resume <id> '<task>'`.
+- When its tab was closed, CodeScope reopens the session in a new tab, resumed with the task.
+
+A new session starts in the same worktree, from the findings, when the old one is lost (its
+transcript is gone), when implementation runs another CLI than research, or when the CLI is neither
+Claude Code nor Codex. Repairs and forwarded comments reach the round's session the same way.
 
 When implementation starts on an issue, CodeScope creates its branch on GitHub, linked to the issue,
 so the issue lists it under *Development* before the pull request exists. The agent opens the pull

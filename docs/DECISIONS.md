@@ -1011,7 +1011,15 @@ board, each with their own CodeScope or another tool that follows the
   to *Ready* after research starts the next round in the same session,
   resumed if its tab was closed. A new session starts in the same
   worktree from the findings when the session is lost, or when the
-  user chose a different CLI for implementation.
+  user chose a different CLI for implementation. That holds for Claude
+  Code and Codex. The dispatch keeps the session each round was handed
+  to. The round is typed where its agent waits for a prompt. When the
+  agent quit, the round is typed with its resume line
+  (`claude --resume <id>`, `codex resume <id>`) at the shell it left.
+  When the tab was closed, the session is reopened in a new tab. A
+  session is lost when its transcript is gone. Other CLIs start a new
+  session. Repairs and forwarded comments reach the session the same
+  way.
 * **What a move starts.** A pull request item that one of the user's
   dispatches opened starts nothing in either trigger column: that
   dispatch already works on it, and its issue is the item to move.
