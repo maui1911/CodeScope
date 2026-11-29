@@ -32,6 +32,7 @@ use crate::app::AppShell;
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
 use crate::theme;
 
+pub(crate) mod agents;
 pub(crate) mod boards;
 
 use boards::{SignInRead, parse_dispatch_limit, step_limit};
@@ -49,6 +50,7 @@ pub enum SettingsField {
     LineHeight,
     Scrollback,
     DispatchLimit,
+    AgentArgs,
 }
 
 /// A page of the Settings dialog, picked in its left column.
@@ -79,7 +81,7 @@ impl SettingsSection {
             SettingsSection::Appearance => {
                 &[SettingsField::FontSize, SettingsField::LineHeight, SettingsField::Scrollback]
             }
-            SettingsSection::Agents => &[],
+            SettingsSection::Agents => &[SettingsField::AgentArgs],
             SettingsSection::Boards => &[SettingsField::DispatchLimit],
         }
     }
@@ -130,6 +132,12 @@ pub struct SettingsDialogState {
     pub scrollback_field: TextField,
     /// Text of *Dispatches at the same time*.
     pub limit_field: TextField,
+    /// Id of the agent the Agents page shows.
+    pub agent: String,
+    /// Text of *Extra arguments* for that agent.
+    pub agent_args_field: TextField,
+    /// The settings as the dialog opened on them, to tell which agent overrides it changed.
+    pub opened: Settings,
     /// How `gh` is signed in, for the banner on the Boards page.
     pub sign_in: SignInRead,
     /// Inline validation error, rendered above the footer. Cleared on
@@ -150,6 +158,11 @@ impl SettingsDialogState {
         // looking trigger label and survives a Save round-trip.
         let mut draft = settings.clone();
         draft.font.family = draft.font.family.trim().to_string();
+        let registry = AgentRegistry::from_settings(&draft);
+        let agent = registry.get_default().map(|agent| agent.id.clone()).unwrap_or_default();
+        if !agent.is_empty() {
+            agents::make_default(&mut draft, &agent);
+        }
         Self {
             focus_handle,
             section: SettingsSection::Appearance,
@@ -163,6 +176,9 @@ impl SettingsDialogState {
             line_height_field: TextField::with_text(format_f32(settings.font.line_height_multiplier)),
             scrollback_field: TextField::with_text(settings.scrollback.to_string()),
             limit_field: TextField::with_text(settings.dispatch_limit.to_string()),
+            agent_args_field: TextField::with_text(agents::args_text(draft.agent_override(&agent))),
+            agent,
+            opened: settings.clone(),
             sign_in: SignInRead::NotAsked,
             draft,
             error: None,
@@ -176,6 +192,7 @@ impl SettingsDialogState {
     /// runtime path and the unit tests share the exact same
     /// validation rules.
     pub fn commit_text_buffers(&mut self) -> Result<(), String> {
+        self.commit_agent_args();
         let numbers = parse_numeric_fields(
             self.font_size_field.text(),
             self.line_height_field.text(),
@@ -298,6 +315,7 @@ impl SettingsDialogState {
             SettingsField::LineHeight => &mut self.line_height_field,
             SettingsField::Scrollback => &mut self.scrollback_field,
             SettingsField::DispatchLimit => &mut self.limit_field,
+            SettingsField::AgentArgs => &mut self.agent_args_field,
         }
     }
 
@@ -483,9 +501,10 @@ impl AppShell {
             return;
         }
         let draft = state.draft.clone();
+        let opened = state.opened.clone();
         let paths = self.paths_ref().clone();
         let new_settings = match Settings::update(&paths, |latest| {
-            take_dialog_fields(&draft, latest)
+            take_dialog_fields(&draft, &opened, latest)
         }) {
             Ok(saved) => saved,
             Err(err) => {
@@ -551,15 +570,6 @@ impl AppShell {
         if let Some(state) = self.settings_dialog.as_mut() {
             let on = state.draft.notify.wants(attention);
             state.draft.notify.set(attention, !on);
-            cx.notify();
-        }
-    }
-
-    /// Set the draft default-agent id.
-    pub fn settings_set_default_agent(&mut self, id: String, cx: &mut Context<Self>) {
-        if let Some(state) = self.settings_dialog.as_mut() {
-            state.draft.default_agent = id;
-            state.error = None;
             cx.notify();
         }
     }
@@ -781,36 +791,6 @@ impl AppShell {
                 )
                 .child(row_label);
             theme_list = theme_list.child(row);
-        }
-
-        // ─── Default agent picker ──────────────────────────────────
-        let registry = AgentRegistry::from_settings(&draft);
-        let mut agent_list = div().flex().flex_col().gap_1();
-        for profile in registry.get_all() {
-            let is_selected = draft.default_agent.eq_ignore_ascii_case(&profile.id);
-            let id_for_handler = profile.id.clone();
-            let row_bg = if is_selected { accent } else { canvas };
-            let row_fg = if is_selected { canvas } else { ink };
-            let display: SharedString = profile.display_name.clone().into();
-            let row = div()
-                .id(("settings-agent-row", id_hash(&profile.id)))
-                .px_3()
-                .py_2()
-                .rounded(px(6.0))
-                .bg(row_bg)
-                .text_size(px(13.0))
-                .text_color(row_fg)
-                .cursor_pointer()
-                .hover(move |s| if !is_selected { s.bg(frost) } else { s })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.settings_set_default_agent(id_for_handler.clone(), cx);
-                    }),
-                )
-                .child(display);
-            agent_list = agent_list.child(row);
         }
 
         // ─── Text-input builder (single-line) ──────────────────────
@@ -1038,10 +1018,17 @@ impl AppShell {
                     .child(group("Scrollback").child(scrollback_input).child(restart_hint))
                     .child(group("Cursor shape").child(cursor_row).child(blink_row)),
             );
-        let agents = group("Default agent").w(px(320.0)).child(agent_list);
         let page = match state.section {
             SettingsSection::Appearance => appearance.into_any_element(),
-            SettingsSection::Agents => agents.into_any_element(),
+            SettingsSection::Agents => {
+                let args_input = textbox(
+                    "settings-agent-args",
+                    &state.agent_args_field,
+                    "--model sonnet",
+                    SettingsField::AgentArgs,
+                );
+                self.render_agents_page(state, args_input, theme, cx)
+            }
             SettingsSection::Boards => {
                 let limit_input = textbox(
                     "settings-dispatch-limit",
@@ -1605,19 +1592,20 @@ fn handle_key_down(
     }
 }
 
-/// Copy what the dialog edits onto the settings as they are on disk now.
-fn take_dialog_fields(draft: &Settings, latest: &mut Settings) {
+/// Copy what the dialog edits onto the settings as they are on disk now; `opened` is what the
+/// dialog opened on.
+fn take_dialog_fields(draft: &Settings, opened: &Settings, latest: &mut Settings) {
     latest.theme = draft.theme.clone();
     latest.font.family = draft.font.family.clone();
     latest.font.size = draft.font.size;
     latest.font.line_height_multiplier = draft.font.line_height_multiplier;
     latest.scrollback = draft.scrollback;
     latest.cursor = draft.cursor.clone();
-    latest.default_agent = draft.default_agent.clone();
     latest.dispatch_limit = draft.dispatch_limit;
     for attention in Attention::ALL {
         latest.notify.set(attention, draft.notify.wants(attention));
     }
+    agents::take_agent_fields(draft, opened, latest);
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────
@@ -1656,7 +1644,7 @@ mod tests {
             ..Default::default()
         };
 
-        take_dialog_fields(&draft, &mut latest);
+        take_dialog_fields(&draft, &Settings::default(), &mut latest);
 
         assert_eq!(latest.theme, "light");
         assert_eq!(latest.font.family, "Consolas");
@@ -1672,13 +1660,65 @@ mod tests {
     }
 
     #[test]
+    fn saving_writes_the_agents_the_dialog_changed_and_keeps_the_rest_on_disk() {
+        use codescope_core::AgentOverride;
+        let args = |args: &[&str]| AgentOverride {
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            ..Default::default()
+        };
+        let auto = AgentOverride { permission_mode: Some("auto".into()), ..Default::default() };
+        let mut opened = Settings::default();
+        opened.set_agent_override("codex", args(&["--old"]));
+        let mut draft = opened.clone();
+        draft.set_agent_override("claude", auto.clone());
+        draft.set_agent_override("codex", AgentOverride::default());
+        let mut latest = opened.clone();
+        latest.set_agent_override("gemini", args(&["--yolo"]));
+
+        take_dialog_fields(&draft, &opened, &mut latest);
+
+        assert_eq!(latest.agent_override("claude"), Some(&auto));
+        assert_eq!(latest.agent_override("codex"), None, "cleared in the dialog");
+        assert_eq!(latest.agent_override("gemini"), Some(&args(&["--yolo"])), "edited on disk");
+    }
+
+    #[test]
+    fn saving_a_default_agent_flags_only_that_profile_in_the_users_own_list() {
+        let listed = |id: &str, is_default: bool| codescope_core::AgentProfile {
+            id: id.into(),
+            display_name: id.into(),
+            command: id.into(),
+            resume_args: vec![],
+            new_session_args: vec![],
+            session_id_flag: None,
+            resume_by_id_args: vec![],
+            launch_args: vec![],
+            is_default,
+            icon: None,
+            context_window_tokens: 0,
+        };
+        let opened = Settings {
+            agents: vec![listed("custom", true), listed("other", false)],
+            ..Default::default()
+        };
+        let draft = Settings { default_agent: "codex".into(), ..opened.clone() };
+        let mut latest = opened.clone();
+
+        take_dialog_fields(&draft, &opened, &mut latest);
+
+        assert!(latest.agents.iter().all(|agent| !agent.is_default));
+        let registry = AgentRegistry::from_settings(&latest);
+        assert_eq!(registry.get_default().unwrap().id, "codex");
+    }
+
+    #[test]
     fn typed_keys_reach_only_the_fields_of_the_page_shown() {
         let order = |section: SettingsSection| section.fields().to_vec();
         assert_eq!(
             order(SettingsSection::Appearance),
             [SettingsField::FontSize, SettingsField::LineHeight, SettingsField::Scrollback]
         );
-        assert!(order(SettingsSection::Agents).is_empty());
+        assert_eq!(order(SettingsSection::Agents), [SettingsField::AgentArgs]);
         assert_eq!(order(SettingsSection::Boards), [SettingsField::DispatchLimit]);
     }
 
