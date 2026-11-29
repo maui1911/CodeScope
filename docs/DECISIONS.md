@@ -1403,9 +1403,10 @@ Measured on Windows (#550), `cargo build --bin codescope` plus
 
 **Consequences:**
 
-* A debugger shows no local variables, and frames in dependencies have
-  no line numbers. Release and `dist` builds have profiles of their own
-  and don't change.
+* A debugger shows no local variables. A backtrace keeps file and line
+  for our own frames, and for generic code that our crates instantiate;
+  code compiled inside a dependency shows its name only. Release and
+  `dist` builds have profiles of their own and don't change.
 * A `CARGO_PROFILE_DEV_*` variable or `--config profile…` on one
   command gives the crates new hashes, so cargo builds them again next
   to the first copy. `CLAUDE.md` says to leave the profile to
