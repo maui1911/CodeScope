@@ -32,7 +32,7 @@ use crate::app::AppShell;
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
 use crate::theme;
 
-mod boards;
+pub(crate) mod boards;
 
 use boards::{SignInRead, parse_dispatch_limit, step_limit};
 use codescope_core::board::attention::Attention;

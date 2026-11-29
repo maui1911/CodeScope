@@ -131,3 +131,8 @@ dev-mode separation keeps working.
   future session reads instead of a handoff file, so it has to stand on
   its own
 - Never leave `TODO` / `FIXME` without a linked issue number
+- A PR that changes how the board behaves, a card line, a bell or a
+  setting updates the user guide in `docs/guide/` in the same PR. A new
+  card line gets a `CardState` in `src/guide.rs` and an entry in
+  `docs/guide/reference/card-states.md`; the guide tests fail when a
+  card state or a bell has no entry in the reference

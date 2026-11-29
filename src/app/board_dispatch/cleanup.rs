@@ -14,6 +14,8 @@ use codescope_core::process_tree;
 use codescope_core::projects::ProjectsConfig;
 use gpui::{App, AppContext as _, AsyncApp, Context, Window};
 
+use crate::guide::CardState;
+
 use super::{
     AppShell, CardNote, NoteTone, RoundKey, TabAtHandover, ToastKind, Turn, round_key, tab_free,
 };
@@ -392,17 +394,25 @@ fn kept_reason(kept: Kept) -> &'static str {
 
 fn cleanup_note(kept: Option<Kept>, state: Option<&Cleanup>) -> Option<CardNote> {
     if let Some((_, message)) = state.and_then(|state| state.failed.as_ref()) {
-        return Some(CardNote::new(format!("Couldn't clean up: {message}"), NoteTone::Failed));
+        let text = format!("Couldn't clean up: {message}");
+        return Some(CardNote::new(CardState::CouldntCleanUp, text, NoteTone::Failed));
     }
     if state.is_some_and(|state| state.removable) {
-        return Some(CardNote::new("Cleaning up…", NoteTone::Working));
+        return Some(CardNote::new(CardState::CleaningUp, "Cleaning up…", NoteTone::Working));
     }
-    let text = match kept {
-        Some(Kept::Changes) => "Kept its worktree · uncommitted changes".to_string(),
-        Some(Kept::OwnCommits) => "Kept its worktree · commits of its own".to_string(),
-        None => format!("Close the {} tab to clean up", state?.waits_on.as_deref()?),
+    let (card, text) = match kept {
+        Some(Kept::Changes) => {
+            (CardState::KeptWorktree, "Kept its worktree · uncommitted changes".to_string())
+        }
+        Some(Kept::OwnCommits) => {
+            (CardState::KeptWorktree, "Kept its worktree · commits of its own".to_string())
+        }
+        None => (
+            CardState::CloseTabToCleanUp,
+            format!("Close the {} tab to clean up", state?.waits_on.as_deref()?),
+        ),
     };
-    Some(CardNote::new(text, NoteTone::Waiting))
+    Some(CardNote::new(card, text, NoteTone::Waiting))
 }
 
 #[cfg(test)]

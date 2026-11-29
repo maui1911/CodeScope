@@ -2,6 +2,8 @@
 
 A desktop app for running AI coding agent sessions side by side, each in its own git worktree.
 
+For the board as its users see it, read the [board guide](docs/guide/README.md).
+
 ## Language
 
 ### Workspace
