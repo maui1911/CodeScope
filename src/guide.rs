@@ -183,6 +183,8 @@ pub(crate) fn round_state(round: Round) -> CardState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use codescope_core::board::attention::Attention;
 
     use super::*;
@@ -232,6 +234,58 @@ mod tests {
 
     fn anchors(page: &str) -> Vec<String> {
         headings(page).into_iter().map(|h| h.anchor).collect()
+    }
+
+    fn links(page: &str) -> Vec<&str> {
+        let mut in_code = false;
+        let mut targets = Vec::new();
+        for line in page.lines() {
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            if in_code {
+                continue;
+            }
+            for prose in line.split('`').step_by(2) {
+                let mut rest = prose;
+                while let Some(start) = rest.find("](") {
+                    let after = &rest[start + 2..];
+                    let Some(end) = after.find(')') else {
+                        break;
+                    };
+                    targets.push(&after[..end]);
+                    rest = &after[end..];
+                }
+            }
+        }
+        targets
+    }
+
+    fn markdown_pages(folder: &Path) -> Vec<PathBuf> {
+        let mut pages = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pages.extend(markdown_pages(&path));
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                pages.push(path);
+            }
+        }
+        pages
+    }
+
+    fn leads_somewhere(page: &Path, target: &str) -> bool {
+        let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+        let linked = match file {
+            "" => page.to_path_buf(),
+            file => page.parent().unwrap().join(file),
+        };
+        match anchor {
+            "" => linked.exists(),
+            anchor => std::fs::read_to_string(&linked)
+                .is_ok_and(|text| anchors(&text).iter().any(|a| a == anchor)),
+        }
     }
 
     #[test]
@@ -288,6 +342,43 @@ mod tests {
             .filter(|label| !anchors.contains(&slug(label)))
             .collect();
         assert!(missing.is_empty(), "{NOTIFICATIONS_PAGE} has no heading for {missing:?}");
+    }
+
+    #[test]
+    fn links_are_read_outside_code() {
+        let page = "See [Columns](reference/columns.md#kinds), not `[code](a.md)`.\n\n\
+                    ```md\n[Nor](this.md)\n```\n\n[Up](#top) and [web](https://example.com).\n";
+        assert_eq!(links(page), ["reference/columns.md#kinds", "#top", "https://example.com"]);
+    }
+
+    #[test]
+    fn a_link_leads_somewhere_only_when_its_page_and_heading_exist() {
+        let readme = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/guide/README.md");
+        assert!(leads_somewhere(&readme, "how-to/add-a-board.md#add-the-board"));
+        assert!(leads_somewhere(&readme, "#where-to-start"));
+        assert!(leads_somewhere(&readme, "../../GLOSSARY.md"));
+        assert!(!leads_somewhere(&readme, "how-to/add-a-board.md#no-such-heading"));
+        assert!(!leads_somewhere(&readme, "how-to/no-such-page.md"));
+        assert!(!leads_somewhere(&readme, "#nowhere"));
+    }
+
+    #[test]
+    fn every_link_in_the_guide_leads_to_a_page_and_its_heading() {
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join("guide");
+        let mut broken = Vec::new();
+        for page in markdown_pages(&guide) {
+            let text = std::fs::read_to_string(&page).unwrap();
+            let local = links(&text)
+                .into_iter()
+                .filter(|target| !target.contains("://") && !target.starts_with("mailto:"));
+            for target in local {
+                if !leads_somewhere(&page, target) {
+                    let from = page.strip_prefix(&guide).unwrap().display().to_string();
+                    broken.push(format!("{from}: {target}"));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "links that lead nowhere: {broken:#?}");
     }
 
     #[test]
