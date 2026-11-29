@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use codescope_core::board::dispatch::{ProjectRemotes, projects_for_repository};
+use codescope_core::board::host::Host;
 use codescope_core::board::{
     Board, BoardSettings, ColumnMapping, ColumnRole, RoleKind, effective_mapping, remap,
 };
@@ -279,9 +280,11 @@ impl AppShell {
             );
 
         let open = dialog.open;
+        let host = Host::of_board(&dialog.board.url, &self.settings_ref().boards);
+        let gitea = matches!(host, Some(Host::Gitea(_)));
         let rows = ColumnRole::ALL.into_iter().map(|role| {
-            let (title, meaning) = role_text(role);
-            let (kind, kind_color) = kind_badge(role.kind(), theme);
+            let (title, meaning) = role_text(role, gitea);
+            let (kind, kind_color) = kind_badge(role.kind(), gitea, theme);
             let column = dialog.mapping.get(&role).cloned();
             let dropdown = Dropdown::Role(role);
             let trigger = dropdown_trigger(
@@ -618,7 +621,7 @@ impl AppShell {
                         .mapping
                         .iter()
                         .find(|(other, name)| **other != role && **name == column.name)
-                        .map(|(other, _)| role_text(*other).0);
+                        .map(|(other, _)| role_text(*other, false).0);
                     let current = dialog.mapping.get(&role) == Some(&column.name);
                     let name = column.name.clone();
                     option(
@@ -776,8 +779,9 @@ fn dropdown_trigger(
         )
 }
 
-/// What a role means, as its row says it: a title and a line under it.
-fn role_text(role: ColumnRole) -> (&'static str, &'static str) {
+/// What a role means, as its row says it: a title and a line under it; on Gitea nothing moves
+/// items to Done for you.
+fn role_text(role: ColumnRole, gitea: bool) -> (&'static str, &'static str) {
     let picks_up = "You move an item here; CodeScope picks it up";
     let starts = "CodeScope moves the item here when it starts";
     match role {
@@ -788,15 +792,17 @@ fn role_text(role: ColumnRole) -> (&'static str, &'static str) {
         ColumnRole::Ready => ("Start implementation", picks_up),
         ColumnRole::InProgress => ("Implementation running", starts),
         ColumnRole::InReview => ("Pull request open", "The agent opened a pull request"),
+        ColumnRole::Done if gitea => ("Done", "You move items here once they are merged or closed"),
         ColumnRole::Done => ("Done", "GitHub's workflows move items here on merge or close"),
     }
 }
 
-fn kind_badge(kind: RoleKind, theme: &Theme) -> (&'static str, Hsla) {
+fn kind_badge(kind: RoleKind, gitea: bool, theme: &Theme) -> (&'static str, Hsla) {
     match kind {
         RoleKind::Rest => ("BACKLOG", theme::ink_dim(theme)),
         RoleKind::Trigger => ("TRIGGER", theme::accent(theme)),
         RoleKind::Progress => ("PROGRESS", theme::ink_muted(theme)),
+        RoleKind::Host if gitea => ("GITEA", crate::board_panel::done_purple()),
         RoleKind::Host => ("GITHUB", crate::board_panel::done_purple()),
     }
 }
@@ -909,9 +915,10 @@ mod tests {
     #[test]
     fn every_role_says_what_it_means() {
         for role in ColumnRole::ALL {
-            let (title, meaning) = role_text(role);
+            let (title, meaning) = role_text(role, false);
             assert!(!title.is_empty() && !meaning.is_empty(), "{role:?}");
         }
-        assert_eq!(role_text(ColumnRole::Ready).0, "Start implementation");
+        assert_eq!(role_text(ColumnRole::Ready, true).0, "Start implementation");
+        assert!(!role_text(ColumnRole::Done, true).1.contains("GitHub"));
     }
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codescope_core::board::github::{LINKED_PULL_REQUEST_WORKFLOW, moves_back_from_review};
-use codescope_core::board::host::TriggerReads;
+use codescope_core::board::host::{Host, TriggerReads};
 use codescope_core::board::turn::OpenPullRequest;
 use codescope_core::board::{
     Board, BoardItem, BoardRef, BoardSettings, ColumnRole, ItemKind, ItemState, PanelColumn,
@@ -72,6 +72,21 @@ struct Cards<'a> {
     turns: &'a HashMap<String, TurnLabel>,
     /// The item whose drawer is open.
     selected: Option<&'a str>,
+    /// Who moves items to Done on the board's host.
+    done_by: &'static str,
+}
+
+/// The board's host as a sentence names it; GitHub for a board CodeScope can't place.
+fn host_name(settings: &BoardSettings) -> &'static str {
+    Host::of(settings).map_or("GitHub", |host| host.name())
+}
+
+/// Who moves an item to Done on the board: GitHub's workflows do, on Gitea a person does.
+fn done_by(settings: &BoardSettings) -> &'static str {
+    match Host::of(settings) {
+        Some(Host::Gitea(_)) => "you move items here",
+        _ => "moved by GitHub",
+    }
 }
 
 /// A move back to Todo the panel already shows, before a board read does.
@@ -143,12 +158,12 @@ pub(crate) fn board_label(settings: &BoardSettings, read: Option<&BoardRead>) ->
     }
 }
 
-fn who_moves(role: Option<ColumnRole>, has_column: bool) -> &'static str {
+fn who_moves(role: Option<ColumnRole>, has_column: bool, done_by: &'static str) -> &'static str {
     match role.map(ColumnRole::kind) {
         Some(RoleKind::Trigger) => "you move items here",
         Some(RoleKind::Progress) => "CodeScope moves items here",
         Some(RoleKind::Rest) => "nothing runs",
-        Some(RoleKind::Host) => "moved by GitHub",
+        Some(RoleKind::Host) => done_by,
         None if has_column => "no role",
         None => "",
     }
@@ -367,9 +382,15 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let host = self
+            .settings_ref()
+            .boards
+            .iter()
+            .find(|b| b.url == url)
+            .map_or("GitHub", host_name);
         let spec = ConfirmSpec::destructive(
             "Remove this board?",
-            "CodeScope stops reading it. Nothing changes on GitHub.",
+            format!("CodeScope stops reading it. Nothing changes on {host}."),
         )
         .with_detail(url.clone())
         .with_confirm_label("Remove");
@@ -454,6 +475,7 @@ impl AppShell {
                     notes: &notes,
                     turns: &turns,
                     selected: self.board.drawer.as_deref(),
+                    done_by: done_by(&settings),
                 };
                 body.child(self.render_board_columns(theme, &settings, &board, cards, cx))
             }
@@ -492,7 +514,7 @@ impl AppShell {
             .font(theme::font_sans())
             .child(self.render_board_header(theme, Some(&settings), Some(count), cx))
             .when(!missing.is_empty(), |s| {
-                s.child(render_missing_roles(theme, &missing))
+                s.child(render_missing_roles(theme, &missing, &settings))
             })
             .when(moves_back, |s| s.child(render_workflow_warning(theme)))
             .children(self.dispatch_error().map(|err| render_dispatch_error(theme, err)))
@@ -576,7 +598,8 @@ impl AppShell {
                         text.push_str(" · the board has more");
                     }
                     if board.closed {
-                        text.push_str(" · closed on GitHub");
+                        let host = selected.map_or("GitHub", host_name);
+                        text.push_str(&format!(" · closed on {host}"));
                     }
                     (text.into(), theme::ink_dim(theme))
                 }
@@ -666,7 +689,11 @@ impl AppShell {
                 ))
             })
             .children(board_url.map(|url| {
-                text_button("board-open", "Open on GitHub", accent).on_mouse_down(
+                let label = match selected.and_then(Host::of) {
+                    Some(Host::Gitea(_)) => "Open on Gitea",
+                    _ => "Open on GitHub",
+                };
+                text_button("board-open", label, accent).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |_, _, _, _| crate::sidebar::open_url_in_browser(&url)),
                 )
@@ -826,7 +853,7 @@ impl AppShell {
             .children(columns.iter().map(|column| {
                 match column.group {
                     PanelGroup::Done => self
-                        .render_done_column(theme, column, board, cx)
+                        .render_done_column(theme, column, board, cards.done_by, cx)
                         .into_any_element(),
                     _ => render_group_column(theme, column, board, &cards, cx).into_any_element(),
                 }
@@ -839,6 +866,7 @@ impl AppShell {
         theme: &Arc<Theme>,
         column: &PanelColumn,
         board: &Board,
+        done_by: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let items: Vec<usize> = column
@@ -930,7 +958,7 @@ impl AppShell {
                 theme,
                 PanelGroup::Done,
                 Some(total),
-                "moved by GitHub",
+                done_by,
             ))
             .when(column.sections.is_empty(), |s| s.child(not_on_board()))
             .children(rows)
@@ -996,7 +1024,7 @@ fn render_group_column(
         PanelGroup::Todo => (260.0, "backlog · nothing runs"),
         PanelGroup::Research => (300.0, "optional phase"),
         PanelGroup::Implementation => (300.0, "ends in a pull request"),
-        PanelGroup::Done => (240.0, "moved by GitHub"),
+        PanelGroup::Done => (240.0, cards.done_by),
     };
     let count = (!framed).then(|| column.sections.iter().map(|s| s.items.len()).sum());
     let lone_todo = column.group == PanelGroup::Todo;
@@ -1035,7 +1063,7 @@ fn render_section(
         .clone()
         .unwrap_or_else(|| "No status".to_string())
         .into();
-    let who = who_moves(section.role, section.column.is_some());
+    let who = who_moves(section.role, section.column.is_some(), cards.done_by);
     div()
         .flex()
         .flex_col()
@@ -1292,8 +1320,16 @@ fn render_workflow_warning(theme: &Arc<Theme>) -> impl IntoElement {
         ))
 }
 
-fn render_missing_roles(theme: &Arc<Theme>, missing: &[ColumnRole]) -> impl IntoElement {
+fn render_missing_roles(
+    theme: &Arc<Theme>,
+    missing: &[ColumnRole],
+    settings: &BoardSettings,
+) -> impl IntoElement {
     let names: Vec<&str> = missing.iter().map(|r| r.label()).collect();
+    let add = match Host::of(settings) {
+        Some(Host::Gitea(_)) => "Add them as columns of the board on Gitea",
+        _ => "Add them as options of the board's Status field on GitHub",
+    };
     div()
         .px(px(24.0))
         .py(px(8.0))
@@ -1302,8 +1338,7 @@ fn render_missing_roles(theme: &Arc<Theme>, missing: &[ColumnRole]) -> impl Into
         .text_size(px(12.0))
         .text_color(theme::ink_muted(theme))
         .child(format!(
-            "Not on this board: {}. Add them as options of the board's Status field on GitHub; \
-             CodeScope finds them by name.",
+            "Not on this board: {}. {add}; CodeScope finds them by name.",
             names.join(", ")
         ))
 }

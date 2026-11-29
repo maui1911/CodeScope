@@ -1290,7 +1290,7 @@ pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
         let Some(host) = host else {
             output.boards.push(BoardFetch {
                 url,
-                board: Err("this is not a GitHub Projects board URL".to_string()),
+                board: Err("this is no board URL CodeScope can read".to_string()),
                 triggers: None,
                 turns: None,
                 workflows: None,

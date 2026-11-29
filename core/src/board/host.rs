@@ -47,11 +47,36 @@ impl Host {
             .or_else(|| Host::of_url(url))
     }
 
+    /// The board a pasted URL names, on github.com or on the instance of one of `logins`: its
+    /// host, and its URL as settings keep it. Of several logins, the one with the longest base
+    /// URL wins, and of those the first.
+    pub fn board_at(url: &str, logins: &[TeaLogin]) -> Option<(Host, String)> {
+        if let Some(board) = BoardRef::parse_url(url) {
+            return Some((Host::GitHub, board.url()));
+        }
+        let mut found: Option<(&TeaLogin, GiteaBoard)> = None;
+        for login in logins {
+            let longer = found.as_ref().is_none_or(|(best, _)| login.url.len() > best.url.len());
+            if let Some(board) = GiteaBoard::parse(url, &login.url).filter(|_| longer) {
+                found = Some((login, board));
+            }
+        }
+        found.map(|(login, board)| (Host::Gitea(login.clone()), board.url(&login.url)))
+    }
+
     /// The adapter that reads and writes this host.
     pub fn api(&self) -> Box<dyn BoardHost> {
         match self {
             Host::GitHub => Box::new(super::github::GitHub),
             Host::Gitea(login) => Box::new(Gitea::new(&login.url, &login.name)),
+        }
+    }
+
+    /// The host's name in a sentence.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Host::GitHub => "GitHub",
+            Host::Gitea(_) => "Gitea",
         }
     }
 
@@ -447,6 +472,32 @@ mod tests {
         );
         assert_eq!(writes, "owner, admin or write");
         assert_eq!(cli.host_name(), "Gitea");
+    }
+
+    #[test]
+    fn a_pasted_url_names_a_github_board_or_a_board_under_a_tea_login() {
+        let root = TeaLogin {
+            name: "root".into(),
+            url: "https://git.example.com".into(),
+            user: "dev".into(),
+        };
+        let logins = [root.clone(), login()];
+        assert_eq!(
+            Host::board_at("git.example.com/gitea/acme/-/projects/3/", &logins),
+            Some((
+                Host::Gitea(login()),
+                "https://git.example.com/gitea/acme/-/projects/3".to_string()
+            ))
+        );
+        assert_eq!(
+            Host::board_at("https://git.example.com/acme/app/projects/2", &logins),
+            Some((Host::Gitea(root), "https://git.example.com/acme/app/projects/2".to_string()))
+        );
+        assert_eq!(
+            Host::board_at("github.com/orgs/acme/projects/7/views/1", &[]),
+            Some((Host::GitHub, "https://github.com/orgs/acme/projects/7".to_string()))
+        );
+        assert_eq!(Host::board_at("https://other.example.com/acme/-/projects/3", &logins), None);
     }
 
     #[test]

@@ -509,7 +509,7 @@ fn render_findings(theme: &Arc<Theme>, findings: &FindingsView) -> impl IntoElem
             div()
                 .text_size(px(12.0))
                 .text_color(theme::text_faint())
-                .child("Posted before the last 50 comments; open them on GitHub.")
+                .child("Posted before the last 50 comments; open the item to read them.")
                 .into_any_element(),
         ],
     };
