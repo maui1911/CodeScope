@@ -220,6 +220,17 @@ The card shows the line of the round that started.
 - **Next:** it starts at a board read once one of yours leaves those columns.
 - **You can:** wait, or raise the limit.
 
+### Waits for disk space
+
+`Waits: 2.1 GB free on D:`
+
+- **Means:** the drive of the item's worktree has less free space than *Free space a start needs*
+  in *Settings → Boards*, 5 GB unless you changed it. When the repository is on another drive, the
+  drive with less free space counts. On macOS and Linux the card names the folder it read.
+- **Next:** it starts at the first board read after there is room again. The bell rings once for the
+  drive: see [A dispatch needs you](notifications.md#a-dispatch-needs-you).
+- **You can:** free space on that drive, or lower the setting. 0 turns the check off.
+
 ### Pull request open elsewhere
 
 `Pull request #N is open for it: add that to the board to work on it`, or `Pull requests #N and #M

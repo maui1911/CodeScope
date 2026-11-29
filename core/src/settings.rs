@@ -76,6 +76,9 @@ pub struct Settings {
     /// How many of the user's dispatches run at once; more wait in their trigger column.
     #[serde(rename = "dispatchLimit")]
     pub dispatch_limit: usize,
+    /// GB a start needs free on its worktree's drive, or else it waits; 0 turns the check off.
+    #[serde(rename = "dispatchFreeSpaceGb")]
+    pub dispatch_free_space_gb: u64,
     /// Which board events ring the bell and show the OS toast.
     pub notify: NotifySettings,
     /// Keys this build doesn't know, kept so a save doesn't drop what a newer build wrote.
@@ -94,6 +97,7 @@ impl Default for Settings {
             agents: Vec::new(),
             boards: Vec::new(),
             dispatch_limit: crate::board::dispatch::DEFAULT_DISPATCH_LIMIT,
+            dispatch_free_space_gb: crate::board::dispatch::DEFAULT_FREE_SPACE_GB,
             notify: NotifySettings::default(),
             extra: serde_json::Map::new(),
         }
@@ -478,6 +482,23 @@ mod tests {
         assert_eq!(loaded.cursor.shape, CursorShape::Underline);
         assert!(!loaded.cursor.blinking);
         assert_eq!(loaded.default_agent, "codex");
+    }
+
+    #[test]
+    fn a_start_needs_five_gigabytes_free_unless_the_settings_say_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap().dispatch_free_space_gb, 5);
+
+        std::fs::write(&path, r#"{"dispatchFreeSpaceGb": 0}"#).unwrap();
+        let mut settings = Settings::load_from(&path).unwrap();
+        assert_eq!(settings.dispatch_free_space_gb, 0);
+        settings.dispatch_free_space_gb = 12;
+        settings.save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["dispatchFreeSpaceGb"], 12);
     }
 
     #[test]

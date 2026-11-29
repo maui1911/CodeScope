@@ -17,6 +17,7 @@ use super::pull_request::{LinkedPullRequest, PostedPullRequest, PullRequestHead}
 use super::{Board, BoardItem, ColumnMapping, ColumnRole, ItemKind, ItemState, RoleKind};
 use super::{mapped_column, normalize_column_name};
 use super::start_failure::Unreachable;
+use crate::free_space::FreeSpace;
 use crate::git::{parse_worktree_porcelain, run_git};
 use crate::projects::normalise_project_path;
 use crate::time::parse_iso8601_secs;
@@ -29,7 +30,10 @@ pub const FINDINGS_FILE: &str = ".codescope/findings.md";
 pub const REPLY_FILE: &str = ".codescope/reply.md";
 /// How many of a user's dispatches run at once when `settings.json` names no limit.
 pub const DEFAULT_DISPATCH_LIMIT: usize = 3;
+/// How many GB a start needs free on its worktree's drive when `settings.json` names no number.
+pub const DEFAULT_FREE_SPACE_GB: u64 = 5;
 
+const GIB: u64 = 1 << 30;
 const SLUG_LENGTH: usize = 40;
 const TIMELINE_LAG_SECS: f64 = 120.0;
 const SKILL_FOLDERS: [&str; 6] = [
@@ -275,6 +279,8 @@ pub enum Hold {
     /// Something other than an idle Claude Code runs in a tab on the item's worktree, or what
     /// runs there can't be read; only the user can free that tab.
     OtherProgram,
+    /// The drive of the item's worktree has `free` bytes, less than a start needs.
+    LowDiskSpace { free: u64, place: String },
 }
 
 impl Hold {
@@ -292,6 +298,7 @@ impl Hold {
                 | Hold::UnsentInput
                 | Hold::SessionStopped
                 | Hold::OtherProgram
+                | Hold::LowDiskSpace { .. }
                 | Hold::LimitReached(_)
                 | Hold::MoveNotShownYet
                 | Hold::AccessUnknown(_)
@@ -373,8 +380,26 @@ impl Hold {
             Hold::OtherProgram => {
                 "Waits: quit what runs in its worktree's tab, or close the tab".into()
             }
+            Hold::LowDiskSpace { free, place } => {
+                format!("Waits: {} free on {place}", gigabytes(*free))
+            }
         }
     }
+}
+
+/// What holds a start that has `free` on its worktree's drive while it needs `needed_gb` GB
+/// there; 0 needs nothing.
+pub fn space_hold(free: &FreeSpace, needed_gb: u64) -> Option<Hold> {
+    (free.bytes < needed_gb.saturating_mul(GIB)).then(|| Hold::LowDiskSpace {
+        free: free.bytes,
+        place: free.place.clone(),
+    })
+}
+
+/// `bytes` in GB of 2^30 bytes, as Windows Explorer counts them, rounded down to a tenth.
+pub fn gigabytes(bytes: u64) -> String {
+    let tenths = u128::from(bytes) * 10 / u128::from(GIB);
+    format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
 fn listed(numbers: &[u32]) -> String {
@@ -2747,6 +2772,26 @@ mod tests {
             Hold::NoProgressColumn(ColumnRole::Researching),
         ];
         assert!(!others.iter().any(Hold::needs_choice));
+    }
+
+    #[test]
+    fn a_drive_short_of_space_holds_the_start_until_there_is_room() {
+        let free = |gb_tenths: u64| FreeSpace {
+            bytes: gb_tenths * (1 << 30) / 10 + 1,
+            place: "D:".into(),
+        };
+        let hold = space_hold(&free(21), 5).expect("2.1 GB is less than 5");
+        assert_eq!(hold.label(), "Waits: 2.1 GB free on D:");
+        assert!(hold.starts_later() && !hold.needs_choice() && !hold.is_quiet());
+        assert_eq!(space_hold(&free(50), 5), None, "5 GB is enough");
+        assert_eq!(space_hold(&free(0), 0), None, "0 turns the check off");
+    }
+
+    #[test]
+    fn gigabytes_round_down_to_a_tenth() {
+        assert_eq!(gigabytes(0), "0.0 GB");
+        assert_eq!(gigabytes((1 << 30) * 5 - 1), "4.9 GB");
+        assert_eq!(gigabytes(44 * (1 << 30)), "44.0 GB");
     }
 
     #[test]
