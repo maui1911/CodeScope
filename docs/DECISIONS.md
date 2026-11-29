@@ -1361,3 +1361,53 @@ that its transcript says goes on (`agents::claude::title`,
   session whose title stopped mid-turn *is waiting* at once, and one
   whose title spins isn't, however long its transcript stays quiet.
   Its three-minute rule is left for sessions without a title to read.
+
+## ADR-0030 — Dev builds carry line tables, dependencies no debug info
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+Every dispatch worktree builds its own `target`, and with the default
+dev profile (`debug = 2` for every crate) a debug build of this
+repository took 8 to 9 GB. Three parallel dispatches with their live
+tests filled drive D: and broke dispatch starts and builds (#549,
+#550). Half of each target was debug info: `libgpui` alone is 220 MB
+with it and 45 MB without, and the incremental caches of the three
+workspace crates are full of it too.
+
+**Decision:** `[profile.dev]` has `debug = "line-tables-only"`, and
+`[profile.dev.package."*"]` has `debug = false`. Incremental builds
+stay on.
+
+Measured on Windows (#550), `cargo build --bin codescope` plus
+`cargo test --workspace --no-run` from an empty target:
+
+| Dev profile | Cold time | Size | Rebuild after an edit in `src/` / `core/` |
+|---|---|---|---|
+| `debug = 2` everywhere | 6:46 | 5.7 GB | 16 s / 79 s |
+| This decision | 5:10 | 2.8 GB | 10 s / 60 s |
+| `debug = false` everywhere | 5:00 | 2.6 GB | 13 s / 59 s |
+
+**Alternatives:**
+
+* *No debug info at all:* 0.2 GB smaller, but a panic's backtrace loses
+  the file and line in our own code.
+* *Full debug info in the workspace only:* 3.7 GB.
+* *No incremental builds:* saves another 0.9 GB per worktree after a
+  cold build, and more as the caches grow, but a rebuild after an edit
+  takes 30 to 50 s longer, and a dispatch session builds 5 to 13 times.
+* *sccache:* each worktree still holds its own copy of every rlib, so
+  it can't shrink `target`; it only saves time.
+* *One shared `build.build-dir`:* cargo locks it per build, so parallel
+  dispatches would wait for each other.
+
+**Consequences:**
+
+* A debugger shows no local variables. A backtrace keeps file and line
+  for our own frames, and for generic code that our crates instantiate;
+  code compiled inside a dependency shows its name only. Release and
+  `dist` builds have profiles of their own and don't change.
+* A `CARGO_PROFILE_DEV_*` variable or `--config profile…` on one
+  command gives the crates new hashes, so cargo builds them again next
+  to the first copy. `CLAUDE.md` says to leave the profile to
+  `Cargo.toml`.
