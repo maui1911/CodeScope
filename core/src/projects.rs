@@ -2053,6 +2053,7 @@ mod tests {
             path: r"C:\repos\repo-feature".into(),
             branch: Some("feature".into()),
             is_primary: false,
+            dispatch: None,
         });
         let cfg = ProjectsConfig {
             version: CURRENT_VERSION,
