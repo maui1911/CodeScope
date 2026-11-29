@@ -69,3 +69,9 @@ CodeScope moves an item in two ways only:
 Any other move is yours. A move into a trigger column hands the item to CodeScope again. A move
 anywhere else ends CodeScope's moves for that round. *Move back to Todo* in the drawer is your own
 move too. An item GitHub moved to Done stays there.
+
+That holds while a round's worktree is set up too, which can take minutes. Right before CodeScope
+moves the item into the progress column, it reads the item's column on GitHub. When you moved it
+elsewhere, it stays there and the round doesn't start. GitHub can't make a move depend on the
+column an item is in, so a move you make in the second or two between that read and CodeScope's
+own move is still overwritten.
