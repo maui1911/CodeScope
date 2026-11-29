@@ -304,6 +304,16 @@ impl Hold {
         matches!(self, Hold::SeveralProjects(_) | Hold::NoProject(_) | Hold::FromFork)
     }
 
+    fn is_about_the_move(&self) -> bool {
+        matches!(
+            self,
+            Hold::MovedBeforeAdded
+                | Hold::MovedBeforeRemap
+                | Hold::MovedByWorkflow
+                | Hold::MovedByOther(_)
+        )
+    }
+
     /// One line for the item's card.
     pub fn label(&self) -> String {
         match self {
@@ -406,6 +416,8 @@ pub struct Facts<'a> {
     pub opened_by: Option<u32>,
     /// For a pull request item from a fork: the time of the move the user confirmed it for.
     pub fork_confirmed: Option<&'a str>,
+    /// The time of the move the user gave Start for, which then counts as their own move.
+    pub started: Option<&'a str>,
     /// This user's dispatches that are running now.
     pub running: usize,
     pub limit: usize,
@@ -438,6 +450,32 @@ pub fn decide(
         check(board, mapping, item, facts, moved_to)
             .and_then(|()| round_on(item.kind, moved_to, facts.pull_request)),
     )
+}
+
+/// The time of the move Start on the item would count as the user's own: its last move, when who
+/// made that move or when is all that holds it, so that counted as theirs it starts now or once
+/// what holds it then clears. `None` for a fork's pull request, which has a confirm of its own.
+pub fn start_offer<'a>(
+    board: &Board,
+    mapping: &ColumnMapping,
+    item: &BoardItem,
+    facts: &Facts<'a>,
+) -> Option<&'a str> {
+    let Some(Err(hold)) = decide(board, mapping, item, facts) else {
+        return None;
+    };
+    if !hold.is_about_the_move() {
+        return None;
+    }
+    let moved_at = facts.change?.created_at.as_str();
+    let started = Facts {
+        started: Some(moved_at),
+        ..*facts
+    };
+    match decide(board, mapping, item, &started)? {
+        Ok(_) => Some(moved_at),
+        Err(hold) => (hold.starts_later() || hold.needs_choice()).then_some(moved_at),
+    }
 }
 
 /// Whether `round`, started on the move at `trigger_at`, still has its item as `board` has it
@@ -509,6 +547,45 @@ fn check(
     if facts.dispatch.is_some_and(|d| d.trigger_at == change.created_at) {
         return Err(Hold::Handled);
     }
+    let from_fork =
+        item.kind == ItemKind::PullRequest && facts.head.is_some_and(|h| h.is_cross_repository);
+    let started = !from_fork && facts.started == Some(change.created_at.as_str());
+    if !started {
+        counts_as_own(board, mapping, item, facts, change)?;
+    }
+    if round == Round::Implementation
+        && item.kind == ItemKind::Issue
+        && matches!(facts.pull_request, OwnPullRequest::NotOpened | OwnPullRequest::Closed)
+        && let Some(hold) = pull_request_elsewhere(facts, &change.created_at)
+    {
+        return Err(hold);
+    }
+
+    let repository = item.repository.clone().unwrap_or_default();
+    match facts.projects {
+        0 => return Err(Hold::NoProject(repository)),
+        1 => {}
+        _ => return Err(Hold::SeveralProjects(repository)),
+    }
+    if mapped_column(board, mapping, round.progress_role()).is_none() {
+        return Err(Hold::NoProgressColumn(round.progress_role()));
+    }
+    if from_fork && facts.fork_confirmed != Some(change.created_at.as_str()) {
+        return Err(Hold::FromFork);
+    }
+    if facts.running >= facts.limit {
+        return Err(Hold::LimitReached(facts.limit));
+    }
+    Ok(())
+}
+
+fn counts_as_own(
+    board: &Board,
+    mapping: &ColumnMapping,
+    item: &BoardItem,
+    facts: &Facts,
+    change: &StatusChange,
+) -> Result<(), Hold> {
     if !is_at_or_after(&change.created_at, facts.board_added_at) {
         return Err(Hold::MovedBeforeAdded);
     }
@@ -528,33 +605,6 @@ fn check(
             (true, None) => return Err(Hold::AccessUnknown(mover.to_string())),
             _ => return Err(Hold::MovedByOther(mover.to_string())),
         }
-    }
-    if round == Round::Implementation
-        && item.kind == ItemKind::Issue
-        && matches!(facts.pull_request, OwnPullRequest::NotOpened | OwnPullRequest::Closed)
-        && let Some(hold) = pull_request_elsewhere(facts, &change.created_at)
-    {
-        return Err(hold);
-    }
-
-    let repository = item.repository.clone().unwrap_or_default();
-    match facts.projects {
-        0 => return Err(Hold::NoProject(repository)),
-        1 => {}
-        _ => return Err(Hold::SeveralProjects(repository)),
-    }
-    if mapped_column(board, mapping, round.progress_role()).is_none() {
-        return Err(Hold::NoProgressColumn(round.progress_role()));
-    }
-    let from_fork = facts.head.is_some_and(|head| head.is_cross_repository);
-    if item.kind == ItemKind::PullRequest
-        && from_fork
-        && facts.fork_confirmed != Some(change.created_at.as_str())
-    {
-        return Err(Hold::FromFork);
-    }
-    if facts.running >= facts.limit {
-        return Err(Hold::LimitReached(facts.limit));
     }
     Ok(())
 }
@@ -1524,6 +1574,7 @@ mod tests {
             head: None,
             opened_by: None,
             fork_confirmed: None,
+            started: None,
             running: 0,
             limit: DEFAULT_DISPATCH_LIMIT,
         }
@@ -2373,6 +2424,245 @@ mod tests {
             ..facts(&change)
         };
         assert_eq!(run_decide(issue_in("y"), &after), Some(Err(Hold::Handled)));
+    }
+
+    const REMAPPED: &str = "2026-11-25T09:30:00Z";
+
+    fn remapped_triggers() -> BTreeMap<ColumnRole, String> {
+        BTreeMap::from([
+            (ColumnRole::Research, REMAPPED.to_string()),
+            (ColumnRole::Ready, REMAPPED.to_string()),
+        ])
+    }
+
+    /// Moves into `status` that hold an item only for who made them or when, each with its hold,
+    /// on a board whose trigger columns were remapped at [`REMAPPED`].
+    fn moves_not_counted(status: &str) -> [(StatusChange, Hold); 5] {
+        let own = moved_by(VIEWER, status);
+        [
+            (moved_by("sanne", status), Hold::MovedByOther("sanne".into())),
+            (
+                StatusChange {
+                    actor: None,
+                    ..own.clone()
+                },
+                Hold::MovedByOther("ghost".into()),
+            ),
+            (
+                StatusChange {
+                    was_automated: true,
+                    ..own.clone()
+                },
+                Hold::MovedByWorkflow,
+            ),
+            (
+                StatusChange {
+                    created_at: "2026-11-25T08:59:59Z".into(),
+                    ..own.clone()
+                },
+                Hold::MovedBeforeAdded,
+            ),
+            (
+                StatusChange {
+                    created_at: "2026-11-25T09:15:00Z".into(),
+                    ..own
+                },
+                Hold::MovedBeforeRemap,
+            ),
+        ]
+    }
+
+    fn run_start_offer<'a>(item: BoardItem, facts: &Facts<'a>) -> Option<&'a str> {
+        let board = board_with(item);
+        let mapping = suggest_mapping(&board.columns);
+        start_offer(&board, &mapping, &board.items[0], facts)
+    }
+
+    #[test]
+    fn start_is_offered_where_who_moved_the_item_or_when_is_all_that_holds_it() {
+        let remapped = remapped_triggers();
+        for (status, column) in [("Research", "r"), ("Ready", "y")] {
+            for (change, hold) in moves_not_counted(status) {
+                let held = Facts {
+                    remapped_at: &remapped,
+                    ..facts(&change)
+                };
+                for item in [issue_in(column), pull_request_in(column)] {
+                    assert_eq!(run_decide(item.clone(), &held), Some(Err(hold.clone())));
+                    assert_eq!(
+                        run_start_offer(item, &held),
+                        Some(change.created_at.as_str()),
+                        "{status}: {hold:?}"
+                    );
+                }
+            }
+        }
+
+        let by_sanne = moved_by("sanne", "Ready");
+        let shared = BoardItem {
+            assignees: vec![VIEWER.into(), "sanne".into()],
+            ..issue_in("y")
+        };
+        assert_eq!(run_start_offer(shared, &facts(&by_sanne)), Some(MOVED));
+        let yours = BoardItem {
+            assignees: vec![VIEWER.into()],
+            ..issue_in("y")
+        };
+        let cannot_write = Facts {
+            mover_can_write: Some(false),
+            ..facts(&by_sanne)
+        };
+        assert_eq!(run_start_offer(yours, &cannot_write), Some(MOVED));
+    }
+
+    #[test]
+    fn start_is_not_offered_where_more_than_the_move_holds_the_item() {
+        let by_sanne = moved_by("sanne", "Ready");
+        let own = moved_by(VIEWER, "Ready");
+        assert_eq!(run_start_offer(issue_in("y"), &facts(&own)), None, "it starts already");
+
+        let draft = BoardItem {
+            kind: ItemKind::Draft,
+            repository: None,
+            content_id: None,
+            ..issue_in("y")
+        };
+        let closed = BoardItem {
+            state: ItemState::Closed,
+            ..issue_in("y")
+        };
+        let theirs = BoardItem {
+            assignees: vec!["sanne".into()],
+            ..issue_in("y")
+        };
+        for item in [draft, closed, theirs] {
+            assert_eq!(run_start_offer(item, &facts(&by_sanne)), None);
+        }
+
+        let fork = fork_head(true);
+        let from_fork = Facts {
+            head: Some(&fork),
+            ..facts(&by_sanne)
+        };
+        assert_eq!(
+            run_decide(pull_request_in("y"), &from_fork),
+            Some(Err(Hold::MovedByOther("sanne".into())))
+        );
+        assert_eq!(run_start_offer(pull_request_in("y"), &from_fork), None, "it has its own confirm");
+
+        let yours = BoardItem {
+            assignees: vec![VIEWER.into()],
+            ..issue_in("y")
+        };
+        assert_eq!(
+            run_decide(yours.clone(), &facts(&by_sanne)),
+            Some(Err(Hold::AccessUnknown("sanne".into())))
+        );
+        assert_eq!(run_start_offer(yours, &facts(&by_sanne)), None, "it starts once read");
+
+        let elsewhere = moved_by("sanne", "Research");
+        assert_eq!(run_decide(issue_in("y"), &facts(&elsewhere)), Some(Err(Hold::NoMove)));
+        assert_eq!(run_start_offer(issue_in("y"), &facts(&elsewhere)), None);
+
+        let open = [linked(12, "x", "2026-11-25T09:00:00Z", None)];
+        let closed_since = [linked(12, "x", "2026-11-25T09:00:00Z", Some("2026-11-25T10:30:00Z"))];
+        for linked in [&open[..], &closed_since[..]] {
+            let with_linked = Facts {
+                linked,
+                ..facts(&by_sanne)
+            };
+            assert_eq!(
+                run_decide(issue_in("y"), &with_linked),
+                Some(Err(Hold::MovedByOther("sanne".into())))
+            );
+            assert_eq!(
+                run_start_offer(issue_in("y"), &with_linked),
+                None,
+                "an own move would wait for the pull request from elsewhere as well"
+            );
+        }
+    }
+
+    #[test]
+    fn start_dispatches_the_item_as_the_user_s_own_move_would() {
+        let remapped = remapped_triggers();
+        let variants: [fn(Facts) -> Facts; 6] = [
+            |f| f,
+            |f| Facts {
+                running: f.limit,
+                ..f
+            },
+            |f| Facts { projects: 2, ..f },
+            |f| Facts { projects: 0, ..f },
+            |f| Facts {
+                pull_request: OwnPullRequest::Open,
+                ..f
+            },
+            |f| Facts {
+                pull_request: OwnPullRequest::Unread,
+                ..f
+            },
+        ];
+        for (status, column) in [("Research", "r"), ("Ready", "y")] {
+            let own_move = moved_by(VIEWER, status);
+            for (change, hold) in moves_not_counted(status) {
+                for variant in variants {
+                    for item in [issue_in(column), pull_request_in(column)] {
+                        let held = variant(Facts {
+                            remapped_at: &remapped,
+                            ..facts(&change)
+                        });
+                        assert!(run_start_offer(item.clone(), &held).is_some());
+                        let started = Facts {
+                            started: Some(&change.created_at),
+                            ..held
+                        };
+                        let own = Facts {
+                            change: Some(&own_move),
+                            ..held
+                        };
+                        assert_eq!(
+                            run_decide(item.clone(), &started),
+                            run_decide(item, &own),
+                            "{status}: {hold:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_counts_only_the_move_it_was_given_for() {
+        let change = moved_by("sanne", "Ready");
+        let earlier = Facts {
+            started: Some("2026-11-25T09:45:00Z"),
+            ..facts(&change)
+        };
+        assert_eq!(
+            run_decide(issue_in("y"), &earlier),
+            Some(Err(Hold::MovedByOther("sanne".into())))
+        );
+
+        let full = Facts {
+            started: Some(MOVED),
+            running: 3,
+            ..facts(&change)
+        };
+        assert_eq!(run_decide(issue_in("y"), &full), Some(Err(Hold::LimitReached(3))));
+        assert_eq!(run_start_offer(issue_in("y"), &full), None, "it was started already");
+
+        let fork = fork_head(true);
+        let from_fork = Facts {
+            head: Some(&fork),
+            started: Some(MOVED),
+            ..facts(&change)
+        };
+        assert_eq!(
+            run_decide(pull_request_in("y"), &from_fork),
+            Some(Err(Hold::MovedByOther("sanne".into()))),
+            "a fork's pull request starts only on the move its confirm was given for"
+        );
     }
 
     #[test]

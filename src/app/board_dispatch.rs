@@ -1592,6 +1592,7 @@ impl AppShell {
                     head,
                     opened_by: opener,
                     fork_confirmed: state.fork_confirmed.get(&item.id).map(String::as_str),
+                    started: None,
                     running,
                     limit,
                 };
