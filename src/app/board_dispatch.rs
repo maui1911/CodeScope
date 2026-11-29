@@ -20,7 +20,8 @@ use codescope_core::board::dispatch::{
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
     fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, is_plain_branch,
     launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, project_for_item,
-    projects_for_repository, remote_branch_tip, set_fork_push, start_still_wanted, task_file,
+    projects_for_repository, remote_branch_tip, set_fork_push, start_offer, start_still_wanted,
+    task_file,
     task_message, track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
 };
 use codescope_core::board::attention::{Attention, Stall};
@@ -106,6 +107,10 @@ pub(crate) struct DispatchState {
     failed: HashMap<String, (String, String)>,
     /// Item id → the move of a fork's pull request the user confirmed starting.
     fork_confirmed: HashMap<String, String>,
+    /// Item id → the move that Start on its card counts as the user's own.
+    startable: HashMap<String, String>,
+    /// Item id → the move the user gave Start for.
+    started: HashMap<String, String>,
     /// Item id → the project the user picked for its next round, out of several with a remote
     /// for its repository.
     project_picked: HashMap<String, String>,
@@ -683,6 +688,7 @@ pub(crate) enum CardAction {
     Decide,
     ReadyForReview,
     StartFromFork,
+    StartHeldMove,
     PickProject,
     CloneAndStart,
 }
@@ -694,6 +700,7 @@ impl CardAction {
             CardAction::Decide => "Decide",
             CardAction::ReadyForReview => "Ready for review",
             CardAction::StartFromFork | CardAction::PickProject => "Start…",
+            CardAction::StartHeldMove => "Start",
             CardAction::CloneAndStart => "Clone and start",
         }
     }
@@ -1389,6 +1396,8 @@ impl AppShell {
                 if switched {
                     state.access.clear();
                     state.holds.clear();
+                    state.startable.clear();
+                    state.started.clear();
                     state.failed.clear();
                 }
                 state.viewer = Some(viewer);
@@ -1537,6 +1546,7 @@ impl AppShell {
         let limit = self.settings.dispatch_limit;
         let now = codescope_core::time::now_iso8601();
         let mut holds = HashMap::new();
+        let mut startable = HashMap::new();
         let mut seen = HashSet::new();
         let mut decided = HashSet::new();
         let mut starts = Vec::new();
@@ -1592,6 +1602,7 @@ impl AppShell {
                     head,
                     opened_by: opener,
                     fork_confirmed: state.fork_confirmed.get(&item.id).map(String::as_str),
+                    started: state.started.get(&item.id).map(String::as_str),
                     running,
                     limit,
                 };
@@ -1613,6 +1624,9 @@ impl AppShell {
                                 hold: hold.clone(),
                                 moved_at: change.created_at.clone(),
                             });
+                        }
+                        if let Some(moved_at) = start_offer(board, &mapping, item, &facts) {
+                            startable.insert(item.id.clone(), moved_at.to_string());
                         }
                         holds.insert(item.id.clone(), hold);
                     }
@@ -1650,6 +1664,8 @@ impl AppShell {
         let state = &mut self.board.dispatch;
         state.holds.retain(|id, _| !seen.contains(id));
         state.holds.extend(holds);
+        state.startable.retain(|id, _| !seen.contains(id));
+        state.startable.extend(startable);
         state.failed.retain(|id, _| decided.contains(id) || !seen.contains(id));
         let choices = new_choices(&mut state.choices_rung, choices, &seen);
         for start in starts {
@@ -1869,6 +1885,7 @@ impl AppShell {
         };
         self.board.dispatch.readied.remove(&item.id);
         self.board.dispatch.fork_confirmed.remove(&item.id);
+        self.board.dispatch.started.remove(&item.id);
         self.board.dispatch.project_picked.remove(&item.id);
         self.board.dispatch.starting.insert(item.id.clone(), round);
         self.board.dispatch.failed.remove(&item.id);
@@ -3284,6 +3301,16 @@ impl AppShell {
         .detach();
     }
 
+    fn start_held_move(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.board.dispatch;
+        let Some(moved_at) = state.startable.remove(item_id) else {
+            return;
+        };
+        state.started.insert(item_id.to_string(), moved_at);
+        self.run_dispatch(window, cx);
+        cx.notify();
+    }
+
     /// Do what the button of `action` on the card or drawer of `item_id` does.
     pub(crate) fn take_card_action(
         &mut self,
@@ -3296,6 +3323,7 @@ impl AppShell {
             CardAction::Decide => self.open_decide_dialog(item_id, window, cx),
             CardAction::ReadyForReview => self.ready_for_review(item_id, cx),
             CardAction::StartFromFork => self.confirm_fork_start(item_id, window, cx),
+            CardAction::StartHeldMove => self.start_held_move(item_id, window, cx),
             CardAction::PickProject => self.open_pick_project_dialog(item_id, window, cx),
             CardAction::CloneAndStart => self.open_clone_start_dialog(item_id, window, cx),
         }
@@ -4005,7 +4033,8 @@ impl AppShell {
         }
         for (item_id, hold) in &state.holds {
             if !hold.is_quiet() {
-                notes.insert(item_id.clone(), hold_note(hold));
+                let startable = state.startable.contains_key(item_id);
+                notes.insert(item_id.clone(), hold_note(hold, startable));
             }
         }
         for (item_id, (_, message)) in &state.failed {
@@ -4350,9 +4379,13 @@ fn choice_bell(choice: &Choice) -> (String, String) {
     (title, format!("{}. {ask}.", choice.title))
 }
 
-/// The card line of an item that waits.
-fn hold_note(hold: &Hold) -> CardNote {
+/// The card line of an item that waits; `startable` when Start can count its move as the user's.
+fn hold_note(hold: &Hold, startable: bool) -> CardNote {
     match hold {
+        _ if startable => CardNote {
+            action: Some(CardAction::StartHeldMove),
+            ..CardNote::new(hold.label(), NoteTone::Waiting)
+        },
         Hold::FromFork => CardNote {
             action: Some(CardAction::StartFromFork),
             ..CardNote::new(hold.label(), NoteTone::NeedsYou)
@@ -5035,19 +5068,31 @@ mod tests {
 
     #[test]
     fn a_fork_s_card_offers_to_start_it() {
-        let note = hold_note(&Hold::FromFork);
+        let note = hold_note(&Hold::FromFork, false);
         assert!(note.tone == NoteTone::NeedsYou);
         assert!(note.action == Some(CardAction::StartFromFork));
-        let other = hold_note(&Hold::NoMove);
+        let other = hold_note(&Hold::NoMove, false);
         assert!(other.tone == NoteTone::Waiting && other.action.is_none());
     }
 
     #[test]
+    fn a_card_held_for_who_moved_it_offers_start_and_still_only_waits() {
+        let hold = Hold::MovedByOther("sanne".into());
+        let note = hold_note(&hold, true);
+        assert!(note.tone == NoteTone::Waiting);
+        assert!(note.action == Some(CardAction::StartHeldMove));
+        assert_eq!(note.text.as_ref(), "Moved by @sanne: move it yourself to start");
+        assert_eq!(CardAction::StartHeldMove.label(), "Start");
+        let not_offered = hold_note(&hold, false);
+        assert!(not_offered.tone == NoteTone::Waiting && not_offered.action.is_none());
+    }
+
+    #[test]
     fn an_item_several_projects_could_take_asks_which() {
-        let note = hold_note(&Hold::SeveralProjects("maui1911/CodeScope".into()));
+        let note = hold_note(&Hold::SeveralProjects("maui1911/CodeScope".into()), false);
         assert!(note.tone == NoteTone::NeedsYou);
         assert!(note.action == Some(CardAction::PickProject));
-        let none = hold_note(&Hold::NoProject("maui1911/CodeScope".into()));
+        let none = hold_note(&Hold::NoProject("maui1911/CodeScope".into()), false);
         assert!(none.tone == NoteTone::NeedsYou);
         assert!(none.action == Some(CardAction::CloneAndStart));
     }

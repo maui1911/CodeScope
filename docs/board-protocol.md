@@ -42,7 +42,9 @@ uses these names.
    after its person added the board, and made either by its own
    person, or by someone with write access to the repository while the
    item is assigned to its person alone. With several assignees, only
-   the tool of the assignee who made the move starts.
+   the tool of the assignee who made the move starts. Its person can
+   still start an item that waits only for who moved it or when,
+   through the tool; that counts as the person's own move.
 3. Before it moves the item into a progress column, the tool assigns
    the item's issue or pull request to its person if nobody is
    assigned. The pull request it opens is assigned to its person from

@@ -961,12 +961,26 @@ board, each with their own CodeScope or another tool that follows the
   the repository while the item is assigned to that person alone (a
   lead hands out work by assigning it and moving it to *Ready*). Only
   moves made after the board was added count: an item that already
-  sits in a trigger column then waits until it is moved again.
-  Anything else waits in its column with the reason shown; it
-  *needs you* only when a choice of the user's is all that is missing,
-  such as which of several projects. A dispatch hands issue text to an
-  agent that can push and post as the user; a workflow or an outsider
-  must not be able to start one.
+  sits in a trigger column then waits until it is moved again, or
+  started with *Start*. Anything else waits in its column with the
+  reason shown; it *needs you* only when a choice of the user's is all
+  that is missing, such as which of several projects. A dispatch hands
+  issue text to an agent that can push and post as the user; a
+  workflow or an outsider must not be able to start one.
+  Where who moved the item, or when, is all that keeps it waiting (a
+  move by someone else or by a workflow, or one made before the board
+  was added or before its column was remapped), its card and the item
+  drawer offer *Start*. Start is the user's consent: it counts that
+  move, and no later one, as the user's own, so the item is dispatched
+  as the user's own move into that column would dispatch it, with the
+  same round, dispatch limit, project pick and other holds. It is not
+  offered where an own move would not start the item either, such as
+  an issue with an open pull request from elsewhere. The item only
+  waits; it does not *need you*, and nothing rings for it. Start is
+  never offered for a draft issue, an item assigned only to others, or
+  a fork's pull request, which has a confirm of its own. So a workflow
+  or an outsider still starts nothing: the user's own move or Start
+  does.
 * **One item, one worktree, two phases.** *Research* ends when the
   agent has written its findings to `.codescope/findings.md` in the
   worktree and the session is idle. CodeScope adds that file to
@@ -1053,9 +1067,9 @@ board, each with their own CodeScope or another tool that follows the
   count what needs the user on every board; the toast and the bell
   fire only for the user's own dispatches.
 * **Branch and link.** The branch is `<number>-<slug>`, the `gh issue
-  develop` default, and can be edited in the manual dispatch dialog.
-  Research uses it as a local branch. When implementation starts,
-  CodeScope creates it on GitHub as a linked branch on the same commit
+  develop` default. Research uses it as a local branch. When
+  implementation starts, CodeScope creates it on GitHub as a linked
+  branch on the same commit
   (`createLinkedBranch`), so the PR links to the issue and merging it
   into the default branch closes the issue. GitHub ignores the link
   and `Closes #N` for a pull request into any other branch, so a
