@@ -1179,22 +1179,42 @@ board, each with their own CodeScope or another tool that follows the
   once (a setting); the rest wait in their trigger column. The existing OS
   toast (`idle_notifier`) and an entry in the in-app bell fire when
   findings are ready, when a dispatch *needs you*, and when a session
-  may be waiting on the user: mid-turn for over three minutes without
-  its transcript growing. Each of the three can be turned off in
-  *Settings → Boards* (`notify`). A choice before a round can start
-  rings once per move. `notify_rust` cannot route a click on a
-  Windows toast, so the bell entry is what opens the tab, or, while
-  there is no tab yet or no more, the item's card on the board. Claude Code
-  writes a question or a permission prompt to its transcript only once
+  waits, or may be waiting, on the user. Each of the three can be
+  turned off in *Settings → Boards* (`notify`). A choice before a round
+  can start rings once per move. `notify_rust` cannot route a click on
+  a Windows toast, so the bell entry is what opens the tab, or, while
+  there is no tab yet or no more, the item's card on the board.
+  Claude Code writes a question or a permission prompt to its transcript only once
   it is answered, so while it waits the session reads as busy, not as
   in a pending tool call, and its transcript cannot tell it apart from
-  a long tool call or a long think
-  (`agents::claude::telemetry`, `agents::codex::telemetry`). The bell
-  tells them apart for a Claude Code tab by its terminal title
-  ([ADR-0028](#adr-0028--claude-codes-terminal-title-tells-when-it-waits-on-the-user));
-  the three-minute rule doesn't use that yet. The
-  permission mode comes from the phase's agent profile; CodeScope does
-  not override it.
+  a long tool call, a long think or a subagent at work
+  (`agents::claude::telemetry`, `agents::codex::telemetry`). The board
+  reads a session mid-turn in this order (`board::attention`, #530):
+
+  1. A Claude Code session's terminal title, from the same watch the
+     bell keeps
+     ([ADR-0028](#adr-0028--claude-codes-terminal-title-tells-when-it-waits-on-the-user)),
+     so the two can't disagree. While it spins the session works, a
+     subagent or a long tool call included, and nothing rings. Once it
+     has said `✳` for 2 s of a turn that goes on, the session *is
+     waiting*, and its card and the bell say so at once. The tab's own
+     *Needs attention* raises the OS notification for that stop, so
+     the board adds only its bell entry.
+  2. When the title says nothing about the turn, a write to one of the
+     session's subagent transcripts
+     (`<session-id>/subagents/agent-*.jsonl`) is something new, as a
+     write to its own transcript is. That covers a terminal without
+     the title (tmux, screen, zellij,
+     `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`), and a background subagent
+     that works on after the main turn ended: the title then says `✳`
+     and isn't read (#284). Claude Code v2.1.332 runs every subagent
+     in the background, so this is the case of #530.
+  3. A session that has gone three minutes mid-turn with nothing new
+     *may be waiting*. This is the rule for other CLIs, and for a
+     Claude Code session without a title to read.
+
+  The permission mode comes from the phase's agent profile; CodeScope
+  does not override it.
 * **Repair.** On a red check, a merge conflict, or a base branch the
   pull request must catch up with, CodeScope sends the repair skill
   into the session. A repair handles only that and leaves review
@@ -1336,6 +1356,8 @@ that its transcript says goes on (`agents::claude::title`,
   nothing again, and every tool call rings.
 * *Needs attention* rings 2 s later than before for a permission
   prompt.
-* A question the transcript doesn't have still shows a busy dot, and
-  the board's *may be waiting* (ADR-0027) still uses its three-minute
-  rule.
+* A question the transcript doesn't have still shows a busy dot.
+* The board reads the same watch (ADR-0027, #530): a dispatched
+  session whose title stopped mid-turn *is waiting* at once, and one
+  whose title spins isn't, however long its transcript stays quiet.
+  Its three-minute rule is left for sessions without a title to read.

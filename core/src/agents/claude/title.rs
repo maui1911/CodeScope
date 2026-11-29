@@ -29,12 +29,36 @@ pub fn title_activity(title: &str) -> Option<TitleActivity> {
     }
 }
 
+/// What Claude Code's title said about a turn that its transcript says goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleTurn {
+    /// Claude works: it thinks, writes, or runs a tool or a subagent.
+    Works,
+    /// Claude stopped at this instant, the first read that saw it.
+    StoppedAt(Instant),
+}
+
+impl TitleTurn {
+    /// Since when the session waits on its user at `now`: once Claude has been stopped for
+    /// [`STOPPED_BEFORE_WAITING`].
+    pub fn waits_since(self, now: Instant) -> Option<Instant> {
+        match self {
+            TitleTurn::StoppedAt(at)
+                if now.saturating_duration_since(at) >= STOPPED_BEFORE_WAITING =>
+            {
+                Some(at)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One Claude Code session's title, watched across reads of its transcript. Its `✳` counts once
 /// the title has spun: inside tmux, screen or zellij Claude Code leads with `✳` while it works too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TitleWatch {
     has_spun: bool,
-    stopped_since: Option<Instant>,
+    turn: Option<TitleTurn>,
 }
 
 impl TitleWatch {
@@ -50,30 +74,31 @@ impl TitleWatch {
     ) -> SessionState {
         self.has_spun |= title == Some(TitleActivity::Working);
         let turn_goes_on = matches!(state, SessionState::Busy | SessionState::PendingToolUse);
-        match title {
-            Some(TitleActivity::Stopped) if turn_goes_on && self.has_spun => {
-                let since = *self.stopped_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= STOPPED_BEFORE_WAITING {
-                    SessionState::PendingToolUse
-                } else {
-                    SessionState::Busy
-                }
-            }
-            Some(TitleActivity::Working) if turn_goes_on => {
-                self.stopped_since = None;
-                SessionState::Busy
-            }
-            _ => {
-                self.stopped_since = None;
-                state
-            }
+        self.turn = match title {
+            Some(TitleActivity::Stopped) if turn_goes_on && self.has_spun => match self.turn {
+                Some(TitleTurn::StoppedAt(at)) => Some(TitleTurn::StoppedAt(at)),
+                _ => Some(TitleTurn::StoppedAt(now)),
+            },
+            Some(TitleActivity::Working) if turn_goes_on => Some(TitleTurn::Works),
+            _ => None,
+        };
+        match self.turn {
+            Some(turn) if turn.waits_since(now).is_some() => SessionState::PendingToolUse,
+            Some(_) => SessionState::Busy,
+            None => state,
         }
     }
 
     /// Whether the last [`Self::state_at`] read the title as Claude having stopped in a turn that
     /// goes on, which is what tells its `PendingToolUse` from a tool call the transcript reports.
     pub fn saw_stop(&self) -> bool {
-        self.stopped_since.is_some()
+        matches!(self.turn, Some(TitleTurn::StoppedAt(_)))
+    }
+
+    /// What the title said at the last [`Self::state_at`] about a turn that goes on; `None` when
+    /// it decided nothing, so the transcript's state stood.
+    pub fn turn(&self) -> Option<TitleTurn> {
+        self.turn
     }
 }
 
@@ -174,6 +199,32 @@ mod tests {
         assert!(!watch.saw_stop(), "a running tool");
         watch.state_at(PendingToolUse, None, secs(start, 2));
         assert!(!watch.saw_stop());
+    }
+
+    #[test]
+    fn the_watch_keeps_what_the_title_said_about_the_turn() {
+        let start = Instant::now();
+        let mut watch = spun_before(start);
+        assert_eq!(watch.turn(), None, "the turn ended");
+        watch.state_at(PendingToolUse, WORKING, start);
+        assert_eq!(watch.turn(), Some(TitleTurn::Works), "a subagent or a tool runs");
+        watch.state_at(Busy, STOPPED, secs(start, 10));
+        watch.state_at(Busy, STOPPED, secs(start, 11));
+        let stopped = watch.turn().unwrap();
+        assert_eq!(stopped, TitleTurn::StoppedAt(secs(start, 10)));
+        assert_eq!(stopped.waits_since(secs(start, 11)), None);
+        assert_eq!(stopped.waits_since(secs(start, 12)), Some(secs(start, 10)));
+        assert_eq!(TitleTurn::Works.waits_since(secs(start, 60)), None);
+        watch.state_at(Busy, None, secs(start, 13));
+        assert_eq!(watch.turn(), None, "a title without a glyph");
+    }
+
+    #[test]
+    fn a_title_that_never_spins_says_nothing_about_the_turn() {
+        let start = Instant::now();
+        let mut under_tmux = TitleWatch::default();
+        under_tmux.state_at(Busy, STOPPED, start);
+        assert_eq!(under_tmux.turn(), None);
     }
 
     #[test]

@@ -11150,6 +11150,24 @@ mod tests {
     }
 
     #[test]
+    fn background_agents_that_outlive_the_turn_leave_the_board_to_their_transcripts() {
+        use codescope_core::SessionState::*;
+        let in_background = codescope_core::TelemetrySnapshot {
+            busy_in_background: true,
+            ..snap_with_state(Busy)
+        };
+        let start = Instant::now();
+        let mut watch = claude_title::TitleWatch::default();
+        let spins = claude_title::title_activity("◐ Review the branch");
+        tracked_state(&snap_with_state(Busy), spins, &mut watch, start);
+        assert_eq!(watch.turn(), Some(claude_title::TitleTurn::Works));
+        let stopped = claude_title::title_activity("✳ Review the branch");
+        let later = start + Duration::from_secs(300);
+        tracked_state(&in_background, stopped, &mut watch, later);
+        assert_eq!(watch.turn(), None);
+    }
+
+    #[test]
     fn an_agent_without_a_title_glyph_rings_on_its_transcript_and_toasts_only_its_end() {
         use codescope_core::SessionState::*;
         let steps = [

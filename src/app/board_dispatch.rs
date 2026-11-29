@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use codescope_core::agents::claude::live_session;
+use codescope_core::agents::claude::telemetry::subagents_written;
+use codescope_core::agents::claude::title::TitleWatch;
 use codescope_core::board::dispatch::{
     FINDINGS_FILE, Facts, FoundSkill, HandoverSession, Hold, OwnPullRequest, PostedFindings,
     ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
@@ -24,7 +26,7 @@ use codescope_core::board::dispatch::{
     task_file,
     task_message, track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
 };
-use codescope_core::board::attention::{Attention, Stall};
+use codescope_core::board::attention::{Attention, Look, Stall, Waiting, is_mid_turn};
 use codescope_core::board::answers::{
     Answer, Comment, after_findings, answer_body, answers_section, choices_text, chosen,
     find_answers,
@@ -2350,10 +2352,30 @@ impl AppShell {
         agent: Option<&str>,
         cx: &App,
     ) -> Option<TelemetrySnapshot> {
-        let mut sessions = self.round_tabs(path, agent, cx).into_iter().filter_map(|tab| {
-            tab.adopted_session_id.as_deref().and_then(|sid| self.telemetry_for(sid))
-        });
-        sessions.next()
+        self.round_session(path, agent, cx).map(|(_, snapshot)| snapshot)
+    }
+
+    fn round_session(
+        &self,
+        path: &Path,
+        agent: Option<&str>,
+        cx: &App,
+    ) -> Option<(String, TelemetrySnapshot)> {
+        self.round_tabs(path, agent, cx).into_iter().find_map(|tab| {
+            let sid = tab.adopted_session_id.as_deref()?;
+            Some((sid.to_string(), self.telemetry_for(sid)?))
+        })
+    }
+
+    fn look_at<'a>(&self, sid: &str, snapshot: &'a TelemetrySnapshot) -> Look<'a> {
+        let title = self.claude_title_watches.get(sid).and_then(TitleWatch::turn);
+        let subagents_written = match self.telemetry_tails.get(sid) {
+            Some(super::AgentTail::Claude(tail)) if title.is_none() && is_mid_turn(snapshot) => {
+                subagents_written(&tail.path)
+            }
+            _ => None,
+        };
+        Look { snapshot: Some(snapshot), title, subagents_written }
     }
 
     fn bell_target_at(&self, path: &Path, agent: Option<&str>) -> Option<NotificationTarget> {
@@ -2641,8 +2663,8 @@ impl AppShell {
         Some((board.clone(), column.id.clone()))
     }
 
-    /// Follow each dispatched session mid-turn, and ring once when one may be waiting for the
-    /// user.
+    /// Follow each dispatched session mid-turn, and ring once when one waits, or may be waiting,
+    /// for the user.
     pub(crate) fn watch_attention(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let records = self.dispatch_records(cx);
@@ -2652,25 +2674,27 @@ impl AppShell {
             .retain(|id, _| records.iter().any(|(_, _, _, r)| r.item_id == *id));
         for (_, path, _, record) in records {
             let agent = record.agent.as_deref();
-            let snapshot = self.telemetry_at(&path, agent, cx);
+            let session = self.round_session(&path, agent, cx);
+            let look = session
+                .as_ref()
+                .map(|(sid, snapshot)| self.look_at(sid, snapshot))
+                .unwrap_or_default();
             let stall = self.board.dispatch.stalls.entry(record.item_id.clone()).or_default();
-            stall.observe(snapshot.as_ref(), now);
-            if !stall.ring(now) {
+            stall.observe(look, now);
+            let Some(waiting) = stall.ring(now) else {
                 continue;
-            }
+            };
             let bell_target = self.bell_target_at(&path, agent);
-            self.ring_away(
-                Attention::MayBeWaiting,
-                NotificationKind::SessionWaiting,
-                format!("#{} may be waiting for you", record.number),
-                format!(
-                    "{}. Nothing new in its session for 3 min: maybe a question or a permission \
-                     prompt.",
-                    record.title
-                ),
-                bell_target,
-                cx,
-            );
+            let (title, detail) = waiting_bell(waiting, record.number, &record.title);
+            let (attention, kind) = (Attention::MayBeWaiting, NotificationKind::SessionWaiting);
+            match waiting {
+                Waiting::Maybe(_) => {
+                    self.ring_away(attention, kind, title, detail, bell_target, cx);
+                }
+                Waiting::Certainly(_) => {
+                    self.ring_bell(attention, kind, title, detail, bell_target, cx);
+                }
+            }
         }
     }
 
@@ -2685,11 +2709,8 @@ impl AppShell {
         bell_target: Option<NotificationTarget>,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.notify.wants(attention) {
-            return;
-        }
         let (title, detail) = (title.into(), detail.into());
-        if !self.window_active_cached {
+        if !self.window_active_cached && self.settings.notify.wants(attention) {
             let (toast_title, toast_detail) = (title.clone(), detail.clone());
             cx.background_executor()
                 .spawn(async move {
@@ -2697,7 +2718,21 @@ impl AppShell {
                 })
                 .detach();
         }
-        self.push_notification(kind, title, detail, bell_target, cx);
+        self.ring_bell(attention, kind, title, detail, bell_target, cx);
+    }
+
+    fn ring_bell(
+        &mut self,
+        attention: Attention,
+        kind: NotificationKind,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        bell_target: Option<NotificationTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.notify.wants(attention) {
+            self.push_notification(kind, title, detail, bell_target, cx);
+        }
     }
 
     /// Follow the session of every round, and watch the pull request of every implementation and
@@ -4444,12 +4479,31 @@ fn parked_note(role: Option<ColumnRole>) -> Option<CardNote> {
     Some(CardNote::new(text, NoteTone::Waiting))
 }
 
-/// The card's line while its session may be waiting for the user.
+/// The card's line while its session waits, or may be waiting, for the user.
 fn waiting_note(stall: Option<&Stall>, now: Instant) -> Option<CardNote> {
-    let since = stall?.waiting_since(now)?;
-    let span = codescope_core::time::span(now.duration_since(since).as_secs_f64());
-    let text = format!("May be waiting for you · nothing new for {span}");
+    let waiting = stall?.waiting(now)?;
+    let span = codescope_core::time::span(now.duration_since(waiting.since()).as_secs_f64());
+    let text = match waiting {
+        Waiting::Certainly(_) => format!("Waiting for your answer in the tab for {span}"),
+        Waiting::Maybe(_) => format!("May be waiting for you · nothing new for {span}"),
+    };
     Some(CardNote::new(text, NoteTone::NeedsYou))
+}
+
+fn waiting_bell(waiting: Waiting, number: u32, title: &str) -> (String, String) {
+    match waiting {
+        Waiting::Certainly(_) => (
+            format!("#{number} is waiting for you"),
+            format!("{title}. Its session asks you something: a question or a permission prompt."),
+        ),
+        Waiting::Maybe(_) => (
+            format!("#{number} may be waiting for you"),
+            format!(
+                "{title}. Nothing new in its session for 3 min: maybe a question or a permission \
+                 prompt."
+            ),
+        ),
+    }
 }
 
 /// An item a board read found waiting for a choice of the user's.
@@ -4716,6 +4770,7 @@ fn pull_request_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codescope_core::agents::claude::title::TitleTurn;
     use codescope_core::board::findings::DecisionOption;
 
     #[test]
@@ -5413,11 +5468,8 @@ mod tests {
         assert!(note.tone == NoteTone::Failed);
     }
 
-    #[test]
-    fn a_session_with_nothing_new_mid_turn_may_be_waiting_for_you() {
-        let start = Instant::now();
-        let mut stall = Stall::default();
-        let busy = codescope_core::TelemetrySnapshot {
+    fn busy_session() -> codescope_core::TelemetrySnapshot {
+        codescope_core::TelemetrySnapshot {
             model: None,
             tokens_used: 1_000,
             context_pct: None,
@@ -5428,13 +5480,45 @@ mod tests {
             busy_in_background: false,
             awaiting_answer: false,
             title: None,
-        };
-        stall.observe(Some(&busy), start);
+        }
+    }
+
+    #[test]
+    fn a_session_with_nothing_new_mid_turn_may_be_waiting_for_you() {
+        let start = Instant::now();
+        let mut stall = Stall::default();
+        let busy = busy_session();
+        stall.observe(Look { snapshot: Some(&busy), ..Look::default() }, start);
         assert!(waiting_note(Some(&stall), start + Duration::from_secs(179)).is_none());
         let note = waiting_note(Some(&stall), start + Duration::from_secs(7 * 60 + 30)).unwrap();
         assert_eq!(note.text.as_ref(), "May be waiting for you · nothing new for 7 min");
         assert!(note.tone == NoteTone::NeedsYou && note.action.is_none());
         assert!(waiting_note(None, start).is_none());
+    }
+
+    #[test]
+    fn a_session_whose_title_stopped_mid_turn_waits_for_your_answer() {
+        let start = Instant::now();
+        let mut stall = Stall::default();
+        let busy = busy_session();
+        let title = Some(TitleTurn::StoppedAt(start));
+        stall.observe(Look { snapshot: Some(&busy), title, ..Look::default() }, start);
+        assert!(waiting_note(Some(&stall), start + Duration::from_secs(1)).is_none());
+        let note = waiting_note(Some(&stall), start + Duration::from_secs(4 * 60 + 10)).unwrap();
+        assert_eq!(note.text.as_ref(), "Waiting for your answer in the tab for 4 min");
+        assert!(note.tone == NoteTone::NeedsYou && note.action.is_none());
+    }
+
+    #[test]
+    fn the_bell_says_whether_a_session_waits_or_may_be_waiting() {
+        let now = Instant::now();
+        let (title, detail) = waiting_bell(Waiting::Certainly(now), 530, "Subagents");
+        assert_eq!(title, "#530 is waiting for you");
+        let asks = "Subagents. Its session asks you something: a question or a permission prompt.";
+        assert_eq!(detail, asks);
+        let (title, detail) = waiting_bell(Waiting::Maybe(now), 530, "Subagents");
+        assert_eq!(title, "#530 may be waiting for you");
+        assert!(detail.starts_with("Subagents. Nothing new in its session for 3 min: maybe"));
     }
 
     #[test]

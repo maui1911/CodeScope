@@ -112,7 +112,8 @@ fn notify_text(attention: Attention) -> (&'static str, &'static str) {
         ),
         Attention::MayBeWaiting => (
             "A session may be waiting for you",
-            "Nothing new in its session for 3 minutes: often a question or a permission prompt.",
+            "Claude Code stopped mid-turn, or another session went 3 minutes mid-turn with \
+             nothing new: often a question or a permission prompt.",
         ),
     }
 }

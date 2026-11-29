@@ -47,6 +47,24 @@ pub fn transcript_path(projects_root: &Path, working_directory: &str, session_id
         .join(format!("{session_id}.jsonl"))
 }
 
+/// When a subagent of the session whose `transcript` this is last wrote to its own transcript,
+/// `<session_id>/subagents/agent-*.jsonl` next to it; `None` before the session ran one.
+pub fn subagents_written(transcript: &Path) -> Option<SystemTime> {
+    let subagents = transcript.with_extension("").join("subagents");
+    std::fs::read_dir(subagents)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("agent-") && name.ends_with(".jsonl")
+        })
+        // NTFS updates a directory entry's mtime late for a file its writer holds open.
+        .filter_map(|entry| std::fs::metadata(entry.path()).ok())
+        .filter_map(|meta| crate::telemetry::modified_or_none(&meta))
+        .max()
+}
+
 /// Encode an absolute path to the `~/.claude/projects/<name>` directory
 /// name used by Claude Code.
 ///
@@ -1503,6 +1521,29 @@ mod tests {
         let changed = read_lines(&path, &mut tail, &mut snap, &mut last_user_ts);
         assert!(!changed);
         assert!(snap.is_none());
+    }
+
+    fn written_at(path: &std::path::Path, secs: u64) -> SystemTime {
+        std::fs::write(path, "{}\n").unwrap();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        at
+    }
+
+    #[test]
+    fn subagents_written_is_the_last_write_to_one_of_the_session_s_subagent_transcripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transcript = tmp.path().join("5e55-10n.jsonl");
+        written_at(&transcript, 4_000_000_000);
+        assert_eq!(subagents_written(&transcript), None, "no subagents");
+
+        let subagents = tmp.path().join("5e55-10n").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        written_at(&subagents.join("agent-a01.jsonl"), 1_000_000_000);
+        let latest = written_at(&subagents.join("agent-a02.jsonl"), 2_000_000_000);
+        written_at(&subagents.join("agent-a02.meta.json"), 3_000_000_000);
+        written_at(&subagents.join("notes.jsonl"), 3_000_000_000);
+        assert_eq!(subagents_written(&transcript), Some(latest));
     }
 
     #[test]
