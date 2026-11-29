@@ -14,6 +14,7 @@ pub mod pull_request;
 pub mod repair;
 pub mod reply;
 pub mod setup;
+pub mod start_failure;
 pub mod turn;
 
 use std::collections::BTreeMap;

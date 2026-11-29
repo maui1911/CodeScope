@@ -54,7 +54,10 @@ uses these names.
    from the progress column the tool itself put it in, once per round.
    A person's move into a trigger column hands the item to the tool
    again; a move anywhere else ends the tool's moves for that round. A
-   move a person makes through a tool is that person's own move.
+   move a person makes through a tool is that person's own move. A
+   tool that takes a while before its first move, such as to set up a
+   worktree, reads the item's column again right before it, and moves
+   nothing when a person has moved the item meanwhile.
 5. Leave an item alone once GitHub has moved it to Done.
 6. A draft issue waits for a person to convert it to an issue: it has
    no repository and no timeline that says who moved it.

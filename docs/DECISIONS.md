@@ -395,9 +395,10 @@ idiom mirrors the in-app modals (`new_project_dialog.rs`,
 - The Rust port ships `src/settings_dialog.rs` with no C# counterpart.
 - The dialog has a page per section, picked in a left column, after the
   *Settings* design of ADR-0027: *Appearance* (theme, font, scrollback,
-  cursor), *Agents* (default agent) and *Boards* (how `gh` is signed in,
-  each board with *Map columns* and *Remove*, the dispatch limit, and
-  which board events notify). A section appears once it has a setting,
+  cursor), *Agents* (default agent, an agent's extra arguments and
+  Claude Code's permission mode, ADR-0031) and *Boards* (how `gh` is
+  signed in, each board with *Map columns* and *Remove*, the dispatch
+  limit, and which board events notify). A section appears once it has a setting,
   so the design's *General* and *Updates* aren't there yet. The design's
   *Project for draft issues* is left out: a draft issue is not
   dispatched (ADR-0027), so there is nothing for it to pick.
@@ -932,6 +933,15 @@ board, each with their own CodeScope or another tool that follows the
   CodeScope, such as *Ready* in the needs-you dialog or *Move back to
   Todo* in the item drawer, is the user's own move. An item GitHub has
   moved to *Done* is left alone.
+  Setting up a round's worktree can take minutes, so once it is set up
+  CodeScope reads the item's column on GitHub again (#560). When a
+  person has moved the item out of the trigger column meanwhile, it
+  stays there, the session gets no task, and the card says so; the
+  worktree stays for the next move. GitHub has no conditional update,
+  so a short window remains: a person's move between that read and
+  CodeScope's move to the progress column, a second or two in which
+  the session gets its task and the item is assigned, is still
+  overwritten.
   If a board has the older "Pull request linked to
   issue" workflow on, the board panel warns: it can move *In review*
   back to *In progress*, and CodeScope then leaves it there. GitHub
@@ -1369,3 +1379,114 @@ that its transcript says goes on (`agents::claude::title`,
   session whose title stopped mid-turn *is waiting* at once, and one
   whose title spins isn't, however long its transcript stays quiet.
   Its three-minute rule is left for sessions without a title to read.
+
+## ADR-0030 — Dev builds carry line tables, dependencies no debug info
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+Every dispatch worktree builds its own `target`, and with the default
+dev profile (`debug = 2` for every crate) a debug build of this
+repository took 8 to 9 GB. Three parallel dispatches with their live
+tests filled drive D: and broke dispatch starts and builds (#549,
+#550). Half of each target was debug info: `libgpui` alone is 220 MB
+with it and 45 MB without, and the incremental caches of the three
+workspace crates are full of it too.
+
+**Decision:** `[profile.dev]` has `debug = "line-tables-only"`, and
+`[profile.dev.package."*"]` has `debug = false`. Incremental builds
+stay on.
+
+Measured on Windows (#550), `cargo build --bin codescope` plus
+`cargo test --workspace --no-run` from an empty target:
+
+| Dev profile | Cold time | Size | Rebuild after an edit in `src/` / `core/` |
+|---|---|---|---|
+| `debug = 2` everywhere | 6:46 | 5.7 GB | 16 s / 79 s |
+| This decision | 5:10 | 2.8 GB | 10 s / 60 s |
+| `debug = false` everywhere | 5:00 | 2.6 GB | 13 s / 59 s |
+
+**Alternatives:**
+
+* *No debug info at all:* 0.2 GB smaller, but a panic's backtrace loses
+  the file and line in our own code.
+* *Full debug info in the workspace only:* 3.7 GB.
+* *No incremental builds:* saves another 0.9 GB per worktree after a
+  cold build, and more as the caches grow, but a rebuild after an edit
+  takes 30 to 50 s longer, and a dispatch session builds 5 to 13 times.
+* *sccache:* each worktree still holds its own copy of every rlib, so
+  it can't shrink `target`; it only saves time.
+* *One shared `build.build-dir`:* cargo locks it per build, so parallel
+  dispatches would wait for each other.
+
+**Consequences:**
+
+* A debugger shows no local variables. A backtrace keeps file and line
+  for our own frames, and for generic code that our crates instantiate;
+  code compiled inside a dependency shows its name only. Release and
+  `dist` builds have profiles of their own and don't change.
+* A `CARGO_PROFILE_DEV_*` variable or `--config profile…` on one
+  command gives the crates new hashes, so cargo builds them again next
+  to the first copy. `CLAUDE.md` says to leave the profile to
+  `Cargo.toml`.
+
+## ADR-0031 — Settings keeps per-agent overrides beside the profiles
+
+**Date:** 2026-11-29
+**Status:** Accepted
+
+ADR-0027 leaves a round's permission mode to the phase's agent profile,
+but nothing in CodeScope could set it (#529). `settings.agents` held
+whole `AgentProfile`s that replaced every built-in profile as soon as
+it held one, so passing `--permission-mode` meant writing out all six,
+and a fix to a built-in profile no longer reached that user. A resume
+never got `newSessionArgs`, so a resumed session lost the flag.
+
+**Decision:** *Settings → Agents* writes what the user changes per
+agent id to a root key of its own, `agentOverrides`
+(`{ "<id>": { "args": [...], "permissionMode": "<mode>" } }`), and
+`AgentRegistry::from_settings` lays it over the profiles.
+
+* `agents` merges by id: a profile with a built-in id replaces that
+  built-in, one with a new id is a custom agent next to them. An old
+  full list loads to the same profiles.
+* An override becomes the profile's `launch_args`: its `args`, then
+  `--permission-mode <mode>` when the profile's program is Claude Code.
+  Both command builders append `launch_args`, after the resume tokens
+  and the id on a resume, so every launch site carries them.
+* `newSessionArgs` stays new-session-only: a custom agent's init
+  arguments must not reach a resume.
+* An `isDefault` flag in the user's own `agents` list beats a
+  `defaultAgent` that the list leaves out, which is what an older
+  build did when the list replaced the built-ins. Picking a default in
+  the dialog clears the other flags in that list.
+* *Not set* passes no flag, so Claude Code's own `defaultMode` applies.
+  The chips offer `default`, `acceptEdits`, `auto`, `plan` and
+  `bypassPermissions`; Claude Code 2.1.332 lists `manual` and `dontAsk`
+  too, and still takes `default`.
+
+**Alternatives:**
+
+* *Partial entries in `agents`* (only `id` and the changed fields):
+  one list, but an older build can't parse such an entry, starts on
+  default settings without its boards, and `Settings::update` then
+  refuses to save. The dogfood slot runs builds from branches that can
+  be older than the file they read.
+* *The overrides written onto the profiles in `agents`*: that pins
+  every other field of a built-in profile again, and an older build
+  drops a field it doesn't know from a nested profile when it saves
+  anything; only the root, the boards and `notify` keep unknown keys.
+  `launchArgs` is a profile field for a hand-written profile; the
+  dialog never writes it.
+* *Reading the mode back out of free-text arguments*: fragile, and
+  can't tell *Not set* from a mode the user typed.
+
+**Consequences:**
+
+* A hand-written list that names only some agents now shows the
+  built-in ones it left out as well.
+* A list that still repeats `--permission-mode` and a mode picked in
+  Settings give Claude Code the flag twice; the guide says to remove
+  the list.
+* The extra arguments are typed into the shell as they are, so quotes
+  follow the shell's rules (PowerShell on Windows, `sh` elsewhere).

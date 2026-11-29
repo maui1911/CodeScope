@@ -10891,6 +10891,7 @@ mod tests {
                 new_session_args: vec!["--init".into(), "fresh".into()],
                 session_id_flag: None,
                 resume_by_id_args: vec![],
+                launch_args: vec![],
                 is_default: true,
                 icon: None,
                 context_window_tokens: 0,

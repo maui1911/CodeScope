@@ -51,6 +51,19 @@ intentional deviations in `docs/DECISIONS.md`.
 - Module names `snake_case`, types `CamelCase`
 - 4-space indent, 100 char line length guideline (Rust default)
 
+## Builds
+
+- Build into the worktree's own `target`: no `--target-dir`, no
+  `CARGO_TARGET_DIR`. Cleanup after the merge removes it with the
+  worktree; any other folder stays behind
+- Leave the dev profile to `Cargo.toml` (ADR-0030). A
+  `CARGO_PROFILE_DEV_*` variable, `--config profile…` or a switched
+  `CARGO_INCREMENTAL` on one command gives the crates new hashes, and
+  cargo builds them again next to the first copy
+- To run a build while you keep building, copy the exe out of
+  `target/debug` and start the copy. A running exe locks the file
+  cargo writes next
+
 ## Running side-by-side with an installed build
 
 The user develops CodeScope *inside* CodeScope — the installed build
@@ -131,3 +144,8 @@ dev-mode separation keeps working.
   future session reads instead of a handoff file, so it has to stand on
   its own
 - Never leave `TODO` / `FIXME` without a linked issue number
+- A PR that changes how the board behaves, a card line, a bell or a
+  setting updates the user guide in `docs/guide/` in the same PR. A new
+  card line gets a `CardState` in `src/guide.rs` and an entry in
+  `docs/guide/reference/card-states.md`; the guide tests fail when a
+  card state or a bell has no entry in the reference

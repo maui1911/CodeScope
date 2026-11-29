@@ -7,9 +7,9 @@
 //! teammate with write access writes on it, and post the agent's answer. A review round on it
 //! posts the agent's reply on the pull request and reports it again once its session is done.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use codescope_core::agents::claude::live_session;
@@ -20,11 +20,11 @@ use codescope_core::board::dispatch::{
     ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
     add_dispatch_worktree, add_fork_worktree, add_pull_request_worktree, branch_base, branch_name,
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
-    fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, is_plain_branch,
-    launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, project_for_item,
-    projects_for_repository, remote_branch_tip, resume_for_task, set_fork_push, start_offer,
-    start_still_wanted, task_file,
-    task_message, track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
+    fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, gigabytes,
+    is_plain_branch, launch_with_task, mover_to_check, moves_to_needs_decision, opened_by,
+    project_for_item, projects_for_repository, remote_branch_tip, resume_for_task,
+    set_fork_push, space_hold, start_offer, start_still_wanted, task_file, task_message,
+    track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
 };
 use codescope_core::board::attention::{Attention, Look, Stall, Waiting, is_mid_turn};
 use codescope_core::board::answers::{
@@ -36,8 +36,8 @@ use codescope_core::board::findings::{
     problems_message, read_findings,
 };
 use codescope_core::board::forward::{
-    ForwardFacts, ForwardStep, Forwarded, authors, comments_since, forward_message, forward_step,
-    forward_task, new_comments,
+    ForwardFacts, ForwardStep, Forwarded, authors, forward_message, forward_step, forward_task,
+    new_comments, round_comments_since,
 };
 use codescope_core::board::github::{self, NewComment, TriggerReads, Viewer, moves_back_from_review};
 use codescope_core::board::pull_request::{
@@ -46,6 +46,7 @@ use codescope_core::board::pull_request::{
 };
 use codescope_core::board::dispatch_settings::{DispatchSettings, ReviewRequest};
 use codescope_core::board::setup::run_setup;
+use codescope_core::board::start_failure::StartFailure;
 use codescope_core::board::turn::{OpenPullRequest, reads_pull_request};
 use codescope_core::board::reply::{read_reply, reply_problems_message};
 use codescope_core::board::repair::{
@@ -56,6 +57,7 @@ use codescope_core::board::{
     Board, BoardItem, BoardRef, ColumnMapping, ColumnRole, ItemKind, RoleKind, effective_mapping,
     mapped_column,
 };
+use codescope_core::free_space::{FreeSpace, free_space};
 use codescope_core::path_canon::paths_match;
 use codescope_core::agents::codex::is_codex_process;
 use codescope_core::process_tree::{self, ProcessNames};
@@ -76,6 +78,7 @@ pub(crate) use details::{DetailsView, DrawerRead, FindingsView, MoveRow, OthersV
 pub(crate) use drawer::{ItemDrawer, Mark, Needs};
 pub(crate) use turns::{DispatchCount, TurnLabel};
 use crate::dialogs::confirm::ConfirmSpec;
+use crate::guide::{CardState, hold_state, round_state};
 use crate::dialogs::new_worktree::sanitize_branch_to_folder;
 use crate::notifications::{NotificationKind, NotificationTarget};
 
@@ -92,6 +95,8 @@ const POST_RETRY: Duration = Duration::from_secs(120);
 const PULL_REQUEST_READ_EVERY: Duration = Duration::from_secs(30);
 /// GitHub registers a push's checks and works out its mergeability a while after the push.
 const HEALTHY_BEFORE_REPAIRS_RESET: Duration = Duration::from_secs(120);
+const START_RETRY: Duration = Duration::from_secs(120);
+const START_RETRIES: u32 = 3;
 
 #[derive(Default)]
 pub(crate) struct DispatchState {
@@ -106,8 +111,12 @@ pub(crate) struct DispatchState {
     starting: HashMap<String, Round>,
     /// Items of `starting` whose new worktree runs its setup.
     setting_up: HashSet<String>,
-    /// Item id → the move that failed to start, and why.
-    failed: HashMap<String, (String, String)>,
+    /// Item id → the start that failed, for the move it was made for.
+    failed: HashMap<String, FailedStart>,
+    /// Item id → the move whose start tries again by itself, and how often it did so far.
+    retried: HashMap<String, (String, u32)>,
+    /// Item id → the round a person's move out of its trigger column kept from starting.
+    moved_in_setup: HashMap<String, MovedInSetup>,
     /// Item id → the move of a fork's pull request the user confirmed starting.
     fork_confirmed: HashMap<String, String>,
     /// Item id → the move that Start on its card counts as the user's own.
@@ -121,7 +130,7 @@ pub(crate) struct DispatchState {
     /// Rounds whose findings are being posted.
     posting: HashSet<RoundKey>,
     /// Round → when posting or saving its findings failed, and the card's line about it.
-    post_errors: HashMap<RoundKey, (Instant, String)>,
+    post_errors: HashMap<RoundKey, (Instant, PostError)>,
     /// Round → what is wrong with its findings and what the session was told.
     reminders: HashMap<RoundKey, Reminder>,
     /// Rounds whose findings wait for the user to free a tab on their worktree, and what holds it.
@@ -141,6 +150,44 @@ pub(crate) struct DispatchState {
     stalls: HashMap<String, Stall>,
     /// Item id → the move whose choice the bell rang for.
     choices_rung: HashMap<String, String>,
+    /// The drives the bell rang for while starts wait for space on them.
+    space_rung: HashSet<String>,
+}
+
+/// A start that failed.
+struct FailedStart {
+    /// The move it was made for.
+    trigger_at: String,
+    failure: StartFailure,
+    /// When it tries again by itself, and that time as the card shows it.
+    retry: Option<(Instant, SharedString)>,
+}
+
+impl FailedStart {
+    fn retry_due(&self, now: Instant) -> bool {
+        self.retry.as_ref().is_some_and(|(at, _)| *at <= now)
+    }
+
+    /// What went wrong, and when it tries again.
+    fn line(&self) -> String {
+        match &self.retry {
+            Some((_, at)) => format!("{} · tries again at {at}", self.failure.line),
+            None => self.failure.line.clone(),
+        }
+    }
+}
+
+/// How long until a start that failed with `failure` tries again by itself, after `tries` such
+/// retries for its move; `None` when it waits for *Try again*.
+fn retry_after(failure: &StartFailure, tries: u32) -> Option<Duration> {
+    (failure.transient && tries < START_RETRIES).then_some(START_RETRY)
+}
+
+/// The local time `wait` from now, as `14:32`.
+fn clock_after(wait: Duration) -> SharedString {
+    let at = SystemTime::now() + wait;
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    crate::notifications::format_hhmm(secs)
 }
 
 /// What the board poll knows about a round's session, and about the pull request of an
@@ -494,6 +541,15 @@ fn review_round(record: &WorktreeDispatch, watch: &PullRequestWatch) -> ReviewRo
     review
 }
 
+fn takes_handovers(record: &WorktreeDispatch, watch: &PullRequestWatch) -> bool {
+    record.kind == ItemKind::Issue
+        && match record.round {
+            Round::Implementation => true,
+            Round::Review => review_round(record, watch).report_url.is_some(),
+            Round::Research => false,
+        }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReviewSession {
     Working,
@@ -523,6 +579,7 @@ fn review_step(
     review: &ReviewRound,
     reply: Option<Result<Option<String>, Vec<Problem>>>,
     session: ReviewSession,
+    parked: bool,
 ) -> ReviewStep {
     let reply = reply.filter(|_| review.reply_url.is_none());
     let pushed = review.start_head.as_deref().is_some_and(|start| start != pr.head_oid);
@@ -540,6 +597,7 @@ fn review_step(
         }
     };
     match reply {
+        Some(Err(_)) if parked => ReviewStep::Wait,
         Some(Err(problems)) => ReviewStep::FixReply(problems),
         Some(Ok(Some(body))) => ReviewStep::End {
             reply: Some(body),
@@ -767,19 +825,27 @@ pub(crate) struct BoardFetch {
 
 /// A card's line about dispatch.
 pub(crate) struct CardNote {
+    /// Which line it is, as the guide explains it.
+    pub state: CardState,
     pub text: SharedString,
     pub tone: NoteTone,
     pub action: Option<CardAction>,
 }
 
 impl CardNote {
-    fn new(text: impl Into<SharedString>, tone: NoteTone) -> Self {
+    fn new(state: CardState, text: impl Into<SharedString>, tone: NoteTone) -> Self {
         Self {
+            state,
             text: text.into(),
             tone,
             action: None,
         }
     }
+}
+
+struct PostError {
+    state: CardState,
+    text: String,
 }
 
 /// A button on a card.
@@ -791,6 +857,7 @@ pub(crate) enum CardAction {
     StartHeldMove,
     PickProject,
     CloneAndStart,
+    TryAgain,
 }
 
 impl CardAction {
@@ -802,6 +869,7 @@ impl CardAction {
             CardAction::StartFromFork | CardAction::PickProject => "Start…",
             CardAction::StartHeldMove => "Start",
             CardAction::CloneAndStart => "Clone and start",
+            CardAction::TryAgain => "Try again",
         }
     }
 }
@@ -833,6 +901,53 @@ struct Start {
     trigger_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovedInSetup {
+    round: Round,
+    trigger_at: String,
+    trigger_column_id: String,
+    column_id: Option<String>,
+    column_name: String,
+}
+
+impl MovedInSetup {
+    fn check(
+        board: &Board,
+        round: Round,
+        trigger_at: &str,
+        trigger_column_id: &str,
+        column_now: Option<&str>,
+    ) -> Option<Self> {
+        if column_now == Some(trigger_column_id) {
+            return None;
+        }
+        let column_name = column_now.and_then(|id| board.column(id)).map(|c| c.name.clone());
+        Some(Self {
+            round,
+            trigger_at: trigger_at.to_string(),
+            trigger_column_id: trigger_column_id.to_string(),
+            column_id: column_now.map(str::to_string),
+            column_name: column_name.unwrap_or_else(|| "No status".to_string()),
+        })
+    }
+
+    fn blocks_start_on(&self, moved_at: &str) -> bool {
+        self.trigger_at == moved_at
+    }
+
+    fn still_shown(&self, column_id: Option<&str>, last_move: Option<&StatusChange>) -> bool {
+        let read_before_the_move = column_id == Some(self.trigger_column_id.as_str())
+            && last_move.is_none_or(|change| self.blocks_start_on(&change.created_at));
+        column_id == self.column_id.as_deref() || read_before_the_move
+    }
+
+    fn note(&self) -> CardNote {
+        let round = self.round.label().to_lowercase();
+        let text = format!("Moved to {} during setup · {round} didn't start", self.column_name);
+        CardNote::new(CardState::MovedInSetup, text, NoteTone::Waiting)
+    }
+}
+
 struct Job {
     repo: PathBuf,
     path: PathBuf,
@@ -844,6 +959,7 @@ struct Job {
     record: WorktreeDispatch,
     assign_to: Option<String>,
     board: Board,
+    trigger_column_id: String,
     progress_column_id: String,
     answers_from: Option<AnswersFrom>,
     known_access: HashMap<(String, String), bool>,
@@ -1472,6 +1588,17 @@ fn refresh_start_head(job: &mut Job) {
     }
 }
 
+fn column_now(job: &Job) -> Result<Option<String>, String> {
+    github::fetch_item_column(&job.record.item_id)
+        .map_err(|err| format!("couldn't read its column on the board: {err:#}"))
+}
+
+fn left_trigger_column(job: &Job, column_now: Option<&str>) -> Option<MovedInSetup> {
+    let record = &job.record;
+    let (round, trigger_at) = (record.round, &record.trigger_at);
+    MovedInSetup::check(&job.board, round, trigger_at, &job.trigger_column_id, column_now)
+}
+
 fn claim_on_board(job: &Job, viewer_id: &str) -> Vec<String> {
     let mut errors = Vec::new();
     if let Some(content_id) = &job.assign_to
@@ -1735,8 +1862,14 @@ impl AppShell {
         let mut startable = HashMap::new();
         let mut seen = HashSet::new();
         let mut decided = HashSet::new();
+        let mut still_moved = HashSet::new();
         let mut starts = Vec::new();
         let mut choices = Vec::new();
+        let mut retrying = Vec::new();
+        let mut short_of_space: BTreeMap<String, SpaceWait> = BTreeMap::new();
+        let mut roomy = HashSet::new();
+        let needed_gb = self.settings.dispatch_free_space_gb;
+        let clock = Instant::now();
         let state = &self.board.dispatch;
         for settings in &self.settings.boards {
             let Some(read) = self.board.reads_by_url.get(&settings.url) else {
@@ -1762,6 +1895,11 @@ impl AppShell {
                     .and_then(|id| triggers.linked.get(id))
                     .map_or(&[][..], Vec::as_slice);
                 let head = item.content_id.as_ref().and_then(|id| triggers.heads.get(id));
+                let moved_in_setup = state.moved_in_setup.get(&item.id);
+                let column_id = item.column_id.as_deref();
+                if moved_in_setup.is_some_and(|m| m.still_shown(column_id, change)) {
+                    still_moved.insert(item.id.clone());
+                }
                 let dispatches = records.iter().map(|(_, _, branch, r)| (branch.as_deref(), r));
                 let opener = opened_by(item, head, dispatches);
                 let mover_can_write = change
@@ -1818,14 +1956,18 @@ impl AppShell {
                     }
                     Some(Ok(round)) => {
                         let Some(change) = change else { continue };
-                        let failed_before = state
-                            .failed
-                            .get(&item.id)
-                            .is_some_and(|(at, _)| *at == change.created_at);
-                        if failed_before {
+                        if moved_in_setup.is_some_and(|m| m.blocks_start_on(&change.created_at)) {
                             continue;
                         }
-                        let target = self.place_of(&settings.url, item, head, cx).map(|place| {
+                        let failed = state.failed.get(&item.id);
+                        if let Some(failed) = failed.filter(|f| f.trigger_at == change.created_at) {
+                            if !failed.retry_due(clock) {
+                                continue;
+                            }
+                            retrying.push(item.id.clone());
+                        }
+                        let place = self.place_of(&settings.url, item, head, cx);
+                        let target = place.as_ref().map(|place| {
                             let agent = self.round_agent_of(&place.project_id, round, cx);
                             let wanted = agent.as_ref().map(|profile| profile.id.as_str());
                             let session = record.and_then(|record| record.session.as_deref());
@@ -1834,6 +1976,27 @@ impl AppShell {
                         if let Some(HandoverTarget::Wait(hold)) = target {
                             holds.insert(item.id.clone(), hold);
                             continue;
+                        }
+                        let free = place
+                            .as_ref()
+                            .filter(|_| needed_gb > 0)
+                            .and_then(|place| self.free_space_at(place, cx));
+                        if let Some(free) = free {
+                            match space_hold(&free, needed_gb) {
+                                None => {
+                                    roomy.insert(free.place);
+                                }
+                                Some(hold) => {
+                                    let card = (settings.url.clone(), item.id.clone(), item.number);
+                                    short_of_space
+                                        .entry(free.place.clone())
+                                        .or_insert_with(|| SpaceWait::new(&free))
+                                        .cards
+                                        .push(card);
+                                    holds.insert(item.id.clone(), hold);
+                                    continue;
+                                }
+                            }
                         }
                         running += 1;
                         starts.push(Start {
@@ -1853,8 +2016,20 @@ impl AppShell {
         state.holds.extend(holds);
         state.startable.retain(|id, _| !seen.contains(id));
         state.startable.extend(startable);
+        for item_id in &retrying {
+            state.failed.remove(item_id);
+        }
         state.failed.retain(|id, _| decided.contains(id) || !seen.contains(id));
+        let starting = &state.starting;
+        state.retried.retain(|id, _| {
+            decided.contains(id) || !seen.contains(id) || starting.contains_key(id)
+        });
+        state.moved_in_setup.retain(|id, _| still_moved.contains(id) || !seen.contains(id));
         let choices = new_choices(&mut state.choices_rung, choices, &seen);
+        if needed_gb == 0 {
+            state.space_rung.clear();
+        }
+        let space_waits = new_space_waits(&mut state.space_rung, short_of_space, &roomy);
         for start in starts {
             self.start_dispatch(start, &viewer, window, cx);
         }
@@ -1867,28 +2042,72 @@ impl AppShell {
             let kind = NotificationKind::SessionWaiting;
             self.ring_away(Attention::NeedsYou, kind, title, detail, Some(card), cx);
         }
+        for wait in space_waits {
+            let (title, detail) = space_bell(&wait, self.settings.dispatch_free_space_gb);
+            let card = wait.cards.into_iter().next().map(|(board_url, item_id, _)| {
+                NotificationTarget::BoardItem { board_url, item_id }
+            });
+            let kind = NotificationKind::SessionWaiting;
+            self.ring_away(Attention::NeedsYou, kind, title, detail, card, cx);
+        }
     }
 
+    /// The free space a start at `place` has: on the drive of its worktree, or of its repository
+    /// when that has less; `None` when neither can be read.
+    fn free_space_at(&self, place: &Place, cx: &App) -> Option<FreeSpace> {
+        let project = self.current_projects(cx).project(&place.project_id);
+        std::iter::once(place.path.clone())
+            .chain(project.map(|project| PathBuf::from(&project.path)))
+            .filter_map(|path| free_space(&path).ok())
+            .min_by_key(|free| free.bytes)
+    }
+
+    /// Keep why the start of `item_id` for the move at `trigger_at` failed. One that may pass
+    /// tries again by itself after [`START_RETRY`], at most [`START_RETRIES`] times a move; the
+    /// toast tells of the first failure and of the one nothing tries again after.
     fn fail_dispatch(
         &mut self,
         item_id: &str,
         number: u32,
         trigger_at: &str,
-        message: String,
+        failure: StartFailure,
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.board.dispatch;
         state.starting.remove(item_id);
         state.setting_up.remove(item_id);
-        state
-            .failed
-            .insert(item_id.to_string(), (trigger_at.to_string(), message.clone()));
-        self.push_toast(
-            ToastKind::Err,
-            format!("Couldn't start #{number}"),
-            Some(message.into()),
-            cx,
-        );
+        let tries = state
+            .retried
+            .get(item_id)
+            .filter(|(at, _)| at == trigger_at)
+            .map_or(0, |(_, tries)| *tries);
+        let retry = retry_after(&failure, tries).map(|wait| {
+            state.retried.insert(item_id.to_string(), (trigger_at.to_string(), tries + 1));
+            (Instant::now() + wait, clock_after(wait))
+        });
+        let failed = FailedStart {
+            trigger_at: trigger_at.to_string(),
+            failure,
+            retry,
+        };
+        let told = tries == 0 || failed.retry.is_none();
+        let detail = failed.line();
+        state.failed.insert(item_id.to_string(), failed);
+        if told {
+            let title = format!("Couldn't start #{number}");
+            self.push_toast(ToastKind::Err, title, Some(detail.into()), cx);
+        }
+        cx.notify();
+    }
+
+    /// Forget what the user chose for the start of `item_id`, once it started or was dropped.
+    fn forget_start_choices(&mut self, item_id: &str) {
+        let state = &mut self.board.dispatch;
+        state.readied.remove(item_id);
+        state.fork_confirmed.remove(item_id);
+        state.started.remove(item_id);
+        state.project_picked.remove(item_id);
+        state.retried.remove(item_id);
     }
 
     fn start_dispatch(
@@ -1949,6 +2168,9 @@ impl AppShell {
         else {
             return;
         };
+        let Some(trigger_column_id) = item.column_id.clone() else {
+            return;
+        };
 
         let profile = self.round_agent(&project, round);
         let command = profile.as_ref().and_then(|profile| {
@@ -1961,7 +2183,7 @@ impl AppShell {
                 "{agent} can't be handed a task yet. Claude Code, Codex, Gemini CLI, Copilot \
                  and Pi can."
             );
-            self.fail_dispatch(&item.id, number, &trigger_at, message, cx);
+            self.fail_dispatch(&item.id, number, &trigger_at, StartFailure::new(message), cx);
             return;
         };
 
@@ -1979,7 +2201,8 @@ impl AppShell {
             match begun {
                 Ok(id) => Some(id),
                 Err(err) => {
-                    self.fail_dispatch(&item.id, number, &trigger_at, err.to_string(), cx);
+                    let failure = StartFailure::transient(err.to_string());
+                    self.fail_dispatch(&item.id, number, &trigger_at, failure, cx);
                     return;
                 }
             }
@@ -2067,6 +2290,7 @@ impl AppShell {
             },
             assign_to: item.assignees.is_empty().then_some(content_id),
             board,
+            trigger_column_id,
             progress_column_id,
             answers_from,
             known_access: fresh_access(&self.board.dispatch.access),
@@ -2074,12 +2298,9 @@ impl AppShell {
             link_error: None,
             settings: project.dispatch.clone(),
         };
-        self.board.dispatch.readied.remove(&item.id);
-        self.board.dispatch.fork_confirmed.remove(&item.id);
-        self.board.dispatch.started.remove(&item.id);
-        self.board.dispatch.project_picked.remove(&item.id);
         self.board.dispatch.starting.insert(item.id.clone(), round);
         self.board.dispatch.failed.remove(&item.id);
+        self.board.dispatch.moved_in_setup.remove(&item.id);
         cx.notify();
 
         let viewer_id = viewer.id.clone();
@@ -2087,7 +2308,7 @@ impl AppShell {
         cx.spawn_in(window, async move |this, cx| {
             let (job, created) = cx
                 .background_spawn(async move {
-                    let created = create_worktree(&job).map_err(|err| format!("{err:#}"));
+                    let created = create_worktree(&job).map_err(|err| StartFailure::of(&err));
                     (job, created)
                 })
                 .await;
@@ -2098,14 +2319,16 @@ impl AppShell {
             };
             let set_up = on_own_thread(move || {
                 let mut job = job;
-                let prepared = set_up_worktree(&mut job).map_err(|err| format!("{err:#}"));
+                let prepared = set_up_worktree(&mut job)
+                    .map_err(|err| StartFailure::of(&err))
+                    .and_then(|()| column_now(&job).map_err(StartFailure::new));
                 (job, prepared)
             })
             .await;
             let Some((job, prepared)) = set_up else {
                 let _ = this.update(cx, |this, cx| {
-                    let message = "its setup stopped unexpectedly".to_string();
-                    this.fail_dispatch(&item_id, number, &trigger_at, message, cx);
+                    let failure = StartFailure::new("its setup stopped unexpectedly");
+                    this.fail_dispatch(&item_id, number, &trigger_at, failure, cx);
                 });
                 return;
             };
@@ -2130,7 +2353,7 @@ impl AppShell {
     fn record_worktree_created(
         &mut self,
         mut job: Job,
-        created: Result<(), String>,
+        created: Result<(), StartFailure>,
         cx: &mut Context<Self>,
     ) -> Option<Job> {
         if let Some(id) = job.pending.take() {
@@ -2141,8 +2364,8 @@ impl AppShell {
             });
         }
         let record = &job.record;
-        if let Err(message) = created {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+        if let Err(failure) = created {
+            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
             return None;
         }
         if let Some(why) = self.unwanted_start(record) {
@@ -2169,28 +2392,57 @@ impl AppShell {
         (!wanted).then_some("It moved or closed while its round was being prepared.")
     }
 
-    fn drop_start(&mut self, record: &WorktreeDispatch, why: &'static str, cx: &mut Context<Self>) {
+    fn drop_start(
+        &mut self,
+        record: &WorktreeDispatch,
+        why: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.board.dispatch.starting.remove(&record.item_id);
+        self.forget_start_choices(&record.item_id);
         let round = record.round.label().to_lowercase();
         let title = format!("Didn't start {round} on #{}", record.number);
         self.push_toast(ToastKind::Info, title, Some(why.into()), cx);
         cx.notify();
     }
 
-    /// Keep the started round on the worktree's row and hand the session its task; the job comes
-    /// back to be claimed on the board only once that is saved.
+    fn leave_moved_in_setup(
+        &mut self,
+        record: &WorktreeDispatch,
+        moved: MovedInSetup,
+        cx: &mut Context<Self>,
+    ) {
+        let why = format!(
+            "It was moved to {} while its worktree was set up, so it stays there. The worktree \
+             stays for its next move.",
+            moved.column_name
+        );
+        self.board.dispatch.moved_in_setup.insert(record.item_id.clone(), moved);
+        self.drop_start(record, why, cx);
+    }
+
+    /// Keep the started round on the worktree's row and hand the session its task, while GitHub
+    /// still shows the item in its trigger column; the job comes back to be claimed on the board
+    /// only once that is saved.
     fn record_dispatch_start(
         &mut self,
         mut job: Job,
         launch: Launch,
-        prepared: Result<(), String>,
+        prepared: Result<Option<String>, StartFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Job> {
         let record = &job.record;
         self.board.dispatch.setting_up.remove(&record.item_id);
-        if let Err(message) = prepared {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+        let column_now = match prepared {
+            Ok(column_now) => column_now,
+            Err(failure) => {
+                self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
+                return None;
+            }
+        };
+        if let Some(moved) = left_trigger_column(&job, column_now.as_deref()) {
+            self.leave_moved_in_setup(record, moved, cx);
             return None;
         }
         if let Some(why) = self.unwanted_start(record) {
@@ -2214,10 +2466,12 @@ impl AppShell {
         let record = &job.record;
         let saved = self.save_record(&project_id, &job.path, &job.branch, record.clone(), cx);
         if let Err(message) = saved {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
+            let failure = StartFailure::new(message);
+            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
             return None;
         }
         self.board.dispatch.starting.remove(&record.item_id);
+        self.forget_start_choices(&record.item_id);
         self.board.dispatch.seen_from_start.insert(round_key(record));
         let task = task_message(record.kind, record.number);
         let reached = self.deliver(&job.path, route, task, window, cx);
@@ -2734,9 +2988,12 @@ impl AppShell {
         let Posted { url, move_error } = match result {
             Ok(posted) => posted,
             Err(message) => {
-                let note = format!("Couldn't post the findings: {message}");
+                let error = PostError {
+                    state: CardState::CouldntPostFindings,
+                    text: format!("Couldn't post the findings: {message}"),
+                };
                 let errors = &mut self.board.dispatch.post_errors;
-                let first = errors.insert(key, (Instant::now(), note)).is_none();
+                let first = errors.insert(key, (Instant::now(), error)).is_none();
                 if first {
                     self.push_toast(
                         ToastKind::Err,
@@ -2778,8 +3035,11 @@ impl AppShell {
                 });
             }
             Err(err) => {
-                let note = format!("Findings posted, not saved: {err}");
-                self.board.dispatch.post_errors.insert(key, (Instant::now(), note));
+                let error = PostError {
+                    state: CardState::FindingsNotSaved,
+                    text: format!("Findings posted, not saved: {err}"),
+                };
+                self.board.dispatch.post_errors.insert(key, (Instant::now(), error));
             }
         }
         if !first_news && move_error.is_none() {
@@ -2960,9 +3220,9 @@ impl AppShell {
             watch.follow(&record.trigger_at, seen_from_start);
             watch.track(session);
             let posted = record.pull_request.as_ref().or(watch.reported.as_ref());
-            let forwards = record.kind == ItemKind::Issue && record.round == Round::Implementation;
+            let forwards = takes_handovers(&record, watch);
             let reported_at = posted.and_then(|p| p.reported_at.as_deref());
-            let comments_from = comments_since(reported_at, record.forwarded.as_ref())
+            let comments_from = round_comments_since(&record, reported_at)
                 .filter(|_| forwards)
                 .map(String::from);
             let read = watches_pull_request(&record) && watch.read_due(role, posted.is_some());
@@ -3009,8 +3269,8 @@ impl AppShell {
                     cx,
                 );
             }
-            if record.round == Round::Review && !rests(role) {
-                self.check_review_round(&record, &path, claude, cx);
+            if record.round == Round::Review {
+                self.check_review_round(&record, &path, claude, rests(role), cx);
             }
             if record.awaits_findings() && !rests(role) {
                 self.check_research_round(&record, &path, claude, cx);
@@ -3075,6 +3335,7 @@ impl AppShell {
         record: &WorktreeDispatch,
         path: &Path,
         claude: bool,
+        parked: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(watch) = self.board.dispatch.watches.get(&record.item_id) else {
@@ -3115,7 +3376,7 @@ impl AppShell {
             }
         };
         let broken = matches!(reply, Some(Err(_)));
-        let step = review_step(&pr, &review, reply, session);
+        let step = review_step(&pr, &review, reply, session, parked);
         let held = match step {
             ReviewStep::Held(by) => Some(by),
             _ => None,
@@ -3184,6 +3445,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let current = self.dispatch_record(&key.0, cx).filter(|(_, _, _, r)| round_key(r) == key);
+        let parked = current
+            .as_ref()
+            .is_some_and(|(_, _, _, r)| rests(self.item_role(&r.board_url, &r.item_id)));
         let Some(watch) = self.board.dispatch.watches.get_mut(&key.0) else {
             return;
         };
@@ -3211,7 +3475,7 @@ impl AppShell {
             Ok(None) => {
                 watch.review_end_error = None;
                 watch.stop_without_result = stop;
-                let ring = watch.review_stop() == stop && watch.ring_once(stop);
+                let ring = !parked && watch.review_stop() == stop && watch.ring_once(stop);
                 if ring {
                     let bell_target = self.bell_target_at(&path, record.agent.as_deref());
                     self.ring_away(
@@ -3676,7 +3940,21 @@ impl AppShell {
             CardAction::StartHeldMove => self.start_held_move(item_id, window, cx),
             CardAction::PickProject => self.open_pick_project_dialog(item_id, window, cx),
             CardAction::CloneAndStart => self.open_clone_start_dialog(item_id, window, cx),
+            CardAction::TryAgain => self.try_start_again(item_id, window, cx),
         }
+    }
+
+    /// Start the round whose start failed again, on the same move, counted as the user's own as
+    /// *Start* counts it.
+    fn try_start_again(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.board.dispatch;
+        let Some(failed) = state.failed.remove(item_id) else {
+            return;
+        };
+        state.retried.remove(item_id);
+        state.started.insert(item_id.to_string(), failed.trigger_at);
+        self.run_dispatch(window, cx);
+        cx.notify();
     }
 
     /// Start the item of `pick` with the project picked for it, kept for its repository on the
@@ -3777,10 +4055,11 @@ impl AppShell {
     }
 
     pub(crate) fn run_handovers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let watches = &self.board.dispatch.watches;
         let records: Vec<_> = self
             .dispatch_records(cx)
             .into_iter()
-            .filter(|(_, _, _, r)| r.kind == ItemKind::Issue && r.round == Round::Implementation)
+            .filter(|(_, _, _, r)| watches.get(&r.item_id).is_some_and(|w| takes_handovers(r, w)))
             .collect();
         for (project_id, path, branch, record) in records {
             let Some(branch) = branch else {
@@ -3882,7 +4161,7 @@ impl AppShell {
         let posted = record.pull_request.as_ref().or(watch.reported.as_ref())?;
         let pr = watch.pull_request.clone()?;
         let forwarded = record.forwarded.as_ref();
-        let since = comments_since(posted.reported_at.as_deref(), forwarded).map(String::from);
+        let since = round_comments_since(record, posted.reported_at.as_deref()).map(String::from);
         let unreplied = forwarded.is_some_and(|last| last.reply_url.is_none());
         let reply = read_reply(path).filter(|_| unreplied);
         let open = forwarded.is_some_and(|last| last.is_open(&pr));
@@ -4326,14 +4605,19 @@ impl AppShell {
                         state.readied.contains(&r.item_id),
                         r.kind,
                     ),
-                    (Some(Outcome::Findings), _) => {
-                        CardNote::new("Findings posted · move it to Ready", NoteTone::NeedsYou)
-                    }
+                    (Some(Outcome::Findings), _) => CardNote::new(
+                        CardState::FindingsPosted,
+                        "Findings posted · move it to Ready",
+                        NoteTone::NeedsYou,
+                    ),
                     (None, Some(branch)) => CardNote::new(
+                        round_state(r.round),
                         format!("{} · {branch}", r.round.label()),
                         NoteTone::Working,
                     ),
-                    (None, None) => CardNote::new(r.round.label(), NoteTone::Working),
+                    (None, None) => {
+                        CardNote::new(round_state(r.round), r.round.label(), NoteTone::Working)
+                    }
                 };
                 let watched = state.watches.get(&r.item_id).and_then(|watch| {
                     let posted = r.pull_request.as_ref().or(watch.reported.as_ref());
@@ -4359,17 +4643,25 @@ impl AppShell {
             })
             .collect();
         for key in state.posting.iter().filter(|key| rounds.contains(*key)) {
-            notes.insert(key.0.clone(), CardNote::new("Posting the findings…", NoteTone::Working));
+            let note = CardNote::new(
+                CardState::PostingFindings,
+                "Posting the findings…",
+                NoteTone::Working,
+            );
+            notes.insert(key.0.clone(), note);
         }
         for (key, reminder) in state.reminders.iter().filter(|(key, _)| rounds.contains(*key)) {
             let text = format!("Findings incomplete: {}", reminder.problems);
-            notes.insert(key.0.clone(), CardNote::new(text, NoteTone::Failed));
+            let note = CardNote::new(CardState::FindingsIncomplete, text, NoteTone::Failed);
+            notes.insert(key.0.clone(), note);
         }
-        for (key, (_, note)) in state.post_errors.iter().filter(|(key, _)| rounds.contains(*key)) {
-            notes.insert(key.0.clone(), CardNote::new(note.clone(), NoteTone::Failed));
+        for (key, (_, error)) in state.post_errors.iter().filter(|(key, _)| rounds.contains(*key)) {
+            let note = CardNote::new(error.state, error.text.clone(), NoteTone::Failed);
+            notes.insert(key.0.clone(), note);
         }
         for (key, by) in state.findings_held.iter().filter(|(key, _)| rounds.contains(*key)) {
-            notes.insert(key.0.clone(), held_note("Findings written", "post them", *by));
+            let note = held_note(CardState::FindingsWritten, "Findings written", "post them", *by);
+            notes.insert(key.0.clone(), note);
         }
         for (item_id, hold) in &state.holds {
             if !hold.is_quiet() {
@@ -4377,18 +4669,21 @@ impl AppShell {
                 notes.insert(item_id.clone(), hold_note(hold, startable));
             }
         }
-        for (item_id, (_, message)) in &state.failed {
-            let text = format!("Couldn't start: {message}");
-            notes.insert(item_id.clone(), CardNote::new(text, NoteTone::Failed));
+        for (item_id, moved) in &state.moved_in_setup {
+            notes.insert(item_id.clone(), moved.note());
+        }
+        for (item_id, failed) in &state.failed {
+            notes.insert(item_id.clone(), failed_note(failed));
         }
         for (item_id, round) in &state.starting {
             let round = round.label().to_lowercase();
-            let text = if state.setting_up.contains(item_id) {
-                format!("Setting up its worktree for {round}…")
+            let note = if state.setting_up.contains(item_id) {
+                let text = format!("Setting up its worktree for {round}…");
+                CardNote::new(CardState::SettingUp, text, NoteTone::Working)
             } else {
-                format!("Starting {round}…")
+                CardNote::new(CardState::Starting, format!("Starting {round}…"), NoteTone::Working)
             };
-            notes.insert(item_id.clone(), CardNote::new(text, NoteTone::Working));
+            notes.insert(item_id.clone(), note);
         }
         notes
     }
@@ -4568,19 +4863,20 @@ fn repair_card(note: RepairNote) -> CardNote {
                 FaultKind::Behind => "Catching up with its base",
             };
             let text = format!("{doing} · {attempt} of {REPAIR_ATTEMPTS}");
-            CardNote::new(text, NoteTone::Working)
+            CardNote::new(CardState::Repairing, text, NoteTone::Working)
         }
         RepairNote::Waits(kind) => {
             let text = format!("{} · the repair waits for its session", kind.label());
-            CardNote::new(text, NoteTone::Waiting)
+            CardNote::new(CardState::RepairWaits, text, NoteTone::Waiting)
         }
         RepairNote::Stopped(_) => CardNote::new(
+            CardState::RepairStopped,
             "The repair stopped without a push · see its session",
             NoteTone::NeedsYou,
         ),
         RepairNote::GaveUp(kind) => {
             let text = format!("{} after {REPAIR_ATTEMPTS} repairs · it needs you", kind.label());
-            CardNote::new(text, NoteTone::NeedsYou)
+            CardNote::new(CardState::RepairGaveUp, text, NoteTone::NeedsYou)
         }
     }
 }
@@ -4616,23 +4912,30 @@ fn forward_card(watch: &PullRequestWatch) -> Option<CardNote> {
     let commented =
         |authors: &[String], how: &str| format!("{} commented · {how}", named(authors));
     let card = match watch.forward_note.as_ref()? {
-        ForwardNote::Waits(authors) => {
-            CardNote::new(commented(authors, "waits for its session"), NoteTone::Waiting)
-        }
-        ForwardNote::Working(authors) => {
-            CardNote::new(commented(authors, "handed to its session"), NoteTone::Working)
-        }
+        ForwardNote::Waits(authors) => CardNote::new(
+            CardState::CommentWaits,
+            commented(authors, "waits for its session"),
+            NoteTone::Waiting,
+        ),
+        ForwardNote::Working(authors) => CardNote::new(
+            CardState::CommentHandedOver,
+            commented(authors, "handed to its session"),
+            NoteTone::Working,
+        ),
         ForwardNote::Posting => match &watch.forward_post_error {
             Some((_, message)) => {
-                CardNote::new(format!("Couldn't post the reply: {message}"), NoteTone::Failed)
+                let text = format!("Couldn't post the reply: {message}");
+                CardNote::new(CardState::CouldntPostReply, text, NoteTone::Failed)
             }
-            None => CardNote::new("Posting the reply…", NoteTone::Working),
+            None => CardNote::new(CardState::PostingReply, "Posting the reply…", NoteTone::Working),
         },
         ForwardNote::FixReply => {
             let problems = watch.reply_reminder.as_ref().map_or("", |r| r.problems.as_str());
-            CardNote::new(format!("Reply incomplete: {problems}"), NoteTone::Failed)
+            let text = format!("Reply incomplete: {problems}");
+            CardNote::new(CardState::ReplyIncomplete, text, NoteTone::Failed)
         }
         ForwardNote::Stopped(authors) => CardNote::new(
+            CardState::CommentStopped,
             commented(authors, "its session stopped without a push or a reply"),
             NoteTone::NeedsYou,
         ),
@@ -4651,7 +4954,8 @@ fn handover_card(watch: &PullRequestWatch) -> Option<CardNote> {
 }
 
 /// Whether a column with `role` is one where nothing runs, such as Todo: a dispatch whose item
-/// sits there gets nothing typed into its session, posted for it or rung for it.
+/// sits there gets nothing typed into its session or rung for it, but what its round wrote is
+/// still posted.
 fn rests(role: Option<ColumnRole>) -> bool {
     role.map(ColumnRole::kind) == Some(RoleKind::Rest)
 }
@@ -4661,18 +4965,24 @@ fn rests(role: Option<ColumnRole>) -> bool {
 fn parked_note(role: Option<ColumnRole>) -> Option<CardNote> {
     let role = role.filter(|&role| rests(Some(role)))?;
     let text = format!("Moved to {} · nothing more runs until it moves again", role.label());
-    Some(CardNote::new(text, NoteTone::Waiting))
+    Some(CardNote::new(CardState::MovedToTodo, text, NoteTone::Waiting))
 }
 
 /// The card's line while its session waits, or may be waiting, for the user.
 fn waiting_note(stall: Option<&Stall>, now: Instant) -> Option<CardNote> {
     let waiting = stall?.waiting(now)?;
     let span = codescope_core::time::span(now.duration_since(waiting.since()).as_secs_f64());
-    let text = match waiting {
-        Waiting::Certainly(_) => format!("Waiting for your answer in the tab for {span}"),
-        Waiting::Maybe(_) => format!("May be waiting for you · nothing new for {span}"),
+    let (state, text) = match waiting {
+        Waiting::Certainly(_) => (
+            CardState::WaitingForAnswer,
+            format!("Waiting for your answer in the tab for {span}"),
+        ),
+        Waiting::Maybe(_) => (
+            CardState::MayBeWaiting,
+            format!("May be waiting for you · nothing new for {span}"),
+        ),
     };
-    Some(CardNote::new(text, NoteTone::NeedsYou))
+    Some(CardNote::new(state, text, NoteTone::NeedsYou))
 }
 
 fn waiting_bell(waiting: Waiting, number: u32, title: &str) -> (String, String) {
@@ -4738,26 +5048,82 @@ fn choice_bell(choice: &Choice) -> (String, String) {
     (title, format!("{}. {ask}.", choice.title))
 }
 
+/// The starts that wait for space on one drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpaceWait {
+    place: String,
+    /// Bytes free there.
+    free: u64,
+    /// The cards that wait: board URL, item id and number.
+    cards: Vec<(String, String, Option<u32>)>,
+}
+
+impl SpaceWait {
+    fn new(free: &FreeSpace) -> Self {
+        Self {
+            place: free.place.clone(),
+            free: free.bytes,
+            cards: Vec::new(),
+        }
+    }
+}
+
+/// The drives the bell hasn't rung for yet while starts wait for space on them: once, and again
+/// only after a start found room there, one of the `roomy` drives.
+fn new_space_waits(
+    rung: &mut HashSet<String>,
+    waits: BTreeMap<String, SpaceWait>,
+    roomy: &HashSet<String>,
+) -> Vec<SpaceWait> {
+    rung.retain(|place| !roomy.contains(place));
+    waits.into_values().filter(|wait| rung.insert(wait.place.clone())).collect()
+}
+
+/// The bell's title and line for the starts that wait for space on a drive, while a start needs
+/// `needed_gb` GB there.
+fn space_bell(wait: &SpaceWait, needed_gb: u64) -> (String, String) {
+    let tags: Vec<String> =
+        wait.cards.iter().filter_map(|(_, _, n)| *n).map(|n| format!("#{n}")).collect();
+    let who = match tags.split_last() {
+        Some((last, [])) => format!("{last} starts"),
+        Some((last, rest)) => format!("{} and {last} start", rest.join(", ")),
+        None => "Its round starts".to_string(),
+    };
+    let title = format!("Starts wait for space on {}", wait.place);
+    let free = gigabytes(wait.free);
+    (title, format!("{free} free, {needed_gb} GB needed. {who} once there is room."))
+}
+
+/// The card line of an item whose start failed, with *Try again*.
+fn failed_note(failed: &FailedStart) -> CardNote {
+    let text = format!("Couldn't start: {}", failed.line());
+    CardNote {
+        action: Some(CardAction::TryAgain),
+        ..CardNote::new(CardState::CouldntStart, text, NoteTone::Failed)
+    }
+}
+
 /// The card line of an item that waits; `startable` when Start can count its move as the user's.
 fn hold_note(hold: &Hold, startable: bool) -> CardNote {
+    let note = |tone| CardNote::new(hold_state(hold), hold.label(), tone);
     match hold {
         _ if startable => CardNote {
             action: Some(CardAction::StartHeldMove),
-            ..CardNote::new(hold.label(), NoteTone::Waiting)
+            ..note(NoteTone::Waiting)
         },
         Hold::FromFork => CardNote {
             action: Some(CardAction::StartFromFork),
-            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+            ..note(NoteTone::NeedsYou)
         },
         Hold::SeveralProjects(_) => CardNote {
             action: Some(CardAction::PickProject),
-            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+            ..note(NoteTone::NeedsYou)
         },
         Hold::NoProject(_) => CardNote {
             action: Some(CardAction::CloneAndStart),
-            ..CardNote::new(hold.label(), NoteTone::NeedsYou)
+            ..note(NoteTone::NeedsYou)
         },
-        _ => CardNote::new(hold.label(), NoteTone::Waiting),
+        _ => note(NoteTone::Waiting),
     }
 }
 
@@ -4799,7 +5165,7 @@ fn decision_note(
 ) -> CardNote {
     let unanswered = || {
         let text = format!("Decision points posted · answer on the {}", kind.noun());
-        CardNote::new(text, NoteTone::NeedsYou)
+        CardNote::new(CardState::DecisionPointsPosted, text, NoteTone::NeedsYou)
     };
     let Some(discussion) = discussion else {
         return unanswered();
@@ -4811,6 +5177,7 @@ fn decision_note(
         }
         let points = if count == 1 { "decision point" } else { "decision points" };
         return CardNote {
+            state: CardState::DecisionPointsToDecide,
             text: format!("{count} {points} · decide here or on the {}", kind.noun()).into(),
             tone: NoteTone::NeedsYou,
             action: Some(CardAction::Decide),
@@ -4829,13 +5196,15 @@ fn decision_note(
     };
     if readied {
         let work = work_after_research(kind);
-        CardNote::new(format!("{answered} · {work} starts"), NoteTone::Working)
+        let text = format!("{answered} · {work} starts");
+        CardNote::new(CardState::AnsweredStarts, text, NoteTone::Working)
     } else {
-        CardNote::new(format!("{answered} · move it to Ready"), NoteTone::NeedsYou)
+        let text = format!("{answered} · move it to Ready");
+        CardNote::new(CardState::AnsweredMoveToReady, text, NoteTone::NeedsYou)
     }
 }
 
-fn held_note(done: &str, to: &str, by: HeldBy) -> CardNote {
+fn held_note(state: CardState, done: &str, to: &str, by: HeldBy) -> CardNote {
     let text = match by {
         HeldBy::Program => {
             format!("{done} · to {to}, quit what runs in its worktree's tab, or close the tab")
@@ -4848,7 +5217,7 @@ fn held_note(done: &str, to: &str, by: HeldBy) -> CardNote {
             "{done} · to {to}, type fg in its session's tab to resume it, or close the tab"
         ),
     };
-    CardNote::new(text, NoteTone::Waiting)
+    CardNote::new(state, text, NoteTone::Waiting)
 }
 
 fn review_note(
@@ -4858,25 +5227,27 @@ fn review_note(
     kind: ItemKind,
 ) -> Option<CardNote> {
     if watch.ending_review {
-        return Some(CardNote::new("Reporting the review…", NoteTone::Working));
+        let text = "Reporting the review…";
+        return Some(CardNote::new(CardState::ReportingReview, text, NoteTone::Working));
     }
     if let Some(reminder) = &watch.reply_reminder {
         let text = format!("Reply incomplete: {}", reminder.problems);
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::ReplyIncomplete, text, NoteTone::Failed));
     }
     if let Some((_, message)) = &watch.review_end_error {
         let text = format!("Couldn't report the review: {message}");
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::CouldntReportReview, text, NoteTone::Failed));
     }
     let open = watch.pull_request.as_ref().is_some_and(|pr| pr.state == PullRequestState::Open);
     if review.report_url.is_some() || !open {
         return pull_request_note(watch, posted, kind);
     }
     if let Some(by) = watch.review_held {
-        return Some(held_note("Review answered", "report it", by));
+        return Some(held_note(CardState::ReviewAnswered, "Review answered", "report it", by));
     }
     watch.stopped_without_result().then(|| {
         CardNote::new(
+            CardState::ReviewStopped,
             "Review stopped without a push or a reply · waiting for you in the tab",
             NoteTone::NeedsYou,
         )
@@ -4891,7 +5262,7 @@ fn research_note(watch: &PullRequestWatch) -> Option<CardNote> {
         ResearchStop::Gone(_) => "its tab is closed",
     };
     let text = format!("Research stopped without findings · {left}");
-    Some(CardNote::new(text, NoteTone::NeedsYou))
+    Some(CardNote::new(CardState::ResearchStopped, text, NoteTone::NeedsYou))
 }
 
 /// The card line of a round's pull request when it or the session has something to say; `None`
@@ -4902,52 +5273,60 @@ fn pull_request_note(
     kind: ItemKind,
 ) -> Option<CardNote> {
     if watch.reporting {
-        return Some(CardNote::new("Reporting the pull request…", NoteTone::Working));
+        let text = "Reporting the pull request…";
+        return Some(CardNote::new(CardState::ReportingPullRequest, text, NoteTone::Working));
     }
     if let Some((_, message)) = &watch.report_error {
         let text = format!("Couldn't report the pull request: {message}");
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::CouldntReportPullRequest, text, NoteTone::Failed));
     }
     if let Some((_, message)) = &watch.move_error {
         let text = format!("Couldn't move it to In review: {message}");
-        return Some(CardNote::new(text, NoteTone::Failed));
+        return Some(CardNote::new(CardState::CouldntMoveToInReview, text, NoteTone::Failed));
     }
     let Some(pr) = &watch.pull_request else {
         if watch.waits_for_you() {
-            return Some(CardNote::new("Waiting for you in the tab", NoteTone::NeedsYou));
+            let text = "Waiting for you in the tab";
+            return Some(CardNote::new(CardState::ImplementationStopped, text, NoteTone::NeedsYou));
         }
         let unread = watch.read_ok_at.is_none();
-        return posted
-            .filter(|_| unread)
-            .map(|p| CardNote::new(format!("PR #{}", p.number), NoteTone::Waiting));
+        return posted.filter(|_| unread).map(|p| {
+            let text = format!("PR #{}", p.number);
+            CardNote::new(CardState::PullRequestNotReadYet, text, NoteTone::Waiting)
+        });
     };
     let number = pr.number;
     Some(match (pr.state, pr.is_draft) {
         (PullRequestState::Merged, _) => {
-            CardNote::new(format!("PR #{number} merged"), NoteTone::Waiting)
+            let text = format!("PR #{number} merged");
+            CardNote::new(CardState::PullRequestMerged, text, NoteTone::Waiting)
         }
         (PullRequestState::Open, true) if watch.marking_ready => CardNote::new(
+            CardState::MarkingReady,
             format!("Marking PR #{number} ready for review…"),
             NoteTone::Working,
         ),
         (PullRequestState::Open, true) if kind == ItemKind::PullRequest => CardNote {
+            state: CardState::DraftMovesOnceReady,
             text: format!("Draft PR #{number} · moves to In review once marked ready").into(),
             tone: NoteTone::Waiting,
             action: Some(CardAction::ReadyForReview),
         },
         (PullRequestState::Open, true) => CardNote {
+            state: CardState::DraftTestByHand,
             text: format!("Draft PR #{number} · test by hand").into(),
             tone: NoteTone::NeedsYou,
             action: Some(CardAction::ReadyForReview),
         },
         (PullRequestState::Open, false) => {
-            let (checks, tone) = match pr.checks {
-                Checks::None => ("no checks", NoteTone::Waiting),
-                Checks::Running => ("checks running", NoteTone::Waiting),
-                Checks::Passing => ("checks passing", NoteTone::Waiting),
-                Checks::Failing => ("checks failing", NoteTone::Failed),
+            let open = CardState::PullRequestOpen;
+            let (state, checks, tone) = match pr.checks {
+                Checks::None => (open, "no checks", NoteTone::Waiting),
+                Checks::Running => (open, "checks running", NoteTone::Waiting),
+                Checks::Passing => (open, "checks passing", NoteTone::Waiting),
+                Checks::Failing => (CardState::ChecksFailing, "checks failing", NoteTone::Failed),
             };
-            CardNote::new(format!("PR #{number} · {checks}"), tone)
+            CardNote::new(state, format!("PR #{number} · {checks}"), tone)
         }
     })
 }
@@ -4985,6 +5364,82 @@ mod tests {
 
         new_choices(&mut rung, Vec::new(), &HashSet::new());
         assert!(rung.is_empty(), "taken off the board");
+    }
+
+    #[test]
+    fn a_drive_short_of_space_rings_once_until_no_start_waits_there() {
+        let waits = |cards: &[(&str, u32)]| {
+            let free = FreeSpace {
+                bytes: 2_260_000_000,
+                place: "D:".into(),
+            };
+            let mut wait = SpaceWait::new(&free);
+            let board = "https://github.com/users/octo/projects/1";
+            wait.cards = cards
+                .iter()
+                .map(|(id, number)| (board.to_string(), id.to_string(), Some(*number)))
+                .collect();
+            BTreeMap::from([("D:".to_string(), wait)])
+        };
+        let mut rung = HashSet::new();
+        let none = HashSet::new();
+
+        let first = new_space_waits(&mut rung, waits(&[("PVTI_1", 523), ("PVTI_2", 525)]), &none);
+        assert_eq!(first.len(), 1);
+        let (title, detail) = space_bell(&first[0], 5);
+        assert_eq!(title, "Starts wait for space on D:");
+        assert_eq!(detail, "2.1 GB free, 5 GB needed. #523 and #525 start once there is room.");
+        let next = waits(&[("PVTI_1", 523), ("PVTI_2", 525), ("PVTI_3", 527)]);
+        assert!(new_space_waits(&mut rung, next, &none).is_empty(), "the next read, same drive");
+        let at_the_limit = BTreeMap::new();
+        assert!(new_space_waits(&mut rung, at_the_limit, &none).is_empty());
+        let later = waits(&[("PVTI_3", 527)]);
+        assert!(new_space_waits(&mut rung, later, &none).is_empty(), "no start found room yet");
+
+        let room = HashSet::from(["D:".to_string()]);
+        assert!(new_space_waits(&mut rung, BTreeMap::new(), &room).is_empty(), "room again");
+        let again = new_space_waits(&mut rung, waits(&[("PVTI_3", 527)]), &none);
+        let (_, detail) = space_bell(&again[0], 5);
+        assert_eq!(detail, "2.1 GB free, 5 GB needed. #527 starts once there is room.");
+        let three = waits(&[("PVTI_1", 1), ("PVTI_2", 2), ("PVTI_3", 3)]);
+        let (_, detail) = space_bell(&three["D:"], 8);
+        assert_eq!(detail, "2.1 GB free, 8 GB needed. #1, #2 and #3 start once there is room.");
+    }
+
+    #[test]
+    fn a_card_that_couldn_t_start_shows_one_line_and_offers_to_try_again() {
+        let failure = StartFailure::new(
+            "git worktree add --no-track -B x D:\\x base exited 128: Preparing worktree\n\
+             fatal: cannot create directory at 'src': No space left on device",
+        );
+        let failed = FailedStart {
+            trigger_at: "t1".into(),
+            failure,
+            retry: None,
+        };
+        let note = failed_note(&failed);
+        let line = "Couldn't start: git worktree add: cannot create directory at 'src': No space \
+                    left on device";
+        assert_eq!(note.text.as_ref(), line);
+        assert!(note.state == CardState::CouldntStart && note.tone == NoteTone::Failed);
+        assert!(note.action == Some(CardAction::TryAgain));
+        assert_eq!(CardAction::TryAgain.label(), "Try again");
+
+        let at = Instant::now() + START_RETRY;
+        let retrying = FailedStart {
+            retry: Some((at, "14:32".into())),
+            ..failed
+        };
+        assert_eq!(failed_note(&retrying).text.as_ref(), format!("{line} · tries again at 14:32"));
+        assert!(!retrying.retry_due(Instant::now()) && retrying.retry_due(at));
+    }
+
+    #[test]
+    fn a_start_that_may_pass_tries_again_three_times_a_move() {
+        let offline = StartFailure::transient("git fetch: unable to access");
+        let tries: Vec<_> = (0..=START_RETRIES).map(|tries| retry_after(&offline, tries)).collect();
+        assert_eq!(tries, [Some(START_RETRY), Some(START_RETRY), Some(START_RETRY), None]);
+        assert_eq!(retry_after(&StartFailure::new("D:\\x already exists"), 0), None);
     }
 
     fn tab(running: Option<&[u32]>, idle: Option<bool>, typed: bool) -> TabAtHandover {
@@ -5715,6 +6170,61 @@ mod tests {
         }
     }
 
+    fn reported_review_round() -> WorktreeDispatch {
+        WorktreeDispatch {
+            round: Round::Review,
+            review: Some(ReviewRound {
+                report_url: Some("https://github.com/maui1911/CodeScope/issues/426#c2".into()),
+                ..ReviewRound::default()
+            }),
+            ..record_with(Some(posted(415)))
+        }
+    }
+
+    #[test]
+    fn a_review_round_takes_repairs_and_comments_once_reported_and_only_on_an_issue() {
+        let unread = PullRequestWatch::default();
+        assert!(takes_handovers(&record_with(Some(posted(415))), &unread));
+        let running = WorktreeDispatch {
+            review: Some(ReviewRound::default()),
+            ..reported_review_round()
+        };
+        assert!(!takes_handovers(&running, &unread), "its own session handles them");
+        let reported_unsaved = PullRequestWatch {
+            review_report_url: Some("https://github.com/maui1911/CodeScope/issues/426#c2".into()),
+            ..PullRequestWatch::default()
+        };
+        assert!(takes_handovers(&running, &reported_unsaved));
+        assert!(takes_handovers(&reported_review_round(), &unread));
+        let pull_request_item = WorktreeDispatch {
+            kind: ItemKind::PullRequest,
+            ..reported_review_round()
+        };
+        assert!(!takes_handovers(&pull_request_item, &unread));
+        let research = WorktreeDispatch {
+            round: Round::Research,
+            ..record_with(Some(posted(415)))
+        };
+        assert!(!takes_handovers(&research, &unread));
+    }
+
+    #[test]
+    fn a_red_check_after_a_review_round_without_a_submitted_review_starts_a_repair() {
+        let record = reported_review_round();
+        assert!(takes_handovers(&record, &PullRequestWatch::default()));
+        let red = open_pull_request(415, false, Checks::Failing);
+        let in_review = Some(ColumnRole::InReview);
+        let step = repair_step(&red, record.repair.as_ref(), HandoverSession::Idle, in_review);
+        assert!(
+            matches!(step, RepairStep::Start { fault: Fault::Checks(_), attempt: 1 }),
+            "{step:?}"
+        );
+        let mut reviewed = red;
+        reviewed.health.reviewed = true;
+        let step = repair_step(&reviewed, None, HandoverSession::Idle, in_review);
+        assert_eq!(step, RepairStep::Nothing, "a push after a review invalidates approvals");
+    }
+
     #[test]
     fn a_draft_needs_testing_by_hand_and_offers_ready_for_review() {
         let watch = PullRequestWatch {
@@ -6093,9 +6603,9 @@ mod tests {
     #[test]
     fn a_review_round_ends_once_its_stopped_session_pushed_or_wrote_a_reply() {
         let pr = open_pull_request(415, false, Checks::Passing);
-        assert_eq!(review_step(&pr, &review_from("c1"), None, STOPPED), end(None, false));
+        assert_eq!(review_step(&pr, &review_from("c1"), None, STOPPED, false), end(None, false));
         let reply = Some(Ok(Some("Kept it.".to_string())));
-        let step = review_step(&pr, &review_from("c415"), reply, STOPPED);
+        let step = review_step(&pr, &review_from("c415"), reply, STOPPED, false);
         assert_eq!(step, end(Some("Kept it."), false));
     }
 
@@ -6103,16 +6613,20 @@ mod tests {
     fn without_a_push_or_a_reply_each_stop_is_checked_once_for_thread_replies() {
         let pr = open_pull_request(415, false, Checks::Passing);
         let unpushed = review_from("c415");
-        assert_eq!(review_step(&pr, &unpushed, None, STOPPED), end(None, true));
+        assert_eq!(review_step(&pr, &unpushed, None, STOPPED, false), end(None, true));
         let blank = Some(Ok(None));
-        assert_eq!(review_step(&pr, &unpushed, blank, STOPPED), end(None, true), "blank");
+        assert_eq!(review_step(&pr, &unpushed, blank, STOPPED, false), end(None, true), "blank");
         let no_head = ReviewRound::default();
-        assert_eq!(review_step(&pr, &no_head, None, STOPPED), end(None, true), "no push to see");
+        assert_eq!(
+            review_step(&pr, &no_head, None, STOPPED, false),
+            end(None, true),
+            "no push to see"
+        );
         let checked = ReviewSession::Claude {
             stopped_after_work: true,
             stop_checked: true,
         };
-        assert_eq!(review_step(&pr, &unpushed, None, checked), ReviewStep::Wait);
+        assert_eq!(review_step(&pr, &unpushed, None, checked, false), ReviewStep::Wait);
     }
 
     #[test]
@@ -6124,12 +6638,16 @@ mod tests {
             stop_checked: false,
         };
         for session in [ReviewSession::Working, not_yet_at_work] {
-            assert_eq!(review_step(&pr, &pushed, None, session), ReviewStep::Wait);
+            assert_eq!(review_step(&pr, &pushed, None, session, false), ReviewStep::Wait);
         }
         let held = ReviewSession::Held(HeldBy::Program);
-        assert_eq!(review_step(&pr, &pushed, None, held), ReviewStep::Held(HeldBy::Program));
+        assert_eq!(review_step(&pr, &pushed, None, held, false), ReviewStep::Held(HeldBy::Program));
         let unpushed = review_from("c415");
-        assert_eq!(review_step(&pr, &unpushed, None, held), ReviewStep::Wait, "nothing to report");
+        assert_eq!(
+            review_step(&pr, &unpushed, None, held, false),
+            ReviewStep::Wait,
+            "nothing to report"
+        );
     }
 
     #[test]
@@ -6138,11 +6656,15 @@ mod tests {
         let settled = ReviewSession::Settled {
             stop_checked: false,
         };
-        assert_eq!(review_step(&pr, &review_from("c1"), None, settled), end(None, false));
+        assert_eq!(review_step(&pr, &review_from("c1"), None, settled, false), end(None, false));
         let unpushed = review_from("c415");
-        assert_eq!(review_step(&pr, &unpushed, None, settled), end(None, true), "thread replies");
+        assert_eq!(
+            review_step(&pr, &unpushed, None, settled, false),
+            end(None, true),
+            "thread replies"
+        );
         let checked = ReviewSession::Settled { stop_checked: true };
-        assert_eq!(review_step(&pr, &unpushed, None, checked), ReviewStep::Wait);
+        assert_eq!(review_step(&pr, &unpushed, None, checked, false), ReviewStep::Wait);
     }
 
     #[test]
@@ -6162,13 +6684,58 @@ mod tests {
     fn a_reply_to_fix_holds_the_end_and_a_posted_one_is_not_read_again() {
         let pr = open_pull_request(415, false, Checks::Passing);
         let broken = || Some(Err(vec![Problem::OpenFence]));
-        let step = review_step(&pr, &review_from("c1"), broken(), STOPPED);
+        let step = review_step(&pr, &review_from("c1"), broken(), STOPPED, false);
         assert_eq!(step, ReviewStep::FixReply(vec![Problem::OpenFence]));
         let replied = ReviewRound {
             reply_url: Some("r".into()),
             ..review_from("c415")
         };
-        assert_eq!(review_step(&pr, &replied, broken(), STOPPED), end(None, false));
+        assert_eq!(review_step(&pr, &replied, broken(), STOPPED, false), end(None, false));
+    }
+
+    #[test]
+    fn a_review_round_moved_to_todo_after_its_reply_still_reports_it() {
+        let pr = open_pull_request(415, false, Checks::Passing);
+        let unpushed = review_from("c415");
+        let reply = || Some(Ok(Some("Kept it.".to_string())));
+        let step = review_step(&pr, &unpushed, reply(), STOPPED, true);
+        assert_eq!(step, end(Some("Kept it."), false));
+        let settled = ReviewSession::Settled {
+            stop_checked: false,
+        };
+        let step = review_step(&pr, &unpushed, reply(), settled, true);
+        assert_eq!(step, end(Some("Kept it."), false), "another agent's tab");
+        assert_eq!(review_step(&pr, &review_from("c1"), None, STOPPED, true), end(None, false));
+        assert_eq!(
+            review_step(&pr, &unpushed, None, STOPPED, true),
+            end(None, true),
+            "thread replies"
+        );
+        let broken = Some(Err(vec![Problem::OpenFence]));
+        assert_eq!(
+            review_step(&pr, &unpushed, broken, STOPPED, true),
+            ReviewStep::Wait,
+            "no reminder goes into the session"
+        );
+    }
+
+    #[test]
+    fn a_review_round_moved_to_todo_while_it_works_reports_the_reply_once_it_stops() {
+        let pr = open_pull_request(415, false, Checks::Passing);
+        let unpushed = review_from("c415");
+        let reply = || Some(Ok(Some("Kept it.".to_string())));
+        let not_yet_at_work = ReviewSession::Claude {
+            stopped_after_work: false,
+            stop_checked: false,
+        };
+        for session in [ReviewSession::Working, not_yet_at_work] {
+            assert_eq!(review_step(&pr, &unpushed, reply(), session, true), ReviewStep::Wait);
+        }
+        let held = ReviewSession::Held(HeldBy::Program);
+        let step = review_step(&pr, &unpushed, reply(), held, true);
+        assert_eq!(step, ReviewStep::Held(HeldBy::Program));
+        let step = review_step(&pr, &unpushed, reply(), STOPPED, true);
+        assert_eq!(step, end(Some("Kept it."), false));
     }
 
     #[test]
@@ -6256,5 +6823,60 @@ mod tests {
         assert!(reminder.note(&[Problem::OpenFence], stamp(2), true));
         assert!(reminder.note(&[Problem::OpenFence], stamp(3), true));
         assert!(!reminder.note(&[Problem::OpenFence], stamp(4), true), "three is enough");
+    }
+
+    fn board_with_columns(names: &[&str]) -> Board {
+        let columns = names
+            .iter()
+            .map(|name| codescope_core::board::Column {
+                id: format!("opt-{}", name.to_lowercase().replace(' ', "-")),
+                name: (*name).into(),
+            })
+            .collect();
+        Board {
+            id: "PVT_1".into(),
+            status_field_id: "PVTSSF_1".into(),
+            title: "Work".into(),
+            url: "https://github.com/users/octo/projects/1".into(),
+            closed: false,
+            columns,
+            items: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn a_move_away_during_setup_leaves_the_item_where_it_was_put_and_starts_nothing() {
+        let board = board_with_columns(&["Todo", "Ready", "In progress"]);
+        let check = |column_now: Option<&str>| {
+            MovedInSetup::check(&board, Round::Implementation, "T1", "opt-ready", column_now)
+        };
+        assert_eq!(check(Some("opt-ready")), None, "still in Ready, so the round starts");
+
+        let moved = check(Some("opt-todo")).expect("moved to Todo while its worktree was set up");
+        let note = moved.note();
+        assert_eq!(note.state, CardState::MovedInSetup);
+        assert_eq!(note.text.as_ref(), "Moved to Todo during setup · implementation didn't start");
+        let no_status = check(None).expect("its status cleared");
+        let text = "Moved to No status during setup · implementation didn't start";
+        assert_eq!(no_status.note().text.as_ref(), text);
+
+        assert!(moved.blocks_start_on("T1"), "a board read from before the person's move");
+        assert!(!moved.blocks_start_on("T2"), "moved into Ready again: that starts it");
+
+        let last_move = |created_at: &str| StatusChange {
+            actor: Some("sanne".into()),
+            was_automated: false,
+            status: "Ready".into(),
+            created_at: created_at.into(),
+        };
+        let shown = |column_id, last_move: Option<StatusChange>| {
+            moved.still_shown(Some(column_id), last_move.as_ref())
+        };
+        assert!(shown("opt-todo", None), "still where the person put it");
+        assert!(shown("opt-ready", Some(last_move("T1"))), "a read from before the move");
+        assert!(shown("opt-ready", None), "its moves unread");
+        assert!(!shown("opt-ready", Some(last_move("T2"))), "moved into Ready again");
+        assert!(!shown("opt-in-progress", None), "moved on by hand");
     }
 }

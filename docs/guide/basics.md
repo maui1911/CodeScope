@@ -1,0 +1,58 @@
+# Projects, worktrees, tabs and agents
+
+The board builds on four things CodeScope has without it. This page names them the way the rest of
+the guide does. The [README](../../README.md) describes every feature.
+
+## Projects
+
+A project is an entry in the sidebar: a local folder, normally a git repository, with its worktrees
+and sessions. *Add project* adds an existing folder, clones a Git URL, or saves a remote-shell
+command. The sidebar reads **Projects → Worktrees → Sessions**.
+
+For the board, a project belongs to every repository any of its remotes points to: `origin` and
+`upstream` both count. That is how a board item finds the project that works on it.
+
+## Worktrees
+
+A worktree is a second checkout of the same repository, on a branch of its own. Right-click a project
+and choose *New worktree from branch…*: CodeScope runs `git worktree add -b` under
+`<repo>.worktrees/`. Worktrees made outside CodeScope show up in the sidebar within 5 seconds.
+
+Agents in different worktrees never touch each other's files. A dispatch therefore always gets a
+worktree of its own, named after its branch, such as `540-docs-a-user-guide-for-the-board-system`.
+
+## Tabs and sessions
+
+A tab is a terminal. A session is the agent conversation that runs in it. Each live session has a
+row under its worktree in the sidebar, with a dot: busy or idle. Closed sessions stay under their
+worktree as history, and reopening one resumes the conversation.
+
+`Ctrl+Shift+\` splits the work area into groups of tabs side by side. A dispatch opens its session
+in a tab like any other, so you can read along and type into it at any time. *Open tab* in an item's
+drawer jumps to it.
+
+## Agents
+
+An agent is a CLI that runs in a tab: `claude`, `codex`, `copilot`, `opencode`, `pi` and `gemini`
+are built in. *Settings → Agents* picks the default agent, and gives an agent extra arguments,
+such as Claude Code's [permission mode](how-to/permission-mode.md). Each project can pick another
+agent. *Project settings…* can pick a CLI per phase for dispatches; see
+[Set up a project for dispatch](how-to/project-settings.md).
+
+CodeScope reads each agent's own session files for the tab's state, model and token use. That is
+how it knows a session is busy or idle, and when a round has ended.
+
+## The bell
+
+The bell in the status bar keeps a list of what happened, with an unread dot. Its entries come from
+tabs and from boards:
+
+| Entry | When |
+| --- | --- |
+| Ready | An agent finished its turn: *Turn complete*, with how long it took. |
+| Needs attention | A session waits on you, with a question or a permission prompt. For Claude Code, CodeScope tells from its terminal title; see [how CodeScope tells an agent waits on you](explanation/waiting-on-you.md). |
+| Update available | A newer CodeScope release is out. |
+| Board entries | See [Bells and toasts](reference/notifications.md). |
+
+Click an entry to jump to its tab, or to the item's card on the board. While CodeScope isn't the
+active window, a finished turn or a session that waits also raises an OS notification.

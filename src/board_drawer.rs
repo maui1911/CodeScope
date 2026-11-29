@@ -7,14 +7,15 @@ use codescope_core::Theme;
 use codescope_core::board::findings::Paragraph;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::AppShell;
 use crate::app::board_dispatch::{
     DetailsView, FindingsView, ItemDrawer, Mark, MoveRow, Needs, NoteTone, OthersView,
 };
+use crate::guide::{CardState, learn_more};
 use crate::theme;
 
 pub(crate) const DRAWER_WIDTH: f32 = 420.0;
@@ -78,10 +79,23 @@ impl AppShell {
             .children(drawer.needs.is_none().then(|| render_links(theme, &drawer, cx)).flatten())
             .children(drawer.note.as_ref().map(|(text, tone)| {
                 div()
-                    .text_size(px(12.0))
-                    .text_color(tone_color(theme, *tone))
-                    .child(text.clone())
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(tone_color(theme, *tone))
+                            .child(text.clone()),
+                    )
+                    .children(drawer.guide.map(|state| {
+                        learn_more_link(theme, "item-drawer-learn-more", state)
+                    }))
                     .into_any_element()
+            }))
+            .children(drawer.failure.as_deref().map(|failure| {
+                section("WHAT WENT WRONG").child(code_block(theme, failure.lines()))
             }))
             .children(test_by_hand.map(|paragraphs| {
                 section("TEST BY HAND").child(render_paragraphs(theme, paragraphs))
@@ -309,6 +323,29 @@ fn render_needs(
                 .text_color(theme::text_faint())
                 .child(needs.hint.clone()),
         )
+        .children(drawer.guide.map(|state| {
+            learn_more_link(theme, "item-drawer-learn-more", state)
+        }))
+}
+
+fn learn_more_link(
+    theme: &Arc<Theme>,
+    id: impl Into<ElementId>,
+    state: CardState,
+) -> impl IntoElement {
+    let url = learn_more(state);
+    let accent = theme::accent(theme);
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .text_size(px(11.0))
+        .text_color(theme::ink_muted(theme))
+        .cursor_pointer()
+        .hover(move |s| s.text_color(accent))
+        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+            crate::sidebar::open_url_in_browser(&url);
+        })
+        .child("Learn more ↗")
 }
 
 fn render_links(
@@ -375,7 +412,7 @@ fn section(heading: &'static str) -> gpui::Div {
 fn render_rows(theme: &Arc<Theme>, drawer: &ItemDrawer) -> impl IntoElement {
     let heading = if drawer.dispatched { "DISPATCH" } else { "ITEM" };
     section(heading)
-        .children(drawer.rows.iter().map(|row| {
+        .children(drawer.rows.iter().enumerate().map(|(index, row)| {
             let mono = matches!(row.label, "Worktree" | "Branch");
             let value = div()
                 .min_w(px(0.0))
@@ -393,6 +430,9 @@ fn render_rows(theme: &Arc<Theme>, drawer: &ItemDrawer) -> impl IntoElement {
                 )
                 .children(row.mark.as_ref().map(|(text, mark)| {
                     div().text_color(mark_color(theme, *mark)).child(text.clone())
+                }))
+                .children(row.guide.map(|state| {
+                    learn_more_link(theme, ("item-drawer-row-learn-more", index), state)
                 }));
             div()
                 .flex()
@@ -590,19 +630,22 @@ fn render_paragraphs(theme: &Arc<Theme>, paragraphs: &[Paragraph]) -> impl IntoE
             if !run[0].code {
                 return div().child(run[0].text.clone()).into_any_element();
             }
-            div()
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(4.0))
-                .bg(theme::frost_10(theme))
-                .font(theme::font_mono())
-                .text_size(px(11.0))
-                .text_color(theme::ink_muted(theme))
-                .children(run.iter().map(|line| match line.text.as_str() {
-                    "" => div().child(" "),
-                    text => div().child(text.to_string()),
-                }))
-                .into_any_element()
+            code_block(theme, run.iter().map(|line| line.text.as_str())).into_any_element()
+        }))
+}
+
+fn code_block<'a>(theme: &Arc<Theme>, lines: impl IntoIterator<Item = &'a str>) -> gpui::Div {
+    div()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(4.0))
+        .bg(theme::frost_10(theme))
+        .font(theme::font_mono())
+        .text_size(px(11.0))
+        .text_color(theme::ink_muted(theme))
+        .children(lines.into_iter().map(|line| match line {
+            "" => div().child(" "),
+            text => div().child(text.to_string()),
         }))
 }
 

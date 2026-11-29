@@ -29,6 +29,7 @@ mod board_drawer;
 mod bots_inbox;
 mod diff_viewer;
 mod empty_state;
+mod guide;
 mod idle_notifier;
 mod notifications;
 mod overview;

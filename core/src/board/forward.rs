@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ColumnRole, RoleKind};
-use super::dispatch::{HandoverSession, REPLY_FILE, TASK_FILE, WorktreeDispatch};
+use super::dispatch::{HandoverSession, REPLY_FILE, Round, TASK_FILE, WorktreeDispatch};
 use super::findings::Problem;
 use super::pull_request::{PullRequest, PullRequestComment, PullRequestState};
 use crate::time::parse_iso8601_secs;
@@ -55,12 +55,25 @@ pub enum ForwardStep {
 }
 
 /// Where new comments on the pull request start: after the comments handed over last, else after
-/// the report of the pull request; `None` before CodeScope kept the report's time.
+/// `start`, such as the report of the pull request; `None` while neither is known.
 pub fn comments_since<'a>(
-    reported_at: Option<&'a str>,
+    start: Option<&'a str>,
     forwarded: Option<&'a Forwarded>,
 ) -> Option<&'a str> {
-    forwarded.map(|last| last.until.as_str()).or(reported_at)
+    forwarded.map(|last| last.until.as_str()).or(start)
+}
+
+/// [`comments_since`] in the round `dispatch` runs, given when its pull request was reported; a
+/// review round starts at its move, because its own session handles the comments before it.
+pub fn round_comments_since<'a>(
+    dispatch: &'a WorktreeDispatch,
+    reported_at: Option<&'a str>,
+) -> Option<&'a str> {
+    let start = match dispatch.round {
+        Round::Review => Some(dispatch.trigger_at.as_str()),
+        Round::Implementation | Round::Research => reported_at,
+    };
+    comments_since(start, dispatch.forwarded.as_ref())
 }
 
 /// The comments on `pr` written after `since` by a person other than the user.
@@ -88,8 +101,8 @@ pub struct ForwardFacts<'a> {
 }
 
 /// The next step for comments on `pr`, which a dispatch opened, given who can write to the
-/// repository (`None` while unchecked). A reply is posted before new comments are handed over,
-/// and neither happens while the item rests in a column such as Todo.
+/// repository (`None` while unchecked). A reply is posted before new comments are handed over.
+/// While the item rests in a column such as Todo, only a written reply is posted.
 pub fn forward_step(
     pr: &PullRequest,
     facts: ForwardFacts,
@@ -102,18 +115,22 @@ pub fn forward_step(
         reply,
         role,
     } = facts;
-    if pr.state != PullRequestState::Open || role.map(ColumnRole::kind) == Some(RoleKind::Rest) {
+    if pr.state != PullRequestState::Open {
         return ForwardStep::Nothing;
     }
     let unreplied = forwarded.is_some_and(|last| last.reply_url.is_none());
     let reply = reply.filter(|_| unreplied);
     let reply_waits = matches!(reply, Some(Ok(Some(_)) | Err(_)));
+    let rests = role.map(ColumnRole::kind) == Some(RoleKind::Rest);
     if session == HandoverSession::Stopped {
         match reply {
             Some(Ok(Some(body))) => return ForwardStep::PostReply(body),
-            Some(Err(problems)) => return ForwardStep::FixReply(problems),
-            Some(Ok(None)) | None => {}
+            Some(Err(problems)) if !rests => return ForwardStep::FixReply(problems),
+            Some(Err(_) | Ok(None)) | None => {}
         }
+    }
+    if rests {
+        return ForwardStep::Nothing;
     }
     let in_its_columns = matches!(role, Some(ColumnRole::InProgress | ColumnRole::InReview));
     let Some(since) = since else {
@@ -237,7 +254,6 @@ pub fn forward_task(
 mod tests {
     use super::*;
     use crate::board::ItemKind;
-    use crate::board::dispatch::Round;
     use crate::board::pull_request::{Checks, Health, Mergeable};
 
     const REPORTED: &str = "2026-11-27T10:00:00Z";
@@ -412,22 +428,69 @@ mod tests {
     }
 
     #[test]
-    fn an_item_moved_to_todo_gets_no_reply_posted_and_no_comment_handed_over() {
+    fn an_item_moved_to_todo_posts_the_reply_written_before_the_move_and_hands_nothing_over() {
         let first = comment(1, Some("sanne"), "2026-11-27T10:01:00Z");
         let second = comment(2, Some("piet"), "2026-11-27T10:07:00Z");
         let found = pr(vec![first, second]);
         let last = handed("2026-11-27T10:01:00Z", "c2");
-        let todo = Some(ColumnRole::Todo);
         let parked = |reply| ForwardFacts {
             reply,
-            role: todo,
+            role: Some(ColumnRole::Todo),
             ..facts(Some(&last), HandoverSession::Stopped)
         };
-        let written = Some(Ok(Some("Thanks @sanne, it is renamed.".to_string())));
-        assert_eq!(forward_step(&found, parked(written), writers), ForwardStep::Nothing);
+        let body = "Thanks @sanne, it is renamed.".to_string();
+        assert_eq!(
+            forward_step(&found, parked(Some(Ok(Some(body.clone())))), writers),
+            ForwardStep::PostReply(body)
+        );
         let broken = Some(Err(vec![Problem::OpenFence]));
-        assert_eq!(forward_step(&found, parked(broken), writers), ForwardStep::Nothing);
-        assert_eq!(forward_step(&found, parked(None), writers), ForwardStep::Nothing);
+        assert_eq!(
+            forward_step(&found, parked(broken), writers),
+            ForwardStep::Nothing,
+            "no reminder goes into the session"
+        );
+        assert_eq!(
+            forward_step(&found, parked(None), writers),
+            ForwardStep::Nothing,
+            "piet's comment isn't handed over"
+        );
+        let merged = PullRequest {
+            state: PullRequestState::Merged,
+            ..found.clone()
+        };
+        let written = Some(Ok(Some("Thanks @sanne, it is renamed.".to_string())));
+        assert_eq!(forward_step(&merged, parked(written), writers), ForwardStep::Nothing);
+    }
+
+    #[test]
+    fn an_item_moved_to_todo_while_its_session_works_posts_the_reply_once_it_stops() {
+        let found = pr(vec![
+            comment(1, Some("sanne"), "2026-11-27T10:01:00Z"),
+            comment(2, Some("piet"), "2026-11-27T10:07:00Z"),
+        ]);
+        let last = handed("2026-11-27T10:01:00Z", "c2");
+        let body = "Thanks @sanne, it is renamed.".to_string();
+        let parked = |session| ForwardFacts {
+            reply: Some(Ok(Some(body.clone()))),
+            role: Some(ColumnRole::Todo),
+            ..facts(Some(&last), session)
+        };
+        for session in [HandoverSession::Busy, HandoverSession::Idle] {
+            assert_eq!(
+                forward_step(&found, parked(session), writers),
+                ForwardStep::Nothing,
+                "{session:?}"
+            );
+        }
+        assert_eq!(
+            forward_step(&found, parked(HandoverSession::Stopped), writers),
+            ForwardStep::PostReply(body.clone())
+        );
+        let fresh = ForwardFacts {
+            role: Some(ColumnRole::Todo),
+            ..facts(None, HandoverSession::Idle)
+        };
+        assert_eq!(forward_step(&found, fresh, writers), ForwardStep::Nothing);
     }
 
     #[test]
@@ -520,6 +583,50 @@ mod tests {
             kept: None,
             linked_at: None,
         }
+    }
+
+    fn review_round() -> WorktreeDispatch {
+        WorktreeDispatch {
+            round: Round::Review,
+            trigger_at: "2026-11-28T09:00:00Z".into(),
+            ..record()
+        }
+    }
+
+    #[test]
+    fn a_review_round_s_comments_start_at_its_move_and_an_implementation_s_at_the_report() {
+        assert_eq!(round_comments_since(&record(), Some(REPORTED)), Some(REPORTED));
+        assert_eq!(round_comments_since(&record(), None), None);
+        let moved = Some("2026-11-28T09:00:00Z");
+        assert_eq!(round_comments_since(&review_round(), Some(REPORTED)), moved);
+        assert_eq!(round_comments_since(&review_round(), None), moved);
+        let handed_over = WorktreeDispatch {
+            forwarded: Some(handed("2026-11-28T10:00:00Z", "c2")),
+            ..review_round()
+        };
+        assert_eq!(
+            round_comments_since(&handed_over, Some(REPORTED)),
+            Some("2026-11-28T10:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_review_round_without_a_review_forwards_a_teammate_s_comment_after_its_move() {
+        let review = review_round();
+        let after_the_move = comment(2, Some("piet"), "2026-11-28T11:00:00Z");
+        let found = pr(vec![
+            comment(1, Some("sanne"), "2026-11-28T08:00:00Z"),
+            after_the_move.clone(),
+        ]);
+        let facts = ForwardFacts {
+            since: round_comments_since(&review, Some(REPORTED)),
+            ..facts(None, HandoverSession::Idle)
+        };
+        assert_eq!(
+            forward_step(&found, facts, writers),
+            ForwardStep::Forward(vec![after_the_move]),
+            "the round itself handles the comments before its move"
+        );
     }
 
     #[test]

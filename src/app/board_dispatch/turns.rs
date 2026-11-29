@@ -10,6 +10,7 @@ use codescope_core::time::{secs_since, span};
 use gpui::{App, SharedString};
 
 use super::{AppShell, CardNote, NoteTone};
+use crate::guide::{CardState, turn_state};
 
 /// A card's turn, as its top line and the drawer show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub(crate) struct TurnLabel {
     pub yours: bool,
     /// The login of the one other assignee whose agent has the turn.
     pub teammate: Option<String>,
+    /// Whose turn it is, as the guide explains it.
+    pub state: CardState,
 }
 
 /// The user's dispatches, as the board header counts them.
@@ -274,6 +277,7 @@ fn turn_label(
         text: text.into(),
         yours,
         teammate,
+        state: turn_state(&turn.turn),
     }
 }
 
@@ -332,6 +336,7 @@ mod tests {
             since: None,
         };
         assert_eq!(turn_label(&nobody, &[], None, now()).text.as_ref(), "Nobody");
+        assert_eq!(label(Turn::Reviewers(Vec::new()), &[]).state, CardState::TurnReviewers);
     }
 
     #[test]
@@ -428,7 +433,7 @@ mod tests {
 
     #[test]
     fn an_item_needs_you_when_its_card_says_so_or_it_is_your_turn() {
-        let note = |tone| CardNote::new("", tone);
+        let note = |tone| CardNote::new(CardState::Starting, "", tone);
         let notes = HashMap::from([
             ("PVTI_choice".to_string(), note(NoteTone::NeedsYou)),
             ("PVTI_working".to_string(), note(NoteTone::Working)),
@@ -438,6 +443,7 @@ mod tests {
             text: "".into(),
             yours,
             teammate: None,
+            state: CardState::TurnAssignees,
         };
         let turns = HashMap::from([
             ("PVTI_review".to_string(), turn(true)),
