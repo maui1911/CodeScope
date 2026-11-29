@@ -22,8 +22,8 @@ use codescope_core::board::dispatch::{
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
     fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, is_plain_branch,
     launch_with_task, mover_to_check, moves_to_needs_decision, opened_by, project_for_item,
-    projects_for_repository, remote_branch_tip, set_fork_push, start_offer, start_still_wanted,
-    task_file,
+    projects_for_repository, remote_branch_tip, resume_for_task, set_fork_push, start_offer,
+    start_still_wanted, task_file,
     task_message, track_remote_branch, tracks_same_name, trigger_content_ids, write_task_file,
 };
 use codescope_core::board::attention::{Attention, Look, Stall, Waiting, is_mid_turn};
@@ -57,8 +57,9 @@ use codescope_core::board::{
     mapped_column,
 };
 use codescope_core::path_canon::paths_match;
-use codescope_core::process_tree;
-use codescope_core::{AgentProfile, SessionState, Settings, TelemetrySnapshot};
+use codescope_core::agents::codex::is_codex_process;
+use codescope_core::process_tree::{self, ProcessNames};
+use codescope_core::{AgentId, AgentProfile, Session, SessionState, Settings, TelemetrySnapshot};
 use codescope_core::projects::{Project, ProjectKind, ProjectsConfig};
 use codescope_core::worktree_create::{PendingId, record_dispatch, record_posted_findings};
 use codescope_terminal::TerminalView;
@@ -431,9 +432,39 @@ impl HandoverFollow {
     }
 }
 
+enum Reach {
+    Type {
+        terminal: Entity<TerminalView>,
+        row: String,
+    },
+    ResumeIn {
+        terminal: Entity<TerminalView>,
+        resume: Resume,
+    },
+    Reopen(Resume),
+}
+
+impl Reach {
+    fn row(&self) -> &str {
+        match self {
+            Reach::Type { row, .. } => row,
+            Reach::ResumeIn { resume, .. } | Reach::Reopen(resume) => &resume.row,
+        }
+    }
+}
+
 enum Route {
-    Type(Entity<TerminalView>),
+    Session(Reach),
     Launch(Launch),
+}
+
+impl Route {
+    fn session_or(&self, recorded: Option<&str>) -> Option<String> {
+        match self {
+            Route::Session(reach) => Some(reach.row().to_string()),
+            Route::Launch(_) => recorded.map(str::to_string),
+        }
+    }
 }
 
 fn carried_pull_request(
@@ -831,11 +862,23 @@ struct Launch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabAtHandover {
     Shell,
-    IdleClaude,
+    Idle,
     Draft,
     Busy,
     Stopped,
     Other,
+}
+
+fn codex_in(running: &[u32], names: &ProcessNames) -> Option<u32> {
+    running.iter().copied().find(|pid| names.get(pid).is_some_and(|name| is_codex_process(name)))
+}
+
+fn idle_after(turn: Turn) -> Option<bool> {
+    match turn {
+        Turn::Ended => Some(true),
+        Turn::Running => Some(false),
+        Turn::Quiet | Turn::Unknown => None,
+    }
 }
 
 fn running_under(shell: Option<u32>, table: &[(u32, u32)]) -> Option<Vec<u32>> {
@@ -854,7 +897,7 @@ struct TabProbe<'a> {
     launched_lately: bool,
     shell_gone: bool,
     running: Option<&'a [u32]>,
-    claude_idle: Option<bool>,
+    idle: Option<bool>,
     stopped: bool,
     typed: bool,
 }
@@ -863,12 +906,12 @@ fn tab_at_handover(tab: &TabProbe) -> TabAtHandover {
     if tab.restarting {
         return TabAtHandover::Busy;
     }
-    let state = match (tab.running, tab.claude_idle) {
+    let state = match (tab.running, tab.idle) {
         (Some([]), _) => TabAtHandover::Shell,
         (Some(_), _) if tab.shell_gone => TabAtHandover::Other,
         (Some(_), _) if tab.stopped => TabAtHandover::Stopped,
         (Some(_), Some(true)) if tab.typed => TabAtHandover::Draft,
-        (Some(_), Some(true)) => TabAtHandover::IdleClaude,
+        (Some(_), Some(true)) => TabAtHandover::Idle,
         (Some(_), Some(false)) => TabAtHandover::Busy,
         _ => TabAtHandover::Other,
     };
@@ -878,15 +921,38 @@ fn tab_at_handover(tab: &TabProbe) -> TabAtHandover {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    Fresh,
+    Open { index: usize, typed: bool },
+    Closed,
+}
+
+fn recorded_at(session: Option<(&str, bool)>, tabs: &[(&str, bool)]) -> Recorded {
+    let Some((row, closed)) = session else {
+        return Recorded::Fresh;
+    };
+    match tabs.iter().position(|(tab, _)| *tab == row) {
+        Some(index) => Recorded::Open {
+            index,
+            typed: tabs[index].1,
+        },
+        None if closed => Recorded::Closed,
+        None => Recorded::Fresh,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Handover {
     Type(usize),
+    ResumeIn(usize),
+    Reopen,
     NewTab,
     Wait(Hold),
 }
 
-fn handover_to(tabs: &[TabAtHandover]) -> Handover {
-    if let Some(index) = tabs.iter().position(|t| *t == TabAtHandover::IdleClaude) {
+fn handover_to(tabs: &[TabAtHandover], recorded: Recorded) -> Handover {
+    if let Some(index) = tabs.iter().position(|t| *t == TabAtHandover::Idle) {
         Handover::Type(index)
     } else if tabs.contains(&TabAtHandover::Busy) {
         Handover::Wait(Hold::SessionBusy)
@@ -897,12 +963,58 @@ fn handover_to(tabs: &[TabAtHandover]) -> Handover {
     } else if tabs.contains(&TabAtHandover::Other) {
         Handover::Wait(Hold::OtherProgram)
     } else {
-        Handover::NewTab
+        match recorded {
+            Recorded::Open { typed: true, .. } => Handover::Wait(Hold::UnsentInput),
+            Recorded::Open { index, .. } => Handover::ResumeIn(index),
+            Recorded::Closed => Handover::Reopen,
+            Recorded::Fresh => Handover::NewTab,
+        }
+    }
+}
+
+struct Resume {
+    row: String,
+    line: String,
+    closed: bool,
+}
+
+fn resume_of(
+    session: Session,
+    profile: &AgentProfile,
+    has_transcript: impl FnOnce(&AgentProfile, &str, &str) -> bool,
+) -> Option<Resume> {
+    if session.agent_id.as_deref() != Some(profile.id.as_str()) {
+        return None;
+    }
+    let agent_session = session.agent_session_id?;
+    let line = resume_for_task(profile, &agent_session)?;
+    if !has_transcript(profile, &session.worktree_path, &agent_session) {
+        return None;
+    }
+    Some(Resume {
+        row: session.id,
+        line,
+        closed: session.closed_at.is_some(),
+    })
+}
+
+fn has_transcript(profile: &AgentProfile, working_directory: &str, agent_session: &str) -> bool {
+    use codescope_core::agents::{claude, codex};
+    let launch = codescope_core::build_new_session_auto_type(profile);
+    match codescope_core::agent_id_from_auto_type(launch.as_deref()) {
+        Some(AgentId::Claude) => claude::telemetry::default_projects_root().is_some_and(|root| {
+            claude::telemetry::transcript_path(&root, working_directory, agent_session).is_file()
+        }),
+        Some(AgentId::Codex) => codex::telemetry::default_codex_home().is_some_and(|home| {
+            let sessions = codex::telemetry::sessions_root(&home);
+            codex::discovery::locate_rollout(&sessions, agent_session).is_some()
+        }),
+        _ => false,
     }
 }
 
 enum HandoverTarget {
-    Type(Entity<TerminalView>),
+    Session(Reach),
     NewTab,
     Wait(Hold),
 }
@@ -959,8 +1071,8 @@ fn findings_gate(tabs: &[(TabAtHandover, Turn)]) -> FindingsGate {
     if tabs.iter().any(|(state, _)| *state == TabAtHandover::Stopped) {
         return FindingsGate::Held(HeldBy::StoppedSession);
     }
-    let idle_claude = tabs.iter().position(|(state, _)| *state == TabAtHandover::IdleClaude);
-    FindingsGate::Settled(idle_claude.map_or(RemindBy::Notice, RemindBy::Typing))
+    let idle = tabs.iter().position(|(state, _)| *state == TabAtHandover::Idle);
+    FindingsGate::Settled(idle.map_or(RemindBy::Notice, RemindBy::Typing))
 }
 
 struct Place {
@@ -982,7 +1094,7 @@ fn runs_another_agent(tab: Option<&str>, wanted: Option<&str>) -> bool {
 fn tab_free(state: TabAtHandover, turn: Turn, typed: bool) -> bool {
     !typed
         && match state {
-            TabAtHandover::Shell | TabAtHandover::IdleClaude => true,
+            TabAtHandover::Shell | TabAtHandover::Idle => true,
             TabAtHandover::Other => turn == Turn::Ended,
             TabAtHandover::Draft | TabAtHandover::Busy | TabAtHandover::Stopped => false,
         }
@@ -1716,7 +1828,8 @@ impl AppShell {
                         let target = self.place_of(&settings.url, item, head, cx).map(|place| {
                             let agent = self.round_agent_of(&place.project_id, round, cx);
                             let wanted = agent.as_ref().map(|profile| profile.id.as_str());
-                            self.handover_target(&place.path, wanted, cx)
+                            let session = record.and_then(|record| record.session.as_deref());
+                            self.handover_target(&place.path, wanted, session, cx)
                         });
                         if let Some(HandoverTarget::Wait(hold)) = target {
                             holds.insert(item.id.clone(), hold);
@@ -1939,6 +2052,10 @@ impl AppShell {
                 round,
                 trigger_at: trigger_at.clone(),
                 agent: Some(profile.id.clone()),
+                session: previous
+                    .as_ref()
+                    .filter(|previous| previous.agent.as_deref() == Some(profile.id.as_str()))
+                    .and_then(|previous| previous.session.clone()),
                 findings: None,
                 pull_request,
                 review,
@@ -2064,7 +2181,7 @@ impl AppShell {
     /// back to be claimed on the board only once that is saved.
     fn record_dispatch_start(
         &mut self,
-        job: Job,
+        mut job: Job,
         launch: Launch,
         prepared: Result<(), String>,
         window: &mut Window,
@@ -2080,9 +2197,11 @@ impl AppShell {
             self.drop_start(record, why, cx);
             return None;
         }
-        let terminal = match self.handover_target(&job.path, record.agent.as_deref(), cx) {
-            HandoverTarget::Type(terminal) => Some(terminal),
-            HandoverTarget::NewTab => None,
+        let (agent, session) = (record.agent.as_deref(), record.session.as_deref());
+        let project_id = launch.project_id.clone();
+        let route = match self.handover_target(&job.path, agent, session, cx) {
+            HandoverTarget::Session(reach) => Route::Session(reach),
+            HandoverTarget::NewTab => Route::Launch(launch),
             HandoverTarget::Wait(hold) => {
                 let state = &mut self.board.dispatch;
                 state.starting.remove(&record.item_id);
@@ -2091,8 +2210,9 @@ impl AppShell {
                 return None;
             }
         };
-        let saved =
-            self.save_record(&launch.project_id, &job.path, &job.branch, record.clone(), cx);
+        job.record.session = route.session_or(job.record.session.as_deref());
+        let record = &job.record;
+        let saved = self.save_record(&project_id, &job.path, &job.branch, record.clone(), cx);
         if let Err(message) = saved {
             self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, message, cx);
             return None;
@@ -2100,9 +2220,27 @@ impl AppShell {
         self.board.dispatch.starting.remove(&record.item_id);
         self.board.dispatch.seen_from_start.insert(round_key(record));
         let task = task_message(record.kind, record.number);
-        self.hand_over(&job.path, terminal, launch, task, window, cx);
+        let reached = self.deliver(&job.path, route, task, window, cx);
+        let place = (project_id.as_str(), job.path.as_path(), job.branch.as_str());
+        self.note_session(place, &mut job.record, reached, cx);
         cx.notify();
         Some(job)
+    }
+
+    fn note_session(
+        &mut self,
+        (project_id, path, branch): (&str, &Path, &str),
+        record: &mut WorktreeDispatch,
+        reached: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if reached.is_none() || record.session == reached {
+            return;
+        }
+        record.session = reached;
+        if let Err(err) = self.save_record(project_id, path, branch, record.clone(), cx) {
+            eprintln!("warning: couldn't keep the session of #{}: {err}", record.number);
+        }
     }
 
     fn report_dispatch_start(
@@ -2121,42 +2259,67 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Give the session on `path` its task: typed into `terminal`, where Claude Code waits for a
-    /// prompt, or else in a new tab. Focus stays where it was.
-    fn hand_over(
+    /// Give the session on `path` its `message`: typed where its agent waits for a prompt,
+    /// resumed with it at the shell its agent left or in its reopened tab, or else launched in a
+    /// new tab. Focus stays where it was. The `projects.json` row of the tab it reached.
+    fn deliver(
         &mut self,
         path: &Path,
-        terminal: Option<Entity<TerminalView>>,
-        launch: Launch,
-        task: String,
+        route: Route,
+        message: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if let Some(terminal) = terminal {
-            Self::submit_line(&terminal, task, cx);
-            return;
+    ) -> Option<String> {
+        match route {
+            Route::Session(Reach::Type { terminal, row }) => {
+                Self::submit_line(&terminal, message, cx);
+                Some(row)
+            }
+            Route::Session(Reach::ResumeIn { terminal, resume }) => {
+                let line = launch_with_task(&resume.line, &message)?;
+                Self::submit_line(&terminal, line, cx);
+                Some(resume.row)
+            }
+            Route::Session(Reach::Reopen(resume)) => {
+                let line = launch_with_task(&resume.line, &message)?;
+                self.keeping_focus(window, cx, |this, window, cx| {
+                    this.reopen_session_with(resume.row, Some(line), window, cx)
+                })
+            }
+            Route::Launch(launch) => self.keeping_focus(window, cx, |this, window, cx| {
+                this.spawn_tab_in(
+                    Some(path.to_path_buf()),
+                    Some(launch.title),
+                    Some(launch.command.into()),
+                    Some(launch.agent_id.into()),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            }),
         }
+    }
+
+    fn keeping_focus<T>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> T,
+    ) -> T {
         let before = self
             .groups
             .get(self.focused_group)
             .map(|g| (self.focused_group, g.active_tab));
         let focused = window.focused(cx);
-        self.spawn_tab_in(
-            Some(path.to_path_buf()),
-            Some(launch.title),
-            Some(launch.command.into()),
-            Some(launch.agent_id.into()),
-            None,
-            None,
-            window,
-            cx,
-        );
+        let opened = open(self, window, cx);
         if let Some((group, tab)) = before {
             self.activate_tab(group, tab, window, cx);
         }
         if let Some(focused) = focused {
             focused.focus(window);
         }
+        opened
     }
 
     fn tabs_on(&self, path: &Path) -> Vec<&super::Tab> {
@@ -2198,15 +2361,23 @@ impl AppShell {
             return Vec::new();
         }
         let wanted = path.to_string_lossy();
-        let table = process_tree::process_table();
+        let (table, names) = process_tree::named_process_table();
         let sessions = live_session::default_sessions_dir();
         tabs.iter()
             .map(|tab| {
                 let terminal = tab.terminal.read(cx);
                 let shell = terminal.child_pid();
                 let running = running_under(shell, &table);
-                let claude = running.as_deref().and_then(|running| {
-                    live_session::process_for_pids(sessions.as_deref()?, running, &wanted)
+                let agent = running.as_deref().and_then(|running| {
+                    let claude = sessions.as_deref().and_then(|sessions| {
+                        live_session::process_for_pids(sessions, running, &wanted)
+                    });
+                    match claude {
+                        Some(claude) => Some((claude.pid, claude.reports_idle())),
+                        None if tab.agent_id == Some(AgentId::Codex) => codex_in(running, &names)
+                            .map(|pid| (pid, idle_after(self.turn(tab)))),
+                        None => None,
+                    }
                 });
                 let relaunched = self.claude_updates.relaunched_at(tab.id);
                 let launched_lately = tab.spawned_instant.elapsed() < LAUNCH_GRACE
@@ -2216,27 +2387,51 @@ impl AppShell {
                     launched_lately,
                     shell_gone: shell_gone(shell, &table),
                     running: running.as_deref(),
-                    claude_idle: claude.as_ref().and_then(|claude| claude.reports_idle()),
-                    stopped: claude.is_some_and(|claude| process_tree::is_stopped(claude.pid)),
+                    idle: agent.and_then(|(_, idle)| idle),
+                    stopped: agent.is_some_and(|(pid, _)| process_tree::is_stopped(pid)),
                     typed: terminal.typed_since_submit(),
                 })
             })
             .collect()
     }
 
-    /// Where a task for the worktree at `path` goes: into a tab where Claude Code waits for a
-    /// prompt, into a new tab when nothing runs there, or nowhere yet, with the reason. A tab
-    /// started with another agent profile than `wanted` doesn't count once nothing works there.
-    fn handover_target(&self, path: &Path, wanted: Option<&str>, cx: &App) -> HandoverTarget {
+    /// Where a task for the worktree at `path` goes: into a tab where Claude Code or Codex waits
+    /// for a prompt; else to the round's `session`, resumed at the shell its agent left in its
+    /// tab or in its reopened tab; else into a new tab once nothing runs there; or nowhere yet,
+    /// with the reason. A tab started with another agent profile than `wanted` doesn't count
+    /// once nothing works there.
+    fn handover_target(
+        &self,
+        path: &Path,
+        wanted: Option<&str>,
+        session: Option<&str>,
+        cx: &App,
+    ) -> HandoverTarget {
         let on_path = self.round_tabs(path, wanted, cx);
-        if on_path.is_empty() {
-            return HandoverTarget::NewTab;
+        let resume = session.zip(wanted).and_then(|(row, wanted)| self.resumable(row, wanted));
+        let rows: Vec<(&str, bool)> = on_path
+            .iter()
+            .map(|tab| (tab.session_id.as_str(), tab.terminal.read(cx).typed_since_submit()))
+            .collect();
+        let recorded = recorded_at(resume.as_ref().map(|r| (r.row.as_str(), r.closed)), &rows);
+        match (handover_to(&self.tab_states(&on_path, path, cx), recorded), resume) {
+            (Handover::Type(index), _) => HandoverTarget::Session(Reach::Type {
+                terminal: on_path[index].terminal.clone(),
+                row: on_path[index].session_id.clone(),
+            }),
+            (Handover::ResumeIn(index), Some(resume)) => HandoverTarget::Session(Reach::ResumeIn {
+                terminal: on_path[index].terminal.clone(),
+                resume,
+            }),
+            (Handover::Reopen, Some(resume)) => HandoverTarget::Session(Reach::Reopen(resume)),
+            (Handover::Wait(hold), _) => HandoverTarget::Wait(hold),
+            _ => HandoverTarget::NewTab,
         }
-        match handover_to(&self.tab_states(&on_path, path, cx)) {
-            Handover::Type(index) => HandoverTarget::Type(on_path[index].terminal.clone()),
-            Handover::NewTab => HandoverTarget::NewTab,
-            Handover::Wait(hold) => HandoverTarget::Wait(hold),
-        }
+    }
+
+    fn resumable(&self, row: &str, wanted: &str) -> Option<Resume> {
+        let profile = self.agent_registry.get_by_id(wanted)?;
+        resume_of(self.lookup_session_by_id(row)?, profile, has_transcript)
     }
 
     fn submit_line(terminal: &Entity<TerminalView>, line: String, cx: &mut Context<Self>) {
@@ -3616,8 +3811,8 @@ impl AppShell {
     ) -> Option<Route> {
         let pinned = self.pinned_agent(record);
         let wanted = pinned.as_ref().map(|profile| profile.id.as_str());
-        match self.handover_target(path, wanted, cx) {
-            HandoverTarget::Type(terminal) => return Some(Route::Type(terminal)),
+        match self.handover_target(path, wanted, record.session.as_deref(), cx) {
+            HandoverTarget::Session(reach) => return Some(Route::Session(reach)),
             HandoverTarget::NewTab => {}
             HandoverTarget::Wait(_) => return None,
         }
@@ -3633,20 +3828,6 @@ impl AppShell {
             agent_id: profile.id.clone(),
             command,
         }))
-    }
-
-    fn deliver(
-        &mut self,
-        path: &Path,
-        route: Route,
-        message: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match route {
-            Route::Type(terminal) => Self::submit_line(&terminal, message, cx),
-            Route::Launch(launch) => self.hand_over(path, None, launch, message, window, cx),
-        }
     }
 
     fn forward_comments(
@@ -3760,7 +3941,7 @@ impl AppShell {
         let route = self.handover_route(place, (record, &message), cx)?;
         let names = authors(comments);
         let at = codescope_core::time::now_iso8601();
-        let handed = WorktreeDispatch {
+        let mut handed = WorktreeDispatch {
             forwarded: Some(Forwarded {
                 until: comments.last()?.created_at.clone(),
                 at: at.clone(),
@@ -3769,6 +3950,7 @@ impl AppShell {
                 reply_url: None,
             }),
             repair: None,
+            session: route.session_or(record.session.as_deref()),
             ..record.clone()
         };
         let saved = clear_reply(path)
@@ -3788,7 +3970,8 @@ impl AppShell {
             watch.forward_follow.start(at, turns);
             watch.reply_reminder = None;
         }
-        self.deliver(path, route, message, window, cx);
+        let reached = self.deliver(path, route, message, window, cx);
+        self.note_session(place, &mut handed, reached, cx);
         let title = format!("{} commented on PR #{}", named(&names), pr.number);
         let detail = format!("Handed to the session of #{}.", record.number);
         self.push_toast(ToastKind::Ok, title, Some(detail.into()), cx);
@@ -4053,18 +4236,19 @@ impl AppShell {
         let skill = found.as_deref().map(|path| FoundSkill { name, path });
         let task = repair_task(record, pr, &fault, skill);
         let started_at = codescope_core::time::now_iso8601();
-        let repaired = WorktreeDispatch {
+        let mut repaired = WorktreeDispatch {
             repair: Some(Repair {
                 attempts: attempt,
                 fault: fault.kind(),
                 started_at: started_at.clone(),
                 head: pr.head_oid.clone(),
             }),
+            session: route.session_or(record.session.as_deref()),
             ..record.clone()
         };
         let saved = write_task_file(path, &task)
             .map_err(|err| format!("{err:#}"))
-            .and_then(|()| self.save_record(project_id, path, branch, repaired, cx));
+            .and_then(|()| self.save_record(project_id, path, branch, repaired.clone(), cx));
         if let Err(message) = saved {
             if let Some(watch) = self.board.dispatch.watches.get_mut(&record.item_id) {
                 watch.repair_failed_at = Some(Instant::now());
@@ -4077,7 +4261,8 @@ impl AppShell {
             let turns = watch.turns;
             watch.repair_follow.start(started_at, turns);
         }
-        self.deliver(path, route, message, window, cx);
+        let reached = self.deliver(path, route, message, window, cx);
+        self.note_session(place, &mut repaired, reached, cx);
         let title = format!("Repair started on #{}", record.number);
         self.push_toast(ToastKind::Ok, title, Some(fault.kind().label().into()), cx);
         Some(RepairNote::Running(fault.kind(), attempt))
@@ -4802,13 +4987,13 @@ mod tests {
         assert!(rung.is_empty(), "taken off the board");
     }
 
-    fn tab(running: Option<&[u32]>, claude_idle: Option<bool>, typed: bool) -> TabAtHandover {
+    fn tab(running: Option<&[u32]>, idle: Option<bool>, typed: bool) -> TabAtHandover {
         tab_at_handover(&TabProbe {
             restarting: false,
             launched_lately: false,
             shell_gone: false,
             running,
-            claude_idle,
+            idle,
             stopped: false,
             typed,
         })
@@ -4849,7 +5034,7 @@ mod tests {
     fn a_bare_shell_is_no_session_and_only_an_idle_claude_code_gets_the_task_typed() {
         use TabAtHandover::*;
         assert_eq!(tab(Some(&[]), None, false), Shell);
-        assert_eq!(tab(Some(&[7]), Some(true), false), IdleClaude);
+        assert_eq!(tab(Some(&[7]), Some(true), false), Idle);
         assert_eq!(tab(Some(&[7]), Some(true), true), Draft);
         assert_eq!(tab(Some(&[7]), Some(false), false), Busy);
         assert_eq!(tab(Some(&[7]), None, false), Other, "another agent, or any other program");
@@ -4859,14 +5044,14 @@ mod tests {
             launched_lately: false,
             shell_gone: false,
             running: Some(&[7]),
-            claude_idle: Some(true),
+            idle: Some(true),
             stopped: true,
             typed: true,
         };
         assert_eq!(tab_at_handover(&stopped), Stopped, "Ctrl+Z hands its keys to the shell");
-        for claude_idle in [Some(false), None] {
+        for idle in [Some(false), None] {
             let other_status = TabProbe {
-                claude_idle,
+                idle,
                 ..stopped
             };
             assert_eq!(tab_at_handover(&other_status), Stopped, "mid-turn or without a status");
@@ -4881,7 +5066,7 @@ mod tests {
                 launched_lately: false,
                 shell_gone: false,
                 running,
-                claude_idle: running.map(|_| true),
+                idle: running.map(|_| true),
                 stopped: false,
                 typed: false,
             };
@@ -4926,13 +5111,13 @@ mod tests {
     #[test]
     fn a_tab_that_launched_lately_is_busy_until_its_program_shows() {
         use TabAtHandover::*;
-        let lately = |running: Option<&[u32]>, claude_idle: Option<bool>| {
+        let lately = |running: Option<&[u32]>, idle: Option<bool>| {
             tab_at_handover(&TabProbe {
                 restarting: false,
                 launched_lately: true,
                 shell_gone: false,
                 running,
-                claude_idle,
+                idle,
                 stopped: false,
                 typed: false,
             })
@@ -4940,7 +5125,7 @@ mod tests {
         assert_eq!(lately(Some(&[]), None), Busy, "its shell hasn't started the agent yet");
         assert_eq!(lately(Some(&[7]), None), Busy, "the agent hasn't written its session yet");
         assert_eq!(lately(None, None), Busy);
-        assert_eq!(lately(Some(&[7]), Some(true)), IdleClaude);
+        assert_eq!(lately(Some(&[7]), Some(true)), Idle);
     }
 
     #[test]
@@ -4962,13 +5147,13 @@ mod tests {
     #[test]
     fn a_tab_whose_shell_is_gone_takes_no_typing() {
         use TabAtHandover::*;
-        let gone = |running: Option<&[u32]>, claude_idle: Option<bool>| {
+        let gone = |running: Option<&[u32]>, idle: Option<bool>| {
             tab_at_handover(&TabProbe {
                 restarting: false,
                 launched_lately: false,
                 shell_gone: true,
                 running,
-                claude_idle,
+                idle,
                 stopped: false,
                 typed: false,
             })
@@ -4995,9 +5180,9 @@ mod tests {
         use TabAtHandover::*;
         use Turn::{Ended, Quiet, Running, Unknown};
         assert_eq!(findings_gate(&[]), Settled(Notice), "with no session left, the user is told");
-        assert_eq!(findings_gate(&[(Shell, Unknown), (IdleClaude, Ended)]), Settled(Typing(1)));
+        assert_eq!(findings_gate(&[(Shell, Unknown), (Idle, Ended)]), Settled(Typing(1)));
         assert_eq!(
-            findings_gate(&[(IdleClaude, Ended), (Busy, Running)]),
+            findings_gate(&[(Idle, Ended), (Busy, Running)]),
             Wait,
             "another session there still works"
         );
@@ -5007,11 +5192,11 @@ mod tests {
             "the findings can be posted; problems go to the user, not into the tab"
         );
         assert_eq!(
-            findings_gate(&[(Stopped, Ended), (IdleClaude, Ended)]),
+            findings_gate(&[(Stopped, Ended), (Idle, Ended)]),
             Held(HeldBy::StoppedSession),
             "a stopped session may be mid-turn, and only the user can resume it"
         );
-        assert_eq!(findings_gate(&[(Draft, Ended), (IdleClaude, Ended)]), Settled(Typing(1)));
+        assert_eq!(findings_gate(&[(Draft, Ended), (Idle, Ended)]), Settled(Typing(1)));
         assert_eq!(
             findings_gate(&[(Other, Running), (Shell, Unknown)]),
             Wait,
@@ -5038,18 +5223,134 @@ mod tests {
     #[test]
     fn the_task_waits_while_a_session_there_is_busy_or_unknown() {
         use TabAtHandover::*;
-        assert_eq!(handover_to(&[]), Handover::NewTab);
-        assert_eq!(handover_to(&[Shell, Shell]), Handover::NewTab);
-        assert_eq!(handover_to(&[Busy, IdleClaude]), Handover::Type(1));
-        assert_eq!(handover_to(&[Shell, Busy]), Handover::Wait(Hold::SessionBusy));
-        assert_eq!(handover_to(&[Other, Shell]), Handover::Wait(Hold::OtherProgram));
-        assert_eq!(handover_to(&[Other, Busy]), Handover::Wait(Hold::SessionBusy));
-        assert_eq!(handover_to(&[Other, Draft]), Handover::Wait(Hold::UnsentInput));
-        assert_eq!(handover_to(&[Draft, Busy]), Handover::Wait(Hold::SessionBusy));
-        assert_eq!(handover_to(&[Stopped, Shell]), Handover::Wait(Hold::SessionStopped));
-        assert_eq!(handover_to(&[Stopped, Draft]), Handover::Wait(Hold::SessionStopped));
-        assert_eq!(handover_to(&[Stopped, IdleClaude]), Handover::Type(1));
-        assert_eq!(handover_to(&[Stopped, Busy]), Handover::Wait(Hold::SessionBusy));
+        let fresh = |tabs: &[TabAtHandover]| handover_to(tabs, Recorded::Fresh);
+        assert_eq!(fresh(&[]), Handover::NewTab);
+        assert_eq!(fresh(&[Shell, Shell]), Handover::NewTab);
+        assert_eq!(fresh(&[Busy, Idle]), Handover::Type(1));
+        assert_eq!(fresh(&[Shell, Busy]), Handover::Wait(Hold::SessionBusy));
+        assert_eq!(fresh(&[Other, Shell]), Handover::Wait(Hold::OtherProgram));
+        assert_eq!(fresh(&[Other, Busy]), Handover::Wait(Hold::SessionBusy));
+        assert_eq!(fresh(&[Other, Draft]), Handover::Wait(Hold::UnsentInput));
+        assert_eq!(fresh(&[Draft, Busy]), Handover::Wait(Hold::SessionBusy));
+        assert_eq!(fresh(&[Stopped, Shell]), Handover::Wait(Hold::SessionStopped));
+        assert_eq!(fresh(&[Stopped, Draft]), Handover::Wait(Hold::SessionStopped));
+        assert_eq!(fresh(&[Stopped, Idle]), Handover::Type(1));
+        assert_eq!(fresh(&[Stopped, Busy]), Handover::Wait(Hold::SessionBusy));
+    }
+
+    #[test]
+    fn claude_code_and_codex_get_the_task_typed_only_while_they_wait_for_a_prompt() {
+        use TabAtHandover::*;
+        let claude = |status: Option<bool>| [tab(Some(&[7]), status, false)];
+        let codex = |turn: Turn| [tab(Some(&[7]), idle_after(turn), false)];
+        let to = |tabs: [TabAtHandover; 1]| handover_to(&tabs, Recorded::Fresh);
+        assert_eq!(to(claude(Some(true))), Handover::Type(0));
+        assert_eq!(to(codex(Turn::Ended)), Handover::Type(0));
+        assert_eq!(to(claude(Some(false))), Handover::Wait(Hold::SessionBusy));
+        assert_eq!(to(codex(Turn::Running)), Handover::Wait(Hold::SessionBusy));
+        assert_eq!(to(codex(Turn::Quiet)), Handover::Wait(Hold::OtherProgram), "approval or hung");
+        assert_eq!(to(codex(Turn::Unknown)), Handover::Wait(Hold::OtherProgram));
+        assert_eq!(to(claude(None)), Handover::Wait(Hold::OtherProgram), "any other CLI");
+        assert_eq!(tab(Some(&[7]), idle_after(Turn::Ended), true), Draft, "typed into Codex");
+    }
+
+    #[test]
+    fn codex_waits_for_a_prompt_once_its_turn_ended_and_works_while_it_runs() {
+        assert_eq!(idle_after(Turn::Ended), Some(true));
+        assert_eq!(idle_after(Turn::Running), Some(false));
+        assert_eq!(idle_after(Turn::Quiet), None, "it may wait on an approval, or hang");
+        assert_eq!(idle_after(Turn::Unknown), None);
+    }
+
+    #[test]
+    fn a_codex_tab_is_known_by_the_codex_process_under_its_shell() {
+        let names: ProcessNames = [(11, "node.exe"), (12, "codex.exe"), (13, "git.exe")]
+            .into_iter()
+            .map(|(pid, name)| (pid, name.to_string()))
+            .collect();
+        assert_eq!(codex_in(&[11, 12], &names), Some(12));
+        assert_eq!(codex_in(&[11, 13], &names), None, "codex quit and the shell runs git");
+        assert_eq!(codex_in(&[14], &names), None, "a process the table has no name for");
+    }
+
+    #[test]
+    fn a_recorded_session_resumes_in_its_tab_or_reopens_once_nothing_takes_the_task() {
+        use TabAtHandover::*;
+        let open = |index| Recorded::Open { index, typed: false };
+        assert_eq!(handover_to(&[], Recorded::Closed), Handover::Reopen);
+        assert_eq!(handover_to(&[Shell], Recorded::Closed), Handover::Reopen, "a plain terminal");
+        assert_eq!(handover_to(&[Shell, Shell], open(1)), Handover::ResumeIn(1));
+        let typed = Recorded::Open { index: 0, typed: true };
+        assert_eq!(handover_to(&[Shell], typed), Handover::Wait(Hold::UnsentInput));
+        assert_eq!(handover_to(&[Idle, Shell], open(1)), Handover::Type(0), "a waiting agent");
+        assert_eq!(handover_to(&[Busy, Shell], open(1)), Handover::Wait(Hold::SessionBusy));
+        assert_eq!(handover_to(&[Other], Recorded::Closed), Handover::Wait(Hold::OtherProgram));
+        assert_eq!(handover_to(&[Stopped], Recorded::Closed), Handover::Wait(Hold::SessionStopped));
+    }
+
+    #[test]
+    fn the_recorded_session_is_open_closed_or_not_to_be_resumed() {
+        assert_eq!(recorded_at(None, &[("r1", false)]), Recorded::Fresh, "nothing recorded");
+        let tabs = [("r0", false), ("r1", true)];
+        let open = Recorded::Open {
+            index: 1,
+            typed: true,
+        };
+        assert_eq!(recorded_at(Some(("r1", false)), &tabs), open);
+        assert_eq!(recorded_at(Some(("r9", true)), &tabs), Recorded::Closed);
+        assert_eq!(recorded_at(Some(("r9", false)), &tabs), Recorded::Fresh, "live elsewhere");
+    }
+
+    fn row(agent: &str, agent_session: Option<&str>, closed: bool) -> Session {
+        Session {
+            id: "row-1".into(),
+            worktree_path: "D:/wt".into(),
+            branch: None,
+            agent_id: Some(agent.into()),
+            display_name: None,
+            worktree_id: None,
+            last_opened: None,
+            agent_session_id: agent_session.map(Into::into),
+            closed_at: closed.then(|| "2026-11-29T10:00:00Z".into()),
+            title: None,
+        }
+    }
+
+    fn built_in(id: &str) -> AgentProfile {
+        codescope_core::built_in_defaults().into_iter().find(|p| p.id == id).unwrap()
+    }
+
+    #[test]
+    fn claude_code_and_codex_sessions_resume_when_their_transcript_is_there() {
+        let found = |_: &AgentProfile, _: &str, _: &str| true;
+        for (cli, line) in [("claude", "claude --resume abc-1"), ("codex", "codex resume abc-1")] {
+            let resume = resume_of(row(cli, Some("abc-1"), true), &built_in(cli), found);
+            let resume = resume.expect(cli);
+            let got = (resume.row.as_str(), resume.line.as_str(), resume.closed);
+            assert_eq!(got, ("row-1", line, true), "{cli}");
+        }
+        for cli in ["gemini", "copilot", "pi", "opencode"] {
+            let resume = resume_of(row(cli, Some("abc-1"), true), &built_in(cli), found);
+            assert!(resume.is_none(), "{cli} keeps starting fresh");
+        }
+    }
+
+    #[test]
+    fn a_session_starts_fresh_when_it_can_not_be_resumed() {
+        let claude = built_in("claude");
+        let found = |_: &AgentProfile, _: &str, _: &str| true;
+        let other_cli = resume_of(row("codex", Some("abc-1"), true), &claude, found);
+        assert!(other_cli.is_none(), "the round runs another CLI");
+        let unnamed = resume_of(row("claude", None, true), &claude, found);
+        assert!(unnamed.is_none(), "its agent never named its session");
+        let missing = |_: &AgentProfile, _: &str, _: &str| false;
+        let gone = resume_of(row("claude", Some("abc-1"), true), &claude, missing);
+        assert!(gone.is_none(), "nothing on disk to resume");
+        let looked_up = |profile: &AgentProfile, folder: &str, id: &str| {
+            (profile.id.as_str(), folder, id) == ("claude", "D:/wt", "abc-1")
+        };
+        let live = resume_of(row("claude", Some("abc-1"), false), &claude, looked_up);
+        assert!(live.is_some_and(|resume| !resume.closed));
     }
 
     #[test]
@@ -5122,8 +5423,8 @@ mod tests {
 
     #[test]
     fn a_tab_of_another_agent_is_passed_over_once_nothing_works_there() {
-        use TabAtHandover::{Busy, Draft, IdleClaude, Other};
-        let idle = (IdleClaude, Turn::Ended, false);
+        use TabAtHandover::{Busy, Draft, Idle, Other};
+        let idle = (Idle, Turn::Ended, false);
         assert!(passed_over(Some("claude"), Some("copilot"), idle));
         assert!(passed_over(Some("claude"), Some("claude-opus"), idle), "same CLI");
         assert!(!passed_over(Some("copilot"), Some("copilot"), idle), "the round's own");
@@ -5402,6 +5703,7 @@ mod tests {
             round: Round::Implementation,
             trigger_at: "2026-11-25T09:00:00Z".into(),
             agent: None,
+            session: None,
             findings: None,
             pull_request,
             review: None,

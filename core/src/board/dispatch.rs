@@ -131,6 +131,10 @@ pub struct WorktreeDispatch {
     /// The id of the agent profile that round started with; absent from a row written before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The CodeScope session (its `projects.json` row id) the round was last handed to, resumed
+    /// once its tab is closed; absent from a row written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// The research round's findings, once CodeScope posted them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<PostedFindings>,
@@ -265,14 +269,15 @@ pub enum Hold {
     /// A session runs in the item's worktree and isn't waiting for a prompt, so the task can't
     /// be handed to it yet.
     SessionBusy,
-    /// Claude Code waits for a prompt in a tab on the item's worktree, but the user typed there
-    /// since their last Enter, so the task would join a draft.
+    /// The agent in a tab on the item's worktree waits for a prompt, or that tab's shell waits
+    /// to resume its session, but the user typed there since their last Enter, so the task
+    /// would join a draft.
     UnsentInput,
-    /// Claude Code in a tab on the item's worktree is stopped, so what is typed there reaches
-    /// its shell instead.
+    /// The agent in a tab on the item's worktree is stopped, so what is typed there reaches its
+    /// shell instead.
     SessionStopped,
-    /// Something other than an idle Claude Code runs in a tab on the item's worktree, or what
-    /// runs there can't be read; only the user can free that tab.
+    /// Something other than an idle Claude Code or Codex runs in a tab on the item's worktree,
+    /// or what runs there can't be read; only the user can free that tab.
     OtherProgram,
 }
 
@@ -1625,6 +1630,7 @@ mod tests {
             round,
             trigger_at: trigger_at.into(),
             agent: None,
+            session: None,
             findings: None,
             pull_request: None,
             review: None,
@@ -3297,6 +3303,21 @@ mod tests {
         let json = serde_json::to_string(&started).unwrap();
         assert!(json.contains(r#""agent":"copilot""#), "{json}");
         assert_eq!(serde_json::from_str::<WorktreeDispatch>(&json).unwrap(), started);
+    }
+
+    #[test]
+    fn a_round_keeps_the_session_it_was_handed_to() {
+        let before = serde_json::to_string(&dispatch(Round::Research, MOVED)).unwrap();
+        assert!(!before.contains("session"), "{before}");
+        let read: WorktreeDispatch = serde_json::from_str(&before).unwrap();
+        assert_eq!(read.session, None, "a row from before rounds kept their session");
+        let handed = WorktreeDispatch {
+            session: Some("6f1c0d4e-row".into()),
+            ..dispatch(Round::Implementation, MOVED)
+        };
+        let json = serde_json::to_string(&handed).unwrap();
+        assert!(json.contains(r#""session":"6f1c0d4e-row""#), "{json}");
+        assert_eq!(serde_json::from_str::<WorktreeDispatch>(&json).unwrap(), handed);
     }
 
     #[test]
