@@ -40,6 +40,8 @@ pub(crate) struct ItemDrawer {
     pub note: Option<(SharedString, NoteTone)>,
     /// The guide's entry on the card's line, with or without a button.
     pub guide: Option<CardState>,
+    /// The whole message of a start that failed, when it says more than the card's line.
+    pub failure: Option<String>,
     pub rows: Vec<Row>,
     /// Set when the item has a dispatch, whose tab *Open tab* opens.
     pub dispatched: bool,
@@ -222,6 +224,15 @@ impl AppShell {
             Some(needs(action, item.kind, facts, &note.text))
         });
         let guide = note.map(|note| note.state);
+        let failure = self
+            .board
+            .dispatch
+            .failed
+            .get(item_id)
+            .filter(|_| guide == Some(CardState::CouldntStart))
+            .map(|failed| &failed.failure)
+            .filter(|failure| failure.full != failure.line)
+            .map(|failure| failure.full.clone());
         let note = note
             .filter(|_| needs.is_none())
             .map(|note| (note.text.clone(), note.tone));
@@ -256,6 +267,7 @@ impl AppShell {
             needs,
             note,
             guide,
+            failure,
             rows,
             dispatched: dispatch.is_some(),
             pull_request_url: dispatch.as_ref().and(read_pr).map(|pr| pr.url.clone()),
@@ -440,6 +452,12 @@ fn needs(action: CardAction, kind: ItemKind, facts: Facts, note: &str) -> Needs 
             note.to_string(),
             "Pick the one that works on it, for this item or for every item of its repository \
              on this board."
+                .to_string(),
+        ),
+        (CardAction::TryAgain, _) => (
+            "Couldn't start".to_string(),
+            note.strip_prefix("Couldn't start: ").unwrap_or(note).to_string(),
+            "Try again starts the round on the same move, counted as yours as Start counts it."
                 .to_string(),
         ),
     };
@@ -703,6 +721,20 @@ mod tests {
         let none = "No project has maui1911/notes-sync as a remote";
         let clone = needs(CardAction::CloneAndStart, ItemKind::Issue, facts(None), none);
         assert_eq!((clone.title.as_str(), clone.text.as_str()), ("Clone it first", none));
+    }
+
+    #[test]
+    fn a_start_that_failed_says_why_and_offers_to_try_again() {
+        let line = "Couldn't start: git fetch: unable to access · tries again at 14:32";
+        let failed = needs(CardAction::TryAgain, ItemKind::Issue, facts(None), line);
+        assert_eq!(
+            (failed.title.as_str(), failed.text.as_str()),
+            ("Couldn't start", "git fetch: unable to access · tries again at 14:32")
+        );
+        assert_eq!(
+            failed.hint,
+            "Try again starts the round on the same move, counted as yours as Start counts it."
+        );
     }
 
     #[test]

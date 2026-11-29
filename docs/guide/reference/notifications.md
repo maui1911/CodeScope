@@ -91,7 +91,7 @@ attention in a tab, and a new CodeScope release. See
 | --- | --- |
 | Research started on #N | The item's title. Also *Implementation started*, *Review started*. When assigning or moving the item failed: *The board isn't up to date:* and what failed. |
 | Didn't start research on #N | *Its board was removed.* or *It moved or closed while its round was being prepared.* |
-| Couldn't start #N | The reason. The card shows [Couldn't start](card-states.md#couldnt-start). |
+| Couldn't start #N | What went wrong, and *· tries again at 14:32* when it tries again by itself. A start that tries again by itself shows this toast only the first time, and again when it stops trying. The card shows [Couldn't start](card-states.md#couldnt-start). |
 | Cloned owner/name | *Clone and start* cloned the repository as a new project. |
 
 ### Findings and answers

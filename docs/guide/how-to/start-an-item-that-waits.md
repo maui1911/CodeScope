@@ -1,7 +1,8 @@
 # Start an item that waits
 
 An item in Research or Ready that doesn't start shows why on its card. For four of those reasons a
-button on the card, and in its drawer, starts it. For the other reasons, see
+button on the card, and in its drawer, starts it, and a start that failed has *Try again*. For the
+other reasons, see
 [Why an item waits to start](../reference/card-states.md#why-an-item-waits-to-start).
 
 ## Start a move someone else made
@@ -59,3 +60,15 @@ When no project has a remote for the item's repository, the card shows
 
 CodeScope clones the repository as a new project, and the next board read starts the round. Until
 then, the item waits in its column.
+
+## Try a start that failed again
+
+A start that failed shows [Couldn't start](../reference/card-states.md#couldnt-start) with *Try
+again*. When the message is longer than the card's line, such as git's whole output, the drawer
+shows it under *What went wrong*.
+
+1. Fix the cause, such as a full disk or a local branch in the way.
+2. Click *Try again*.
+
+The round starts on the same move, counted as yours. When CodeScope couldn't reach the remote, it
+tries again by itself first: at most 3 times, 2 minutes apart.

@@ -72,7 +72,8 @@ list every agent you use.
 | Value | |
 | --- | --- |
 | 30 s | How often CodeScope reads each board, while it runs. |
-| 2 min | How long a move may take to show on the item's timeline before the card says [No move on its timeline](card-states.md#no-move-on-its-timeline). Also how long CodeScope waits before it tries a failed post, report or move again. |
+| 2 min | How long a move may take to show on the item's timeline before the card says [No move on its timeline](card-states.md#no-move-on-its-timeline). Also how long CodeScope waits before it tries a failed post, report or move again, or a start that couldn't reach its remote. |
+| 3 | How often a start that couldn't reach its remote tries again by itself, for one move. |
 | 2 s | How long Claude Code's terminal title says `✳` mid-turn before the session is [waiting for your answer](card-states.md#waiting-for-your-answer). |
 | 3 min | How long a session goes mid-turn with nothing new before it [may be waiting for you](card-states.md#may-be-waiting-for-you). |
 | 2 | Repairs in a row before the card says [Failed after two repairs](card-states.md#failed-after-two-repairs). |
