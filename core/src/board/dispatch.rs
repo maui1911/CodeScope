@@ -1044,7 +1044,9 @@ fn handover_rules(dispatch: &WorktreeDispatch, pr_number: &str, researched: bool
                  file on the {noun} and shows such markup as text. Open each code block on a \
                  line of its own, at most three columns in, and close it."
             ),
-            format!("Don't post the findings on the {noun}. {board}"),
+            format!(
+                "Post no comments on GitHub, not even the findings: CodeScope posts them. {board}"
+            ),
             "Stop when the file is written.".to_string(),
         ],
         Round::Implementation => vec![
@@ -1058,6 +1060,9 @@ fn handover_rules(dispatch: &WorktreeDispatch, pr_number: &str, researched: bool
              something needs testing by hand, such as how a screen looks or another operating \
              system, open a draft (`--draft`) with a section `## Test by hand` that lists the \
              steps and what to expect."
+                .to_string(),
+            "Post no comments on GitHub: opening the pull request with `gh pr create` is all \
+             you post, and CodeScope reports it on the issue."
                 .to_string(),
             board,
             "When you need an answer before you can go on, ask it here and stop.".to_string(),
@@ -3149,8 +3154,35 @@ mod tests {
             "{research}"
         );
         assert!(research.contains("CodeScope posts the file on the pull request"), "{research}");
-        assert!(research.contains("Don't post the findings on the pull request."), "{research}");
         assert!(!research.contains("issue"), "{research}");
+    }
+
+    #[test]
+    fn every_round_forbids_comments_of_the_agent_s_own_but_the_pull_request_and_thread_replies() {
+        let research = "Post no comments on GitHub, not even the findings: CodeScope posts them.";
+        for item in [dispatch(Round::Research, MOVED), pull_request_record(Round::Research)] {
+            let task = task_file(&item, None, None);
+            assert!(task.contains(research), "{task}");
+        }
+
+        let implementation = "Post no comments on GitHub: opening the pull request with \
+                              `gh pr create` is all you post, and CodeScope reports it on the \
+                              issue.";
+        let skill = FoundSkill { name: "implement", path: ".claude/skills/implement/SKILL.md" };
+        for (skill, answers) in [(None, None), (Some(skill), Some("## Answers\n\nB1 A.\n"))] {
+            let task = task_file(&dispatch(Round::Implementation, MOVED), skill, answers);
+            assert!(task.contains(implementation), "{task}");
+            assert!(task.contains("open a pull request against maui1911/CodeScope"), "{task}");
+        }
+
+        for item in [dispatch(Round::Review, MOVED), pull_request_record(Round::Review)] {
+            let task = task_file(&item, None, None);
+            assert!(task.contains("You may reply in the review threads you handle"), "{task}");
+            assert!(
+                task.contains("Post no other comments on the issue or the pull request."),
+                "{task}"
+            );
+        }
     }
 
     #[test]
