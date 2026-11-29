@@ -1,10 +1,13 @@
-//! Add-board dialog: paste a GitHub Projects board URL; CodeScope reads the board once, maps
-//! its columns to roles by name, and adds it to `settings.json` (ADR-0027).
+//! Add-board dialog: paste the URL of a GitHub Projects board or of a Gitea board under a `tea`
+//! login; CodeScope reads the board once, maps its columns to roles by name, and adds it to
+//! `settings.json` (ADR-0027, ADR-0029).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codescope_core::board::{Board, BoardRef, BoardSettings, github, suggest_mapping};
+use codescope_core::board::gitea::{TeaLogin, tea_logins};
+use codescope_core::board::host::Host;
+use codescope_core::board::{Board, BoardRef, BoardSettings, suggest_mapping};
 use codescope_core::{Settings, Theme};
 use gpui::{
     AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -26,21 +29,56 @@ pub struct AddBoardDialogState {
     pub reading: Option<u64>,
 }
 
-fn is_added(board: &BoardRef, existing: &[BoardSettings]) -> bool {
-    existing
-        .iter()
-        .any(|b| BoardRef::parse_url(&b.url).is_some_and(|known| known.same_board(board)))
+/// A board the dialog read: its host, its URL as settings keep it, and what the read found.
+type ReadBoard = (Host, String, Board);
+
+fn is_added(url: &str, existing: &[BoardSettings]) -> bool {
+    let bare = |url: &str| {
+        let url = url.trim();
+        let url = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        url.trim_end_matches('/').to_ascii_lowercase()
+    };
+    match BoardRef::parse_url(url) {
+        Some(board) => existing
+            .iter()
+            .any(|b| BoardRef::parse_url(&b.url).is_some_and(|known| known.same_board(&board))),
+        None => existing.iter().any(|b| bare(&b.url) == bare(url)),
+    }
 }
 
-fn validate(input: &str, existing: &[BoardSettings]) -> Result<BoardRef, String> {
-    let board = BoardRef::parse_url(input).ok_or_else(|| {
-        "That isn't a board URL. It looks like https://github.com/users/<you>/projects/<number>."
+fn validate(
+    input: &str,
+    logins: &[TeaLogin],
+    existing: &[BoardSettings],
+) -> Result<(Host, String), String> {
+    let (host, url) = Host::board_at(input, logins).ok_or_else(|| {
+        "That isn't a board URL. It looks like https://github.com/users/<you>/projects/<number>, \
+         or a Gitea board on an instance `tea logins list` shows."
             .to_string()
     })?;
-    if is_added(&board, existing) {
+    if is_added(&url, existing) {
         return Err("This board is already added.".to_string());
     }
-    Ok(board)
+    Ok((host, url))
+}
+
+/// Find the board `input` names, reading `tea`'s logins unless it is a GitHub URL, and read it.
+fn read_wanted(input: &str, existing: &[BoardSettings]) -> Result<ReadBoard, String> {
+    let logins = match BoardRef::parse_url(input) {
+        Some(_) => Vec::new(),
+        None => tea_logins().map_err(|err| {
+            format!("That isn't a GitHub board URL, and Gitea's logins couldn't be read: {err:#}")
+        })?,
+    };
+    let (host, url) = validate(input, &logins, existing)?;
+    let board = host
+        .api()
+        .read_board(&url)
+        .map_err(|err| format!("Couldn't read the board: {err:#}"))?;
+    Ok((host, url, board))
 }
 
 impl AppShell {
@@ -75,26 +113,23 @@ impl AppShell {
         if state.reading.is_some() {
             return;
         }
-        let board = match validate(state.url.text(), &existing) {
-            Ok(board) => board,
-            Err(err) => {
-                state.error = Some(err);
-                cx.notify();
-                return;
-            }
-        };
+        let input = state.url.text().to_string();
+        if BoardRef::parse_url(&input).is_some()
+            && let Err(err) = validate(&input, &[], &existing)
+        {
+            state.error = Some(err);
+            cx.notify();
+            return;
+        }
         let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         state.reading = Some(read);
         state.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let wanted = board.clone();
             let result = cx
-                .background_spawn(async move {
-                    github::fetch_board(&wanted).map_err(|err| format!("{err:#}"))
-                })
+                .background_spawn(async move { read_wanted(&input, &existing) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.finish_add_board(read, board, result, cx));
+            let _ = this.update(cx, |this, cx| this.finish_add_board(read, result, cx));
         })
         .detach();
     }
@@ -102,8 +137,7 @@ impl AppShell {
     fn finish_add_board(
         &mut self,
         read: u64,
-        wanted: BoardRef,
-        result: Result<Board, String>,
+        result: Result<ReadBoard, String>,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self
@@ -114,21 +148,25 @@ impl AppShell {
             return;
         };
         state.reading = None;
-        let board = match result {
-            Ok(board) => board,
+        let (host, url, board) = match result {
+            Ok(read) => read,
             Err(err) => {
-                state.error = Some(format!("Couldn't read the board: {err}"));
+                state.error = Some(err);
                 cx.notify();
                 return;
             }
         };
-        let url = wanted.url();
+        let tea = match host {
+            Host::Gitea(login) => Some(login),
+            Host::GitHub => None,
+        };
         let saved = Settings::update(self.paths_ref(), |settings| {
-            if !is_added(&wanted, &settings.boards) {
+            if !is_added(&url, &settings.boards) {
                 settings.boards.push(BoardSettings {
                     url: url.clone(),
                     columns: suggest_mapping(&board.columns),
                     added_at: codescope_core::time::now_iso8601(),
+                    tea: tea.clone(),
                     ..BoardSettings::default()
                 });
             }
@@ -197,7 +235,8 @@ impl AppShell {
                     .text_size(px(12.0))
                     .text_color(theme::ink_muted(theme))
                     .child(
-                        "Paste the URL of a GitHub Projects board. CodeScope reads it every 30 \
+                        "Paste the URL of a GitHub Projects board, or of a Gitea board on an \
+                     instance you signed in to with tea login add. CodeScope reads it every 30 \
                      seconds and finds the Research, Ready and progress columns by name.",
                     ),
             );
@@ -394,10 +433,34 @@ fn handle_key_down(
 mod tests {
     use super::*;
 
+    fn work() -> TeaLogin {
+        TeaLogin {
+            name: "work".into(),
+            url: "https://git.example.com".into(),
+            user: "dev".into(),
+        }
+    }
+
     #[test]
     fn validate_rejects_a_repository_url() {
-        let err = validate("https://github.com/maui1911/CodeScope", &[]).unwrap_err();
+        let err = validate("https://github.com/maui1911/CodeScope", &[work()], &[]).unwrap_err();
         assert!(err.starts_with("That isn't a board URL"), "{err}");
+    }
+
+    #[test]
+    fn validate_takes_a_gitea_board_under_a_tea_login_once() {
+        let (host, url) =
+            validate("git.example.com/acme/-/projects/3/", &[work()], &[]).unwrap();
+        assert_eq!(host, Host::Gitea(work()));
+        assert_eq!(url, "https://git.example.com/acme/-/projects/3");
+        let existing = [BoardSettings {
+            url,
+            tea: Some(work()),
+            ..BoardSettings::default()
+        }];
+        let again = validate("https://git.example.com/ACME/-/projects/3", &[work()], &existing);
+        assert_eq!(again.unwrap_err(), "This board is already added.");
+        assert!(validate("https://git.example.com/acme/-/projects/3", &[], &[]).is_err());
     }
 
     #[test]
@@ -406,7 +469,8 @@ mod tests {
             url: "https://github.com/users/maui1911/projects/3".into(),
             ..BoardSettings::default()
         }];
-        let err = validate("github.com/users/maui1911/projects/3/views/1", &existing).unwrap_err();
+        let err =
+            validate("github.com/users/maui1911/projects/3/views/1", &[], &existing).unwrap_err();
         assert_eq!(err, "This board is already added.");
     }
 
@@ -416,13 +480,14 @@ mod tests {
             url: "https://github.com/users/maui1911/projects/3".into(),
             ..BoardSettings::default()
         }];
-        let err = validate("https://github.com/users/Maui1911/projects/3", &existing).unwrap_err();
+        let err =
+            validate("https://github.com/users/Maui1911/projects/3", &[], &existing).unwrap_err();
         assert_eq!(err, "This board is already added.");
     }
 
     #[test]
     fn validate_accepts_a_new_board() {
-        let board = validate("https://github.com/orgs/acme/projects/7", &[]).unwrap();
-        assert_eq!(board.url(), "https://github.com/orgs/acme/projects/7");
+        let (host, url) = validate("https://github.com/orgs/acme/projects/7", &[], &[]).unwrap();
+        assert_eq!((host, url.as_str()), (Host::GitHub, "https://github.com/orgs/acme/projects/7"));
     }
 }

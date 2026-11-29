@@ -39,7 +39,8 @@ use codescope_core::board::forward::{
     ForwardFacts, ForwardStep, Forwarded, authors, forward_message, forward_step, forward_task,
     new_comments, round_comments_since,
 };
-use codescope_core::board::github::{self, NewComment, TriggerReads, Viewer, moves_back_from_review};
+use codescope_core::board::github::moves_back_from_review;
+use codescope_core::board::host::{BoardHost, Host, NewComment, TriggerReads, Viewer};
 use codescope_core::board::pull_request::{
     Checks, PostedPullRequest, PullRequest, PullRequestComment, PullRequestHead, PullRequestState,
     moves_to_in_review, pull_request_comment, review_round_worked, round_pull_request,
@@ -54,7 +55,7 @@ use codescope_core::board::repair::{
     repair_task,
 };
 use codescope_core::board::{
-    Board, BoardItem, BoardRef, ColumnMapping, ColumnRole, ItemKind, RoleKind, effective_mapping,
+    Board, BoardItem, ColumnMapping, ColumnRole, ItemKind, RoleKind, effective_mapping,
     mapped_column,
 };
 use codescope_core::free_space::{FreeSpace, free_space};
@@ -100,9 +101,10 @@ const START_RETRIES: u32 = 3;
 
 #[derive(Default)]
 pub(crate) struct DispatchState {
-    viewer: Option<Viewer>,
-    viewer_read_at: Option<Instant>,
-    viewer_error: Option<String>,
+    /// Who is signed in to each host, and when that was read.
+    viewers: HashMap<Host, (Viewer, Instant)>,
+    /// Why the viewer of a host couldn't be read.
+    viewer_errors: HashMap<Host, String>,
     /// Write access by `(repository, login)`, both lower case, and when it was read.
     access: HashMap<(String, String), (bool, Instant)>,
     remotes: Vec<ProjectRemotes>,
@@ -612,6 +614,7 @@ fn review_step(
 }
 
 struct ReviewEnd {
+    api: Result<Box<dyn BoardHost>, String>,
     item_id: String,
     content_id: String,
     kind: ItemKind,
@@ -629,7 +632,10 @@ struct ReviewEnded {
 
 fn post_review_end(end: &ReviewEnd) -> ReviewEnded {
     let mut reply_url = None;
-    let report_url = report_review_end(end, &mut reply_url);
+    let report_url = match &end.api {
+        Ok(api) => report_review_end(api.as_ref(), end, &mut reply_url),
+        Err(err) => Err(err.clone()),
+    };
     ReviewEnded {
         reply_url,
         report_url,
@@ -637,30 +643,36 @@ fn post_review_end(end: &ReviewEnd) -> ReviewEnded {
 }
 
 fn report_review_end(
+    api: &dyn BoardHost,
     end: &ReviewEnd,
     reply_url: &mut Option<String>,
 ) -> Result<Option<String>, String> {
     if end.check_threads {
-        let replied_at =
-            github::fetch_last_thread_reply(&end.pr.id).map_err(|err| format!("{err:#}"))?;
+        let replied_at = api.last_thread_reply(&end.pr.id).map_err(|err| format!("{err:#}"))?;
         let start = end.start_head.as_deref();
         if !review_round_worked(start, &end.pr.head_oid, replied_at.as_deref(), &end.since) {
             return Ok(None);
         }
     }
     if let Some(body) = &end.reply {
-        *reply_url = Some(post_once(&end.item_id, &end.pr.id, &end.since, body)?);
+        *reply_url = Some(post_once(api, &end.item_id, &end.pr.id, &end.since, body)?);
     }
     let report = pull_request_comment(&end.pr, Round::Review, end.kind);
-    post_once(&end.item_id, &end.content_id, &end.since, &report).map(Some)
+    post_once(api, &end.item_id, &end.content_id, &end.since, &report).map(Some)
 }
 
-fn post_once(item_id: &str, subject_id: &str, since: &str, body: &str) -> Result<String, String> {
+fn post_once(
+    api: &dyn BoardHost,
+    item_id: &str,
+    subject_id: &str,
+    since: &str,
+    body: &str,
+) -> Result<String, String> {
     let failed = |err: anyhow::Error| format!("{err:#}");
-    let before = github::before_posting(item_id, subject_id, since, body).map_err(failed)?;
+    let before = api.before_posting(item_id, subject_id, since, body).map_err(failed)?;
     match before.posted {
         Some(url) => Ok(url),
-        None => github::add_comment(subject_id, body).map(|new| new.url).map_err(failed),
+        None => api.add_comment(subject_id, body).map(|new| new.url).map_err(failed),
     }
 }
 
@@ -697,6 +709,7 @@ pub(crate) struct Discussion {
 
 /// An item whose decision points wait for answers, as a board read looks them up.
 pub(crate) struct DiscussionRead {
+    host: Host,
     content_id: String,
     repository: String,
     findings_url: String,
@@ -788,8 +801,9 @@ struct Posted {
 
 /// What a board read needs from the app, taken on the foreground.
 pub(crate) struct ReadInput {
-    boards: Vec<(String, ColumnMapping)>,
-    viewer: Option<Viewer>,
+    boards: Vec<(String, ColumnMapping, Option<Host>)>,
+    /// The viewers read recently enough, by host.
+    viewers: HashMap<Host, Viewer>,
     known_access: HashMap<(String, String), bool>,
     /// Local projects as `(id, path)`, when their remotes are due for a read.
     projects: Option<Vec<(String, String)>>,
@@ -803,7 +817,7 @@ pub(crate) struct ReadInput {
 #[derive(Default)]
 pub(crate) struct ReadOutput {
     pub boards: Vec<BoardFetch>,
-    viewer: Option<Result<Viewer, String>>,
+    viewers: Vec<(Host, Result<Viewer, String>)>,
     /// Write access by `(repository, login)`; `None` where the check failed.
     access: Vec<((String, String), Option<bool>)>,
     remotes: Option<Vec<ProjectRemotes>>,
@@ -893,6 +907,7 @@ pub(crate) enum NoteTone {
 }
 
 struct Start {
+    viewer: Viewer,
     board: Board,
     board_url: String,
     item: BoardItem,
@@ -949,6 +964,7 @@ impl MovedInSetup {
 }
 
 struct Job {
+    host: Host,
     repo: PathBuf,
     path: PathBuf,
     branch: String,
@@ -1250,34 +1266,53 @@ fn access_key(repository: &str, login: &str) -> (String, String) {
 }
 
 /// Read every board, and for items in trigger columns their last moves, who is signed in to
-/// `gh`, the write access of teammates who moved them, and the projects' remotes while an item
-/// is in a trigger column or a worktree holds a dispatch.
+/// each host, the write access of teammates who moved them, and the projects' remotes while an
+/// item is in a trigger column or a worktree holds a dispatch.
 pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
     let mut output = ReadOutput::default();
-    let mut viewer = input.viewer;
-    if viewer.is_none() {
-        let fetched = github::fetch_viewer().map_err(|err| format!("{err:#}"));
-        viewer = fetched.as_ref().ok().cloned();
-        output.viewer = Some(fetched);
-    }
+    let mut viewers = input.viewers;
+    let mut viewer_of = |host: &Host, output: &mut ReadOutput| -> Option<Viewer> {
+        if let Some(viewer) = viewers.get(host) {
+            return Some(viewer.clone());
+        }
+        if output.viewers.iter().any(|(read, _)| read == host) {
+            return None;
+        }
+        let fetched = host.api().viewer().map_err(|err| format!("{err:#}"));
+        if let Ok(viewer) = &fetched {
+            viewers.insert(host.clone(), viewer.clone());
+        }
+        output.viewers.push((host.clone(), fetched.clone()));
+        fetched.ok()
+    };
     let mut any_trigger = false;
-    for (url, stored) in input.boards {
-        let board = match BoardRef::parse_url(&url) {
-            Some(board) => github::fetch_board(&board).map_err(|err| format!("{err:#}")),
-            None => Err("this is not a GitHub Projects board URL".to_string()),
+    for (url, stored, host) in input.boards {
+        let Some(host) = host else {
+            output.boards.push(BoardFetch {
+                url,
+                board: Err("this is no board URL CodeScope can read".to_string()),
+                triggers: None,
+                turns: None,
+                workflows: None,
+            });
+            continue;
         };
+        let api = host.api();
+        let viewer = viewer_of(&host, &mut output);
+        let board = api.read_board(&url).map_err(|err| format!("{err:#}"));
         let triggers = board.as_ref().ok().and_then(|board| {
             let ids = trigger_content_ids(board, &effective_mapping(board, &stored));
             if ids.is_empty() {
                 return Some(TriggerReads::default());
             }
             any_trigger = true;
-            github::fetch_trigger_reads(&board.id, &ids)
+            api.trigger_reads(board, &ids)
                 .inspect_err(|err| eprintln!("warning: couldn't read moves on {url}: {err:#}"))
                 .ok()
         });
         if let (Ok(board), Some(found), Some(viewer)) = (&board, &triggers, &viewer) {
-            check_access(board, &found.changes, viewer, &input.known_access, &mut output.access);
+            let known = &input.known_access;
+            check_access(api.as_ref(), board, &found.changes, viewer, known, &mut output.access);
         }
         let turns = board.as_ref().ok().and_then(|board| {
             let mapping = effective_mapping(board, &stored);
@@ -1290,19 +1325,16 @@ pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
             if ids.is_empty() {
                 return Some(HashMap::new());
             }
-            github::fetch_turn_reads(&ids)
+            api.turn_reads(&ids)
                 .inspect_err(|err| eprintln!("warning: couldn't read turns on {url}: {err:#}"))
                 .ok()
         });
-        let workflows = match BoardRef::parse_url(&url) {
-            Some(wanted) if board.is_ok() && input.workflows_due.contains(&url) => Some(
-                github::fetch_enabled_workflows(&wanted).map_err(|err| {
-                    eprintln!("warning: couldn't read workflows on {url}: {err:#}");
-                    format!("{err:#}")
-                }),
-            ),
-            _ => None,
-        };
+        let workflows = (board.is_ok() && input.workflows_due.contains(&url)).then(|| {
+            api.enabled_workflows(&url).map_err(|err| {
+                eprintln!("warning: couldn't read workflows on {url}: {err:#}");
+                format!("{err:#}")
+            })
+        });
         output.boards.push(BoardFetch {
             url,
             board,
@@ -1312,8 +1344,9 @@ pub(crate) fn read_boards(input: ReadInput) -> ReadOutput {
         });
     }
     if !input.discussions.is_empty() {
-        if viewer.is_none() {
-            output.viewer = Some(github::fetch_viewer().map_err(|err| format!("{err:#}")));
+        let hosts: Vec<Host> = input.discussions.iter().map(|d| d.host.clone()).collect();
+        for host in hosts {
+            viewer_of(&host, &mut output);
         }
         output.discussions =
             read_discussions(&input.discussions, &input.known_access, &mut output.access);
@@ -1337,6 +1370,7 @@ pub(crate) fn read_remotes(projects: Vec<(String, String)>) -> Vec<ProjectRemote
 }
 
 fn check_access(
+    api: &dyn BoardHost,
     board: &Board,
     changes: &HashMap<String, StatusChange>,
     viewer: &Viewer,
@@ -1353,11 +1387,12 @@ fn check_access(
         else {
             continue;
         };
-        check_write_access(repository, login, known, found);
+        check_write_access(api, repository, login, known, found);
     }
 }
 
 fn check_write_access(
+    api: &dyn BoardHost,
     repository: &str,
     login: &str,
     known: &HashMap<(String, String), bool>,
@@ -1367,7 +1402,8 @@ fn check_write_access(
     if known.contains_key(&key) || found.iter().any(|(k, _)| *k == key) {
         return;
     }
-    let answer = github::can_write(repository, login)
+    let answer = api
+        .can_write(repository, login)
         .inspect_err(|err| {
             eprintln!("warning: couldn't check {login}'s access to {repository}: {err:#}")
         })
@@ -1380,24 +1416,36 @@ fn read_discussions(
     known: &HashMap<(String, String), bool>,
     found: &mut Vec<((String, String), Option<bool>)>,
 ) -> Option<HashMap<String, Discussion>> {
-    let ids: Vec<String> = reads.iter().map(|r| r.content_id.clone()).collect();
-    let comments = github::fetch_comments(&ids)
-        .inspect_err(|err| eprintln!("warning: couldn't read the answers: {err:#}"))
-        .ok()?;
-    let mut discussions = HashMap::new();
+    let mut hosts: Vec<&Host> = Vec::new();
     for read in reads {
-        let Some(list) = comments.get(&read.content_id) else {
-            continue;
-        };
-        let found_here = discussion(
-            list,
-            &read.repository,
-            &read.findings_url,
-            &read.since,
-            known,
-            found,
-        );
-        discussions.insert(read.content_id.clone(), found_here);
+        if !hosts.contains(&&read.host) {
+            hosts.push(&read.host);
+        }
+    }
+    let mut discussions = HashMap::new();
+    for host in hosts {
+        let api = host.api();
+        let here: Vec<&DiscussionRead> = reads.iter().filter(|r| r.host == *host).collect();
+        let ids: Vec<String> = here.iter().map(|r| r.content_id.clone()).collect();
+        let comments = api
+            .comments(&ids)
+            .inspect_err(|err| eprintln!("warning: couldn't read the answers: {err:#}"))
+            .ok()?;
+        for read in here {
+            let Some(list) = comments.get(&read.content_id) else {
+                continue;
+            };
+            let found_here = discussion(
+                api.as_ref(),
+                list,
+                &read.repository,
+                &read.findings_url,
+                &read.since,
+                known,
+                found,
+            );
+            discussions.insert(read.content_id.clone(), found_here);
+        }
     }
     Some(discussions)
 }
@@ -1405,6 +1453,7 @@ fn read_discussions(
 /// The decision points of the findings comment among `comments`, and the answers after it.
 /// Write access that `known` doesn't cover is checked and added to `found`.
 fn discussion(
+    api: &dyn BoardHost,
     comments: &[Comment],
     repository: &str,
     findings_url: &str,
@@ -1420,7 +1469,7 @@ fn discussion(
         .unwrap_or_default();
     for comment in after_findings(comments, findings_url, since) {
         if let Some(login) = comment.author.as_deref() {
-            check_write_access(repository, login, known, found);
+            check_write_access(api, repository, login, known, found);
         }
     }
     let can_write = |login: &str| known_access(repository, login, known, found).unwrap_or(false);
@@ -1445,7 +1494,9 @@ fn known_access(
 /// item's comments.
 fn answers_for_task(job: &Job, from: &AnswersFrom) -> String {
     let record = &job.record;
-    let comments = github::fetch_comments(std::slice::from_ref(&record.content_id))
+    let api = job.host.api();
+    let comments = api
+        .comments(std::slice::from_ref(&record.content_id))
         .inspect_err(|err| {
             eprintln!("warning: couldn't read #{}'s answers: {err:#}", record.number)
         })
@@ -1454,6 +1505,7 @@ fn answers_for_task(job: &Job, from: &AnswersFrom) -> String {
     let mut checked = Vec::new();
     let discussion = comments.map(|comments| {
         discussion(
+            api.as_ref(),
             &comments,
             &record.repository,
             &from.findings_url,
@@ -1518,12 +1570,14 @@ fn set_up_worktree(job: &mut Job) -> anyhow::Result<()> {
     let path = skill_in(&job.path, name);
     let skill = path.as_deref().map(|path| FoundSkill { name, path });
     let answers = job.answers_from.as_ref().map(|from| answers_for_task(job, from));
-    write_task_file(&job.path, &task_file(&job.record, skill, answers.as_deref()))
+    let task = task_file(&job.host.cli(), &job.record, skill, answers.as_deref());
+    write_task_file(&job.path, &task)
 }
 
 fn link_branch(job: &mut Job) -> anyhow::Result<()> {
     let (repo, remote, branch) = (&job.repo, &job.remote, &job.branch);
-    if job.record.kind != ItemKind::Issue {
+    let api = job.host.api();
+    if job.record.kind != ItemKind::Issue || !api.links_branches() {
         return Ok(());
     }
     let unlinked = "couldn't link its branch to the issue";
@@ -1539,13 +1593,13 @@ fn link_branch(job: &mut Job) -> anyhow::Result<()> {
     let repository = &job.record.repository;
     let can_write = match job.known_access.get(&access_key(repository, &job.viewer_login)) {
         Some(known) => *known,
-        None => github::can_write(repository, &job.viewer_login).context(unlinked)?,
+        None => api.can_write(repository, &job.viewer_login).context(unlinked)?,
     };
     if !can_write {
         return Ok(());
     }
     let base = branch_base(repo, &job.path, remote).context(unlinked)?;
-    github::create_linked_branch(&job.record.content_id, &base, branch).context(unlinked)?;
+    api.create_linked_branch(&job.record.content_id, &base, branch).context(unlinked)?;
     job.record.linked_at = Some(base);
     track_remote_branch(repo, remote, branch)
         .context("linked its branch to the issue, but the local branch doesn't track it")
@@ -1576,7 +1630,7 @@ fn refresh_start_head(job: &mut Job) {
     let Some(number) = job.record.pull_request.as_ref().map(|pr| pr.number) else {
         return;
     };
-    let head = match github::fetch_pull_requests(&job.record.repository, &job.branch) {
+    let head = match job.host.api().pull_requests(&job.record.repository, &job.branch) {
         Ok(found) => found.into_iter().find(|pr| pr.number == number).map(|pr| pr.head_oid),
         Err(err) => {
             eprintln!("warning: couldn't read the head of PR #{number}: {err:#}");
@@ -1589,7 +1643,9 @@ fn refresh_start_head(job: &mut Job) {
 }
 
 fn column_now(job: &Job) -> Result<Option<String>, String> {
-    github::fetch_item_column(&job.record.item_id)
+    job.host
+        .api()
+        .item_column(&job.record.item_id)
         .map_err(|err| format!("couldn't read its column on the board: {err:#}"))
 }
 
@@ -1599,14 +1655,15 @@ fn left_trigger_column(job: &Job, column_now: Option<&str>) -> Option<MovedInSet
     MovedInSetup::check(&job.board, round, trigger_at, &job.trigger_column_id, column_now)
 }
 
-fn claim_on_board(job: &Job, viewer_id: &str) -> Vec<String> {
+fn claim_on_board(job: &Job, viewer: &Viewer) -> Vec<String> {
     let mut errors = Vec::new();
+    let api = job.host.api();
     if let Some(content_id) = &job.assign_to
-        && let Err(err) = github::assign(content_id, viewer_id)
+        && let Err(err) = api.assign(content_id, viewer)
     {
         errors.push(format!("couldn't assign it to you: {err:#}"));
     }
-    if let Err(err) = github::set_status(&job.board, &job.record.item_id, &job.progress_column_id) {
+    if let Err(err) = api.move_item(&job.board, &job.record.item_id, &job.progress_column_id) {
         errors.push(format!("couldn't move it: {err:#}"));
     }
     if let Some(err) = &job.link_error {
@@ -1637,7 +1694,9 @@ impl AppShell {
                 let posted = record.findings.clone()?;
                 let waiting = record.round == Round::Research
                     && posted.outcome == Outcome::DecisionPoints;
+                let host = self.host_for(&record.board_url)?;
                 waiting.then_some(DiscussionRead {
+                    host,
                     content_id: record.content_id,
                     repository: record.repository,
                     findings_url: posted.comment_url,
@@ -1650,13 +1709,14 @@ impl AppShell {
                 .settings
                 .boards
                 .iter()
-                .map(|b| (b.url.clone(), b.columns.clone()))
+                .map(|b| (b.url.clone(), b.columns.clone(), Host::of(b)))
                 .collect(),
-            viewer: state
-                .viewer_read_at
-                .is_some_and(|at| at.elapsed() < VIEWER_MAX_AGE)
-                .then(|| state.viewer.clone())
-                .flatten(),
+            viewers: state
+                .viewers
+                .iter()
+                .filter(|(_, (_, at))| at.elapsed() < VIEWER_MAX_AGE)
+                .map(|(host, (viewer, _))| (host.clone(), viewer.clone()))
+                .collect(),
             known_access: fresh_access(&state.access),
             projects: remotes_due.then_some(local),
             dispatched,
@@ -1700,25 +1760,26 @@ impl AppShell {
     /// Take in what a board read found besides the boards themselves.
     pub(crate) fn accept_dispatch_read(&mut self, output: &mut ReadOutput) {
         let state = &mut self.board.dispatch;
-        match output.viewer.take() {
-            Some(Ok(viewer)) => {
-                let switched = state
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|before| !before.login.eq_ignore_ascii_case(&viewer.login));
-                if switched {
-                    state.access.clear();
-                    state.holds.clear();
-                    state.startable.clear();
-                    state.started.clear();
-                    state.failed.clear();
+        for (host, read) in std::mem::take(&mut output.viewers) {
+            match read {
+                Ok(viewer) => {
+                    let switched = state.viewers.get(&host).is_some_and(|(before, _)| {
+                        !before.login.eq_ignore_ascii_case(&viewer.login)
+                    });
+                    if switched {
+                        state.access.clear();
+                        state.holds.clear();
+                        state.startable.clear();
+                        state.started.clear();
+                        state.failed.clear();
+                    }
+                    state.viewers.insert(host.clone(), (viewer, Instant::now()));
+                    state.viewer_errors.remove(&host);
                 }
-                state.viewer = Some(viewer);
-                state.viewer_read_at = Some(Instant::now());
-                state.viewer_error = None;
+                Err(err) => {
+                    state.viewer_errors.insert(host, err);
+                }
             }
-            Some(Err(err)) => state.viewer_error = Some(err),
-            None => {}
         }
         state.keep_access(std::mem::take(&mut output.access));
         if let Some(discussions) = output.discussions.take() {
@@ -1731,7 +1792,25 @@ impl AppShell {
     }
 
     pub(crate) fn dispatch_error(&self) -> Option<&str> {
-        self.board.dispatch.viewer_error.as_deref()
+        self.board.dispatch.viewer_errors.values().next().map(String::as_str)
+    }
+
+    /// The host of the board at `board_url`; `None` when it is no board CodeScope knows.
+    pub(crate) fn host_for(&self, board_url: &str) -> Option<Host> {
+        Host::of_board(board_url, &self.settings.boards)
+    }
+
+    /// The host of the board at `board_url`, to call off the UI thread.
+    pub(crate) fn board_api(&self, board_url: &str) -> Result<Box<dyn BoardHost>, String> {
+        self.host_for(board_url)
+            .map(|host| host.api())
+            .ok_or_else(|| format!("{board_url} is no board CodeScope knows"))
+    }
+
+    /// Who is signed in to the host of the board at `board_url`.
+    pub(crate) fn viewer_on(&self, board_url: &str) -> Option<&Viewer> {
+        let host = self.host_for(board_url)?;
+        self.board.dispatch.viewers.get(&host).map(|(viewer, _)| viewer)
     }
 
     fn dispatch_records(
@@ -1851,9 +1930,6 @@ impl AppShell {
 
     /// Decide every item in a trigger column and start the rounds that are due.
     pub(crate) fn run_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(viewer) = self.board.dispatch.viewer.clone() else {
-            return;
-        };
         let records = self.dispatch_records(cx);
         let mut running = self.running_dispatches(cx);
         let limit = self.settings.dispatch_limit;
@@ -1876,6 +1952,9 @@ impl AppShell {
                 continue;
             };
             let (Some(board), Some(triggers)) = (&read.last_good, &read.triggers) else {
+                continue;
+            };
+            let Some(viewer) = self.viewer_on(&settings.url) else {
                 continue;
             };
             let mapping = effective_mapping(board, &settings.columns);
@@ -2000,6 +2079,7 @@ impl AppShell {
                         }
                         running += 1;
                         starts.push(Start {
+                            viewer: viewer.clone(),
                             board: board.clone(),
                             board_url: settings.url.clone(),
                             item: item.clone(),
@@ -2031,7 +2111,7 @@ impl AppShell {
         }
         let space_waits = new_space_waits(&mut state.space_rung, short_of_space, &roomy);
         for start in starts {
-            self.start_dispatch(start, &viewer, window, cx);
+            self.start_dispatch(start, window, cx);
         }
         for choice in choices {
             let (title, detail) = choice_bell(&choice);
@@ -2110,14 +2190,9 @@ impl AppShell {
         state.retried.remove(item_id);
     }
 
-    fn start_dispatch(
-        &mut self,
-        start: Start,
-        viewer: &Viewer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_dispatch(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
         let Start {
+            viewer,
             board,
             board_url,
             item,
@@ -2125,6 +2200,9 @@ impl AppShell {
             round,
             trigger_at,
         } = start;
+        let Some(host) = self.host_for(&board_url) else {
+            return;
+        };
         let (Some(number), Some(repository), Some(content_id), Some(url)) = (
             item.number,
             item.repository.clone(),
@@ -2257,6 +2335,7 @@ impl AppShell {
             command,
         };
         let job = Job {
+            host,
             repo: PathBuf::from(&project.path),
             path,
             branch,
@@ -2303,7 +2382,6 @@ impl AppShell {
         self.board.dispatch.moved_in_setup.remove(&item.id);
         cx.notify();
 
-        let viewer_id = viewer.id.clone();
         let item_id = item.id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (job, created) = cx
@@ -2339,7 +2417,7 @@ impl AppShell {
             };
             let (job, board_errors) = cx
                 .background_spawn(async move {
-                    let errors = claim_on_board(&job, &viewer_id);
+                    let errors = claim_on_board(&job, &viewer);
                     (job, errors)
                 })
                 .await;
@@ -2935,6 +3013,7 @@ impl AppShell {
         let item_id = record.item_id.clone();
         let content_id = record.content_id.clone();
         let since = record.trigger_at.clone();
+        let api = self.board_api(&record.board_url);
         self.board.dispatch.posting.insert(round_key(record));
         cx.notify();
 
@@ -2942,11 +3021,12 @@ impl AppShell {
             let result = cx
                 .background_spawn(async move {
                     let failed = |err: anyhow::Error| format!("{err:#}");
-                    let before = github::before_posting(&item_id, &content_id, &since, &body)
-                        .map_err(failed)?;
+                    let api = api?;
+                    let before =
+                        api.before_posting(&item_id, &content_id, &since, &body).map_err(failed)?;
                     let url = match before.posted {
                         Some(url) => url,
-                        None => github::add_comment(&content_id, &body).map_err(failed)?.url,
+                        None => api.add_comment(&content_id, &body).map_err(failed)?.url,
                     };
                     let role = before
                         .column_id
@@ -2956,7 +3036,8 @@ impl AppShell {
                         None
                     } else {
                         match mapped_column(&board, &mapping, ColumnRole::NeedsDecision) {
-                            Some(column) => github::set_status(&board, &item_id, &column.id)
+                            Some(column) => api
+                                .move_item(&board, &item_id, &column.id)
                                 .map_err(failed)
                                 .err(),
                             None => Some("the board has no Needs decision column".to_string()),
@@ -3418,6 +3499,7 @@ impl AppShell {
         cx.notify();
         let key = round_key(record);
         let end = ReviewEnd {
+            api: self.board_api(&record.board_url),
             item_id: record.item_id.clone(),
             content_id: record.content_id.clone(),
             kind: record.kind,
@@ -3526,22 +3608,27 @@ impl AppShell {
         let kind = record.kind;
         let content_id = record.content_id.clone();
         let known = fresh_access(&self.board.dispatch.access);
+        let api = self.board_api(&record.board_url);
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
             let (branch, result, checked) = cx
                 .background_spawn(async move {
+                    let api = match api {
+                        Ok(api) => api,
+                        Err(err) => return (branch, Err(anyhow::anyhow!(err)), Vec::new()),
+                    };
                     let found = match kind {
-                        ItemKind::PullRequest => github::fetch_pull_request(&content_id),
+                        ItemKind::PullRequest => api.pull_request(&content_id),
                         ItemKind::Issue | ItemKind::Draft => {
-                            github::fetch_pull_requests(&repository, &branch)
-                                .map(round_pull_request)
+                            api.pull_requests(&repository, &branch).map(round_pull_request)
                         }
                     };
                     let mut checked = Vec::new();
                     if let (Ok(Some(pr)), Some(since)) = (&found, &comments_from) {
                         let comments = new_comments(pr, since);
                         for login in comments.iter().filter_map(|c| c.author.as_deref()) {
-                            check_write_access(&repository, login, &known, &mut checked);
+                            let api = api.as_ref();
+                            check_write_access(api, &repository, login, &known, &mut checked);
                         }
                     }
                     (branch, found, checked)
@@ -3578,6 +3665,7 @@ impl AppShell {
         let item_id = record.item_id.clone();
         let content_id = record.content_id.clone();
         let body = pull_request_comment(&pr, record.round, record.kind);
+        let api = self.board_api(&record.board_url);
         if let Some(watch) = self.board.dispatch.watches.get_mut(&item_id) {
             watch.reporting = true;
             watch.report_error = None;
@@ -3586,7 +3674,7 @@ impl AppShell {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    github::add_comment(&content_id, &body).map_err(|err| format!("{err:#}"))
+                    api?.add_comment(&content_id, &body).map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_report(&item_id, pr, result, cx));
@@ -3701,11 +3789,12 @@ impl AppShell {
             return;
         };
         let number = record.number;
+        let api = self.board_api(&record.board_url);
         cx.spawn(async move |this, cx| {
             let moved_id = item_id.clone();
             let result = cx
                 .background_spawn(async move {
-                    github::set_status(&board, &moved_id, &column).map_err(|err| format!("{err:#}"))
+                    api?.move_item(&board, &moved_id, &column).map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_move(&item_id, number, result, cx));
@@ -3769,11 +3858,12 @@ impl AppShell {
         let Some(request) = self.review_request((&project_id, &record), pr, cx) else {
             return;
         };
+        let api = self.board_api(&record.board_url);
         let (repository, number) = (record.repository, pr.number);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    github::request_reviews(&repository, number, &request)
+                    api?.request_reviews(&repository, number, &request)
                         .map_err(|err| format!("{err:#}"))
                 })
                 .await;
@@ -3990,6 +4080,10 @@ impl AppShell {
     /// Mark the draft pull request of `item_id` ready for review; the next watch moves the item
     /// to In review.
     pub(crate) fn ready_for_review(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let api = match self.dispatch_record(item_id, cx) {
+            Some((.., record)) => self.board_api(&record.board_url),
+            None => Err("the dispatch is gone".to_string()),
+        };
         let Some(watch) = self.board.dispatch.watches.get_mut(item_id) else {
             return;
         };
@@ -4007,7 +4101,7 @@ impl AppShell {
             let id = pr.id.clone();
             let result = cx
                 .background_spawn(async move {
-                    github::mark_ready_for_review(&id).map_err(|err| format!("{err:#}"))
+                    api?.mark_ready(&id).map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -4232,8 +4326,9 @@ impl AppShell {
             session: route.session_or(record.session.as_deref()),
             ..record.clone()
         };
+        let cli = self.host_for(&record.board_url)?.cli();
         let saved = clear_reply(path)
-            .and_then(|()| write_task_file(path, &forward_task(record, pr, comments)))
+            .and_then(|()| write_task_file(path, &forward_task(&cli, record, pr, comments)))
             .map_err(|err| format!("{err:#}"))
             .and_then(|()| self.save_record(project_id, path, branch, handed.clone(), cx));
         if let Err(message) = saved {
@@ -4278,10 +4373,13 @@ impl AppShell {
         let item_id = record.item_id.clone();
         let subject = pr.id.clone();
         let number = pr.number;
+        let api = self.board_api(&record.board_url);
         cx.spawn(async move |this, cx| {
             let (target, since) = (item_id.clone(), handed_at.clone());
             let posted = cx
-                .background_spawn(async move { post_once(&target, &subject, &since, &body) })
+                .background_spawn(async move {
+                    api.and_then(|api| post_once(api.as_ref(), &target, &subject, &since, &body))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.finish_forward_reply(&item_id, number, &handed_at, posted, cx);
@@ -4513,7 +4611,10 @@ impl AppShell {
         let name = settings.repair_skill();
         let found = skill_in(path, name);
         let skill = found.as_deref().map(|path| FoundSkill { name, path });
-        let task = repair_task(record, pr, &fault, skill);
+        let Some(host) = self.host_for(&record.board_url) else {
+            return waits;
+        };
+        let task = repair_task(&host.cli(), record, pr, &fault, skill);
         let started_at = codescope_core::time::now_iso8601();
         let mut repaired = WorktreeDispatch {
             repair: Some(Repair {
@@ -4587,7 +4688,7 @@ impl AppShell {
     pub(crate) fn card_notes(&self, board_url: &str, cx: &App) -> HashMap<String, CardNote> {
         let state = &self.board.dispatch;
         let now = Instant::now();
-        let viewer = state.viewer.as_ref().map(|v| v.login.as_str());
+        let viewer = self.viewer_on(board_url).map(|v| v.login.as_str());
         let records: Vec<_> = self
             .dispatch_records(cx)
             .into_iter()
@@ -4737,14 +4838,17 @@ impl AppShell {
         let content_id = post.content_id.clone();
         let item_id = post.item_id.clone();
         let posted_body = body.clone();
+        let api = self.board_api(&post.board_url);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let url = github::add_comment(&content_id, &posted_body)
+                    let api = api?;
+                    let url = api
+                        .add_comment(&content_id, &posted_body)
                         .map_err(|err| format!("{err:#}"))?
                         .url;
                     let moved = ready.and_then(|(board, column)| {
-                        github::set_status(&board, &item_id, &column)
+                        api.move_item(&board, &item_id, &column)
                             .map_err(|err| format!("{err:#}"))
                             .err()
                     });
@@ -4786,9 +4890,10 @@ impl AppShell {
             }
         };
         self.decide_dialog = None;
+        let viewer = self.viewer_on(&post.board_url).cloned();
         let state = &mut self.board.dispatch;
         if let (Some(viewer), Some(discussion)) =
-            (&state.viewer, state.discussions.get_mut(&post.content_id))
+            (viewer, state.discussions.get_mut(&post.content_id))
         {
             discussion.answers.push(Answer {
                 author: viewer.login.clone(),
@@ -5467,10 +5572,13 @@ mod tests {
         let path = dir.path().to_string_lossy().to_string();
         let input = |dispatched| ReadInput {
             boards: Vec::new(),
-            viewer: Some(Viewer {
-                login: "ana".to_string(),
-                id: "U_1".to_string(),
-            }),
+            viewers: HashMap::from([(
+                Host::GitHub,
+                Viewer {
+                    login: "ana".to_string(),
+                    id: "U_1".to_string(),
+                },
+            )]),
             known_access: HashMap::new(),
             projects: Some(vec![("p1".to_string(), path.clone())]),
             discussions: Vec::new(),

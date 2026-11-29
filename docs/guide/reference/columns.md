@@ -1,8 +1,9 @@
 # Columns
 
-The columns of a board are the options of its *Status* field on GitHub. CodeScope gives each column
-a role by its name, ignoring case, punctuation and emoji. The [board protocol](../../board-protocol.md)
-uses the same names, so other tools on the board read the columns the same way.
+The columns of a board are the options of its *Status* field on GitHub, or its columns on Gitea.
+CodeScope gives each column a role by its name, ignoring case, punctuation and emoji. The
+[board protocol](../../board-protocol.md) uses the same names, so other tools on the board read
+the columns the same way.
 
 | Column | Also matches | Kind | Panel subtitle | Who moves items in |
 | --- | --- | --- | --- | --- |
@@ -25,7 +26,8 @@ uses the same names, so other tools on the board read the columns the same way.
 - **Rest:** nothing runs. A dispatched item moved here gets nothing more typed into its session,
   posted or rung for it. See [Moved to Todo](card-states.md#moved-to-todo).
 - **Host:** GitHub's built-in workflows move items here when an issue closes or a pull request
-  merges. CodeScope leaves an item in Done alone.
+  merges. CodeScope leaves an item in Done alone. On a Gitea board nothing moves items here: you
+  do, and the panel subtitle reads *you move items here*.
 
 Research is optional: an item moved from Todo straight to Ready skips it.
 
@@ -54,7 +56,8 @@ a remap starts nothing; see [Moved before its column was remapped](card-states.m
 - A column without a role reads *no role*.
 - A role without a column shows *No column for this on the board*, and a banner over the board
   lists them: *Not on this board: Researching, Needs decision. Add them as options of the board's
-  Status field on GitHub; CodeScope finds them by name.*
+  Status field on GitHub; CodeScope finds them by name.* On a Gitea board it asks you to *Add
+  them as columns of the board on Gitea*.
 - When the board's *Pull request linked to issue* workflow is on, a banner warns that it can move
   an item from In review back to In progress, where CodeScope leaves it. GitHub shows a board's
   workflows only to people who may change them, so only they see this banner.

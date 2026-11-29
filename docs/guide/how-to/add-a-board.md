@@ -65,3 +65,37 @@ On GitHub, open the board's *Workflows*:
 - Turn *Pull request linked to issue* off. It moves an item back to In progress when a pull
   request gets linked, and CodeScope then leaves it there. The board panel warns about it while it
   is on.
+
+## Add a Gitea board
+
+CodeScope also reads a project board on Gitea 28 or later, through Gitea's CLI `tea` where it uses
+`gh` for GitHub. Forgejo, and Gitea before 28, have no API for board columns, so CodeScope refuses
+their boards and says why.
+
+1. Make a token on Gitea with the scopes `write:issue`, `write:repository`, `read:user` and
+   `read:organization`, and sign in to `tea` with it:
+
+   ```sh
+   tea login add --name <name> --url https://<your-gitea> --token <token>
+   ```
+
+2. Copy the board's URL from Gitea, such as `https://<your-gitea>/<org>/-/projects/<number>`, or
+   `https://<your-gitea>/<owner>/<repo>/projects/<number>` for a repository's board.
+3. Click *+ Add board* and paste it. CodeScope uses the `tea` login whose URL the board's URL
+   starts with, and keeps its name with the board: *Settings → Boards* shows it next to the
+   owner, such as `acme · tea login work`. The agent uses the same login for `tea pr create`.
+
+The rest of this page holds for a Gitea board too, with these differences:
+
+- Add the missing roles as columns of the board on Gitea.
+- Gitea moves nothing to Done and has no workflows to check: you move an item to Done once it is
+  merged or closed.
+- Gitea records who moved an item and when, but not into which column. CodeScope takes the column
+  the item is in now, so the item drawer lists each move as *Moved*, and an item in the board's
+  default column starts nothing.
+- Gitea tells only a repository's admins what another user may do. Unless you are one, a
+  teammate's move of an item assigned to you alone waits with
+  [Couldn't check write access](../reference/card-states.md#couldnt-check-write-access) until you
+  move it yourself.
+- A pull request is a draft while its title starts with `WIP:` or `[WIP]`. Marking it ready takes
+  that off.

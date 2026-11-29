@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use codescope_core::Theme;
-use codescope_core::board::BoardRef;
 use codescope_core::board::attention::Attention;
+use codescope_core::board::gitea::GiteaBoard;
+use codescope_core::board::{BoardRef, BoardSettings};
 use codescope_core::board::github::GhSignIn;
 use gpui::{
     AnyElement, AppContext as _, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -134,6 +135,17 @@ pub(crate) fn notify_text(attention: Attention) -> (&'static str, &'static str) 
     }
 }
 
+/// Who owns the board, and for a Gitea board the `tea` login it is read with.
+fn owner_label(settings: &BoardSettings) -> String {
+    match &settings.tea {
+        Some(login) => {
+            let owner = GiteaBoard::parse(&settings.url, &login.url).map(|b| b.owner);
+            format!("{} · tea login {}", owner.unwrap_or_default(), login.name)
+        }
+        None => BoardRef::parse_url(&settings.url).map(|r| r.owner).unwrap_or_default(),
+    }
+}
+
 fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -200,8 +212,10 @@ impl AppShell {
                 .child(label)
         };
 
+        let boards = &self.settings_ref().boards;
+        let on_github = boards.is_empty() || boards.iter().any(|b| b.tea.is_none());
         let banner = match &state.sign_in {
-            SignInRead::Read(Some(sign_in)) => {
+            SignInRead::Read(Some(sign_in)) if on_github => {
                 let (good, text) = sign_in_banner(sign_in);
                 let color = if good { theme::signal_ok() } else { theme::signal_review() };
                 Some(
@@ -222,16 +236,17 @@ impl AppShell {
                         .child(div().flex_1().min_w(px(0.0)).child(text)),
                 )
             }
-            SignInRead::NotAsked | SignInRead::Reading | SignInRead::Read(None) => None,
+            SignInRead::NotAsked | SignInRead::Reading | SignInRead::Read(_) => None,
         };
 
-        let boards = &self.settings_ref().boards;
         let mut item_counts = Vec::with_capacity(boards.len());
         let rows = boards.iter().enumerate().map(|(i, settings)| {
             let read = self.board.reads_by_url.get(&settings.url);
             let board = read.and_then(|r| r.last_good.as_ref());
-            item_counts.push(board.map(|b| b.items.len()));
-            let owner = BoardRef::parse_url(&settings.url).map(|r| r.owner).unwrap_or_default();
+            if settings.tea.is_none() {
+                item_counts.push(board.map(|b| b.items.len()));
+            }
+            let owner = owner_label(settings);
             let summary: SharedString = match board {
                 Some(board) => {
                     let repositories: BTreeSet<&str> =
@@ -319,7 +334,7 @@ impl AppShell {
                 )
         });
         let rows: Vec<_> = rows.collect();
-        let cost = (!boards.is_empty()).then(|| {
+        let cost = (!item_counts.is_empty()).then(|| {
             note(
                 format!(
                     "Each board is read every {} s while CodeScope runs: about {} of the 5,000 \
@@ -491,6 +506,25 @@ impl AppShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gitea_board_names_its_owner_and_tea_login() {
+        let gitea = BoardSettings {
+            url: "https://git.example.com/acme/-/projects/3".into(),
+            tea: Some(codescope_core::board::gitea::TeaLogin {
+                name: "work".into(),
+                url: "https://git.example.com".into(),
+                user: "dev".into(),
+            }),
+            ..BoardSettings::default()
+        };
+        assert_eq!(owner_label(&gitea), "acme · tea login work");
+        let github = BoardSettings {
+            url: "https://github.com/orgs/acme/projects/7".into(),
+            ..BoardSettings::default()
+        };
+        assert_eq!(owner_label(&github), "acme");
+    }
 
     #[test]
     fn the_limit_is_a_whole_number_from_one_to_the_maximum() {
