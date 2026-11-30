@@ -68,22 +68,36 @@ On GitHub, open the board's *Workflows*:
 
 ## Add a Gitea board
 
-CodeScope also reads a project board on Gitea 28 or later, through Gitea's CLI `tea` where it uses
-`gh` for GitHub. Forgejo, and Gitea before 28, have no API for board columns, so CodeScope refuses
-their boards and says why.
+CodeScope also reads a project board on Gitea 28 or later, through Gitea's CLI `gt`
+([gitea.com/gitea/cli](https://gitea.com/gitea/cli)) where it uses `gh` for GitHub. Forgejo, and
+Gitea before 28, have no API for board columns, so CodeScope refuses their boards and says why.
 
-1. Make a token on Gitea with the scopes `write:issue`, `write:repository`, `read:user` and
-   `read:organization`, and sign in to `tea` with it:
+1. Install `gt` 2.0 or later, as its README says, and restart CodeScope so that it finds `gt` on
+   its `PATH`. Its sessions, and the agents in them, use the same `PATH`.
+2. Sign in to your instance, in the browser:
 
    ```sh
-   tea login add --name <name> --url https://<your-gitea> --token <token>
+   gt auth login --host https://<your-gitea> --oauth
    ```
 
-2. Copy the board's URL from Gitea, such as `https://<your-gitea>/<org>/-/projects/<number>`, or
+   Or with a token you make on Gitea under *Settings → Applications*, with the scopes
+   `write:issue`, `write:repository`, `read:user` and `read:organization`:
+
+   ```sh
+   gt auth login --host https://<your-gitea> --with-token < token.txt
+   ```
+
+   `gt auth status` lists the instances and accounts `gt` signs in with.
+3. Copy the board's URL from Gitea, such as `https://<your-gitea>/<org>/-/projects/<number>`, or
    `https://<your-gitea>/<owner>/<repo>/projects/<number>` for a repository's board.
-3. Click *+ Add board* and paste it. CodeScope uses the `tea` login whose URL the board's URL
-   starts with, and keeps its name with the board: *Settings → Boards* shows it next to the
-   owner, such as `acme · tea login work`. The agent uses the same login for `tea pr create`.
+4. Click *+ Add board* and paste it. CodeScope uses the `gt` account whose instance URL the
+   board's URL starts with, the instance's active account if `gt` has several, and keeps the
+   instance and the user with the board: *Settings → Boards* shows the user next to the owner,
+   such as `acme · gt as dev`. The agent uses the same account for `gt pr create`.
+
+A board added before CodeScope used `gt` was read through `tea`, which is archived. It keeps its
+instance URL and user, and reads on through `gt` once `gt` is signed in to that instance as that
+user. Until then the board shows `gt`'s reason, such as *account "dev" is not logged in*.
 
 The rest of this page holds for a Gitea board too, with these differences:
 

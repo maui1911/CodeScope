@@ -106,7 +106,7 @@ pub struct Project {
         deserialize_with = "crate::board::dispatch_settings::or_default"
     )]
     pub dispatch: DispatchSettings,
-    /// The dispatches whose worktree went to another item or is gone (ADR-0036); one this build
+    /// The dispatches whose worktree went to another item or is gone (ADR-0037); one this build
     /// can't read is left out.
     #[serde(
         default,
@@ -383,7 +383,7 @@ pub struct Worktree {
         deserialize_with = "dispatch_or_none"
     )]
     pub dispatch: Option<WorktreeDispatch>,
-    /// Set once a dispatch took it as a pool worktree (ADR-0036), so cleanup never removes it;
+    /// Set once a dispatch took it as a pool worktree (ADR-0037), so cleanup never removes it;
     /// its place in the project's list then, a number so 0.9.1's cleanup keeps it too.
     #[serde(
         default,
@@ -514,7 +514,7 @@ impl ProjectsConfig {
     ///
     /// **Rule 2 — named pool worktrees.** A pool of N from 0.9.1
     /// names no worktrees: it gets the project's numbered pool
-    /// worktrees in their order (ADR-0036), and goes when it made none.
+    /// worktrees in their order (ADR-0037), and goes when it made none.
     pub fn migrate(&mut self) {
         for p in &mut self.projects {
             if p.path.is_empty() {

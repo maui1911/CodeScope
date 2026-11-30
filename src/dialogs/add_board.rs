@@ -1,11 +1,11 @@
-//! Add-board dialog: paste the URL of a GitHub Projects board or of a Gitea board under a `tea`
-//! login; CodeScope reads the board once, maps its columns to roles by name, and adds it to
-//! `settings.json` (ADR-0027, ADR-0029).
+//! Add-board dialog: paste the URL of a GitHub Projects board or of a Gitea board under a `gt`
+//! account; CodeScope reads the board once, maps its columns to roles by name, and adds it to
+//! `settings.json` (ADR-0027, ADR-0029, ADR-0036).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codescope_core::board::gitea::{TeaLogin, tea_logins};
+use codescope_core::board::gitea::{GiteaAccount, gt_accounts};
 use codescope_core::board::host::Host;
 use codescope_core::board::{Board, BoardRef, BoardSettings, suggest_mapping};
 use codescope_core::{Settings, Theme};
@@ -51,12 +51,12 @@ fn is_added(url: &str, existing: &[BoardSettings]) -> bool {
 
 fn validate(
     input: &str,
-    logins: &[TeaLogin],
+    accounts: &[GiteaAccount],
     existing: &[BoardSettings],
 ) -> Result<(Host, String), String> {
-    let (host, url) = Host::board_at(input, logins).ok_or_else(|| {
+    let (host, url) = Host::board_at(input, accounts).ok_or_else(|| {
         "That isn't a board URL. It looks like https://github.com/users/<you>/projects/<number>, \
-         or a Gitea board on an instance `tea logins list` shows."
+         or a Gitea board on an instance `gt auth status` shows."
             .to_string()
     })?;
     if is_added(&url, existing) {
@@ -65,15 +65,17 @@ fn validate(
     Ok((host, url))
 }
 
-/// Find the board `input` names, reading `tea`'s logins unless it is a GitHub URL, and read it.
+/// Find the board `input` names, reading `gt`'s accounts unless it is a GitHub URL, and read it.
 fn read_wanted(input: &str, existing: &[BoardSettings]) -> Result<ReadBoard, String> {
-    let logins = match BoardRef::parse_url(input) {
+    let accounts = match BoardRef::parse_url(input) {
         Some(_) => Vec::new(),
-        None => tea_logins().map_err(|err| {
-            format!("That isn't a GitHub board URL, and Gitea's logins couldn't be read: {err:#}")
+        None => gt_accounts().map_err(|err| {
+            format!(
+                "That isn't a GitHub board URL, and Gitea's accounts couldn't be read: {err:#}"
+            )
         })?,
     };
-    let (host, url) = validate(input, &logins, existing)?;
+    let (host, url) = validate(input, &accounts, existing)?;
     let board = host
         .api()
         .read_board(&url)
@@ -156,8 +158,8 @@ impl AppShell {
                 return;
             }
         };
-        let tea = match host {
-            Host::Gitea(login) => Some(login),
+        let gitea = match host {
+            Host::Gitea(account) => Some(account),
             Host::GitHub => None,
         };
         let saved = Settings::update(self.paths_ref(), |settings| {
@@ -166,7 +168,7 @@ impl AppShell {
                     url: url.clone(),
                     columns: suggest_mapping(&board.columns),
                     added_at: codescope_core::time::now_iso8601(),
-                    tea: tea.clone(),
+                    gitea: gitea.clone(),
                     ..BoardSettings::default()
                 });
             }
@@ -236,7 +238,7 @@ impl AppShell {
                     .text_color(theme::ink_muted(theme))
                     .child(
                         "Paste the URL of a GitHub Projects board, or of a Gitea board on an \
-                     instance you signed in to with tea login add. CodeScope reads it every 30 \
+                     instance you signed in to with gt auth login. CodeScope reads it every 30 \
                      seconds and finds the Research, Ready and progress columns by name.",
                     ),
             );
@@ -433,9 +435,8 @@ fn handle_key_down(
 mod tests {
     use super::*;
 
-    fn work() -> TeaLogin {
-        TeaLogin {
-            name: "work".into(),
+    fn work() -> GiteaAccount {
+        GiteaAccount {
             url: "https://git.example.com".into(),
             user: "dev".into(),
         }
@@ -448,14 +449,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_takes_a_gitea_board_under_a_tea_login_once() {
+    fn validate_takes_a_gitea_board_under_a_gt_account_once() {
         let (host, url) =
             validate("git.example.com/acme/-/projects/3/", &[work()], &[]).unwrap();
         assert_eq!(host, Host::Gitea(work()));
         assert_eq!(url, "https://git.example.com/acme/-/projects/3");
         let existing = [BoardSettings {
             url,
-            tea: Some(work()),
+            gitea: Some(work()),
             ..BoardSettings::default()
         }];
         let again = validate("https://git.example.com/ACME/-/projects/3", &[work()], &existing);

@@ -1,4 +1,4 @@
-//! The setup, take and leave commands (ADR-0027, ADR-0036). A dispatch's new worktree runs the
+//! The setup, take and leave commands (ADR-0027, ADR-0037). A dispatch's new worktree runs the
 //! repository's own setup script, as the remote's default branch has it, or else the project's
 //! setup command, before its session gets the task; a pool worktree runs it again only once what
 //! it depends on changed. The take runs each time an item takes a worktree, after its branch is
@@ -107,7 +107,7 @@ pub fn stop_running_setups() {
     }
 }
 
-/// The take and leave commands a project sets (ADR-0036), for a repository whose default branch
+/// The take and leave commands a project sets (ADR-0037), for a repository whose default branch
 /// has no take or leave script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakeLeave {

@@ -1,6 +1,6 @@
 //! Cleanup (ADR-0027): once the pull request of a dispatch is merged or its issue is closed,
 //! CodeScope runs the leave and removes its worktree and branch, as long as nothing there is its
-//! own. A pool worktree (ADR-0036) stays for the next item; only the branch goes.
+//! own. A pool worktree (ADR-0037) stays for the next item; only the branch goes.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

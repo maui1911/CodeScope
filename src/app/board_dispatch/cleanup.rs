@@ -1,6 +1,6 @@
 //! Cleanup (ADR-0027): once the work of a dispatch ended and its session is done, its tabs close,
 //! its leave runs and its worktree and branch go, unless something there is its own; then the row
-//! says why. A pool worktree (ADR-0036) stays for the next item; only the branch goes, and only
+//! says why. A pool worktree (ADR-0037) stays for the next item; only the branch goes, and only
 //! the tabs its dispatch opened close.
 
 use std::collections::HashSet;
@@ -54,7 +54,7 @@ struct Target {
     pool: Option<InPool>,
 }
 
-/// How a dispatch in a pool (ADR-0036) is cleaned up.
+/// How a dispatch in a pool (ADR-0037) is cleaned up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InPool {
     /// It holds the pool worktree at the target's path, which stays.
@@ -90,7 +90,7 @@ impl AppShell {
 
     /// Give back each worktree a dispatch took as a pool worktree that its project no longer
     /// names, once no round of its holder runs and nothing works in that dispatch's tabs: those
-    /// tabs close, the leave runs, the holder is parked and the row loses its mark (ADR-0036). A
+    /// tabs close, the leave runs, the holder is parked and the row loses its mark (ADR-0037). A
     /// failed leave tries again after a minute.
     fn give_back_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.board.dispatch;

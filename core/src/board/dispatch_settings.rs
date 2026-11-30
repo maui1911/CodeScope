@@ -1,7 +1,7 @@
 //! What a project sets for the dispatches on it (ADR-0027): the skill each round runs, the setup,
 //! take and leave commands for a repository whose default branch has no such script, the agent
 //! each phase runs, who reviews the pull requests and whether its dispatches take turns in
-//! worktrees it already has (ADR-0036). Kept on the project in `projects.json`, empty by default.
+//! worktrees it already has (ADR-0037). Kept on the project in `projects.json`, empty by default.
 
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ pub struct DispatchSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
     pub reviewers: Vec<String>,
     /// Set when the dispatches take turns in worktrees the project already has instead of a new
-    /// worktree per item (ADR-0036).
+    /// worktree per item (ADR-0037).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
     pub pool: Option<WorktreePool>,
     /// Runs in a worktree each time an item takes it, after its branch is checked out, when the
@@ -57,7 +57,7 @@ pub struct DispatchSettings {
     pub setup_minutes: Option<u32>,
 }
 
-/// A project's pool (ADR-0036): worktrees it already has, which its dispatches take turns in.
+/// A project's pool (ADR-0037): worktrees it already has, which its dispatches take turns in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreePool {

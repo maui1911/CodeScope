@@ -293,7 +293,7 @@ pub enum Hold {
     OtherProgram,
     /// The drive of the item's worktree has `free` bytes, less than a start needs.
     LowDiskSpace { free: u64, place: String },
-    /// Every worktree the project names for its dispatches (ADR-0036) is busy.
+    /// Every worktree the project names for its dispatches (ADR-0037) is busy.
     NoFreeWorktree,
 }
 
@@ -1320,7 +1320,7 @@ pub(crate) fn linked_part(worktree: &Path, relative: &str) -> Option<PathBuf> {
 pub enum Folder {
     /// One of its own: new, or already on its branch.
     Own,
-    /// A pool worktree (ADR-0036), which must be there: taken from the item it was on, which
+    /// A pool worktree (ADR-0037), which must be there: taken from the item it was on, which
     /// passes only without changes or files git doesn't ignore. The local branch is checked
     /// out as it is.
     Pool,
@@ -2376,31 +2376,33 @@ mod tests {
     }
 
     #[test]
-    fn a_gitea_task_reads_and_hands_over_through_tea() {
+    fn a_gitea_task_reads_and_hands_over_through_gt() {
         let mut record = dispatch(Round::Implementation, MOVED);
         record.repository = "git.example.com/acme/app".into();
         record.url = "https://git.example.com/acme/app/issues/411".into();
-        let cli = AgentCli::Tea {
-            login: "work".into(),
+        let cli = AgentCli::Gt {
+            url: "https://git.example.com".into(),
             host_key: "git.example.com".into(),
             user: "dev".into(),
         };
         let task = task_file(&cli, &record, None, Some("## Answers\n\nB1 A"));
         for expected in [
-            "Read it with its comments: `tea api --login work repos/acme/app/issues/411` and \
-             `tea api --login work repos/acme/app/issues/411/comments`.",
+            "Read it with its comments: `gt api --host https://git.example.com --user dev \
+             repos/acme/app/issues/411` and `gt api --host https://git.example.com --user dev \
+             repos/acme/app/issues/411/comments`.",
             "comes only from its `user` and `created_at` fields",
-            "check an author with `tea api --login work \
+            "check an author with `gt api --host https://git.example.com --user dev \
              repos/acme/app/collaborators/<login>/permission` (owner, admin or write). When \
              Gitea refuses that check",
-            "open a pull request against git.example.com/acme/app with `tea pr create --login \
-             work --repo acme/app --assignees dev`.",
-            "Post no comments on Gitea: opening the pull request with `tea pr create` is all \
+            "open a pull request against git.example.com/acme/app with `gt pr create --host \
+             https://git.example.com --user dev --repo acme/app --assignee @me`.",
+            "Post no comments on Gitea: opening the pull request with `gt pr create` is all \
              you post",
         ] {
             assert!(task.contains(expected), "{expected}\n\n{task}");
         }
         assert!(!task.contains("gh "), "{task}");
+        assert!(!task.contains("`tea "), "{task}");
         assert!(!task.contains("GitHub"), "{task}");
     }
 

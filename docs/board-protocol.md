@@ -158,7 +158,8 @@ free text. Free text alone is an answer too.
 ## Gitea
 
 The protocol is the same on a Gitea 28 board
-([ADR-0029](DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea)),
+([ADR-0029](DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea),
+[ADR-0036](DECISIONS.md#adr-0036--gitea-is-reached-through-gt-not-the-archived-tea)),
 with these differences, because Gitea records less than GitHub:
 
 - The columns are the board's columns; their names take the roles

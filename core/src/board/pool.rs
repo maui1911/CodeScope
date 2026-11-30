@@ -1,4 +1,4 @@
-//! A project's pool (ADR-0036): worktrees it already has, which its dispatches take turns in, so
+//! A project's pool (ADR-0037): worktrees it already has, which its dispatches take turns in, so
 //! a round starts warm instead of in a new worktree per item.
 
 use serde::{Deserialize, Deserializer, Serialize};
