@@ -1637,3 +1637,72 @@ background executor.
 * `codescope-core` depends on `reqwest` (blocking, rustls). The
   binary crate already used it with the same features, so no new crate
   enters the lockfile.
+
+## ADR-0033 — A project's dispatches can take turns in a pool of worktrees
+
+**Date:** 2026-11-30
+**Status:** Accepted
+
+ADR-0027 gives every dispatch a new worktree of its own and removes it
+at cleanup. In a repository whose build takes many minutes from
+nothing, every round then starts cold, and the build output of all
+those worktrees fills the disk (#578). A project can now keep a pool
+of worktrees instead; the answers to the research on #578 (B1–B7)
+settle how it behaves.
+
+**Decision:** *Project settings…* chooses per project between *A new
+worktree per item*, the default, and *A pool of N* (`dispatch.pool` in
+`projects.json`).
+
+* **Made when needed:** a round that finds no free pool worktree makes
+  `pool-<n>` under the worktree root, while there are fewer than N.
+  N starts at the dispatch limit; the two are separate, so a round
+  needs a place under the limit and a free pool worktree, and the card
+  says which one it waits for (*Waits for a free worktree*).
+* **Choosing:** a round takes the worktree its item holds; else the
+  free one its item held last, so its session goes on; else the free
+  one with the lowest number; else a new one. A pool worktree is free
+  once no round of its holder runs (the holder no longer counts
+  towards the dispatch limit, so a draft for testing by hand keeps it),
+  every tab on it is free and the last poll saw no uncommitted
+  changes. A worktree is freed after each round, not after the merge.
+* **Every tab on a pool worktree belongs to the item that holds it.**
+  Taking it closes the last holder's tabs first, so the path-keyed code
+  for tabs, sessions and telemetry stays as it is. A session resumes
+  only in the folder it ran in, because agents keep their transcripts
+  per folder.
+* **Hand-over:** the worktree must have no uncommitted changes or
+  untracked files (B4: it stays with its item otherwise). The last
+  holder's findings go aside under the common git dir, the handover
+  files go, and the new item's local branch is checked out as it is,
+  or a new branch made from the default branch; then `git clean -fd`.
+  What git ignores, such as `target`, stays.
+* **The record of an item whose pool worktree went to another item is
+  parked** on its project (`parked` in `projects.json`) with its branch
+  and the number of the worktree it left. The worktree row keeps
+  meaning "the item this worktree holds", so projects without a pool
+  write `projects.json` exactly as before. A repair or forwarded
+  comment for a parked item takes a pool worktree back first.
+* **Setup:** a pool worktree's stamp is the setup script (or command)
+  plus the ids, at `HEAD`, of the files and folders named under *Set
+  up again when these change* (B2). The next item in a warm worktree
+  runs no setup. The script gets `CODESCOPE_POOL_INDEX` (B1).
+* **Cleanup:** an ended item's branch goes and its pool worktree
+  stays, detached, for the next item. A parked item only loses its
+  branch.
+
+**Consequences:**
+
+* The research also suggested moving every record into one list on
+  the project. Parking only the records that lost their worktree does
+  the same with a smaller change, and an older build that reads a
+  project without a pool sees nothing new.
+* Worktrees made by hand stay out of the pool. Adding existing
+  worktrees to the pool, prepare and release hooks, and sharing
+  worktrees with another tool's slot tooling (B8–B11) were left for a
+  later change.
+* A smaller N removes nothing: the pool only takes the lowest numbers
+  from then on, and a worktree above N stays on disk until it is
+  removed by hand.
+* Switching a project to a pool leaves the worktrees of running
+  dispatches as they are until those items are cleaned up.
