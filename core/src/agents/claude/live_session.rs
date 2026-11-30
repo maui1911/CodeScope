@@ -10,6 +10,7 @@
 //! close together, and can take a transcript from a `claude` running
 //! outside CodeScope altogether.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// `~/.claude/sessions`.
@@ -80,31 +81,61 @@ pub fn process_for_pids(
     working_directory: &str,
 ) -> Option<LiveProcess> {
     pids.iter().find_map(|&pid| {
-        let text = std::fs::read_to_string(session_file(sessions_dir, pid)).ok()?;
-        let entry: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let same_pid = entry.get("pid").and_then(serde_json::Value::as_u64) == Some(pid.into());
-        let cwd = entry.get("cwd").and_then(serde_json::Value::as_str)?;
-        let session_id = entry.get("sessionId").and_then(serde_json::Value::as_str)?;
-        let interactive = entry
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|kind| kind == "interactive");
-        (same_pid
-            && interactive
-            && !session_id.is_empty()
-            && crate::path_canon::paths_match(cwd, working_directory))
-        .then(|| {
-            let text_field = |key: &str| {
-                entry.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
-            };
-            LiveProcess {
-                pid,
-                session_id: session_id.to_owned(),
-                cwd: cwd.to_owned(),
-                version: text_field("version"),
-                status: text_field("status"),
-            }
+        let live = read_process(sessions_dir, pid)?;
+        crate::path_canon::paths_match(&live.cwd, working_directory).then_some(live)
+    })
+}
+
+/// Every interactive Claude Code process with a file in `sessions_dir`, running or not; none when
+/// the folder can't be read.
+pub fn interactive_processes(sessions_dir: &Path) -> Vec<LiveProcess> {
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            let pid = name.to_str()?.strip_suffix(".json")?.parse().ok()?;
+            read_process(sessions_dir, pid)
         })
+        .collect()
+}
+
+/// How many of `processes` run in `working_directory`, are among the `running` pids and are none
+/// of `ours`: Claude Code started outside CodeScope's tabs.
+pub fn started_elsewhere(
+    processes: &[LiveProcess],
+    working_directory: &str,
+    running: &HashSet<u32>,
+    ours: &HashSet<u32>,
+) -> usize {
+    processes
+        .iter()
+        .filter(|live| running.contains(&live.pid) && !ours.contains(&live.pid))
+        .filter(|live| crate::path_canon::paths_match(&live.cwd, working_directory))
+        .count()
+}
+
+fn read_process(sessions_dir: &Path, pid: u32) -> Option<LiveProcess> {
+    let text = std::fs::read_to_string(session_file(sessions_dir, pid)).ok()?;
+    let entry: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let same_pid = entry.get("pid").and_then(serde_json::Value::as_u64) == Some(pid.into());
+    let cwd = entry.get("cwd").and_then(serde_json::Value::as_str)?;
+    let session_id = entry.get("sessionId").and_then(serde_json::Value::as_str)?;
+    let interactive = entry
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|kind| kind == "interactive");
+    (same_pid && interactive && !session_id.is_empty()).then(|| {
+        let text_field =
+            |key: &str| entry.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+        LiveProcess {
+            pid,
+            session_id: session_id.to_owned(),
+            cwd: cwd.to_owned(),
+            version: text_field("version"),
+            status: text_field("status"),
+        }
     })
 }
 
@@ -190,6 +221,28 @@ mod tests {
         assert_eq!(old.version, None);
         assert_eq!(busy.reports_idle(), Some(false));
         assert_eq!(old.reports_idle(), None, "it says nothing either way");
+    }
+
+    #[test]
+    fn a_claude_started_outside_the_tabs_counts_while_its_process_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), 12, &entry(12, "sid-tab", r"D:\tool-a"));
+        write(dir.path(), 13, &entry(13, "sid-terminal", "D:/tool-a/"));
+        write(dir.path(), 14, &entry(14, "sid-ended", "D:/tool-a"));
+        write(dir.path(), 15, &entry(15, "sid-elsewhere", "D:/tool-b"));
+        write(dir.path(), 16, &entry(99, "sid-mismatch", "D:/tool-a"));
+        std::fs::write(dir.path().join("12.abc.key"), "not a session").unwrap();
+        let mut processes = interactive_processes(dir.path());
+        processes.sort_by_key(|live| live.pid);
+        let pids: Vec<u32> = processes.iter().map(|live| live.pid).collect();
+        assert_eq!(pids, [12, 13, 14, 15]);
+
+        let running = HashSet::from([12, 13, 15]);
+        let ours = HashSet::from([12]);
+        assert_eq!(started_elsewhere(&processes, "D:/tool-a", &running, &ours), 1);
+        assert_eq!(started_elsewhere(&processes, "D:/tool-b", &running, &ours), 1);
+        assert_eq!(started_elsewhere(&processes, "D:/tool-c", &running, &ours), 0);
+        assert!(interactive_processes(&dir.path().join("missing")).is_empty());
     }
 
     #[test]
