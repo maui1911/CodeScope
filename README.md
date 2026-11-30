@@ -66,7 +66,7 @@ The same dialog picks the terminal font from a searchable list of installed font
 
 ### Updates
 
-CodeScope checks GitHub Releases in the background (15 s after launch, then every 3 hours). When a newer version is out, a toast offers *Update*: on Windows and Linux it downloads the release, swaps the executable in place and offers *Restart*, which relaunches the new version; on macOS it opens the release page in your browser.
+CodeScope checks GitHub Releases in the background (15 s after launch, then every 3 hours); *Check for updates* in the command palette (`Ctrl+Shift+P`) checks at once. When a newer version is out, a toast offers *Update*: on Windows and Linux it downloads the release, swaps the executable in place and offers *Restart*, which relaunches the new version; on macOS it opens the release page in your browser. The check and the download go through github.com's release pages, not the API, so a network that used up GitHub's API limit without sign-in can still update ([ADR-0033](docs/DECISIONS.md#adr-0033--the-update-check-reads-githubcoms-release-redirect-not-the-api)).
 
 ### Also in the box
 

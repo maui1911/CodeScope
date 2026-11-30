@@ -1637,3 +1637,59 @@ background executor.
 * `codescope-core` depends on `reqwest` (blocking, rustls). The
   binary crate already used it with the same features, so no new crate
   enters the lockfile.
+
+## ADR-0033 — The update check reads github.com's release redirect, not the API
+
+**Date:** 2026-11-30
+**Status:** Accepted
+
+On the morning v0.9.0 came out, the installed v0.8.1 reported that its
+update check failed with a 403 (#577). The check listed releases through
+`self_update`'s `ReleaseList`, which asks `api.github.com` without a
+token. Calls without a token share 60 per hour per IP address, so other
+people behind the same NAT had used them up. Each check cost 2 of them
+(42 releases, 30 per page), the download through the API's asset URL
+cost another, and `self_update` drops the response headers, so CodeScope
+could not tell when the limit would lift. It tried again 3 hours later.
+
+**Decision:** `codescope_core::update_check` asks GitHub through its own
+`reqwest` client, website first:
+
+* **Website route:** `GET github.com/<owner>/<repo>/releases/latest`
+  without following the redirect gives the newest stable tag in its
+  `Location`. A `HEAD` on `releases/download/<tag>/<archive>` tells
+  whether this platform's archive is published (a redirect) or not yet
+  (404). Neither counts against the API's limit. The archive name comes
+  from the tag, because `dist-manifest.json` lists only cargo-dist's
+  tarballs, not the Windows zip.
+* **API fallback:** when the website route fails, the API's
+  `releases/latest` (1 call) answers instead. A 403 or 429 with
+  `X-RateLimit-Remaining: 0` or `Retry-After` becomes a rate limit with
+  the second it lifts; with both routes limited, the earliest wins.
+* **Download from the website:** `ReleaseInfo::archive_url` is the
+  `releases/download` URL, so an install does not touch the API either.
+* **Retry after the reset:** the poll thread waits a minute past the
+  reset, at most the usual 3 hours, and the toast says *Trying again at
+  09:46.* *Check for updates* in the command palette wakes the thread at
+  once.
+* `self_update` stays in the binary crate for `Extract` and
+  `self_replace`; detection no longer uses it.
+
+`gh auth token` would have raised the API limit to 5000 per hour, but
+only where `gh` is signed in, and it would put the user's token in the
+updater. The website route needs neither.
+
+**Consequences:**
+
+* Pre-release builds compare against the newest stable release only:
+  `releases/latest` skips pre-releases. No pre-release has been published
+  since `v0.3.0-rc.14`; bring back the full list for pre-release builds
+  if that changes.
+* The check depends on the website's URLs, which are not a versioned
+  API. If the redirect changes, the API fallback keeps updates working,
+  and `update.log` names the route each check took and why the website
+  failed.
+* GitHub also limits requests to github.com without sign-in, with
+  unpublished numbers. That is a different budget from the API's 60, a
+  check sends at most two requests to it, and a `Retry-After` from it is
+  read like the API's headers.
