@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use codescope_core::board::ItemKind;
 use codescope_core::board::cleanup::{
-    Dispatched, Ended, Kept, clean_up, clean_up_in_pool, ended, kept, remove_linked_branch,
+    Dispatched, Ended, Kept, branch_left, clean_up, clean_up_in_pool, ended, kept,
+    remove_linked_branch,
 };
 use codescope_core::board::dispatch::{Hold, WorktreeDispatch, projects_for_repository};
 use codescope_core::path_canon::paths_match;
@@ -67,6 +68,7 @@ struct Swept {
     target: Target,
     found: anyhow::Result<Option<Kept>>,
     on_remote: anyhow::Result<()>,
+    branch_left: bool,
 }
 
 impl AppShell {
@@ -269,10 +271,12 @@ impl AppShell {
                         (false, _) => kept(d, &ended),
                     };
                     let on_remote = match found {
-                        Ok(None) if removable => remove_linked_branch(&target.dispatched),
+                        Ok(None) if removable => remove_linked_branch(d),
                         _ => Ok(()),
                     };
-                    Swept { target, found, on_remote }
+                    let cleaned = removable && matches!(found, Ok(None));
+                    let branch_left = cleaned && branch_left(d).unwrap_or(false);
+                    Swept { target, found, on_remote, branch_left }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -352,7 +356,7 @@ impl AppShell {
         item_id: &str,
         round: &RoundKey,
         removed: bool,
-        Swept { target, found: result, on_remote }: Swept,
+        Swept { target, found: result, on_remote, branch_left }: Swept,
         cx: &mut Context<Self>,
     ) {
         let current = self.dispatch_record(item_id, cx).map(|(_, _, _, record)| record);
@@ -401,7 +405,11 @@ impl AppShell {
                             InPool::Holds => {
                                 format!("Removed the branch {branch}; its pool worktree stays")
                             }
+                            InPool::Parked if branch_left => {
+                                format!("Its branch {branch} stays: a worktree has it checked out")
+                            }
                             InPool::Parked => format!("Removed the branch {branch}"),
+
                         }
                     }
                 };

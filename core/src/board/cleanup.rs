@@ -203,6 +203,12 @@ pub fn clean_up_in_pool(d: &Dispatched, ended: &Ended, holds: bool) -> Result<Op
     Ok(None)
 }
 
+/// Whether the branch of `d` is still there, such as when [`clean_up_in_pool`] left it to a
+/// worktree that has it checked out.
+pub fn branch_left(d: &Dispatched) -> Result<bool> {
+    Ok(branch_tip(d)?.is_some())
+}
+
 fn checked_out(d: &Dispatched) -> Result<bool> {
     let listed = list_worktrees(&d.repo)?;
     Ok(listed.iter().any(|worktree| worktree.branch.as_deref() == Some(d.branch.as_str())))
@@ -445,9 +451,11 @@ mod tests {
         let d = &repos.dispatched;
         assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
         assert_eq!(git(&d.path, &["branch", "--show-current"]), "456-clean-up");
+        assert!(branch_left(d).unwrap());
         git(&d.path, &["switch", "--detach", "--quiet"]);
         assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
-        assert!(!has_branch(d), "it goes once no worktree has it");
+        assert!(!branch_left(d).unwrap(), "it goes once no worktree has it");
+
     }
 
     fn commit(path: &Path, message: &str) -> String {
