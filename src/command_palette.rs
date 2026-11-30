@@ -121,6 +121,8 @@ pub enum BuiltInCommand {
     /// cached `gh pr list` lookup resolved to an open PR for the
     /// worktree's *current* branch. Hint: Ctrl+Shift+R (R for "PR").
     OpenPullRequestInBrowser,
+    /// Ask GitHub for a newer CodeScope release now instead of at the next 3-hourly check.
+    CheckForUpdates,
 }
 
 impl BuiltInCommand {
@@ -140,6 +142,7 @@ impl BuiltInCommand {
             BuiltInCommand::ReloadTheme => "Reload theme",
             BuiltInCommand::OpenRemoteInBrowser => "Open remote in browser",
             BuiltInCommand::OpenPullRequestInBrowser => "Open PR in browser",
+            BuiltInCommand::CheckForUpdates => "Check for updates",
         }
     }
 
@@ -158,6 +161,7 @@ impl BuiltInCommand {
             BuiltInCommand::ReloadTheme => "menu",
             BuiltInCommand::OpenRemoteInBrowser => "Ctrl+Shift+G",
             BuiltInCommand::OpenPullRequestInBrowser => "Ctrl+Shift+R",
+            BuiltInCommand::CheckForUpdates => "",
         }
     }
 }
@@ -783,6 +787,7 @@ mod tests {
             BuiltInCommand::OpenPullRequestInBrowser.title(),
             "Open PR in browser"
         );
+        assert_eq!(BuiltInCommand::CheckForUpdates.title(), "Check for updates");
     }
 
     #[test]

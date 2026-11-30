@@ -56,3 +56,22 @@ tabs and from boards:
 
 Click an entry to jump to its tab, or to the item's card on the board. While CodeScope isn't the
 active window, a finished turn or a session that waits also raises an OS notification.
+
+## Updates
+
+CodeScope looks for a newer release 15 seconds after it starts and then every 3 hours. *Check for
+updates* in the command palette (`Ctrl+Shift+P`) looks at once. A newer release shows a toast,
+*CodeScope vX.Y.Z is available*, with *Update*, and adds *Update available* to the bell.
+
+| Toast | Says |
+| --- | --- |
+| CodeScope vX.Y.Z is available | The version you run. *Update* downloads and installs it; on macOS it opens the release page. |
+| Update installed | *Restart CodeScope to activate.* *Restart* starts the new version. |
+| CodeScope is up to date | The version you run. Only after *Check for updates*. |
+| Update check failed | Why. When GitHub's limit for checks without sign-in is used up on your network: *Trying again at 09:46.*, and CodeScope tries again then. |
+| Update failed | Where the download or install stopped. |
+
+The check and the download use github.com's release pages, not GitHub's API, so other people on
+your network who use up the API's limit don't stop them. Each check's route and outcome goes to
+`update.log`: in `%LOCALAPPDATA%\CodeScope\` on Windows, `~/.local/state/CodeScope/` on Linux and
+`~/Library/Application Support/CodeScope/` on macOS.

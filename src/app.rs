@@ -1254,6 +1254,10 @@ pub struct AppShell {
     /// render to decide whether to surface the update toast.
     /// Initialized and handed to `start_poll` in `AppShell::new`.
     update_state: crate::update::UpdateState,
+    /// Starts a check now, for *Check for updates* in the palette.
+    update_trigger: crate::update::CheckTrigger,
+    /// Set while a check from *Check for updates* runs, so even an up-to-date answer toasts.
+    update_check_asked: bool,
     /// Tag (or sentinel string) of the most-recently-surfaced
     /// "update available" / "ready" / "failed" toast. Keeps the
     /// per-frame `surface_update_state` from spam-pushing the same
@@ -1852,7 +1856,7 @@ impl AppShell {
         // ~15s startup delay so it stays off the first-frame
         // critical path.
         let update_state = crate::update::new_state();
-        crate::update::start_poll(update_state.clone());
+        let update_trigger = crate::update::start_poll(update_state.clone());
 
         let mut shell = Self {
             groups,
@@ -1919,9 +1923,12 @@ impl AppShell {
             taskbar_badge: crate::taskbar_badge::TaskbarBadge::new(window),
             suppress_layout_save: false,
             update_state,
+            update_trigger,
+            update_check_asked: false,
             last_announced_update: None,
             update_progress_toast_id: None,
         };
+        shell.start_update_watch(cx);
         shell.start_telemetry_poll(cx);
         shell.start_status_poll(cx);
         shell.start_bots_poll(cx);
@@ -7104,6 +7111,56 @@ impl AppShell {
         (busy, idle)
     }
 
+    /// Repaint when the updater's status changes. Its threads can't notify
+    /// the window, and `surface_update_state` only runs on a repaint.
+    fn start_update_watch(&mut self, cx: &mut Context<Self>) {
+        let state = self.update_state.clone();
+        cx.spawn(async move |this, cx| {
+            let mut seen = crate::update::snapshot(&state);
+            loop {
+                cx.background_executor()
+                    .timer(crate::update::watch_interval(&seen))
+                    .await;
+                let now = crate::update::snapshot(&state);
+                if now == seen {
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                seen = now;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Repaint once the check *Check for updates* started has answered. The
+    /// watcher above can miss it: a check that answers within its interval
+    /// leaves the status as it found it.
+    fn repaint_when_check_ends(&mut self, cx: &mut Context<Self>) {
+        let state = self.update_state.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let status = crate::update::snapshot(&state);
+                cx.background_executor()
+                    .timer(crate::update::watch_interval(&status))
+                    .await;
+                if !matches!(crate::update::snapshot(&state), crate::update::UpdateStatus::Checking)
+                {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                    break;
+                }
+                if this.upgrade().is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Snapshot the updater state slot and surface any state-machine
     /// transitions as toasts / notifications. Called every render
     /// tick — cheap because the snapshot is just an `Arc::read +
@@ -7114,7 +7171,17 @@ impl AppShell {
     fn surface_update_state(&mut self, cx: &mut Context<Self>) {
         let snapshot = crate::update::snapshot(&self.update_state);
         match snapshot {
+            crate::update::UpdateStatus::UpToDate if self.update_check_asked => {
+                self.update_check_asked = false;
+                self.push_toast(
+                    ToastKind::Ok,
+                    "CodeScope is up to date",
+                    Some(concat!("v", env!("CARGO_PKG_VERSION")).into()),
+                    cx,
+                );
+            }
             crate::update::UpdateStatus::Available(info) => {
+                self.update_check_asked = false;
                 if self.last_announced_update.as_deref() == Some(info.tag.as_str()) {
                     return;
                 }
@@ -7179,6 +7246,23 @@ impl AppShell {
                     cx,
                 );
             }
+            crate::update::UpdateStatus::CheckFailed { message } => {
+                self.update_check_asked = false;
+                // Keyed on the message, which names the retry time: the
+                // same failure on every poll stays quiet for the session,
+                // a new one shows.
+                let sentinel = format!("check-failed:{message}");
+                if self.last_announced_update.as_deref() == Some(sentinel.as_str()) {
+                    return;
+                }
+                self.last_announced_update = Some(sentinel);
+                self.push_toast(
+                    ToastKind::Err,
+                    "Update check failed",
+                    Some(message.into()),
+                    cx,
+                );
+            }
             crate::update::UpdateStatus::Failed { message } => {
                 if let Some(id) = self.update_progress_toast_id.take() {
                     self.toasts.retain(|t| t.id != id);
@@ -7187,9 +7271,7 @@ impl AppShell {
                 // surfaces a new toast. `last_announced_update` is not
                 // cleared on dismiss, so an *identical* message stays
                 // de-duped for the rest of the session — including after
-                // the user dismisses the toast. That's deliberate:
-                // re-toasting the same error every 3h poll would be spam.
-                // A genuinely new error (different message) still shows.
+                // the user dismisses the toast.
                 let sentinel = format!("failed:{message}");
                 if self.last_announced_update.as_deref() == Some(sentinel.as_str()) {
                     return;
@@ -9177,6 +9259,14 @@ impl AppShell {
                 BuiltInCommand::OpenPullRequestInBrowser => {
                     self.open_active_tab_pr_in_browser(cx);
                 }
+                BuiltInCommand::CheckForUpdates => {
+                    self.last_announced_update = None;
+                    self.update_check_asked =
+                        self.update_trigger.check_now(&self.update_state);
+                    if self.update_check_asked {
+                        self.repaint_when_check_ends(cx);
+                    }
+                }
             },
         }
     }
@@ -9216,6 +9306,7 @@ impl AppShell {
             BuiltInCommand::ReloadTheme,
             BuiltInCommand::OpenRemoteInBrowser,
             BuiltInCommand::OpenPullRequestInBrowser,
+            BuiltInCommand::CheckForUpdates,
         ] {
             out.push(PaletteAction {
                 kind: PaletteActionKind::Command(cmd),

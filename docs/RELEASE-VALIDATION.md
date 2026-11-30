@@ -44,8 +44,9 @@ Tag `vX.Y.Z` and after the artifacts are published:
 - [ ] Install `v(X.Y.Z-1)` from the previous release.
 - [ ] Launch it.
 - [ ] Wait ≤20 seconds for the first poll (15s startup delay +
-      network), OR set `CODESCOPE_DEV_FAKE_UPDATE_TOAST=1` before
-      launch to bypass.
+      network), OR run *Check for updates* from the command palette
+      (`Ctrl+Shift+P`), OR set `CODESCOPE_DEV_FAKE_UPDATE_TOAST=1`
+      before launch to bypass.
 - [ ] Verify the update toast appears in the bottom-right with
       "CodeScope vX.Y.Z is available" and an "Update" button.
 - [ ] Verify the bell-popover has a matching "Update available"
