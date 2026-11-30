@@ -106,8 +106,8 @@ pub struct Project {
         deserialize_with = "crate::board::dispatch_settings::or_default"
     )]
     pub dispatch: DispatchSettings,
-    /// The dispatches whose pool worktree went to another item (ADR-0033); one this build can't
-    /// read is left out.
+    /// The dispatches whose worktree went to another item or is gone (ADR-0036); one this build
+    /// can't read is left out.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

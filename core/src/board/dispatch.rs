@@ -293,7 +293,7 @@ pub enum Hold {
     OtherProgram,
     /// The drive of the item's worktree has `free` bytes, less than a start needs.
     LowDiskSpace { free: u64, place: String },
-    /// Every worktree of the project's pool (ADR-0033) is busy, and the pool is full.
+    /// Every worktree the project names for its dispatches (ADR-0036) is busy.
     NoFreeWorktree,
 }
 
