@@ -15,8 +15,12 @@ use anyhow::Context as _;
 use codescope_core::agents::claude::live_session;
 use codescope_core::agents::claude::telemetry::subagents_written;
 use codescope_core::agents::claude::title::TitleWatch;
-use codescope_core::board::pool::{PoolChoice, PoolWorktree, choose, pool_folder};
-use codescope_core::board::setup::{PoolSetup, run_pool_setup};
+use codescope_core::board::pool::{
+    PoolChoice, PoolTab, PoolWorktree, WorktreeSeen, choose, is_free, opened_by as opened_tab,
+};
+use codescope_core::board::setup::{
+    TakeLeave, WorktreeItem, run_leave, run_pool_setup, run_setup, run_take,
+};
 use codescope_core::board::dispatch::{
     FINDINGS_FILE, Facts, Folder, FoundSkill, HandoverSession, Hold, OwnPullRequest,
     PostedFindings, ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
@@ -48,7 +52,6 @@ use codescope_core::board::pull_request::{
     moves_to_in_review, pull_request_comment, review_round_worked, round_pull_request,
 };
 use codescope_core::board::dispatch_settings::{DispatchSettings, ReviewRequest};
-use codescope_core::board::setup::run_setup;
 use codescope_core::board::start_failure::StartFailure;
 use codescope_core::board::turn::{OpenPullRequest, reads_pull_request};
 use codescope_core::board::reply::{read_reply, reply_problems_message};
@@ -64,7 +67,9 @@ use codescope_core::free_space::{FreeSpace, free_space};
 use codescope_core::path_canon::paths_match;
 use codescope_core::agents::codex::is_codex_process;
 use codescope_core::process_tree::{self, ProcessNames};
-use codescope_core::{AgentId, AgentProfile, Session, SessionState, Settings, TelemetrySnapshot};
+use codescope_core::{
+    AgentId, AgentProfile, Session, SessionManager, SessionState, Settings, TelemetrySnapshot,
+};
 use codescope_core::projects::{Project, ProjectKind, ProjectsConfig};
 use codescope_core::worktree_create::{
     PendingId, park_dispatch, record_dispatch, record_parked,
@@ -118,11 +123,14 @@ pub(crate) struct DispatchState {
     starting: HashMap<String, Round>,
     /// Items of `starting` whose new worktree runs its setup.
     setting_up: HashSet<String>,
-    /// Item id → the pool worktree its start, repair or reply is taking (ADR-0033), until its
+    /// Item id → the pool worktree its start, repair or reply is taking (ADR-0036), until its
     /// dispatch is kept on that worktree's row.
     taking: HashMap<String, PathBuf>,
     /// Items whose repair or reply waits for a free pool worktree.
     pool_waits: HashSet<String>,
+    /// Worktree path → when its leave failed last, for a worktree its project no longer names
+    /// that goes back to the person; `None` while its leave runs.
+    giving_back: HashMap<String, Option<Instant>>,
     /// Item id → the start that failed, for the move it was made for.
     failed: HashMap<String, FailedStart>,
     /// Item id → the move whose start tries again by itself, and how often it did so far.
@@ -1232,14 +1240,78 @@ struct Place {
     parked: bool,
 }
 
-/// The pool worktree a start takes (ADR-0033).
+/// The pool worktree a start takes (ADR-0036).
 #[derive(Clone)]
 struct PoolPlace {
+    /// Its place in the project's list, from 1.
     index: u32,
-    /// Whether its folder is new.
-    made: bool,
     /// The branch of the item that holds it now, whose dispatch is parked once it is taken.
     holder_branch: Option<String>,
+}
+
+/// The pool worktree `item_id` takes among `worktrees`, as [`AppShell::pool_worktrees`] lists
+/// them, with its place; `None` while each is busy.
+fn choose_pool_worktree(
+    item_id: &str,
+    last: Option<&str>,
+    worktrees: &[(PoolWorktree, Option<String>)],
+) -> Option<(PathBuf, PoolPlace)> {
+    let facts: Vec<PoolWorktree> = worktrees.iter().map(|(facts, _)| facts.clone()).collect();
+    let at = match choose(item_id, last, &facts) {
+        PoolChoice::Held(at) | PoolChoice::Take(at) => at,
+        PoolChoice::Wait => return None,
+    };
+    let (facts, branch) = &worktrees[at];
+    let pool = PoolPlace {
+        index: u32::try_from(at + 1).unwrap_or(u32::MAX),
+        holder_branch: facts.holder.as_ref().and(branch.clone()),
+    };
+    Some((PathBuf::from(&facts.path), pool))
+}
+
+/// The Claude Code processes that run now, with the ones CodeScope's tabs started.
+struct OutsideClaude {
+    processes: Vec<live_session::LiveProcess>,
+    running: HashSet<u32>,
+    ours: HashSet<u32>,
+}
+
+impl OutsideClaude {
+    fn now(shell: &AppShell, cx: &App) -> Self {
+        let sessions = live_session::default_sessions_dir();
+        let processes = sessions.map_or_else(Vec::new, |dir| {
+            live_session::interactive_processes(&dir)
+        });
+        if processes.is_empty() {
+            return Self {
+                processes,
+                running: HashSet::new(),
+                ours: HashSet::new(),
+            };
+        }
+        let table = process_tree::process_table();
+        let ours = shell
+            .groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .filter_map(|tab| tab.terminal.read(cx).child_pid())
+            .flat_map(|pid| {
+                let mut tree = process_tree::descendants(pid, &table);
+                tree.push(pid);
+                tree
+            })
+            .collect();
+        Self {
+            processes,
+            running: table.iter().map(|(pid, _)| *pid).collect(),
+            ours,
+        }
+    }
+
+    /// How many of them run in the worktree at `path` from outside CodeScope.
+    fn in_worktree(&self, path: &str) -> usize {
+        live_session::started_elsewhere(&self.processes, path, &self.running, &self.ours)
+    }
 }
 
 struct SessionOf {
@@ -1549,12 +1621,65 @@ fn answers_for_task(job: &Job, from: &AnswersFrom) -> String {
 fn create_worktree(job: &Job) -> anyhow::Result<()> {
     let (repo, path, branch, remote) = (&job.repo, &job.path, &job.branch, &job.remote);
     if job.create {
-        check_out(repo, path, branch, remote, &job.record, job.folder)?;
+        let take_leave = job.settings.take_leave();
+        leave_and_check_out(repo, path, branch, remote, &job.record, job.folder, &take_leave)?;
     }
     if let Some(fork) = &job.record.fork {
         set_fork_push(repo, branch, job.record.number, fork)?;
     }
     exclude_handover_files(path)
+}
+
+/// Run the leave of the item that took the worktree at `path` last, unless that is `record`'s
+/// own, then check out `branch` there.
+fn leave_and_check_out(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    remote: &str,
+    record: &WorktreeDispatch,
+    folder: Folder,
+    take_leave: &TakeLeave,
+) -> anyhow::Result<()> {
+    let item = worktree_item(record, branch);
+    run_leave(repo, path, remote, take_leave, Some(&item))?;
+    check_out(repo, path, branch, remote, record, folder)
+}
+
+/// Run the setup in the worktree at `path`, for a pool worktree when `pooled`.
+fn set_up(
+    repo: &Path,
+    path: &Path,
+    remote: &str,
+    settings: &DispatchSettings,
+    pooled: bool,
+) -> anyhow::Result<()> {
+    let command = settings.setup_command.as_deref();
+    let limit = settings.setup_limit();
+    match settings.pool.as_ref().filter(|_| pooled) {
+        Some(pool) => run_pool_setup(repo, path, remote, command, &pool.setup_inputs, limit),
+        None => run_setup(repo, path, remote, command, limit),
+    }
+}
+
+/// Run the take of `record`'s item, on `branch`, in the worktree at `path`.
+fn take(
+    repo: &Path,
+    path: &Path,
+    remote: &str,
+    settings: &DispatchSettings,
+    (record, branch): (&WorktreeDispatch, &str),
+) -> anyhow::Result<()> {
+    let item = worktree_item(record, branch);
+    run_take(repo, path, remote, &settings.take_leave(), &item, record.round)
+}
+
+fn worktree_item(record: &WorktreeDispatch, branch: &str) -> WorktreeItem {
+    WorktreeItem {
+        number: record.number,
+        url: record.url.clone(),
+        branch: branch.to_string(),
+    }
 }
 
 fn check_out(
@@ -1576,39 +1701,39 @@ fn check_out(
     }
 }
 
-/// Take pool worktree `back.pool` for a parked dispatch: its branch checked out, set up.
+/// Take a worktree for a parked dispatch, as a round's start does: the pool worktree
+/// `back.pool`, or else a new one of its own.
 fn take_back(back: &TakeBack) -> anyhow::Result<()> {
     let (repo, path, branch, remote) = (&back.repo, &back.path, &back.branch, &back.remote);
-    check_out(repo, path, branch, remote, &back.record, Folder::Pool)?;
-    if let Some(fork) = &back.record.fork {
-        set_fork_push(repo, branch, back.record.number, fork)?;
+    let (record, settings) = (&back.record, &back.settings);
+    let folder = if back.pool.is_some() { Folder::Pool } else { Folder::Parked };
+    leave_and_check_out(repo, path, branch, remote, record, folder, &settings.take_leave())?;
+    if let Some(fork) = &record.fork {
+        set_fork_push(repo, branch, record.number, fork)?;
     }
     exclude_handover_files(path)?;
-    let command = back.settings.setup_command.as_deref();
-    let inputs = back.settings.pool.as_ref().map_or(&[][..], |p| &p.setup_inputs);
-    let setup = PoolSetup {
-        index: back.pool.index,
-        inputs,
-    };
-    run_pool_setup(repo, path, remote, command, setup)
+    set_up(repo, path, remote, settings, back.pool.is_some())?;
+    take(repo, path, remote, settings, (record, branch))
 }
 
-/// A parked dispatch taking a pool worktree back for a repair or a reply.
+/// A parked dispatch taking a worktree back for a repair or a reply.
 struct TakeBack {
     project_id: String,
     repo: PathBuf,
     path: PathBuf,
     branch: String,
     remote: String,
-    pool: PoolPlace,
+    pool: Option<PoolPlace>,
     settings: DispatchSettings,
     record: WorktreeDispatch,
 }
 
 fn set_up_worktree(job: &mut Job) -> anyhow::Result<()> {
     if job.create {
-        prepare_worktree(job)?;
+        set_up(&job.repo, &job.path, &job.remote, &job.settings, job.pool.is_some())?;
     }
+    let (repo, path, remote) = (&job.repo, &job.path, &job.remote);
+    take(repo, path, remote, &job.settings, (&job.record, &job.branch))?;
     let number = job.record.number;
     let from_fork = job.record.fork.is_some();
     match job.record.round {
@@ -1641,22 +1766,6 @@ fn set_up_worktree(job: &mut Job) -> anyhow::Result<()> {
     let answers = job.answers_from.as_ref().map(|from| answers_for_task(job, from));
     let task = task_file(&job.host.cli(), &job.record, skill, answers.as_deref());
     write_task_file(&job.path, &task)
-}
-
-fn prepare_worktree(job: &Job) -> anyhow::Result<()> {
-    let (repo, path, remote) = (&job.repo, &job.path, &job.remote);
-    let command = job.settings.setup_command.as_deref();
-    match &job.pool {
-        Some(pool) => {
-            let inputs = job.settings.pool.as_ref().map_or(&[][..], |p| &p.setup_inputs);
-            let setup = PoolSetup {
-                index: pool.index,
-                inputs,
-            };
-            run_pool_setup(repo, path, remote, command, setup)
-        }
-        None => run_setup(repo, path, remote, command),
-    }
 }
 
 fn link_branch(job: &mut Job) -> anyhow::Result<()> {
@@ -1899,7 +2008,7 @@ impl AppShell {
     }
 
     /// Every dispatch with its project, the worktree it holds and its branch: `None` for one whose
-    /// pool worktree went to another item (ADR-0033).
+    /// worktree went to another item or is gone (ADR-0036).
     fn dispatch_records(
         &self,
         cx: &App,
@@ -1923,8 +2032,8 @@ impl AppShell {
     }
 
     /// Where the next round of `item` works: the worktree its dispatch holds; else, for a project
-    /// with a pool (ADR-0033), a pool worktree that neither `claimed` nor a start takes, or the
-    /// hold while none is free; else a new worktree named for its branch.
+    /// that names its worktrees (ADR-0036), a free one that `claimed` doesn't hold, or the hold
+    /// while none is free; else a new worktree named for its branch.
     fn place_of(
         &self,
         board_url: &str,
@@ -1981,23 +2090,13 @@ impl AppShell {
         let last = project
             .parked
             .iter()
-            .map(|parked| (&parked.dispatch, parked.pool))
-            .find(|(record, _)| record.board_url == board_url && record.item_id == item.id)
-            .and_then(|(_, pool)| pool);
-        let worktrees = self.pool_worktrees(project, claimed, cx);
-        let facts: Vec<PoolWorktree> = worktrees.iter().map(|(facts, ..)| facts.clone()).collect();
-        let at = |index: u32| worktrees.iter().find(|(facts, ..)| facts.index == index);
-        let (path, pool) = match choose(&item.id, last, &facts, settings.size()) {
-            PoolChoice::Held(index) | PoolChoice::Take(index) => {
-                let (facts, path, holder_branch) = at(index)?;
-                let holder_branch = facts.holder.as_ref().and(holder_branch.clone());
-                (path.clone(), PoolPlace { index, made: false, holder_branch })
-            }
-            PoolChoice::Make(index) => {
-                let made = PoolPlace { index, made: true, holder_branch: None };
-                (root.join(pool_folder(index)), made)
-            }
-            PoolChoice::Wait => return Some(Err(Hold::NoFreeWorktree)),
+            .find(|parked| {
+                parked.dispatch.board_url == board_url && parked.dispatch.item_id == item.id
+            })
+            .and_then(|parked| parked.worktree.as_deref());
+        let worktrees = self.pool_worktrees(project, &settings.worktrees, claimed, cx);
+        let Some((path, pool)) = choose_pool_worktree(&item.id, last, &worktrees) else {
+            return Some(Err(Hold::NoFreeWorktree));
         };
         Some(Ok(Place {
             create: true,
@@ -2009,38 +2108,103 @@ impl AppShell {
         }))
     }
 
-    /// The pool worktrees of `project`, each with its folder and the branch it is on. One is free
-    /// once no start takes it or `claimed` it, no round of the item that holds it runs, nothing
-    /// works in its tabs and it has no uncommitted changes as far as the last poll saw.
+    /// The worktrees a project names for its dispatches, in its order, each with the branch it
+    /// is on. One is free once its folder is there, no start takes it or `claimed` it, no round
+    /// of the item that holds it runs, the last poll saw no changes in it, every tab on it is a
+    /// free tab of that item's dispatch, and no Claude Code from outside CodeScope runs there.
     fn pool_worktrees(
         &self,
         project: &Project,
+        named: &[String],
         claimed: &HashSet<PathBuf>,
         cx: &App,
-    ) -> Vec<(PoolWorktree, PathBuf, Option<String>)> {
+    ) -> Vec<(PoolWorktree, Option<String>)> {
         let taking = &self.board.dispatch.taking;
         let sidebar = self.sidebar.read(cx);
-        project
-            .worktrees
+        let outside = OutsideClaude::now(self, cx);
+        named
             .iter()
-            .filter_map(|wt| {
-                let index = wt.pool?;
-                let path = PathBuf::from(&wt.path);
-                let taken = claimed
-                    .iter()
-                    .chain(taking.values())
-                    .any(|taken| paths_match(&taken.to_string_lossy(), &wt.path));
-                let holder = wt.dispatch.as_ref();
-                let free = !taken
-                    && holder.is_none_or(|record| !self.round_runs(record))
-                    && sidebar.is_dirty(&wt.path) != Some(true)
-                    && self.tabs_out_of_the_way(&path, cx);
+            .map(|path| {
+                let row = project.worktrees.iter().find(|wt| paths_match(&wt.path, path));
+                let holder = row.and_then(|wt| wt.dispatch.as_ref());
+                let seen = row.filter(|wt| !wt.is_primary).map(|wt| WorktreeSeen {
+                    exists: Path::new(&wt.path).join(".git").exists(),
+                    taken: claimed
+                        .iter()
+                        .chain(taking.values())
+                        .any(|taken| paths_match(&taken.to_string_lossy(), &wt.path)),
+                    round_runs: holder.is_some_and(|record| self.round_runs(record)),
+                    changed: sidebar.is_dirty(&wt.path) != Some(false),
+                    tabs: self.pool_tabs(Path::new(&wt.path), cx),
+                    outside_sessions: outside.in_worktree(&wt.path),
+                });
                 let facts = PoolWorktree {
-                    index,
+                    path: path.clone(),
                     holder: holder.map(|record| record.item_id.clone()),
-                    free,
+                    free: seen.is_some_and(|seen| is_free(holder, &seen)),
                 };
-                Some((facts, path, wt.branch.clone()))
+                (facts, row.and_then(|wt| wt.branch.clone()))
+            })
+            .collect()
+    }
+
+    /// Each tab on `path` with the item whose dispatch opened it, and whether it is free.
+    fn pool_tabs(&self, path: &Path, cx: &App) -> Vec<PoolTab> {
+        let tabs = self.tabs_on(path);
+        let states = self.tab_states(&tabs, path, cx);
+        tabs.iter()
+            .zip(states)
+            .map(|(tab, state)| {
+                let typed = tab.terminal.read(cx).typed_since_submit();
+                PoolTab {
+                    free: tab_free(state, self.turn(tab), typed),
+                    ..self.pool_tab(tab, cx)
+                }
+            })
+            .collect()
+    }
+
+    /// `tab` as a pool worktree sees it, with the item whose dispatch opened it; not free.
+    fn pool_tab(&self, tab: &super::Tab, cx: &App) -> PoolTab {
+        let row = self
+            .current_projects(cx)
+            .projects
+            .iter()
+            .flat_map(|project| project.sessions.iter())
+            .find(|row| row.id == tab.session_id);
+        PoolTab {
+            item: row.and_then(|row| row.item.clone()),
+            session: Some(tab.session_id.clone()),
+            free: false,
+        }
+    }
+
+    /// Who holds the worktree at `path` when it is one a project names for its dispatches, or
+    /// one a dispatch took as such: `Some(None)` when nobody does. `None` for any other worktree.
+    fn pool_holder_at(&self, path: &Path, cx: &App) -> Option<Option<WorktreeDispatch>> {
+        let here = path.to_string_lossy();
+        self.current_projects(cx).projects.iter().find_map(|project| {
+            let named = project
+                .dispatch
+                .pool
+                .as_ref()
+                .is_some_and(|pool| pool.worktrees.iter().any(|named| paths_match(named, &here)));
+            let row = project.worktrees.iter().find(|wt| paths_match(&wt.path, &here))?;
+            (row.pool.is_some() || named).then(|| row.dispatch.clone())
+        })
+    }
+
+    /// The tabs on `path` a dispatch may hand a task to, wait for or close: in a pool worktree
+    /// only those its holder's dispatch opened.
+    pub(super) fn dispatch_tabs(&self, path: &Path, cx: &App) -> Vec<&super::Tab> {
+        let tabs = self.tabs_on(path);
+        let Some(holder) = self.pool_holder_at(path, cx) else {
+            return tabs;
+        };
+        tabs.into_iter()
+            .filter(|tab| {
+                let opened = |holder: &WorktreeDispatch| opened_tab(&self.pool_tab(tab, cx), holder);
+                holder.as_ref().is_some_and(opened)
             })
             .collect()
     }
@@ -2457,9 +2621,12 @@ impl AppShell {
         };
 
         let Place { create, path, branch, pool, parked, .. } = place;
-        let folder = if pool.is_some() || parked { Folder::Pool } else { Folder::Own };
-        let made = pool.as_ref().is_none_or(|pool| pool.made);
-        let reclaimed = if pool.as_ref().is_some_and(|pool| !pool.made) {
+        let folder = match (&pool, parked) {
+            (Some(_), _) => Folder::Pool,
+            (None, true) => Folder::Parked,
+            (None, false) => Folder::Own,
+        };
+        let reclaimed = if pool.is_some() {
             let processes = self.tab_processes(&path, cx);
             self.close_tabs_on(&path, window, cx);
             processes
@@ -2469,7 +2636,7 @@ impl AppShell {
         if pool.is_some() {
             self.board.dispatch.taking.insert(item.id.clone(), path.clone());
         }
-        let pending = if create && made {
+        let pending = if create && pool.is_none() {
             let path = path.to_string_lossy().into_owned();
             let begun = self.sidebar.update(cx, |sidebar, cx| {
                 cx.notify();
@@ -2800,12 +2967,33 @@ impl AppShell {
         reached: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(row) = &reached {
+            self.mark_tab(row, &record.item_id, cx);
+        }
         if reached.is_none() || record.session == reached {
             return;
         }
         record.session = reached;
         if let Err(err) = self.save_record(project_id, path, branch, record.clone(), cx) {
             eprintln!("warning: couldn't keep the session of #{}: {err}", record.number);
+        }
+    }
+
+    /// Note on the `projects.json` row of a tab that the dispatch of `item_id` reached it, so a
+    /// pool worktree counts the tab as that item's.
+    fn mark_tab(&mut self, row: &str, item_id: &str, cx: &mut Context<Self>) {
+        let marked = self
+            .current_projects(cx)
+            .projects
+            .iter()
+            .flat_map(|project| project.sessions.iter())
+            .any(|session| session.id == row && session.item.as_deref() == Some(item_id));
+        if marked {
+            return;
+        }
+        let edit = |config: &mut ProjectsConfig| Ok(SessionManager::mark_item(config, row, item_id));
+        if let Err(err) = self.edit_projects(edit, cx) {
+            eprintln!("warning: couldn't note the item of a dispatch tab: {err}");
         }
     }
 
@@ -2911,7 +3099,7 @@ impl AppShell {
     }
 
     fn round_tabs(&self, path: &Path, agent: Option<&str>, cx: &App) -> Vec<&super::Tab> {
-        let tabs = self.tabs_on(path);
+        let tabs = self.dispatch_tabs(path, cx);
         let others: Vec<&super::Tab> = tabs
             .iter()
             .copied()
@@ -4232,8 +4420,8 @@ impl AppShell {
             return;
         };
         let Some(path) = path else {
-            let detail = "Its pool worktree went to another item. Its next round, repair or reply \
-                          takes a free pool worktree.";
+            let detail = "Another item took its worktree, or the worktree is gone. Its next \
+                          round, repair or reply takes a worktree again.";
             self.push_toast(ToastKind::Info, "It holds no worktree now", Some(detail.into()), cx);
             return;
         };
@@ -4523,10 +4711,12 @@ impl AppShell {
             self.board.dispatch.pool_waits.remove(&record.item_id);
             return;
         }
-        self.take_pool_worktree_back(project_id, branch, record, window, cx);
+        self.take_worktree_back(project_id, branch, record, window, cx);
     }
 
-    fn take_pool_worktree_back(
+    /// Take a worktree back for the parked dispatch of `record`, on `branch`: a free one the
+    /// project names, or, for a project with none named, a new one of its own.
+    fn take_worktree_back(
         &mut self,
         project_id: &str,
         branch: &str,
@@ -4545,43 +4735,39 @@ impl AppShell {
             .into_iter()
             .find(|(remotes, _)| remotes.project_id == project_id)
             .map(|(_, remote)| remote.to_string());
-        let (Some(settings), Some(remote)) = (&project.dispatch.pool, remote) else {
+        let Some(remote) = remote else {
             return;
         };
-        let last = project
-            .parked
-            .iter()
-            .find(|parked| parked.dispatch.item_id == item_id)
-            .and_then(|parked| parked.pool);
-        let worktrees = self.pool_worktrees(&project, &HashSet::new(), cx);
-        let facts: Vec<PoolWorktree> = worktrees.iter().map(|(facts, ..)| facts.clone()).collect();
-        let root = PathBuf::from(project.worktree_root_path());
-        let (path, pool) = match choose(&item_id, last, &facts, settings.size()) {
-            PoolChoice::Held(index) | PoolChoice::Take(index) => {
-                let Some((facts, path, holder_branch)) =
-                    worktrees.iter().find(|(facts, ..)| facts.index == index)
-                else {
+        let (path, pool) = match &project.dispatch.pool {
+            Some(settings) => {
+                let last = project
+                    .parked
+                    .iter()
+                    .find(|parked| parked.dispatch.item_id == item_id)
+                    .and_then(|parked| parked.worktree.as_deref());
+                let named = &settings.worktrees;
+                let worktrees = self.pool_worktrees(&project, named, &HashSet::new(), cx);
+                let Some((path, pool)) = choose_pool_worktree(&item_id, last, &worktrees) else {
+                    if self.board.dispatch.pool_waits.insert(item_id) {
+                        cx.notify();
+                    }
                     return;
                 };
-                let holder_branch = facts.holder.as_ref().and(holder_branch.clone());
-                (path.clone(), PoolPlace { index, made: false, holder_branch })
+                (path, Some(pool))
             }
-            PoolChoice::Make(index) => {
-                let made = PoolPlace { index, made: true, holder_branch: None };
-                (root.join(pool_folder(index)), made)
-            }
-            PoolChoice::Wait => {
-                if self.board.dispatch.pool_waits.insert(item_id) {
-                    cx.notify();
-                }
-                return;
+            None => {
+                let root = PathBuf::from(project.worktree_root_path());
+                (root.join(sanitize_branch_to_folder(branch)), None)
             }
         };
         self.board.dispatch.pool_waits.remove(&item_id);
-        let processes = self.tab_processes(&path, cx);
-        if !pool.made {
+        let processes = if pool.is_some() {
+            let processes = self.tab_processes(&path, cx);
             self.close_tabs_on(&path, window, cx);
-        }
+            processes
+        } else {
+            Vec::new()
+        };
         self.board.dispatch.taking.insert(item_id.clone(), path.clone());
         cx.notify();
         let back = TakeBack {
@@ -4623,13 +4809,16 @@ impl AppShell {
         let (project_id, path) = (back.project_id.as_str(), back.path.to_string_lossy());
         let kept = self.edit_projects(
             |config| {
-                if let Some(holder_branch) = &back.pool.holder_branch {
-                    park_dispatch(config, project_id, &path, holder_branch);
+                if let Some(pool) = &back.pool {
+                    if let Some(holder_branch) = &pool.holder_branch {
+                        park_dispatch(config, project_id, &path, holder_branch);
+                    }
+                    if !record_pool_worktree(config, project_id, &path, &back.branch, pool.index) {
+                        return Ok(false);
+                    }
                 }
-                let marked =
-                    record_pool_worktree(config, project_id, &path, &back.branch, back.pool.index);
                 let record = back.record.clone();
-                Ok(marked && record_dispatch(config, project_id, &path, &back.branch, record))
+                Ok(record_dispatch(config, project_id, &path, &back.branch, record))
             },
             cx,
         )?;
@@ -5241,7 +5430,7 @@ impl AppShell {
             notes.insert(item_id.clone(), hold_note(&Hold::NoFreeWorktree, false));
         }
         for item_id in state.taking.keys().filter(|id| !state.starting.contains_key(*id)) {
-            let text = "Setting up a pool worktree for its repair or reply…";
+            let text = "Taking a worktree for its repair or reply…";
             let note = CardNote::new(CardState::SettingUp, text, NoteTone::Working);
             notes.insert(item_id.clone(), note);
         }
@@ -6351,6 +6540,7 @@ mod tests {
             agent_session_id: agent_session.map(Into::into),
             closed_at: closed.then(|| "2026-11-29T10:00:00Z".into()),
             title: None,
+            item: None,
         }
     }
 

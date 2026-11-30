@@ -509,7 +509,7 @@ fn worktree_label(path: Option<&Path>, waits: bool) -> String {
     let Some(path) = path else {
         let now = match waits {
             true => "waits for a free worktree",
-            false => "another item has its pool worktree",
+            false => "another item took its worktree, or it is gone",
         };
         return format!("None · {now}");
     };
@@ -633,7 +633,8 @@ mod tests {
         let path = Path::new("D:/Dev/CodeScope.worktrees/411-fuzzy-paths");
         assert_eq!(worktree_label(Some(path), false), "CodeScope.worktrees/411-fuzzy-paths");
         assert_eq!(worktree_label(None, true), "None · waits for a free worktree");
-        assert_eq!(worktree_label(None, false), "None · another item has its pool worktree");
+        let parked = worktree_label(None, false);
+        assert_eq!(parked, "None · another item took its worktree, or it is gone");
     }
 
     #[test]
