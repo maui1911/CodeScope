@@ -8,7 +8,7 @@ use codescope_core::board::dispatch_settings::{
     DEFAULT_SETUP_MINUTES, DispatchSettings, PhaseAgents, REPAIR_SKILL, SkillNames, WorktreePool,
     is_reviewer, is_skill_name, reviewers_in,
 };
-use codescope_core::board::setup::{LEAVE_SCRIPT, SETUP_SCRIPT, TAKE_SCRIPT};
+use codescope_core::board::setup::{LEAVE_SCRIPT, SETUP_SCRIPT, TAKE_SCRIPT, TEARDOWN_SCRIPT};
 use codescope_core::path_canon::paths_match;
 use codescope_core::projects::Project;
 use codescope_core::{ProjectsConfig, Theme};
@@ -34,6 +34,7 @@ enum Input {
     TakeCommand,
     LeaveCommand,
     SetupMinutes,
+    TeardownCommand,
     SetupInputs,
     Research,
     Implement,
@@ -42,11 +43,12 @@ enum Input {
     Reviewers,
 }
 
-const INPUTS: [Input; 10] = [
+const INPUTS: [Input; 11] = [
     Input::SetupCommand,
     Input::TakeCommand,
     Input::LeaveCommand,
     Input::SetupMinutes,
+    Input::TeardownCommand,
     Input::SetupInputs,
     Input::Research,
     Input::Implement,
@@ -80,6 +82,7 @@ impl Input {
             Input::TakeCommand => "Take command",
             Input::LeaveCommand => "Leave command",
             Input::SetupMinutes => "Stop after",
+            Input::TeardownCommand => "Teardown command",
             Input::SetupInputs => "Set up again when these change",
             Input::Research => "Research",
             Input::Implement => "Implementation",
@@ -95,6 +98,7 @@ impl Input {
             | Input::TakeCommand
             | Input::LeaveCommand
             | Input::SetupMinutes
+            | Input::TeardownCommand
             | Input::SetupInputs
             | Input::Reviewers => "",
             Input::Research => Round::Research.skill(),
@@ -109,7 +113,8 @@ impl Input {
             Input::SetupCommand
             | Input::TakeCommand
             | Input::LeaveCommand
-            | Input::SetupMinutes => 0,
+            | Input::SetupMinutes
+            | Input::TeardownCommand => 0,
             Input::SetupInputs => 1,
             Input::Research | Input::Implement | Input::AddressReview | Input::Repair => 3,
             Input::Reviewers => 4,
@@ -122,6 +127,7 @@ impl Input {
             Input::TakeCommand => "project-settings-take",
             Input::LeaveCommand => "project-settings-leave",
             Input::SetupMinutes => "project-settings-setup-minutes",
+            Input::TeardownCommand => "project-settings-teardown",
             Input::SetupInputs => "project-settings-setup-inputs",
             Input::Research => "project-settings-research",
             Input::Implement => "project-settings-implement",
@@ -258,7 +264,7 @@ pub(crate) struct ProjectSettingsDialogState {
     project_id: String,
     project_name: String,
     focused: Input,
-    fields: [TextField; 10],
+    fields: [TextField; 11],
     scroll: ScrollHandle,
     stored_commands: StoredCommands,
     pooled: bool,
@@ -298,6 +304,7 @@ fn pasted_line(input: Input, text: &str) -> Result<String, String> {
         Input::SetupCommand => ("setup", SETUP_SCRIPT),
         Input::TakeCommand => ("take", TAKE_SCRIPT),
         Input::LeaveCommand => ("leave", LEAVE_SCRIPT),
+        Input::TeardownCommand => ("teardown", TEARDOWN_SCRIPT),
         _ => return Err("A skill's name is one line.".to_string()),
     };
     Err(format!(
@@ -305,7 +312,7 @@ fn pasted_line(input: Input, text: &str) -> Result<String, String> {
     ))
 }
 
-fn fields_of(settings: &DispatchSettings) -> [TextField; 10] {
+fn fields_of(settings: &DispatchSettings) -> [TextField; 11] {
     let text = |value: &Option<String>| {
         TextField::with_text(value.as_deref().map(one_line).unwrap_or_default())
     };
@@ -317,6 +324,7 @@ fn fields_of(settings: &DispatchSettings) -> [TextField; 10] {
         text(&settings.take_command),
         text(&settings.leave_command),
         TextField::with_text(minutes.map(|minutes| minutes.to_string()).unwrap_or_default()),
+        text(&settings.teardown_command),
         TextField::with_text(inputs.unwrap_or_default()),
         text(&skills.research),
         text(&skills.implement),
@@ -326,12 +334,13 @@ fn fields_of(settings: &DispatchSettings) -> [TextField; 10] {
     ]
 }
 
-/// The take and leave commands as the project kept them, which may run over several lines.
+/// The commands as the project kept them, which may run over several lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StoredCommands {
     setup: Option<String>,
     take: Option<String>,
     leave: Option<String>,
+    teardown: Option<String>,
 }
 
 impl StoredCommands {
@@ -340,6 +349,7 @@ impl StoredCommands {
             setup: settings.setup_command.clone(),
             take: settings.take_command.clone(),
             leave: settings.leave_command.clone(),
+            teardown: settings.teardown_command.clone(),
         }
     }
 }
@@ -515,8 +525,11 @@ impl AppShell {
         let read = read_settings(texts, stored.setup.as_deref());
         let take = command_in(state.field(Input::TakeCommand).text(), stored.take.as_deref());
         let leave = command_in(state.field(Input::LeaveCommand).text(), stored.leave.as_deref());
+        let teardown =
+            command_in(state.field(Input::TeardownCommand).text(), stored.teardown.as_deref());
         let settings = match read.and_then(|settings| Ok((settings, pool?, minutes?))) {
             Ok((settings, pool, setup_minutes)) => DispatchSettings {
+                teardown_command: teardown,
                 agents: state.agents.clone(),
                 pool,
                 take_command: take,
@@ -627,8 +640,14 @@ impl AppShell {
             let focused = state.focused == input;
             let mut style = focused_caret_style(theme, blink_phase);
             style.show_caret = focused && blink_phase;
+            if focused {
+                style = style.typing(&state.focus_handle);
+            }
             let placeholder = match input {
-                Input::SetupCommand | Input::TakeCommand | Input::LeaveCommand => "Nothing runs",
+                Input::SetupCommand
+                | Input::TakeCommand
+                | Input::LeaveCommand
+                | Input::TeardownCommand => "Nothing runs",
                 Input::SetupMinutes => "30",
                 Input::SetupInputs => "Cargo.lock, package-lock.json",
                 Input::Reviewers => "Nobody is asked",
@@ -739,6 +758,12 @@ impl AppShell {
                  setup in a new worktree ({SETUP_SCRIPT}), the take each time an item takes a \
                  worktree ({TAKE_SCRIPT}), and the leave before the next item takes it and at \
                  cleanup ({LEAVE_SCRIPT}). Each stops after the minutes set here."
+            )))
+            .child(labelled(Input::TeardownCommand))
+            .child(hint(format!(
+                "Runs the same way, with no {TEARDOWN_SCRIPT} there, right before a worktree \
+                 where a setup ran is removed: to stop what the setup started. It stops after 5 \
+                 minutes."
             )));
 
         let check_row = |index: usize, choice: &WorktreeChoice| {
@@ -1332,6 +1357,23 @@ mod tests {
     }
 
     #[test]
+    fn the_teardown_command_shows_in_its_own_field_and_reads_back() {
+        let stored = "docker compose down\n  docker volume prune -f\n";
+        let settings = DispatchSettings {
+            teardown_command: Some(stored.into()),
+            ..DispatchSettings::default()
+        };
+        let fields = fields_of(&settings);
+        let shown = fields[Input::TeardownCommand.index()].text();
+        assert_eq!(shown, "docker compose down; docker volume prune -f");
+        assert_eq!(fields[Input::SetupCommand.index()].text(), "");
+        assert_eq!(command_in(shown, Some(stored)).as_deref(), Some(stored.trim()));
+        assert_eq!(command_in(" ", Some(stored)), None);
+        let pasted = pasted_line(Input::TeardownCommand, "a\nb").unwrap_err();
+        assert!(pasted.starts_with("The teardown command is one line"), "{pasted}");
+    }
+
+    #[test]
     fn a_paste_takes_one_line() {
         assert_eq!(pasted_line(Input::Research, "dig\r\n"), Ok("dig".to_string()));
         assert_eq!(pasted_line(Input::SetupCommand, "\n npm ci \n"), Ok("npm ci".to_string()));
@@ -1389,7 +1431,8 @@ mod tests {
     #[test]
     fn tab_goes_round_the_fields_both_ways() {
         assert_eq!(Input::SetupCommand.after(1), Input::TakeCommand);
-        assert_eq!(Input::SetupMinutes.after(1), Input::SetupInputs);
+        assert_eq!(Input::SetupMinutes.after(1), Input::TeardownCommand);
+        assert_eq!(Input::TeardownCommand.after(1), Input::SetupInputs);
         assert_eq!(Input::SetupInputs.after(1), Input::Research);
         assert_eq!(Input::Repair.after(1), Input::Reviewers);
         assert_eq!(Input::Reviewers.after(1), Input::SetupCommand);

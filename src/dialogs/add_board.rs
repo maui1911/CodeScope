@@ -271,7 +271,7 @@ impl AppShell {
             .child(render_input_content(
                 &state.url,
                 SharedString::from("https://github.com/users/<you>/projects/<number>"),
-                focused_caret_style(theme, self.text_blink_phase),
+                focused_caret_style(theme, self.text_blink_phase).typing(&state.focus_handle),
             ));
 
         let body = div()

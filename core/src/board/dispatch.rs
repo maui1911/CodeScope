@@ -45,7 +45,7 @@ const SKILL_FOLDERS: [&str; 6] = [
     ".opencode",
     ".github",
 ];
-const EXCLUDED_FILES: [&str; 12] = [
+const EXCLUDED_FILES: [&str; 15] = [
     "/.codescope/dispatch.md",
     "/.codescope/findings.md",
     "/.codescope/reply.md",
@@ -58,6 +58,9 @@ const EXCLUDED_FILES: [&str; 12] = [
     "/.codescope/leave.log",
     "/.codescope/.leave.ps1",
     "/.codescope/.leave.sh",
+    "/.codescope/teardown.log",
+    "/.codescope/.teardown.ps1",
+    "/.codescope/.teardown.sh",
 ];
 
 /// The last move of an item on one board, from its issue's timeline.
@@ -293,7 +296,7 @@ pub enum Hold {
     OtherProgram,
     /// The drive of the item's worktree has `free` bytes, less than a start needs.
     LowDiskSpace { free: u64, place: String },
-    /// Every worktree the project names for its dispatches (ADR-0037) is busy.
+    /// Every worktree the project names for its dispatches (ADR-0038) is busy.
     NoFreeWorktree,
 }
 
@@ -1320,7 +1323,7 @@ pub(crate) fn linked_part(worktree: &Path, relative: &str) -> Option<PathBuf> {
 pub enum Folder {
     /// One of its own: new, or already on its branch.
     Own,
-    /// A pool worktree (ADR-0037), which must be there: taken from the item it was on, which
+    /// A pool worktree (ADR-0038), which must be there: taken from the item it was on, which
     /// passes only without changes or files git doesn't ignore. The local branch is checked
     /// out as it is.
     Pool,
@@ -3688,8 +3691,9 @@ mod tests {
         assert_eq!(
             handover_exclude_lines(before_the_take).unwrap(),
             "/.codescope/take.log\n/.codescope/.take.ps1\n/.codescope/.take.sh\n\
-             /.codescope/leave.log\n/.codescope/.leave.ps1\n/.codescope/.leave.sh\n",
-            "a worktree set up before the take and leave gets only their lines"
+             /.codescope/leave.log\n/.codescope/.leave.ps1\n/.codescope/.leave.sh\n\
+             /.codescope/teardown.log\n/.codescope/.teardown.ps1\n/.codescope/.teardown.sh\n",
+            "a worktree set up before the take, leave and teardown gets only their lines"
         );
         assert_eq!(handover_exclude_lines("").unwrap(), all);
     }
@@ -3699,7 +3703,9 @@ mod tests {
                                 /.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
                                 /.codescope/take.log\n/.codescope/.take.ps1\n\
                                 /.codescope/.take.sh\n/.codescope/leave.log\n\
-                                /.codescope/.leave.ps1\n/.codescope/.leave.sh\n";
+                                /.codescope/.leave.ps1\n/.codescope/.leave.sh\n\
+                                /.codescope/teardown.log\n/.codescope/.teardown.ps1\n\
+                                /.codescope/.teardown.sh\n";
 
     #[test]
     fn excluding_the_handover_files_keeps_the_lines_already_there() {

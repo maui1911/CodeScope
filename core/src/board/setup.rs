@@ -1,9 +1,10 @@
-//! The setup, take and leave commands (ADR-0027, ADR-0037). A dispatch's new worktree runs the
-//! repository's own setup script, as the remote's default branch has it, or else the project's
-//! setup command, before its session gets the task; a pool worktree runs it again only once what
-//! it depends on changed. The take runs each time an item takes a worktree, after its branch is
-//! checked out, and the leave before the next item takes it or at cleanup, so the repository's
-//! tooling can start and stop what runs there.
+//! The setup, take, leave and teardown commands (ADR-0027, ADR-0037, ADR-0038). A dispatch's new
+//! worktree runs the repository's own setup script, as the remote's default branch has it, or else
+//! the project's setup command, before its session gets the task; a pool worktree runs it again
+//! only once what it depends on changed. The take runs each time an item takes a worktree, after
+//! its branch is checked out, and the leave before the next item takes it or at cleanup, so the
+//! repository's tooling can start and stop what runs there. The setup's counterpart, the
+//! teardown, runs the same way right before a worktree where a setup ran is removed.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -15,7 +16,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use super::dispatch::{Round, fetch_branch_head, linked_part, remote_default_branch};
+use super::dispatch::{
+    Round, exclude_handover_files, fetch_branch_head, linked_part, remote_default_branch,
+};
 use crate::git::run_git;
 use crate::process::no_window_command;
 
@@ -43,6 +46,14 @@ pub const SETUP_LOG: &str = ".codescope/setup.log";
 pub const TAKE_LOG: &str = ".codescope/take.log";
 /// Where the leave's output goes, relative to the worktree.
 pub const LEAVE_LOG: &str = ".codescope/leave.log";
+/// The teardown script this OS runs, relative to the repository.
+#[cfg(windows)]
+pub const TEARDOWN_SCRIPT: &str = ".codescope/teardown.ps1";
+/// The teardown script this OS runs, relative to the repository.
+#[cfg(not(windows))]
+pub const TEARDOWN_SCRIPT: &str = ".codescope/teardown.sh";
+/// Where the teardown's output goes, relative to the worktree.
+pub const TEARDOWN_LOG: &str = ".codescope/teardown.log";
 
 #[cfg(windows)]
 const SETUP_COPY: &str = ".codescope/.setup.ps1";
@@ -56,6 +67,10 @@ const TAKE_COPY: &str = ".codescope/.take.sh";
 const LEAVE_COPY: &str = ".codescope/.leave.ps1";
 #[cfg(not(windows))]
 const LEAVE_COPY: &str = ".codescope/.leave.sh";
+#[cfg(windows)]
+const TEARDOWN_COPY: &str = ".codescope/.teardown.ps1";
+#[cfg(not(windows))]
+const TEARDOWN_COPY: &str = ".codescope/.teardown.sh";
 // Windows PowerShell 5.1 reads a script without a BOM in the ANSI code page.
 #[cfg(windows)]
 const COMMAND_ENCODING_MARK: &str = "\u{feff}";
@@ -63,6 +78,9 @@ const COMMAND_ENCODING_MARK: &str = "\u{feff}";
 const COMMAND_ENCODING_MARK: &str = "";
 const SETUP_DONE: &str = "codescope-setup-done";
 const TAKEN: &str = "codescope-taken";
+const SETUP_REMOTE: &str = "codescope-setup-remote";
+const TORN_DOWN: &str = "codescope-torn-down";
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SETUP_POLL: Duration = Duration::from_millis(200);
 const TAIL_LINES: usize = 2;
 const TAIL_LINE_CHARS: usize = 200;
@@ -98,8 +116,26 @@ pub fn run_pool_setup(
     run_setup_within(repo, worktree, remote, command, Some(inputs), limit)
 }
 
-/// Stop every setup, take and leave still running, with all it started; for when CodeScope
-/// quits.
+/// What a teardown goes by besides its worktree; each part may be left out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Teardown<'a> {
+    /// The remote whose default branch has the script; left out, the one the setup ran from.
+    pub remote: Option<&'a str>,
+    /// The project's teardown command, for a default branch without a teardown script.
+    pub command: Option<&'a str>,
+}
+
+/// Run the teardown script of the remote's default branch in `worktree` of `repo` before it is
+/// removed, or the project's command when that branch has none, with the output in
+/// [`TEARDOWN_LOG`]; nothing in a worktree where no setup ran. Out of reach, the remote's
+/// default branch as last fetched counts. Afterwards the worktree counts as not set up, so a
+/// setup runs there again. Stopped after 5 minutes; an error says why it failed.
+pub fn run_teardown(repo: &Path, worktree: &Path, teardown: Teardown<'_>) -> Result<()> {
+    run_teardown_within(repo, worktree, teardown, TEARDOWN_TIMEOUT)
+}
+
+/// Stop every setup, take, leave and teardown still running, with all it started; for when
+/// CodeScope quits.
 pub fn stop_running_setups() {
     let running = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(PoisonError::into_inner));
     for pid in running {
@@ -107,7 +143,7 @@ pub fn stop_running_setups() {
     }
 }
 
-/// The take and leave commands a project sets (ADR-0037), for a repository whose default branch
+/// The take and leave commands a project sets (ADR-0038), for a repository whose default branch
 /// has no take or leave script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakeLeave {
@@ -255,6 +291,7 @@ enum Step {
     Setup,
     Take,
     Leave,
+    Teardown,
 }
 
 impl Step {
@@ -263,6 +300,7 @@ impl Step {
             Step::Setup => SETUP_SCRIPT,
             Step::Take => TAKE_SCRIPT,
             Step::Leave => LEAVE_SCRIPT,
+            Step::Teardown => TEARDOWN_SCRIPT,
         }
     }
 
@@ -271,6 +309,7 @@ impl Step {
             Step::Setup => SETUP_COPY,
             Step::Take => TAKE_COPY,
             Step::Leave => LEAVE_COPY,
+            Step::Teardown => TEARDOWN_COPY,
         }
     }
 
@@ -279,6 +318,7 @@ impl Step {
             Step::Setup => SETUP_LOG,
             Step::Take => TAKE_LOG,
             Step::Leave => LEAVE_LOG,
+            Step::Teardown => TEARDOWN_LOG,
         }
     }
 
@@ -287,7 +327,13 @@ impl Step {
             Step::Setup => "the setup command",
             Step::Take => "the take command",
             Step::Leave => "the leave command",
+            Step::Teardown => "the teardown command",
         }
+    }
+
+    /// Whether the log is still there to read once it ran; a teardown's goes with its worktree.
+    fn log_stays(self) -> bool {
+        self != Step::Teardown
     }
 }
 
@@ -329,8 +375,14 @@ fn source_of(
 ) -> Result<Option<Source>> {
     let default_branch = remote_default_branch(repo, remote)?;
     let base = fetch_branch_head(repo, remote, &default_branch)?;
+    source_at(repo, &base, step, command)
+}
+
+/// The script `step` has on the default branch at `base`, or else `command`; `None` when neither
+/// is there.
+fn source_at(repo: &Path, base: &str, step: Step, command: Option<&str>) -> Result<Option<Source>> {
     let command = command.map(str::trim).filter(|command| !command.is_empty());
-    Ok(match (script_at(repo, &base, step.script())?, command) {
+    Ok(match (script_at(repo, base, step.script())?, command) {
         (Some(blob), _) => Some(Source::Script { blob }),
         (None, Some(command)) => Some(Source::Command(command.to_string())),
         (None, None) => None,
@@ -357,9 +409,9 @@ fn run_source(
     let _ = std::fs::remove_file(&copy);
     match ran? {
         Ran::Exited(status) if status.success() => Ok(()),
-        Ran::Exited(status) => Err(failed(worktree, log, name, &exit_text(status))),
+        Ran::Exited(status) => Err(failed(worktree, step, name, &exit_text(status))),
         Ran::Stopped => {
-            Err(failed(worktree, log, name, &format!("was stopped after {}", duration(limit))))
+            Err(failed(worktree, step, name, &format!("was stopped after {}", duration(limit))))
         }
     }
 }
@@ -375,7 +427,8 @@ fn run_setup_within(
     let Some(source) = source_of(repo, remote, Step::Setup, command)? else {
         return Ok(());
     };
-    let done = git_dir(worktree)?.join(SETUP_DONE);
+    let git_dir = git_dir(worktree)?;
+    let done = git_dir.join(SETUP_DONE);
     let ran_for = match inputs {
         Some(inputs) => source.ran_for(&inputs_at_head(worktree, inputs)),
         None => {
@@ -386,9 +439,85 @@ fn run_setup_within(
     if std::fs::read_to_string(&done).is_ok_and(|ran| ran.trim() == ran_for) {
         return Ok(());
     }
+    // The teardown takes its script from this remote too, and runs again after this setup.
+    let _ = std::fs::write(git_dir.join(SETUP_REMOTE), remote);
+    let _ = std::fs::remove_file(git_dir.join(TORN_DOWN));
     run_source(repo, worktree, Step::Setup, &source, &[], limit)?;
     let _ = std::fs::write(&done, &ran_for);
     Ok(())
+}
+
+fn run_teardown_within(
+    repo: &Path,
+    worktree: &Path,
+    teardown: Teardown<'_>,
+    limit: Duration,
+) -> Result<()> {
+    if linked_part(worktree, SETUP_LOG).is_some() || !worktree.join(SETUP_LOG).is_file() {
+        return Ok(());
+    }
+    // A folder git let go of, or one inside another repository, is no worktree to tear down.
+    let Some(git_dir) = own_git_dir(worktree) else {
+        return Ok(());
+    };
+    let torn_down = git_dir.join(TORN_DOWN);
+    if torn_down.exists() {
+        return Ok(());
+    }
+    let remote = match teardown.remote {
+        Some(remote) => remote.to_string(),
+        None => setup_remote(repo, &git_dir)?,
+    };
+    let base = default_branch_head(repo, &remote)?;
+    let Some(source) = source_at(repo, &base, Step::Teardown, teardown.command)? else {
+        return Ok(());
+    };
+    // A worktree set up by an older build excludes the setup's files but not these.
+    exclude_handover_files(worktree)?;
+    let _ = std::fs::remove_file(git_dir.join(SETUP_DONE));
+    // Once, whatever it did: a removal that fails after it doesn't run it again on each retry.
+    let ran = run_source(repo, worktree, Step::Teardown, &source, &[], limit);
+    let _ = std::fs::write(&torn_down, "");
+    ran
+}
+
+/// The git folder of `worktree` when git knows it as a worktree at that very path.
+fn own_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let top = run_git(worktree, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let worktree_text = worktree.to_string_lossy();
+    crate::path_canon::paths_match(&top, &worktree_text).then_some(())?;
+    git_dir(worktree).ok()
+}
+
+/// The remote a setup in the worktree of `git_dir` ran from, while the repository still has it;
+/// for one set up before CodeScope kept that, the repository's only remote, or else `origin`.
+fn setup_remote(repo: &Path, git_dir: &Path) -> Result<String> {
+    let listed = run_git(repo, &["remote"])?;
+    let text = String::from_utf8_lossy(&listed.stdout);
+    let remotes: Vec<&str> = text.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+    let kept = std::fs::read_to_string(git_dir.join(SETUP_REMOTE)).unwrap_or_default();
+    if remotes.contains(&kept.trim()) {
+        return Ok(kept.trim().to_string());
+    }
+    match remotes.as_slice() {
+        [only] => Ok(only.to_string()),
+        _ if remotes.contains(&"origin") => Ok("origin".to_string()),
+        _ => bail!("can't tell which remote's default branch has the teardown script"),
+    }
+}
+
+/// The head of `remote`'s default branch, fetched now; out of reach, as last fetched.
+fn default_branch_head(repo: &Path, remote: &str) -> Result<String> {
+    let fetched = remote_default_branch(repo, remote)
+        .and_then(|branch| fetch_branch_head(repo, remote, &branch));
+    fetched.or_else(|err| {
+        let known = format!("refs/remotes/{remote}/HEAD");
+        match run_git(repo, &["rev-parse", "--verify", "--quiet", &known]) {
+            Ok(output) => Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Err(_) => Err(err),
+        }
+    })
 }
 
 fn inputs_at_head(worktree: &Path, inputs: &[String]) -> String {
@@ -605,7 +734,8 @@ fn sentence(name: &str) -> String {
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
-fn failed(worktree: &Path, log: &str, name: &str, what: &str) -> anyhow::Error {
+fn failed(worktree: &Path, step: Step, name: &str, what: &str) -> anyhow::Error {
+    let log = step.log();
     let text = match linked_part(worktree, log) {
         Some(_) => String::new(),
         None => log_tail(&worktree.join(log)),
@@ -619,7 +749,8 @@ fn failed(worktree: &Path, log: &str, name: &str, what: &str) -> anyhow::Error {
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join(" · ");
     let tail = if tail.is_empty() { String::new() } else { format!(": {tail}") };
     let name = sentence(name);
-    anyhow!("{name} {what}{tail} (see {log})")
+    let see = if step.log_stays() { format!(" (see {log})") } else { String::new() };
+    anyhow!("{name} {what}{tail}{see}")
 }
 
 fn log_tail(path: &Path) -> String {
@@ -1180,6 +1311,194 @@ mod tests {
         let limit = Duration::from_secs(3);
         let err =
             run_setup_within(&repos.repo, &repos.worktree, "origin", None, None, limit).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let message = format!("{err:#}");
+        assert!(message.contains("was stopped after 3 s"), "{message}");
+    }
+
+    fn write_teardown(folder: &Path, powershell: &str, shell: &str) {
+        let scripts = folder.join(".codescope");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("teardown.ps1"), powershell).unwrap();
+        std::fs::write(scripts.join("teardown.sh"), shell).unwrap();
+        git(folder, &["add", ".codescope"]);
+        git(folder, &["commit", "-q", "-m", "teardown"]);
+    }
+
+    /// A setup that writes `.env`, and a teardown that copies it to `torn.txt` next to the
+    /// worktree, with the worktree's path after it.
+    fn set_up_with_teardown(repos: &Repos) {
+        write_setup(
+            &repos.upstream,
+            "Set-Content -NoNewline -Path .env -Value stack\n",
+            "printf stack > .env\n",
+        );
+        write_teardown(
+            &repos.upstream,
+            "Set-Content -NoNewline -Path ../torn.txt \
+             -Value ((Get-Content -Raw .env) + ' ' + $env:CODESCOPE_WORKTREE)\n",
+            "printf '%s %s' \"$(cat .env)\" \"$CODESCOPE_WORKTREE\" > ../torn.txt\n",
+        );
+        exclude_handover_files(&repos.worktree).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+    }
+
+    fn torn(repos: &Repos) -> Option<String> {
+        std::fs::read_to_string(repos.worktree.with_file_name("torn.txt")).ok()
+    }
+
+    fn no_teardown() -> Teardown<'static> {
+        Teardown::default()
+    }
+
+    #[test]
+    fn a_teardown_runs_the_default_branch_s_script_in_the_worktree() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        let worktree = repos.worktree.to_string_lossy();
+        assert_eq!(torn(&repos), Some(format!("stack {worktree}")), "it read the worktree's .env");
+        assert!(repos.worktree.join(TEARDOWN_LOG).exists());
+        let status = git(&repos.worktree, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(status, "?? .env", "the log stays out of git");
+        assert!(!repos.worktree.join(TEARDOWN_COPY).exists(), "its copy is gone");
+    }
+
+    #[test]
+    fn a_worktree_where_no_setup_ran_gets_no_teardown() {
+        let Some(repos) = repos() else { return };
+        write_teardown(&repos.upstream, "Set-Content -Path ../torn.txt -Value x\n", "echo x > ../torn.txt\n");
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert_eq!(torn(&repos), None);
+        assert!(!repos.worktree.join(TEARDOWN_LOG).exists());
+    }
+
+    #[test]
+    fn without_a_teardown_script_the_project_s_command_runs() {
+        let Some(repos) = repos() else { return };
+        let (powershell, shell) = writes("ran.txt");
+        let command = this_os(&powershell, &shell);
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(command), LIMIT).unwrap();
+        let teardown_command =
+            this_os("Set-Content -Path ../torn.txt -Value x", "echo x > ../torn.txt");
+        let teardown = Teardown {
+            command: Some(teardown_command),
+            ..Teardown::default()
+        };
+        run_teardown(&repos.repo, &repos.worktree, teardown).unwrap();
+        assert!(torn(&repos).is_some());
+    }
+
+    #[test]
+    fn a_worktree_set_up_before_its_remote_was_kept_tears_down_from_origin() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        let git_dir = git_dir(&repos.worktree).unwrap();
+        std::fs::remove_file(git_dir.join(SETUP_REMOTE)).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert!(torn(&repos).is_some());
+    }
+
+    #[test]
+    fn a_teardown_with_the_remote_out_of_reach_runs_the_script_last_fetched() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        std::fs::rename(&repos.upstream, repos.upstream.with_file_name("gone")).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert!(torn(&repos).is_some());
+    }
+
+    #[test]
+    fn a_failed_teardown_says_why_and_the_next_setup_runs_again() {
+        let Some(repos) = repos() else { return };
+        write_setup(
+            &repos.upstream,
+            "Add-Content -Path ../count.txt -Value one\n",
+            "echo one >> ../count.txt\n",
+        );
+        write_teardown(&repos.upstream, "Write-Output 'compose down failed'\nexit 3\n", "echo 'compose down failed'\nexit 3\n");
+        git(&repos.worktree, &["fetch", "-q", "origin"]);
+        git(&repos.worktree, &["merge", "-q", "--ff-only", "origin/main"]);
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        let err = run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.starts_with(".codescope/teardown."), "{message}");
+        assert!(message.contains("exited with 3: compose down failed"), "{message}");
+        assert!(!message.contains("(see"), "its log goes with the worktree: {message}");
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        let count = std::fs::read_to_string(repos.worktree.with_file_name("count.txt")).unwrap();
+        assert_eq!(count.lines().count(), 2, "a torn-down worktree isn't set up anymore");
+    }
+
+    #[test]
+    fn a_teardown_runs_once_until_the_next_setup() {
+        let Some(repos) = repos() else { return };
+        write_setup(&repos.upstream, "Set-Content -Path ran.txt -Value x\n", "echo x > ran.txt\n");
+        write_teardown(
+            &repos.upstream,
+            "Add-Content -Path ../torn.txt -Value down\n",
+            "echo down >> ../torn.txt\n",
+        );
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert_eq!(torn(&repos).unwrap().lines().count(), 1, "a retried removal");
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert_eq!(torn(&repos).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn without_a_teardown_the_worktree_stays_set_up() {
+        let Some(repos) = repos() else { return };
+        write_setup(
+            &repos.upstream,
+            "Add-Content -Path ../count.txt -Value one\n",
+            "echo one >> ../count.txt\n",
+        );
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        let count = std::fs::read_to_string(repos.worktree.with_file_name("count.txt")).unwrap();
+        assert_eq!(count.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_kept_remote_the_repository_doesn_t_have_counts_for_nothing() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        let git_dir = git_dir(&repos.worktree).unwrap();
+        std::fs::write(git_dir.join(SETUP_REMOTE), "--upload-pack=evil").unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert!(torn(&repos).is_some(), "it tore down from origin");
+    }
+
+    #[test]
+    fn a_folder_that_is_no_worktree_gets_no_teardown() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        let folder = repos.repo.with_file_name("plain");
+        std::fs::create_dir_all(folder.join(".codescope")).unwrap();
+        std::fs::write(folder.join(SETUP_LOG), "set up").unwrap();
+        run_teardown(&repos.repo, &folder, no_teardown()).unwrap();
+        let inside = repos.repo.join("inside");
+        std::fs::create_dir_all(inside.join(".codescope")).unwrap();
+        std::fs::write(inside.join(SETUP_LOG), "set up").unwrap();
+        run_teardown(&repos.repo, &inside, no_teardown()).unwrap();
+        assert_eq!(torn(&repos), None);
+        assert!(!repos.repo.with_file_name("torn.txt").exists());
+    }
+
+    #[test]
+    fn a_teardown_that_hangs_is_stopped() {
+        let Some(repos) = repos() else { return };
+        write_setup(&repos.upstream, "Set-Content -Path ran.txt -Value x\n", "echo x > ran.txt\n");
+        write_teardown(&repos.upstream, "Start-Sleep -Seconds 60\n", "sleep 60\n");
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        let started = Instant::now();
+        let limit = Duration::from_secs(3);
+        let err = run_teardown_within(&repos.repo, &repos.worktree, no_teardown(), limit)
+            .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(30));
         let message = format!("{err:#}");
         assert!(message.contains("was stopped after 3 s"), "{message}");

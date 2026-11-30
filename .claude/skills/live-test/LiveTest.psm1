@@ -40,6 +40,7 @@ $WM_LBUTTONUP = 0x0202
 $WM_RBUTTONDOWN = 0x0204
 $WM_RBUTTONUP = 0x0205
 $WM_MOUSEWHEEL = 0x020A
+$WM_CHAR = 0x0102
 $PW_RENDERFULLCONTENT = 2
 $VK_MENU = 0x12
 $KEYEVENTF_KEYUP = 0x2
@@ -319,6 +320,26 @@ function Send-LiveWheel {
     Start-Sleep -Milliseconds $SettleMilliseconds
 }
 
+function Send-LiveText {
+    <#
+    .SYNOPSIS
+    Types text into the slot's focused text field without focusing the window: one WM_CHAR per
+    UTF-16 unit, which the field's input handler takes as a key press (#596). Click the field
+    first. A terminal tab takes no posted text.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Slot,
+        [Parameter(Mandatory)][string]$Text,
+        [int]$SettleMilliseconds = 300
+    )
+    $window = Get-LiveWindow $Slot
+    foreach ($unit in $Text.ToCharArray()) {
+        [void][LiveTest.Native]::PostMessage($window.Handle, $WM_CHAR, [IntPtr][int]$unit, [IntPtr]1)
+        Start-Sleep -Milliseconds 10
+    }
+    Start-Sleep -Milliseconds $SettleMilliseconds
+}
+
 function Save-LiveShot {
     <#
     .SYNOPSIS
@@ -438,4 +459,5 @@ function Stop-LiveSlot {
 }
 
 Export-ModuleMember -Function Get-LiveSlotFolders, New-LiveProjects, Start-LiveSlot, Get-LiveWindow,
-    Restore-LiveForeground, Send-LiveClick, Send-LiveWheel, Save-LiveShot, Find-LiveInk, Open-LiveTab, Stop-LiveSlot
+    Restore-LiveForeground, Send-LiveClick, Send-LiveWheel, Send-LiveText, Save-LiveShot, Find-LiveInk,
+    Open-LiveTab, Stop-LiveSlot

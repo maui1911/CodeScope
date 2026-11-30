@@ -454,7 +454,7 @@ impl AppShell {
             .child(render_input_content(
                 &state.name,
                 SharedString::from("(empty)"),
-                focused_caret_style(theme, blink_phase),
+                focused_caret_style(theme, blink_phase).typing(&focus_handle),
             ));
 
         let body = div()

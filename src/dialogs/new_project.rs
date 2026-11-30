@@ -913,6 +913,9 @@ impl Sidebar {
             // the field receiving keystrokes should advertise itself
             // with a caret bar.
             style.show_caret = is_focused && blink_phase;
+            if is_focused {
+                style = style.typing(&focus_handle);
+            }
             div()
                 .id(id)
                 .px_3()

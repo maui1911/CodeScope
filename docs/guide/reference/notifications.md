@@ -47,6 +47,7 @@ text ends with *Couldn't move it to Needs decision:* and the reason.
 | Draft PR #N updated | It moves to In review once it is marked ready. | [Draft pull request, moves once ready](card-states.md#draft-pull-request-moves-once-ready) |
 | Findings on #N can't be posted yet | `<problems>`. Fix .codescope/findings.md, or have its session fix it. | [Findings incomplete](card-states.md#findings-incomplete) |
 | The reply on #N can't be posted yet | `<problems>`. Fix .codescope/reply.md, or have its session fix it. | [Reply incomplete](card-states.md#reply-incomplete) |
+| The teardown of #N failed | `<why>`. What its setup started may still run. | Cleanup removed its worktree although the [teardown](../how-to/project-settings.md#stop-what-the-setup-started) failed or was stopped after 5 minutes. |
 
 A choice before a round can start (the first three rows) rings once per move. *Starts wait for
 space* rings once for a drive, and again only after a start found room there. A round that stops
@@ -134,9 +135,10 @@ attention in a tab, and a new CodeScope release. See
 
 | Toast | Says |
 | --- | --- |
-| Cleaned up #N | *Removed its worktree and the branch `<branch>`*, and whether the branch on GitHub went too. |
+| Cleaned up #N | *Removed its worktree and the branch `<branch>`*, and whether the branch on GitHub went too. *Its teardown failed.* when it did, with the reason in the bell. |
 | Kept the worktree of #N | *It has uncommitted changes.* or *Its branch has commits that neither the merge nor the default branch holds.* |
 | Couldn't clean up #N | git's error. |
+| The teardown in `<worktree>` failed | Why, after *Remove worktree…* in the sidebar. The worktree goes anyway. |
 | Couldn't move #N back to Todo | GitHub's error, after *Move back to Todo* in the drawer. |
 | Couldn't remove the board | The reason. |
 | Can't open project settings | *Couldn't read projects.json:* and the reason. |

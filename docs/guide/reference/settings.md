@@ -62,6 +62,7 @@ empty keeps the default.
 | SETUP | Take command | `takeCommand` | Nothing runs | Runs each time an item takes a worktree, after the setup, when the default branch has no take script. See [Run a script each time an item takes a worktree](../how-to/project-settings.md#run-a-script-each-time-an-item-takes-a-worktree). |
 | SETUP | Leave command | `leaveCommand` | Nothing runs | Runs before the next item takes the worktree, and at the item's cleanup, when the default branch has no leave script. |
 | SETUP | Stop after … minutes | `setupMinutes` | 30 | How long the setup, the take and the leave may each run before they stop the round. 1 to 1440. |
+| SETUP | Teardown command | `teardownCommand` | Nothing runs | Runs the same way right before a worktree where a setup ran is removed, when the default branch has no teardown script. |
 | WORKTREES | A new worktree per item, or These worktrees | `pool.worktrees` | A new worktree per item | The worktrees the project's dispatches take turns in, in order. See [Dispatch into worktrees you already have](../how-to/project-settings.md#dispatch-into-worktrees-you-already-have). |
 | WORKTREES | Set up again when these change | `pool.setupInputs` | Only a changed setup runs again | Files and folders, relative to the repository, whose change at a named worktree's commit runs its setup again. |
 | AGENTS | Research | `agents.research` | Project's agent | The CLI that runs the research round. |
@@ -110,3 +111,4 @@ A built-in profile you only gave arguments keeps following CodeScope.
 | 3 min | How long a session goes mid-turn with nothing new before it [may be waiting for you](card-states.md#may-be-waiting-for-you). |
 | 2 | Repairs in a row before the card says [Failed after two repairs](card-states.md#failed-after-two-repairs). |
 | 30 min | How long a setup, take or leave may run before it stops the round, unless the project sets its own minutes. |
+| 5 min | How long a teardown may run before it is stopped and its worktree goes anyway. |

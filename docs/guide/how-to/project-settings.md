@@ -50,6 +50,47 @@ When you can't add a script to the repository:
 It runs the same way, but only in your CodeScope, and only when the default branch has no setup
 script. It runs again in a worktree once you change it.
 
+## Stop what the setup started
+
+A setup can start things that live outside the worktree, such as a Docker Compose stack, a dev
+server or a local service. Removing the worktree's folder leaves those running. A teardown script
+stops them:
+
+1. Add `.codescope/teardown.ps1` for Windows, `.codescope/teardown.sh` for macOS and Linux, or
+   both, next to the setup script. For example:
+
+   ```powershell
+   docker compose -p "app-$(Split-Path -Leaf $env:CODESCOPE_WORKTREE)" down --volumes
+   ```
+
+2. Merge it into the default branch.
+
+CodeScope runs it right before it removes a worktree where a setup ran: when cleanup removes a
+dispatch's worktree, after the item's [leave](#run-a-script-each-time-an-item-takes-a-worktree),
+and when you choose *Remove worktree…* in the sidebar. It runs in the worktree while that is still
+there, so it can read the worktree's own files, such as a `.env`, with the same variables as the
+setup, and the output in `.codescope/teardown.log`.
+
+A teardown that fails, or runs longer than 5 minutes, is stopped and the worktree goes anyway.
+After cleanup the bell says
+[The teardown of #N failed](../reference/notifications.md#a-dispatch-needs-you), with the last
+lines of its output, and the *Cleaned up* toast says the teardown failed; after *Remove worktree…*
+a toast says it. Whatever the setup started may then still run, so look after it by hand. A
+teardown runs once per setup: it isn't tried again, even when the removal is.
+
+Like the setup's, what the teardown writes in the worktree should be ignored by git: a new file
+that git doesn't ignore, or a changed one, keeps the worktree.
+
+No teardown runs:
+
+- in a worktree where no setup ran, such as one you made yourself;
+- when a [worktree you named](#dispatch-into-worktrees-you-already-have) goes to the next item, so
+  its stack stays warm;
+- when you remove a project from CodeScope, which leaves its folders on disk.
+
+Without a script in the repository, *Teardown command* under *SETUP* in *Project settings…* runs
+instead, as the setup command does.
+
 ## Run a script each time an item takes a worktree
 
 A take script runs each time an item takes a worktree, after its branch is checked out and after

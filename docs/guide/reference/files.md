@@ -15,6 +15,8 @@ The files CodeScope and the agent use in a dispatch's worktree, and in CodeScope
 | `.codescope/.take.ps1`, `.codescope/.take.sh` | CodeScope | PowerShell or `sh` | The copy of the take script that runs. |
 | `.codescope/leave.log` | the leave | you | The output of the leave script or the leave command. |
 | `.codescope/.leave.ps1`, `.codescope/.leave.sh` | CodeScope | PowerShell or `sh` | The copy of the leave script that runs. |
+| `.codescope/teardown.log` | the teardown | nobody | The output of the teardown script or the teardown command. It goes with the worktree, so its last lines are in the bell or the toast when the teardown fails. |
+| `.codescope/.teardown.ps1`, `.codescope/.teardown.sh` | CodeScope | PowerShell or `sh` | The copy of the teardown script that runs. |
 
 CodeScope adds all of these to the worktree's `.git/info/exclude`, so they don't make the worktree
 dirty and never end up in a commit.
@@ -33,6 +35,8 @@ spells the shape out for the agent, and the [board protocol](../../board-protoco
 | `.codescope/setup.sh` | The setup script on macOS and Linux. Runs with `sh -e`, or with the interpreter its shebang names. |
 | `.codescope/take.ps1`, `.codescope/take.sh` | The take script. Runs each time an item takes a worktree, after the setup. |
 | `.codescope/leave.ps1`, `.codescope/leave.sh` | The leave script. Runs before the next item takes the worktree, and at the item's cleanup. |
+| `.codescope/teardown.ps1` | The teardown script on Windows. Runs with PowerShell right before a worktree where a setup ran is removed. |
+| `.codescope/teardown.sh` | The teardown script on macOS and Linux. Runs as the setup script does. |
 
 These scripts always come from the remote's default branch, never from the item's branch, so a
 pull request can't change what runs on your computer. They run with `CODESCOPE_PROJECT` and
@@ -40,6 +44,10 @@ pull request can't change what runs on your computer. They run with `CODESCOPE_P
 the same setup script at the same commit doesn't run it again. What the scripts make should be
 ignored by git, or cleanup keeps the worktree for it. See
 [Set up a project for dispatch](../how-to/project-settings.md).
+
+The teardown script comes from the default branch too, with the same variables set, and runs in
+the worktree while it is still there, so it can read the worktree's own files, such as a `.env`.
+See [Stop what the setup started](../how-to/project-settings.md#stop-what-the-setup-started).
 
 ## Skills
 

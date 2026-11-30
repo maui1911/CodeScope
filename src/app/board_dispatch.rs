@@ -123,7 +123,7 @@ pub(crate) struct DispatchState {
     starting: HashMap<String, Round>,
     /// Items of `starting` whose new worktree runs its setup.
     setting_up: HashSet<String>,
-    /// Item id → the pool worktree its start, repair or reply is taking (ADR-0037), until its
+    /// Item id → the pool worktree its start, repair or reply is taking (ADR-0038), until its
     /// dispatch is kept on that worktree's row.
     taking: HashMap<String, PathBuf>,
     /// Items whose repair or reply waits for a free pool worktree.
@@ -1240,7 +1240,7 @@ struct Place {
     parked: bool,
 }
 
-/// The pool worktree a start takes (ADR-0037).
+/// The pool worktree a start takes (ADR-0038).
 #[derive(Clone)]
 struct PoolPlace {
     /// Its place in the project's list, from 1.
@@ -2008,7 +2008,7 @@ impl AppShell {
     }
 
     /// Every dispatch with its project, the worktree it holds and its branch: `None` for one whose
-    /// worktree went to another item or is gone (ADR-0037).
+    /// worktree went to another item or is gone (ADR-0038).
     fn dispatch_records(
         &self,
         cx: &App,
@@ -2032,7 +2032,7 @@ impl AppShell {
     }
 
     /// Where the next round of `item` works: the worktree its dispatch holds; else, for a project
-    /// that names its worktrees (ADR-0037), a free one that `claimed` doesn't hold, or the hold
+    /// that names its worktrees (ADR-0038), a free one that `claimed` doesn't hold, or the hold
     /// while none is free; else a new worktree named for its branch.
     fn place_of(
         &self,

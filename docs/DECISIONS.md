@@ -1644,7 +1644,7 @@ background executor.
 ## ADR-0033 — A project's dispatches can take turns in a pool of worktrees
 
 **Date:** 2026-11-30
-**Status:** Superseded in part by ADR-0037
+**Status:** Superseded in part by ADR-0038
 
 ADR-0027 gives every dispatch a new worktree of its own and removes it
 at cleanup. In a repository whose build takes many minutes from
@@ -1880,7 +1880,74 @@ task use `gt` alone; `tea` is not a fallback.
   body, a paged read and a missing account), since no board existed
   there to dispatch from.
 
-## ADR-0037 — Dispatches take turns in worktrees the person names, with take and leave
+## ADR-0037 — A worktree where a setup ran is torn down before it goes
+
+**Date:** 2026-11-30
+**Status:** Superseded in part by ADR-0038
+
+The setup of ADR-0027 can start things that live outside the worktree:
+a Docker Compose stack with its container, network and volume, a dev
+server, a local service. Cleanup removes the folder, but what the setup
+started keeps running and holding disk space, and a repository had no
+way to say how to stop it. A repository worked around it by pruning
+stacks whose folder was gone at the start of its next setup: garbage
+collection on the next dispatch, never when no dispatch came (#598).
+
+**Decision:** a teardown, the setup's counterpart, runs right before
+CodeScope removes a worktree where a setup ran.
+
+* **Source.** `.codescope/teardown.ps1` on Windows and
+  `.codescope/teardown.sh` elsewhere, from the remote's default branch
+  as the setup script is, or else the project's *Teardown command*
+  (`teardownCommand`). It runs the same way: a copy in `.codescope/`,
+  `CODESCOPE_PROJECT`, `CODESCOPE_WORKTREE` and, in a pool worktree,
+  `CODESCOPE_POOL_INDEX` set, the output in `.codescope/teardown.log`,
+  and the worktree still on disk so the script can read its `.env`.
+* **Which remote.** Cleanup passes the dispatch's remote. *Remove
+  worktree…* doesn't know it, so the setup now keeps the remote it ran
+  from in the worktree's git folder (`codescope-setup-remote`), used
+  only while the repository still has a remote of that name; a
+  worktree set up by an older build falls back to the repository's
+  only remote, else `origin`. Out of reach, the default branch as last
+  fetched counts, so an offline removal still tears down.
+* **Only in a worktree git knows.** A folder git let go of, or one
+  inside another repository, gets no teardown.
+* **Where a setup ran** means `.codescope/setup.log` is there, failed
+  setups included, since a failed setup may have started half a stack.
+  A worktree you made yourself has none and gets no teardown.
+* **When.** Cleanup (ADR-0027) once nothing in the worktree is its own,
+  and *Remove worktree…* in the sidebar: before the first remove when
+  the worktree is clean, before the forced remove otherwise. Not when a
+  pool worktree (ADR-0033) goes to the next item, whose stack is meant
+  to stay warm, and not when a project is removed, which leaves every
+  folder on disk. CodeScope never removes a pool worktree by itself, so
+  *Remove worktree…* is how a pool worktree's stack ends.
+* **Never in the way.** A teardown that fails, or runs past 5 minutes,
+  is stopped and the removal goes on. Cleanup rings the *A dispatch
+  needs you* bell, *The teardown of #N failed*, with the end of the
+  log, since the log goes with the worktree, and the *Cleaned up #N*
+  toast says it too, for whoever turned that bell off; *Remove
+  worktree…* toasts it.
+* **Once per setup.** A teardown that ran, whatever it did, leaves
+  `codescope-torn-down` in the git folder and the worktree no longer
+  counts as set up, so a removal that keeps failing doesn't run it on
+  every retry, and a worktree that stays runs its setup again on its
+  next round, which runs the teardown again later. Without a teardown
+  the worktree stays set up.
+
+**Consequences:**
+
+* A teardown that leaves an untracked file that git doesn't ignore, or
+  changes a tracked one, makes the remove without `--force` refuse, and
+  cleanup keeps the worktree for those changes.
+* A failed teardown isn't tried again before the next setup: the bell
+  or the toast is the one chance to notice.
+* *Remove worktree…* can now take up to 5 minutes before git runs, with
+  nothing on the row to say so.
+* The teardown's own log is gone once the worktree is; only the two
+  last lines reach the bell or the toast.
+
+## ADR-0038 — Dispatches take turns in worktrees the person names, with take and leave
 
 **Date:** 2026-11-30
 **Status:** Accepted
@@ -1928,6 +1995,11 @@ turns in existing worktrees the person names in *Project settings…*
   ADR-0033, setup when its stamp changed, take.
 * **Minutes** (B3): `setupMinutes` per project, default 30, limits the
   setup, the take and the leave each.
+* **The teardown** of ADR-0037 runs after the leave when cleanup
+  removes a worktree, so the item's leave still finds what the setup
+  started. It keeps its own 5 minutes and, like the setup, gets no
+  `CODESCOPE_POOL_INDEX`. CodeScope never removes a named worktree, so
+  only *Remove worktree…* tears one down.
 * **The list changes:** a worktree taken off the list goes back to the
   person once its holder's round ended: the holder's tabs close, so no
   orphan tab keeps it busy when it is named again, the leave runs

@@ -352,7 +352,8 @@ impl AppShell {
                     render_input_content(
                         text,
                         SharedString::default(),
-                        focused_caret_style(theme, self.text_blink_phase),
+                        focused_caret_style(theme, self.text_blink_phase)
+                            .typing(&dialog.focus_handle),
                     )
                     .into_any_element()
                 } else {

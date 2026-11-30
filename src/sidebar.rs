@@ -2753,6 +2753,7 @@ impl Sidebar {
             project_path: project.path.clone(),
             worktree_path: wt.path.clone(),
             display_label,
+            teardown_command: project.dispatch.teardown_command.clone(),
         })
     }
 
@@ -6360,6 +6361,61 @@ struct WorktreeRemoveContext {
     worktree_path: String,
     /// Branch (or folder leaf) shown in toasts/error messages.
     display_label: String,
+    /// The project's teardown command, for a default branch without a teardown script.
+    teardown_command: Option<String>,
+}
+
+/// Remove the empty folder git can leave behind when Windows still holds it, as it can right
+/// after a teardown wrote in it; a warning when it stays.
+async fn remove_left_folder(ctx: &WorktreeRemoveContext, cx: &mut gpui::AsyncApp) {
+    let wt_path = std::path::PathBuf::from(&ctx.worktree_path);
+    let removed = cx
+        .background_spawn(async move {
+            codescope_core::board::cleanup::remove_left_folder(&wt_path)
+        })
+        .await;
+    if let Err(err) = removed {
+        eprintln!("warning: {err:#}");
+    }
+}
+
+/// Run the teardown in the worktree of `ctx` before it is removed (ADR-0037), when a setup ran
+/// there; a failure is toasted and doesn't stop the removal. With `unless_dirty`, nothing runs
+/// in a worktree with changes, which the remove without `--force` refuses anyway.
+async fn tear_down_before_removal(
+    this: &gpui::WeakEntity<Sidebar>,
+    ctx: &WorktreeRemoveContext,
+    unless_dirty: bool,
+    cx: &mut gpui::AsyncApp,
+) {
+    use codescope_core::board::setup::{Teardown, run_teardown};
+
+    let repo = std::path::PathBuf::from(&ctx.project_path);
+    let wt_path = std::path::PathBuf::from(&ctx.worktree_path);
+    let command = ctx.teardown_command.clone();
+    let torn_down = cx
+        .background_spawn(async move {
+            if unless_dirty && codescope_core::git::is_dirty(&wt_path).unwrap_or(true) {
+                return Ok(());
+            }
+            let teardown = Teardown {
+                remote: None,
+                command: command.as_deref(),
+            };
+            run_teardown(&repo, &wt_path, teardown)
+        })
+        .await;
+    if let Err(err) = torn_down {
+        let title = format!("The teardown in {} failed", ctx.display_label);
+        let detail = format!("{err:#}. What its setup started may still run.");
+        let _ = this.update(cx, |_, cx| {
+            cx.emit(SidebarEvent::Toast {
+                kind: ToastSeverity::Err,
+                title: title.into(),
+                detail: Some(detail.into()),
+            });
+        });
+    }
 }
 
 /// Run the post-confirm initial `git worktree remove` (force=false).
@@ -6381,6 +6437,7 @@ async fn run_remove_worktree_flow(
     let repo = std::path::PathBuf::from(&ctx.project_path);
     let wt_path = std::path::PathBuf::from(&ctx.worktree_path);
 
+    tear_down_before_removal(&this, &ctx, true, cx).await;
     // First attempt without --force, mirroring the C# flow. The
     // background_executor lets us off the UI thread while git runs.
     let first_attempt = {
@@ -6392,6 +6449,7 @@ async fn run_remove_worktree_flow(
 
     match first_attempt {
         Ok(()) => {
+            remove_left_folder(&ctx, cx).await;
             commit_worktree_removal(this, &ctx, cx).await;
         }
         Err(_) if git_has_forgotten(&ctx, cx).await => {
@@ -6442,12 +6500,14 @@ async fn run_remove_worktree_force_flow(
     let repo = std::path::PathBuf::from(&ctx.project_path);
     let wt_path = std::path::PathBuf::from(&ctx.worktree_path);
 
+    tear_down_before_removal(&this, &ctx, false, cx).await;
     let forced = {
         let repo = repo.clone();
         let wt_path = wt_path.clone();
         cx.background_spawn(async move { git::remove_worktree(&repo, &wt_path, true) })
             .await
     };
+    let removed = forced.is_ok();
     if let Err(err) = forced
         && !git_has_forgotten(&ctx, cx).await
     {
@@ -6456,6 +6516,9 @@ async fn run_remove_worktree_force_flow(
             ctx.display_label
         );
         return;
+    }
+    if removed {
+        remove_left_folder(&ctx, cx).await;
     }
     commit_worktree_removal(this, &ctx, cx).await;
 }

@@ -1,6 +1,6 @@
 //! Cleanup (ADR-0027): once the work of a dispatch ended and its session is done, its tabs close,
 //! its leave runs and its worktree and branch go, unless something there is its own; then the row
-//! says why. A pool worktree (ADR-0037) stays for the next item; only the branch goes, and only
+//! says why. A pool worktree (ADR-0038) stays for the next item; only the branch goes, and only
 //! the tabs its dispatch opened close.
 
 use std::collections::HashSet;
@@ -12,15 +12,17 @@ use codescope_core::board::cleanup::{
     Dispatched, Ended, Kept, branch_left, clean_up, clean_up_in_pool, ended, kept,
     remove_linked_branch,
 };
+use codescope_core::board::attention::Attention;
 use codescope_core::board::dispatch::{Hold, WorktreeDispatch, projects_for_repository};
+use codescope_core::board::setup::{Teardown, run_leave, run_teardown};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::projects::ProjectsConfig;
-use codescope_core::board::setup::run_leave;
 use codescope_core::worktree_create::{forget_pool_dispatch, give_back};
 use gpui::{App, AppContext as _, AsyncApp, Context, Window};
 
 use crate::guide::CardState;
+use crate::notifications::{NotificationKind, NotificationTarget};
 
 use super::{
     AppShell, CardNote, NoteTone, RoundKey, TabAtHandover, ToastKind, Turn, round_key, tab_free,
@@ -52,9 +54,10 @@ struct Target {
     project_id: String,
     dispatched: Dispatched,
     pool: Option<InPool>,
+    teardown_command: Option<String>,
 }
 
-/// How a dispatch in a pool (ADR-0037) is cleaned up.
+/// How a dispatch in a pool (ADR-0038) is cleaned up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InPool {
     /// It holds the pool worktree at the target's path, which stays.
@@ -69,6 +72,7 @@ struct Swept {
     found: anyhow::Result<Option<Kept>>,
     on_remote: anyhow::Result<()>,
     branch_left: bool,
+    torn_down: anyhow::Result<()>,
 }
 
 impl AppShell {
@@ -90,7 +94,7 @@ impl AppShell {
 
     /// Give back each worktree a dispatch took as a pool worktree that its project no longer
     /// names, once no round of its holder runs and nothing works in that dispatch's tabs: those
-    /// tabs close, the leave runs, the holder is parked and the row loses its mark (ADR-0037). A
+    /// tabs close, the leave runs, the holder is parked and the row loses its mark (ADR-0038). A
     /// failed leave tries again after a minute.
     fn give_back_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.board.dispatch;
@@ -190,6 +194,7 @@ impl AppShell {
             project_id,
             dispatched,
             pool,
+            teardown_command: project.dispatch.teardown_command.clone(),
         })
     }
 
@@ -273,9 +278,16 @@ impl AppShell {
             let found = cx
                 .background_spawn(async move {
                     let d = &target.dispatched;
+                    let mut torn_down = Ok(());
                     let found = match (removable, target.pool) {
                         (true, Some(pool)) => clean_up_in_pool(d, &ended, pool == InPool::Holds),
-                        (true, None) => clean_up(d, &ended),
+                        (true, None) => clean_up(d, &ended, || {
+                            let teardown = Teardown {
+                                remote: Some(&d.remote),
+                                command: target.teardown_command.as_deref(),
+                            };
+                            torn_down = run_teardown(&d.repo, &d.path, teardown);
+                        }),
                         (false, _) => kept(d, &ended),
                     };
                     let on_remote = match found {
@@ -284,7 +296,7 @@ impl AppShell {
                     };
                     let cleaned = removable && matches!(found, Ok(None));
                     let branch_left = cleaned && branch_left(d).unwrap_or(false);
-                    Swept { target, found, on_remote, branch_left }
+                    Swept { target, found, on_remote, branch_left, torn_down }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -364,7 +376,7 @@ impl AppShell {
         item_id: &str,
         round: &RoundKey,
         removed: bool,
-        Swept { target, found: result, on_remote, branch_left }: Swept,
+        Swept { target, found: result, on_remote, branch_left, torn_down }: Swept,
         cx: &mut Context<Self>,
     ) {
         let current = self.dispatch_record(item_id, cx).map(|(_, _, _, record)| record);
@@ -428,7 +440,21 @@ impl AppShell {
                         format!("{done} here; it stays on {remote}: {err:#}"),
                     ),
                 };
+                // Said in the toast too, which shows when that bell is turned off.
+                let (kind, detail) = match &torn_down {
+                    Ok(()) => (kind, detail),
+                    Err(_) => (ToastKind::Err, format!("{detail} Its teardown failed.")),
+                };
                 self.push_toast(kind, title, Some(detail.into()), cx);
+                if let Err(err) = torn_down {
+                    let (title, detail) = teardown_bell(number, &err);
+                    let card = NotificationTarget::BoardItem {
+                        board_url: record.board_url.clone(),
+                        item_id: record.item_id.clone(),
+                    };
+                    let kind = NotificationKind::SessionWaiting;
+                    self.ring_away(Attention::NeedsYou, kind, title, detail, Some(card), cx);
+                }
             }
             Some(kept) => {
                 state.removable = false;
@@ -524,6 +550,13 @@ pub(super) async fn wait_for_exit(processes: Vec<u32>, cx: &mut AsyncApp) {
     }
 }
 
+/// The bell after cleanup removed the worktree of #`number` although its teardown failed.
+fn teardown_bell(number: u32, err: &anyhow::Error) -> (String, String) {
+    let title = format!("The teardown of #{number} failed");
+    let detail = format!("{err:#}. What its setup started may still run.");
+    (title, detail)
+}
+
 fn kept_reason(kept: Kept) -> &'static str {
     match kept {
         Kept::Changes => "It has uncommitted changes.",
@@ -559,6 +592,18 @@ fn cleanup_note(kept: Option<Kept>, state: Option<&Cleanup>) -> Option<CardNote>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_teardown_rings_with_its_reason() {
+        let err = anyhow::anyhow!(".codescope/teardown.ps1 exited with 1: no such service");
+        let (title, detail) = teardown_bell(598, &err);
+        assert_eq!(title, "The teardown of #598 failed");
+        assert_eq!(
+            detail,
+            ".codescope/teardown.ps1 exited with 1: no such service. What its setup started may \
+             still run."
+        );
+    }
 
     #[test]
     fn a_cleanup_s_card_says_what_it_does_and_why_it_kept_the_worktree() {

@@ -1,7 +1,8 @@
 //! What a project sets for the dispatches on it (ADR-0027): the skill each round runs, the setup,
-//! take and leave commands for a repository whose default branch has no such script, the agent
-//! each phase runs, who reviews the pull requests and whether its dispatches take turns in
-//! worktrees it already has (ADR-0037). Kept on the project in `projects.json`, empty by default.
+//! take, leave and teardown commands for a repository whose default branch has no such script,
+//! the agent each phase runs, who reviews the pull requests and whether its dispatches take turns
+//! in worktrees it already has (ADR-0038). Kept on the project in `projects.json`, empty by
+//! default.
 
 use std::time::Duration;
 
@@ -28,6 +29,10 @@ pub struct DispatchSettings {
     /// Windows, `sh -e` elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
     pub setup_command: Option<String>,
+    /// Runs before a worktree where a setup ran is removed, when the default branch has no
+    /// teardown script; as the setup command runs.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
+    pub teardown_command: Option<String>,
     /// The agent each phase's session runs, in place of the project's agent.
     #[serde(
         default,
@@ -40,7 +45,7 @@ pub struct DispatchSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
     pub reviewers: Vec<String>,
     /// Set when the dispatches take turns in worktrees the project already has instead of a new
-    /// worktree per item (ADR-0037).
+    /// worktree per item (ADR-0038).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
     pub pool: Option<WorktreePool>,
     /// Runs in a worktree each time an item takes it, after its branch is checked out, when the
@@ -57,7 +62,7 @@ pub struct DispatchSettings {
     pub setup_minutes: Option<u32>,
 }
 
-/// A project's pool (ADR-0037): worktrees it already has, which its dispatches take turns in.
+/// A project's pool (ADR-0038): worktrees it already has, which its dispatches take turns in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreePool {
@@ -357,10 +362,14 @@ mod tests {
                 ..SkillNames::default()
             },
             setup_command: Some("npm ci".into()),
+            teardown_command: Some("docker compose down".into()),
             ..DispatchSettings::default()
         };
         let json = serde_json::to_string(&settings).unwrap();
-        assert_eq!(json, r#"{"skills":{"addressReview":"answer-review"},"setupCommand":"npm ci"}"#);
+        assert_eq!(
+            json,
+            r#"{"skills":{"addressReview":"answer-review"},"setupCommand":"npm ci","teardownCommand":"docker compose down"}"#
+        );
         assert_eq!(serde_json::from_str::<DispatchSettings>(&json).unwrap(), settings);
         let agents = DispatchSettings {
             agents: PhaseAgents {

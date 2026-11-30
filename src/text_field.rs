@@ -30,14 +30,21 @@
 //! no IME composition. Blink phase is supplied by the caller from
 //! `AppShell::text_blink_phase` so every input on screen flips in
 //! lockstep with the global timer.
+//!
+//! Typing arrives as key presses in each dialog's `on_key_down`. The
+//! field that takes typing (`CaretStyle::typing`) also registers an
+//! input handler, [`TypedText`], so text that comes without a key
+//! press reaches the same `on_key_down` (#596).
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use codescope_core::Theme;
 use gpui::{
-    App, Bounds, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement, Keystroke,
-    LayoutId, PaintQuad, ParentElement, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    Window, div, fill, point, px, relative, size,
+    App, Bounds, ElementId, FocusHandle, GlobalElementId, Hsla, InputHandler, InspectorElementId,
+    IntoElement, Keystroke, LayoutId, Modifiers, PaintQuad, ParentElement, Pixels, Point,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, div, fill, point, px,
+    relative, size,
 };
 use parking_lot::Mutex;
 
@@ -280,6 +287,129 @@ pub fn is_paste_chord(keystroke: &Keystroke) -> bool {
     }
 }
 
+/// One plain key press per character of `text`, control characters left out: how text the
+/// platform delivers as text rather than as a key reaches a dialog (#596).
+fn key_presses(text: &str) -> Vec<Keystroke> {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| Keystroke {
+            modifiers: Modifiers::default(),
+            key: ch.to_string(),
+            key_char: Some(ch.to_string()),
+        })
+        .collect()
+}
+
+/// The UTF-16 offset of byte offset `byte` of `text`, snapped back to a character.
+fn utf16_offset(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    text[..byte].encode_utf16().count()
+}
+
+/// The byte offset of UTF-16 offset `units` of `text`, snapped back to a character.
+fn byte_offset(text: &str, units: usize) -> usize {
+    let mut seen = 0;
+    for (byte, ch) in text.char_indices() {
+        if seen + ch.len_utf16() > units {
+            return byte;
+        }
+        seen += ch.len_utf16();
+    }
+    text.len()
+}
+
+/// The input handler of a focused text field. GPUI hands it the text that comes without a key
+/// press: a `WM_CHAR` on its own, as a live test posts it or the emoji panel sends it, and an
+/// IME's result. Without one, GPUI drops that text (#596). It passes each character on as the key
+/// press the dialog's `on_key_down` already types, so every field takes it the way it takes a key,
+/// with the dialog's own side effects. A key the user presses still arrives as that key press
+/// alone: the dialog handles it, so Windows makes no `WM_CHAR` of it.
+///
+/// It keeps no composition of its own: GPUI only asks while the field is focused, and a dialog
+/// that handles every key press leaves an IME nothing to compose, as before.
+struct TypedText {
+    text: String,
+    caret: usize,
+    caret_bounds: Bounds<Pixels>,
+}
+
+impl InputHandler for TypedText {
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        let caret = utf16_offset(&self.text, self.caret);
+        Some(UTF16Selection {
+            range: caret..caret,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        let start = byte_offset(&self.text, range_utf16.start);
+        let end = byte_offset(&self.text, range_utf16.end).max(start);
+        *adjusted_range = Some(utf16_offset(&self.text, start)..utf16_offset(&self.text, end));
+        Some(self.text[start..end].to_string())
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _replacement_range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for press in key_presses(text) {
+            window.dispatch_keystroke(press, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        _new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut App) {}
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        Some(self.caret_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
     if idx == 0 {
         return 0;
@@ -320,6 +450,18 @@ pub struct CaretStyle {
     /// phase (`AppShell::text_blink_phase`) **AND** focus — pass
     /// `false` to suppress the caret entirely on an unfocused field.
     pub show_caret: bool,
+    /// The focus handle of the dialog this field types for, on the field that takes typing: while
+    /// it is focused, the field takes text that comes without a key press too ([`TypedText`]).
+    pub typing: Option<FocusHandle>,
+}
+
+impl CaretStyle {
+    /// Take text that comes without a key press while `focus` is focused (#596). Set on the one
+    /// field of a dialog that typing goes to.
+    pub fn typing(mut self, focus: &FocusHandle) -> Self {
+        self.typing = Some(focus.clone());
+        self
+    }
 }
 
 /// Build the standard "focused" caret style from the active theme.
@@ -330,6 +472,7 @@ pub fn focused_caret_style(theme: &Arc<Theme>, blink_phase: bool) -> CaretStyle 
         caret: theme::accent(theme),
         caret_width: 1.5,
         show_caret: blink_phase,
+        typing: None,
     }
 }
 
@@ -508,6 +651,10 @@ impl gpui::Element for TextFieldElement {
         cx: &mut App,
     ) {
         let line_h = window.line_height();
+        let caret_x = prepaint
+            .line
+            .as_ref()
+            .map_or(px(0.0), |line| line.x_for_index(self.caret_byte.min(line.len())));
         if let Some(line) = prepaint.line.take() {
             // Best-effort paint — a failure here means the text
             // system couldn't lay something out, in which case the
@@ -546,6 +693,17 @@ impl gpui::Element for TextFieldElement {
         }
         if let Some(quad) = prepaint.caret_quad.take() {
             window.paint_quad(quad);
+        }
+        if let Some(focus) = self.style.typing.as_ref() {
+            let input = TypedText {
+                text: self.text.to_string(),
+                caret: self.caret_byte,
+                caret_bounds: Bounds::new(
+                    point(bounds.left() + caret_x, bounds.top()),
+                    size(px(self.style.caret_width), line_h),
+                ),
+            };
+            window.handle_input(focus, input, cx);
         }
     }
 }
@@ -679,5 +837,36 @@ mod tests {
         assert!(!is_paste_chord(&ks("v", Modifiers::default())));
         assert!(!is_paste_chord(&ks("insert", ctrl)));
         assert!(!is_paste_chord(&ks("insert", Modifiers::default())));
+    }
+
+    #[test]
+    fn typed_text_becomes_one_plain_key_press_per_character() {
+        let presses = key_presses("é:A ");
+        let keys: Vec<(&str, Option<&str>)> =
+            presses.iter().map(|k| (k.key.as_str(), k.key_char.as_deref())).collect();
+        assert_eq!(
+            keys,
+            [("é", Some("é")), (":", Some(":")), ("A", Some("A")), (" ", Some(" "))]
+        );
+        assert!(presses.iter().all(|k| k.modifiers == gpui::Modifiers::default()));
+    }
+
+    #[test]
+    fn typed_control_characters_press_nothing() {
+        assert!(key_presses("\u{8}\r\n\t\u{1b}").is_empty());
+        let keys: Vec<String> = key_presses("a\rb").into_iter().map(|k| k.key).collect();
+        assert_eq!(keys, ["a", "b"]);
+    }
+
+    #[test]
+    fn utf16_offsets_count_surrogate_pairs_and_snap_to_characters() {
+        let text = "a😀é";
+        assert_eq!(utf16_offset(text, 0), 0);
+        assert_eq!(utf16_offset(text, 1), 1);
+        assert_eq!(utf16_offset(text, 5), 3);
+        assert_eq!(utf16_offset(text, text.len()), 4);
+        assert_eq!(byte_offset(text, 3), 5);
+        assert_eq!(byte_offset(text, 2), 1, "inside the pair snaps back to its start");
+        assert_eq!(byte_offset(text, 99), text.len());
     }
 }
