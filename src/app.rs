@@ -73,6 +73,7 @@ mod claude_update;
 /// `render_notifications_popover` (first-frame fallback bottom inset
 /// when the bell button's bounds haven't been recorded yet).
 const STATUS_BAR_HEIGHT_PX: f32 = 32.0;
+const HIDDEN_LIST_GAP_PX: f32 = 6.0;
 
 /// How often the window-state debounce loop wakes up to check whether
 /// the latest pending save has been stable long enough.
@@ -310,6 +311,7 @@ struct Tab {
     /// `MainViewModel.RegisterAgentTelemetry` branches on.
     agent_id: Option<codescope_core::AgentId>,
     agent_profile_id: Option<String>,
+    hidden: bool,
 }
 
 impl Tab {
@@ -552,6 +554,36 @@ struct Group {
     /// active tab — focusing one group doesn't change another's
     /// selection.
     active_tab: usize,
+}
+
+impl Group {
+    fn hidden(&self) -> Vec<bool> {
+        self.tabs.iter().map(|t| t.hidden).collect()
+    }
+
+    fn active(&self) -> Option<&Tab> {
+        self.tabs.get(self.active_tab).filter(|t| !t.hidden)
+    }
+
+    fn shown_count(&self) -> usize {
+        self.tabs.iter().filter(|t| !t.hidden).count()
+    }
+
+    fn hidden_count(&self) -> usize {
+        self.tabs.len() - self.shown_count()
+    }
+
+    fn remove_tab(&mut self, at: usize) -> Tab {
+        let tab = self.tabs.remove(at);
+        self.active_tab = match self.active_tab.cmp(&at) {
+            std::cmp::Ordering::Greater => self.active_tab - 1,
+            std::cmp::Ordering::Equal => {
+                codescope_core::tab_strip::nearest_shown(&self.hidden(), at).unwrap_or(0)
+            }
+            std::cmp::Ordering::Less => self.active_tab,
+        };
+        tab
+    }
 }
 
 /// Live state for an in-flight splitter drag. Captured at mouse-down
@@ -975,6 +1007,7 @@ pub struct AppShell {
     diff_list_drag: Option<SidebarDrag>,
     /// Open tab right-click menu, if any.
     tab_menu: Option<TabMenu>,
+    hidden_list_at: Option<gpui::Point<gpui::Pixels>>,
     /// In-flight tab drag-hover state. `Some` between an `on_drag_move`
     /// over any strip and the matching drop / drag-cancel. Drives the
     /// 3 px blue drop-indicator that previews "drop here" and the
@@ -1869,6 +1902,7 @@ impl AppShell {
             diff_list_width: DIFF_LIST_DEFAULT_WIDTH,
             diff_list_drag: None,
             tab_menu: None,
+            hidden_list_at: None,
             tab_drag_hover: None,
             tab_rects: HashMap::new(),
             prev_tab_rects: HashMap::new(),
@@ -3094,7 +3128,8 @@ impl AppShell {
                 out.push(codescope_core::SessionPlacement {
                     session_id: tab.session_id.clone(),
                     group_index: g_idx,
-                    active_in_group: t_idx == group.active_tab,
+                    active_in_group: t_idx == group.active_tab && !tab.hidden,
+                    hidden: tab.hidden,
                 });
             }
         }
@@ -3229,6 +3264,7 @@ impl AppShell {
                     .unwrap_or(0)
                     .min(group_count.saturating_sub(1));
                 let active_in_group = placement.map(|p| p.active_in_group).unwrap_or(false);
+                let hidden = placement.is_some_and(|p| p.hidden);
                 self.focused_group = group_idx;
                 let title = codescope_core::TabTitle::project(entry.project_name.clone());
                 self.spawn_tab_in(
@@ -3242,7 +3278,8 @@ impl AppShell {
                     cx,
                 );
                 spawned_any = true;
-                if active_in_group {
+                self.restore_hidden(&entry.session_id, hidden);
+                if active_in_group && !hidden {
                     let new_idx = self.groups[group_idx].tabs.len() - 1;
                     active_by_group[group_idx] = Some(new_idx);
                 }
@@ -3263,6 +3300,7 @@ impl AppShell {
                 .unwrap_or(0)
                 .min(group_count.saturating_sub(1));
             let active_in_group = placement.map(|p| p.active_in_group).unwrap_or(false);
+            let hidden = placement.is_some_and(|p| p.hidden);
 
             // `spawn_tab_in` always lands in the focused group, so
             // we move focus first then restore the saved focus index
@@ -3345,7 +3383,8 @@ impl AppShell {
                 cx,
             );
             spawned_any = true;
-            if active_in_group {
+            self.restore_hidden(&entry.session_id, hidden);
+            if active_in_group && !hidden {
                 let new_idx = self.groups[group_idx].tabs.len() - 1;
                 active_by_group[group_idx] = Some(new_idx);
             }
@@ -3405,15 +3444,19 @@ impl AppShell {
                 group.active_tab = *t_idx;
             }
         }
+        for group in &mut self.groups {
+            if group.active().is_none() {
+                let hidden = group.hidden();
+                let shown = codescope_core::tab_strip::nearest_shown(&hidden, group.active_tab);
+                group.active_tab = shown.unwrap_or(group.active_tab);
+            }
+        }
         // Re-focus the saved focused group's active tab.
         let focused = self
             .layout
             .focused_group_index
             .min(self.groups.len().saturating_sub(1));
-        if !self.groups[focused].tabs.is_empty() {
-            let active = self.groups[focused].active_tab;
-            self.activate_tab(focused, active, window, cx);
-        }
+        self.focus_group(focused, window, cx);
 
         // Single flush of the complete `session_placements` snapshot.
         // All the per-spawn saves above were suppressed; this is the
@@ -3432,6 +3475,12 @@ impl AppShell {
     // `MainViewModel.NewSessionAsync` / `CloseTabAsync` and
     // `SidebarViewModel.StoreSync`.
     // -----------------------------------------------------------------------
+
+    fn restore_hidden(&mut self, session_id: &str, hidden: bool) {
+        if let Some((g_idx, t_idx)) = self.tab_of_session(session_id) {
+            self.groups[g_idx].tabs[t_idx].hidden = hidden;
+        }
+    }
 
     /// Find the project that owns `working_directory`, if any.
     /// Match order mirrors C# `MainViewModel`: a worktree path match
@@ -4696,6 +4745,7 @@ impl AppShell {
             adopted_by_guess: false,
             agent_id,
             agent_profile_id: persist_agent_id.map(|id| id.to_string()),
+            hidden: false,
         });
         let new_idx = group.tabs.len() - 1;
         self.activate_tab(group_idx, new_idx, window, cx);
@@ -4788,9 +4838,10 @@ impl AppShell {
             return;
         }
         let was_focused_group = self.focused_group == group_idx;
-        group.tabs.remove(tab_idx);
-        if group.tabs.is_empty() {
-            // Empty group — collapse if there are siblings. When this
+        group.remove_tab(tab_idx);
+        if group.shown_count() == 0 {
+            // No shown tab left — collapse if there are siblings; its
+            // hidden tabs move to the group that takes focus. When this
             // is the last surviving group we keep it as an empty
             // workspace so the user can open a new session from the
             // sidebar (double-click a worktree, Ctrl+Shift+T, "+ new
@@ -4810,43 +4861,7 @@ impl AppShell {
                 cx.notify();
                 return;
             }
-            self.groups.remove(group_idx);
-            // Drop the matching weight slot. Surviving weights stay
-            // unchanged — closing one column doesn't redistribute, so
-            // the remaining groups keep their ratios. Mirrors C#'s
-            // `MainViewModel.CloseGroup`.
-            if group_idx < self.group_weights.len() {
-                self.group_weights.remove(group_idx);
-            }
-            // Renormalise the surviving weights so they sum back to
-            // their length (i.e. average 1.0 each, ratios preserved).
-            //
-            // Taffy (gpui 0.2.2's flexbox engine) implements the CSS
-            // "flex factor < 1" rule literally: when the sum of
-            // `flex-grow` across a flex line is below `1.0`, only
-            // `sum * free_space` gets distributed and the rest stays
-            // blank. See
-            // `taffy-0.9.0/src/compute/flexbox.rs:1260`:
-            //
-            //     let free_space = if growing && sum_flex_grow < 1.0 {
-            //         initial_free_space * sum_flex_grow - …
-            //     };
-            //
-            // If the user drags a splitter hard (e.g. weights
-            // `[1.5, 0.5]`) and then closes the larger column, the
-            // survivor inherits `weight = 0.5`. With a single flex
-            // child and `sum_flex_grow = 0.5 < 1.0`, taffy hands it
-            // exactly 50 % of the work-area width and leaves the
-            // other 50 % empty — the symptom the user reported as
-            // "leftover empty space where the closed group used to
-            // be". WPF `*` columns sidestep the same edge case
-            // because they normalise the star sum on every layout
-            // pass; the Rust flex pipeline needs us to renormalise
-            // explicitly. Scaling so the sum equals the surviving
-            // count keeps every weight ≥ MIN_GROUP_WEIGHT (modulo
-            // rounding) and the layout proportional, while pinning
-            // the sum at ≥ 1.0 for any non-empty workspace.
-            normalise_group_weights(&mut self.group_weights);
+            let hidden_tabs = self.remove_group(group_idx);
             // If the focused group was at or after `group_idx`, slide
             // its index left so it keeps pointing at the same group.
             // Re-focus the (possibly new) focused group so keyboard
@@ -4856,19 +4871,12 @@ impl AppShell {
             } else if group_idx <= self.focused_group && self.focused_group > 0 {
                 self.focused_group -= 1;
             }
-            let active = self.groups[self.focused_group].active_tab;
-            self.activate_tab(self.focused_group, active, window, cx);
+            self.groups[self.focused_group].tabs.extend(hidden_tabs);
+            self.focus_group(self.focused_group, window, cx);
             self.save_layout();
             return;
         }
-        // Group still has tabs — slide the active index left if we
-        // closed at or before it.
-        let group = &mut self.groups[group_idx];
-        if group.active_tab >= group.tabs.len() {
-            group.active_tab = group.tabs.len() - 1;
-        } else if group.active_tab > tab_idx {
-            group.active_tab -= 1;
-        }
+        let group = &self.groups[group_idx];
         if was_focused_group {
             let new_active = group.active_tab;
             self.activate_tab(group_idx, new_active, window, cx);
@@ -4880,10 +4888,51 @@ impl AppShell {
         }
     }
 
+    fn remove_group(&mut self, idx: usize) -> Vec<Tab> {
+        let hidden_tabs = self.groups.remove(idx).tabs;
+        // Drop the matching weight slot. Surviving weights stay
+        // unchanged — closing one column doesn't redistribute, so
+        // the remaining groups keep their ratios. Mirrors C#'s
+        // `MainViewModel.CloseGroup`.
+        if idx < self.group_weights.len() {
+            self.group_weights.remove(idx);
+        }
+        // Renormalise the surviving weights so they sum back to
+        // their length (i.e. average 1.0 each, ratios preserved).
+        //
+        // Taffy (gpui 0.2.2's flexbox engine) implements the CSS
+        // "flex factor < 1" rule literally: when the sum of
+        // `flex-grow` across a flex line is below `1.0`, only
+        // `sum * free_space` gets distributed and the rest stays
+        // blank. See
+        // `taffy-0.9.0/src/compute/flexbox.rs:1260`:
+        //
+        //     let free_space = if growing && sum_flex_grow < 1.0 {
+        //         initial_free_space * sum_flex_grow - …
+        //     };
+        //
+        // If the user drags a splitter hard (e.g. weights
+        // `[1.5, 0.5]`) and then closes the larger column, the
+        // survivor inherits `weight = 0.5`. With a single flex
+        // child and `sum_flex_grow = 0.5 < 1.0`, taffy hands it
+        // exactly 50 % of the work-area width and leaves the
+        // other 50 % empty — the symptom the user reported as
+        // "leftover empty space where the closed group used to
+        // be". WPF `*` columns sidestep the same edge case
+        // because they normalise the star sum on every layout
+        // pass; the Rust flex pipeline needs us to renormalise
+        // explicitly. Scaling so the sum equals the surviving
+        // count keeps every weight ≥ MIN_GROUP_WEIGHT (modulo
+        // rounding) and the layout proportional, while pinning
+        // the sum at ≥ 1.0 for any non-empty workspace.
+        normalise_group_weights(&mut self.group_weights);
+        hidden_tabs
+    }
+
     /// Activate `(group_idx, tab_idx)`. Sets focused group, marks the
     /// tab as the group's active one, and routes keyboard focus to the
     /// terminal so typing lands in the right pty without an extra
-    /// click.
+    /// click. A hidden tab comes back into its group's strip.
     pub(crate) fn activate_tab(
         &mut self,
         group_idx: usize,
@@ -4892,10 +4941,12 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let Some(group) = self.groups.get_mut(group_idx) else { return };
-        if tab_idx >= group.tabs.len() {
-            return;
-        }
+        let Some(tab) = group.tabs.get_mut(tab_idx) else { return };
+        let was_hidden = std::mem::replace(&mut tab.hidden, false);
         group.active_tab = tab_idx;
+        if was_hidden {
+            self.hidden_list_at = None;
+        }
         let prev_focused = self.focused_group;
         self.focused_group = group_idx;
         let handle = self.groups[group_idx].tabs[tab_idx].terminal.read(cx).focus_handle(cx);
@@ -4915,7 +4966,7 @@ impl AppShell {
         // no-ops in the sidebar when the context is unchanged.
         self.push_sidebar_active_context(cx);
         cx.notify();
-        if prev_focused != group_idx {
+        if prev_focused != group_idx || was_hidden {
             self.save_layout();
         }
     }
@@ -4923,54 +4974,76 @@ impl AppShell {
     fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let group_idx = self.focused_group;
         let group = &self.groups[group_idx];
-        if group.tabs.is_empty() {
-            return;
+        let hidden = group.hidden();
+        if let Some(next) = codescope_core::tab_strip::next_shown(&hidden, group.active_tab) {
+            self.activate_tab(group_idx, next, window, cx);
         }
-        let next = (group.active_tab + 1) % group.tabs.len();
-        self.activate_tab(group_idx, next, window, cx);
     }
 
     fn prev_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let group_idx = self.focused_group;
         let group = &self.groups[group_idx];
-        if group.tabs.is_empty() {
-            return;
+        let hidden = group.hidden();
+        if let Some(prev) = codescope_core::tab_strip::prev_shown(&hidden, group.active_tab) {
+            self.activate_tab(group_idx, prev, window, cx);
         }
-        let prev = if group.active_tab == 0 {
-            group.tabs.len() - 1
-        } else {
-            group.active_tab - 1
-        };
-        self.activate_tab(group_idx, prev, window, cx);
     }
 
-    /// Drop the focused group entirely. Pre-condition: the group is
-    /// empty (caller checks) and there's at least one sibling. After
+    /// Take the tab out of its group's strip while its terminal runs on. The group keeps its
+    /// place in the layout, even when it shows no tab any more.
+    fn hide_tab(
+        &mut self,
+        group_idx: usize,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.groups.get_mut(group_idx) else { return };
+        let Some(tab) = group.tabs.get_mut(tab_idx) else { return };
+        tab.hidden = true;
+        if group.active_tab == tab_idx {
+            let hidden = group.hidden();
+            group.active_tab =
+                codescope_core::tab_strip::nearest_shown(&hidden, tab_idx).unwrap_or(tab_idx);
+        }
+        if group_idx == self.focused_group {
+            self.focus_group(group_idx, window, cx);
+        }
+        self.save_layout();
+        cx.notify();
+    }
+
+    fn tab_of_session(&self, session_id: &str) -> Option<(usize, usize)> {
+        self.tab_where(|t| t.session_id == session_id)
+    }
+
+    fn tab_by_id(&self, tab_id: u64) -> Option<(usize, usize)> {
+        self.tab_where(|t| t.id == tab_id)
+    }
+
+    fn tab_where(&self, wanted: impl Fn(&Tab) -> bool) -> Option<(usize, usize)> {
+        self.groups.iter().enumerate().find_map(|(g_idx, group)| {
+            let t_idx = group.tabs.iter().position(&wanted)?;
+            Some((g_idx, t_idx))
+        })
+    }
+
+    /// Drop the focused group entirely. Pre-condition: the group shows
+    /// no tab (caller checks) and there's at least one sibling. Its
+    /// hidden tabs move to the group that takes focus. After
     /// removal we land focus on the previous (or first remaining)
     /// group's active tab so typing keeps working without an extra
     /// click. Mirrors `MainViewModel.CloseGroup`.
     fn close_focused_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         debug_assert!(self.focused_group < self.groups.len());
-        debug_assert!(self.groups[self.focused_group].tabs.is_empty());
+        debug_assert!(self.groups[self.focused_group].shown_count() == 0);
         debug_assert!(self.groups.len() > 1);
-        let removed = self.focused_group;
-        self.groups.remove(removed);
-        if removed < self.group_weights.len() {
-            self.group_weights.remove(removed);
-        }
-        // See `close_tab` for the rationale: a lingering fractional
-        // weight sum (e.g. `0.5` after a heavy splitter drag, then
-        // closing the dominant column) triggers taffy's "flex factor
-        // < 1" branch and leaves the survivor occupying only that
-        // fraction of the work area. Rescaling so the sum equals the
-        // surviving count keeps ratios but pins the sum at the count,
-        // which lets gpui's flex layout fill the workspace.
-        normalise_group_weights(&mut self.group_weights);
+        let hidden_tabs = self.remove_group(self.focused_group);
         if self.focused_group >= self.groups.len() {
             self.focused_group = self.groups.len() - 1;
         }
-        let active = self.groups[self.focused_group].active_tab;
-        self.activate_tab(self.focused_group, active, window, cx);
+        self.groups[self.focused_group].tabs.extend(hidden_tabs);
+        self.focus_group(self.focused_group, window, cx);
         self.save_layout();
     }
 
@@ -5028,7 +5101,7 @@ impl AppShell {
         // Refuse the move when the tab is already alone in its group —
         // the C# build also bails here (no behaviour change, just an
         // extra empty group).
-        if self.groups[source_idx].tabs.len() <= 1 {
+        if self.groups[source_idx].shown_count() <= 1 {
             self.close_tab_menu(cx);
             return;
         }
@@ -5053,16 +5126,7 @@ impl AppShell {
         // Re-resolve the source row's index — the insert above pushed
         // groups to the right of `source_idx` down by one; `source_idx`
         // itself stayed put because we inserted *after* it.
-        let tab = self.groups[source_idx].tabs.remove(tab_pos);
-        // Slide the source's active-tab cursor if we removed at or
-        // before it; same logic as `move_tab_to_group`'s cross-group
-        // arm.
-        let g = &mut self.groups[source_idx];
-        if g.active_tab >= g.tabs.len() {
-            g.active_tab = g.tabs.len().saturating_sub(1);
-        } else if g.active_tab > tab_pos {
-            g.active_tab -= 1;
-        }
+        let tab = self.groups[source_idx].remove_tab(tab_pos);
 
         self.groups[insert_at].tabs.push(tab);
         self.groups[insert_at].active_tab = 0;
@@ -5715,8 +5779,8 @@ impl AppShell {
         // dim / hide the rows that would be no-ops.
         let group = self.groups.iter().find(|g| g.id == group_id)?;
         let pivot_pos = group.tabs.iter().position(|t| t.id == tab_id)?;
-        let has_others = group.tabs.len() > 1;
-        let has_right = pivot_pos + 1 < group.tabs.len();
+        let has_others = group.shown_count() > 1;
+        let has_right = group.tabs[pivot_pos + 1..].iter().any(|t| !t.hidden);
         // Snapshot per-tab data needed by the Reveal / Copy / Rename
         // rows. Looking up by id (not position) keeps these stable
         // against concurrent tab mutation between menu-open and click.
@@ -6014,6 +6078,18 @@ impl AppShell {
             .child(div().h_px().bg(divider).my_1())
             // ── Close section ──
             .child(item(
+                "tab-menu-hide",
+                "Hide tab",
+                true,
+                false,
+                Box::new(move |this, window, cx| {
+                    this.close_tab_menu(cx);
+                    if let Some((g_idx, t_idx)) = this.tab_by_id(tab_id) {
+                        this.hide_tab(g_idx, t_idx, window, cx);
+                    }
+                }),
+            ))
+            .child(item(
                 "tab-menu-close",
                 "Close tab",
                 true,
@@ -6070,6 +6146,87 @@ impl AppShell {
         )
     }
 
+    fn render_hidden_tabs_list(
+        &self,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let at = self.hidden_list_at?;
+        let frost = theme::frost_10(theme);
+        let ink = theme::ink(theme);
+        let rows: Vec<gpui::AnyElement> = self
+            .groups
+            .iter()
+            .flat_map(|g| g.tabs.iter())
+            .filter(|tab| tab.hidden)
+            .map(|tab| {
+                let tab_id = tab.id;
+                let dot = if self.tab_busy(tab) { theme::signal_warn() } else { theme::signal_ok() };
+                div()
+                    .id(("hidden-tab", tab_id))
+                    .h(px(28.0))
+                    .px_3()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(frost).text_color(ink))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some((g_idx, t_idx)) = this.tab_by_id(tab_id) {
+                                this.show_workspace(cx);
+                                this.activate_tab(g_idx, t_idx, window, cx);
+                            }
+                        }),
+                    )
+                    .child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
+                    .child(div().truncate().child(tab.title.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let panel = div()
+            .id("hidden-tabs-list")
+            .min_w(px(240.0))
+            .max_w(px(420.0))
+            .py_1()
+            .flex()
+            .flex_col()
+            .bg(theme::elevated(theme))
+            .border_1()
+            .border_color(theme::divider(theme))
+            .rounded_md()
+            .shadow_lg()
+            .text_size(px(12.5))
+            .text_color(theme::ink_dim(theme))
+            .children(rows)
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(at)
+                    .anchor(gpui::Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(panel),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn tab_busy(&self, tab: &Tab) -> bool {
+        tab.adopted_session_id.as_deref().and_then(|sid| self.telemetry_for(sid)).is_some_and(|s| {
+            matches!(
+                s.state,
+                codescope_core::SessionState::Busy | codescope_core::SessionState::PendingToolUse
+            )
+        })
+    }
+
     /// Build the bottom status bar. 32 px tall, two clusters mirroring
     /// the C# `StatusBarView`:
     ///
@@ -6100,7 +6257,7 @@ impl AppShell {
         // ─── Inputs ──────────────────────────────────────────────
         let group_count = self.groups.len();
         let focused_group = self.focused_group();
-        let active_tab = focused_group.tabs.get(focused_group.active_tab);
+        let active_tab = focused_group.active();
 
         let active_working_dir: Option<String> = active_tab
             .and_then(|t| t.working_directory.as_ref())
@@ -6450,6 +6607,32 @@ impl AppShell {
             None
         };
 
+        let hidden_total: usize = self.groups.iter().map(Group::hidden_count).sum();
+        let hidden_segment = (hidden_total > 0).then(|| {
+            div()
+                .id("status-hidden-tabs")
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(ink)
+                .hover(move |s| s.bg(gpui::Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.08 }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let above_bar = window.viewport_size().height
+                            - px(STATUS_BAR_HEIGHT_PX + HIDDEN_LIST_GAP_PX);
+                        this.hidden_list_at = match this.hidden_list_at {
+                            Some(_) => None,
+                            None => Some(gpui::point(event.position.x, above_bar)),
+                        };
+                        cx.notify();
+                    }),
+                )
+                .child(format!("{hidden_total} out of view"))
+        });
+
         let group_label = if group_count > 1 {
             Some(format!("{} groups", group_count))
         } else {
@@ -6725,6 +6908,9 @@ impl AppShell {
             if let Some(seg) = board_segment {
                 clusters.push(vec![seg.into_any_element()]);
             }
+            if let Some(seg) = hidden_segment {
+                clusters.push(vec![seg.into_any_element()]);
+            }
             if let Some(gl) = group_label {
                 clusters.push(vec![div().child(gl).into_any_element()]);
             }
@@ -6844,7 +7030,7 @@ impl AppShell {
         let focused_tab_id = self
             .groups
             .get(self.focused_group)
-            .and_then(|g| g.tabs.get(g.active_tab))
+            .and_then(|g| g.active())
             .map(|t| t.id);
         let mut rows: HashMap<String, Vec<crate::sidebar::LiveSessionRow>> = HashMap::new();
         for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
@@ -7028,7 +7214,7 @@ impl AppShell {
     /// context worth highlighting (issue #248).
     pub(crate) fn focused_tab_worktree_path(&self) -> Option<String> {
         let group = self.groups.get(self.focused_group)?;
-        let tab = group.tabs.get(group.active_tab)?;
+        let tab = group.active()?;
         let wd = tab.working_directory.as_ref()?;
         let canon = codescope_core::path_canon::canonicalize_path(&wd.to_string_lossy());
         (!canon.is_empty()).then_some(canon)
@@ -7040,7 +7226,7 @@ impl AppShell {
     /// focused element vanished from the tree.
     fn focused_tab_terminal_handle(&self, cx: &App) -> Option<FocusHandle> {
         let group = self.groups.get(self.focused_group)?;
-        let tab = group.tabs.get(group.active_tab)?;
+        let tab = group.active()?;
         Some(tab.terminal.read(cx).focus_handle(cx))
     }
 
@@ -7052,7 +7238,7 @@ impl AppShell {
     /// that to the OS fails on Windows ("c/dev/…" has no drive).
     pub(crate) fn focused_tab_working_directory(&self) -> Option<std::path::PathBuf> {
         let group = self.groups.get(self.focused_group)?;
-        let tab = group.tabs.get(group.active_tab)?;
+        let tab = group.active()?;
         tab.working_directory.clone()
     }
 
@@ -7491,7 +7677,7 @@ impl AppShell {
         let focused_tab_key: Option<(u64, u64)> = self
             .groups
             .get(self.focused_group)
-            .and_then(|g| g.tabs.get(g.active_tab).map(|t| (g.id, t.id)));
+            .and_then(|g| g.active().map(|t| (g.id, t.id)));
 
         struct Pending {
             kind: crate::notifications::NotificationKind,
@@ -7670,9 +7856,9 @@ impl AppShell {
         }
     }
 
-    /// Close every tab in `group_id` *except* the one identified by
-    /// `keep_tab_id`. Mirrors the C# build's "Close others" tab
-    /// menu row. The kept tab becomes the group's active one.
+    /// Close every shown tab in `group_id` *except* the one identified by
+    /// `keep_tab_id`; hidden ones run on. Mirrors the C# build's "Close
+    /// others" tab menu row. The kept tab becomes the group's active one.
     ///
     /// Resolves `keep_tab_id` *before* mutating: if the tab vanished
     /// between menu-open and click (rare but possible — concurrent
@@ -7697,11 +7883,10 @@ impl AppShell {
             self.close_tab_menu(cx);
             return;
         }
-        self.groups[group_idx].tabs.retain(|t| t.id == keep_tab_id);
-        // Only the kept tab remains — pin the active selection to it.
+        self.groups[group_idx].tabs.retain(|t| t.id == keep_tab_id || t.hidden);
+        let kept = self.groups[group_idx].tabs.iter().position(|t| t.id == keep_tab_id);
         let prev_focused = self.focused_group;
-        self.groups[group_idx].active_tab = 0;
-        self.activate_tab(group_idx, 0, window, cx);
+        self.activate_tab(group_idx, kept.unwrap_or_default(), window, cx);
         self.close_tab_menu(cx);
         // `activate_tab` only writes layout when focus changes. When
         // the menu was triggered on the already-focused group it
@@ -7713,9 +7898,9 @@ impl AppShell {
         }
     }
 
-    /// Close every tab in `group_id` whose position is to the right
-    /// of `pivot_tab_id`. Mirrors the C# build's "Close all to the
-    /// right" tab menu row. The pivot stays put.
+    /// Close every shown tab in `group_id` to the right of
+    /// `pivot_tab_id`; hidden ones run on. Mirrors the C# build's
+    /// "Close all to the right" tab menu row. The pivot stays put.
     fn close_tabs_to_right_in_group(
         &mut self,
         group_id: u64,
@@ -7735,11 +7920,16 @@ impl AppShell {
             self.close_tab_menu(cx);
             return;
         };
-        self.groups[group_idx].tabs.truncate(pivot_pos + 1);
-        // Active tab shifts to the pivot if it was past the new end.
-        if self.groups[group_idx].active_tab > pivot_pos {
-            self.groups[group_idx].active_tab = pivot_pos;
-        }
+        let group = &mut self.groups[group_idx];
+        let active_id = group.tabs.get(group.active_tab).map(|t| t.id);
+        let mut at = 0;
+        group.tabs.retain(|t| {
+            let keep = at <= pivot_pos || t.hidden;
+            at += 1;
+            keep
+        });
+        let active = active_id.and_then(|id| group.tabs.iter().position(|t| t.id == id));
+        group.active_tab = active.unwrap_or(pivot_pos);
         let prev_focused = self.focused_group;
         let active = self.groups[group_idx].active_tab;
         self.activate_tab(group_idx, active, window, cx);
@@ -7821,21 +8011,8 @@ impl AppShell {
             return;
         }
 
-        let tab = self.groups[source_idx].tabs.remove(tab_pos);
-
-        // Slide the source group's `active_tab` down if we removed
-        // at-or-before it; if the source group is now empty, collapse
-        // it (mirrors `close_tab`'s collapse path) provided there's a
-        // sibling.
-        let source_now_empty = self.groups[source_idx].tabs.is_empty();
-        if !source_now_empty {
-            let g = &mut self.groups[source_idx];
-            if g.active_tab >= g.tabs.len() {
-                g.active_tab = g.tabs.len() - 1;
-            } else if g.active_tab > tab_pos {
-                g.active_tab -= 1;
-            }
-        }
+        let tab = self.groups[source_idx].remove_tab(tab_pos);
+        let source_now_empty = self.groups[source_idx].shown_count() == 0;
 
         // Find target index again — `source_idx` might have shifted
         // if we collapsed below it (which we haven't yet, but be
@@ -7853,15 +8030,10 @@ impl AppShell {
         // Collapse the source group if it's empty and we have
         // siblings. After this the target_idx may shift; re-resolve.
         if source_now_empty && self.groups.len() > 1 {
-            self.groups.remove(source_idx);
-            if source_idx < self.group_weights.len() {
-                self.group_weights.remove(source_idx);
+            let hidden_tabs = self.remove_group(source_idx);
+            if let Some(target) = self.groups.iter_mut().find(|g| g.id == target_group_id) {
+                target.tabs.extend(hidden_tabs);
             }
-            // Same rescale as `close_tab` / `close_focused_group`:
-            // taffy's "flex factor < 1" branch turns a sub-1.0
-            // weight sum into a partially-empty workspace, so renormalise
-            // to keep the sum at `len()` after the removal.
-            normalise_group_weights(&mut self.group_weights);
         }
 
         // Activate the moved tab in its new home so keyboard focus
@@ -7945,10 +8117,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = self.groups.iter().find(|g| g.id == target_group_id);
         let drop_index = self
             .tab_drag_hover
             .filter(|h| h.group_id == target_group_id)
-            .map(|h| h.drop_index)
+            .zip(target)
+            .map(|(h, target)| {
+                codescope_core::tab_strip::insert_index(&target.hidden(), h.drop_index)
+            })
             .unwrap_or(usize::MAX);
         self.tab_drag_hover = None;
         self.move_tab_to_group(
@@ -7970,7 +8146,7 @@ impl AppShell {
         if idx >= self.groups.len() {
             return;
         }
-        if self.groups[idx].tabs.is_empty() {
+        if self.groups[idx].active().is_none() {
             self.focused_group = idx;
             self.focus_handle.focus(window);
             // Focused an empty group — no active tab, so clear the
@@ -8127,7 +8303,7 @@ impl AppShell {
                 cx.stop_propagation();
                 let g = self.focused_group;
                 let group = self.focused_group();
-                if group.tabs.is_empty() {
+                if group.shown_count() == 0 {
                     // Empty focused group — collapse so the user
                     // can undo an accidental split right. No-op
                     // when this is the only group.
@@ -8208,9 +8384,10 @@ impl AppShell {
             // Shift+digit into !@#$%^&*( and clears `mods.shift`;
             // `keystroke_digit_index` accepts both shapes.
             d if d.len() == 1 => {
-                if let Some(idx) = keystroke_digit_index(d, mods.shift) {
+                if let Some(nth) = keystroke_digit_index(d, mods.shift) {
                     let group_idx = self.focused_group;
-                    if idx < self.groups[group_idx].tabs.len() {
+                    let hidden = self.groups[group_idx].hidden();
+                    if let Some(idx) = codescope_core::tab_strip::nth_shown(&hidden, nth) {
                         cx.stop_propagation();
                         self.activate_tab(group_idx, idx, window, cx);
                     }
@@ -8323,10 +8500,12 @@ impl Render for AppShell {
                 is_focused: g_idx == focused_group_idx,
                 is_last_group: g_idx + 1 == total_groups,
                 weight: self.group_weights.get(g_idx).copied().unwrap_or(1.0),
+                hidden_count: group.hidden_count(),
                 tabs: group
                     .tabs
                     .iter()
                     .enumerate()
+                    .filter(|(_, tab)| !tab.hidden)
                     .map(|(t_idx, tab)| {
                         // Resolve the tab's telemetry-derived busy
                         // state. Tabs without an adopted Claude
@@ -8334,16 +8513,7 @@ impl Render for AppShell {
                         // sit calm (`busy: false`), matching C#
                         // `SessionTabViewModel.Status`'s default of
                         // `TabStatus.Idle` for plain shell tabs.
-                        let busy = tab
-                            .adopted_session_id
-                            .as_deref()
-                            .and_then(|sid| self.telemetry_for(sid))
-                            .map(|s| matches!(
-                                s.state,
-                                codescope_core::SessionState::Busy
-                                    | codescope_core::SessionState::PendingToolUse
-                            ))
-                            .unwrap_or(false);
+                        let busy = self.tab_busy(tab);
                         TabRenderData {
                             tab_idx: t_idx,
                             tab_id: tab.id,
@@ -8353,10 +8523,7 @@ impl Render for AppShell {
                         }
                     })
                     .collect(),
-                active_terminal: group
-                    .tabs
-                    .get(group.active_tab)
-                    .map(|t| t.terminal.clone()),
+                active_terminal: group.active().map(|t| t.terminal.clone()),
             })
             .collect();
 
@@ -8966,6 +9133,7 @@ impl Render for AppShell {
             .child(main_row)
             .child(self.render_status_bar(&theme, cx))
             .children(self.render_tab_menu(&theme, cx))
+            .children(self.render_hidden_tabs_list(&theme, cx))
             .children(self.render_toasts(&theme, cx))
             .children(self.render_notifications_popover(&theme, cx))
             .children(self.render_command_palette(window, &theme, cx))
@@ -9044,6 +9212,7 @@ struct GroupRenderData {
     /// column-aligned. `1.0` = equal share, `1.5` = 1.5× a sibling at
     /// `1.0`. Snapshotted from `AppShell.group_weights` at render time.
     weight: f32,
+    hidden_count: usize,
     tabs: Vec<TabRenderData>,
     active_terminal: Option<Entity<TerminalView>>,
 }
@@ -9525,7 +9694,7 @@ impl AppShell {
     /// active tab is a plain shell with no project context.
     fn active_tab_working_dir(&self) -> Option<String> {
         let g = self.groups.get(self.focused_group)?;
-        let t = g.tabs.get(g.active_tab)?;
+        let t = g.active()?;
         t.working_directory
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
@@ -10073,7 +10242,7 @@ impl AppShell {
                 .justify_center()
                 .text_color(ink_ghost)
                 .text_size(px(12.0))
-                .child("Empty group · press Ctrl+Shift+T to open a tab")
+                .child(empty_group_text(gmeta.hidden_count))
                 .into_any_element()
         };
         // The pane mirrors the strip's tab drop handlers so the user
@@ -10157,6 +10326,14 @@ static WINDOW_DIAG_FILE: std::sync::OnceLock<parking_lot::Mutex<Option<std::fs::
 /// instrumentation, not load-bearing state. Callers are the bounds
 /// observer (fires on every resize tick) and the maximize
 /// caption-button click handler.
+fn empty_group_text(hidden: usize) -> String {
+    match hidden {
+        0 => "Empty group · press Ctrl+Shift+T to open a tab".to_owned(),
+        1 => "1 tab out of view · the status bar lists it".to_owned(),
+        n => format!("{n} tabs out of view · the status bar lists them"),
+    }
+}
+
 fn append_window_diag(paths: &AppPaths, event: &str, window: &Window) {
     use std::io::Write as _;
     let bounds = window.window_bounds();

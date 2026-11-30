@@ -2827,7 +2827,8 @@ impl AppShell {
 
     /// Give the session on `path` its `message`: typed where its agent waits for a prompt,
     /// resumed with it at the shell its agent left or in its reopened tab, or else launched in a
-    /// new tab. Focus stays where it was. The `projects.json` row of the tab it reached.
+    /// new tab. A tab it opens starts hidden, and focus stays where it was. The `projects.json`
+    /// row of the tab it reached.
     fn deliver(
         &mut self,
         path: &Path,
@@ -2849,11 +2850,13 @@ impl AppShell {
             Route::Session(Reach::Reopen(resume)) => {
                 let line = launch_with_task(&resume.line, &message)?;
                 self.keeping_focus(window, cx, |this, window, cx| {
-                    this.reopen_session_with(resume.row, Some(line), window, cx)
+                    let row = this.reopen_session_with(resume.row, Some(line), window, cx)?;
+                    this.hide_session_tab(&row, window, cx);
+                    Some(row)
                 })
             }
             Route::Launch(launch) => self.keeping_focus(window, cx, |this, window, cx| {
-                this.spawn_tab_in(
+                let row = this.spawn_tab_in(
                     Some(path.to_path_buf()),
                     Some(launch.title),
                     Some(launch.command.into()),
@@ -2862,8 +2865,16 @@ impl AppShell {
                     None,
                     window,
                     cx,
-                )
+                )?;
+                this.hide_session_tab(&row, window, cx);
+                Some(row)
             }),
+        }
+    }
+
+    fn hide_session_tab(&mut self, row: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((group, tab)) = self.tab_of_session(row) {
+            self.hide_tab(group, tab, window, cx);
         }
     }
 
@@ -2873,13 +2884,10 @@ impl AppShell {
         cx: &mut Context<Self>,
         open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> T,
     ) -> T {
-        let before = self
-            .groups
-            .get(self.focused_group)
-            .map(|g| (self.focused_group, g.active_tab));
+        let before = self.groups.get(self.focused_group).and_then(|g| g.active()).map(|t| t.id);
         let focused = window.focused(cx);
         let opened = open(self, window, cx);
-        if let Some((group, tab)) = before {
+        if let Some((group, tab)) = before.and_then(|id| self.tab_by_id(id)) {
             self.activate_tab(group, tab, window, cx);
         }
         if let Some(focused) = focused {

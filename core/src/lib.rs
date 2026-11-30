@@ -40,6 +40,7 @@ pub mod session;
 pub mod session_title;
 pub mod settings;
 pub mod tab_drag;
+pub mod tab_strip;
 pub mod tab_title;
 pub mod telemetry;
 pub mod theme;

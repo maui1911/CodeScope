@@ -152,7 +152,7 @@ impl AppShell {
         let in_view: HashSet<u64> = if self.window_active_cached {
             self.groups
                 .iter()
-                .filter_map(|g| g.tabs.get(g.active_tab))
+                .filter_map(|g| g.active())
                 .map(|t| t.id)
                 .collect()
         } else {

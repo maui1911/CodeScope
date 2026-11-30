@@ -101,6 +101,10 @@ pub struct SessionPlacement {
     /// spawned tab in the group wins.
     #[serde(default)]
     pub active_in_group: bool,
+    /// Out of the strip while its agent runs on; shown again from the board, the bell, the
+    /// sidebar or the status bar's list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 /// One tab worth of restore metadata. Light enough to round-trip
@@ -204,6 +208,7 @@ impl LayoutState {
                     session_id,
                     group_index: tab.group_index,
                     active_in_group: tab.active_in_group,
+                    hidden: false,
                 })
             })
             .collect();
@@ -256,6 +261,7 @@ mod tests {
                 session_id: "sess-1".into(),
                 group_index: 0,
                 active_in_group: true,
+                hidden: false,
             }],
             open_tabs: Vec::new(),
             collapsed_projects: vec!["proj-2".into(), "proj-3".into()],
@@ -288,6 +294,7 @@ mod tests {
                 session_id: "sess-1".into(),
                 group_index: 0,
                 active_in_group: false,
+                hidden: false,
             }],
             ..LayoutState::default()
         };
@@ -442,5 +449,39 @@ mod tests {
         assert_eq!(loaded.selected_project_id.as_deref(), Some("proj-x"));
         assert!(loaded.group_weights.is_empty());
         assert_eq!(loaded.focused_group_index, 0);
+    }
+
+    #[test]
+    fn a_hidden_tab_stays_hidden_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let state = LayoutState {
+            session_placements: vec![SessionPlacement {
+                session_id: "sess-1".into(),
+                group_index: 0,
+                active_in_group: false,
+                hidden: true,
+            }],
+            ..LayoutState::default()
+        };
+        state.save_to(&path).unwrap();
+        let loaded = LayoutState::load_from(&path).unwrap();
+        assert!(loaded.session_placements[0].hidden);
+    }
+
+    #[test]
+    fn a_placement_without_hidden_reads_as_shown_and_a_shown_one_writes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        std::fs::write(
+            &path,
+            r#"{"session_placements":[{"session_id":"sess-1","group_index":0}]}"#,
+        )
+        .unwrap();
+        let loaded = LayoutState::load_from(&path).unwrap();
+        assert!(!loaded.session_placements[0].hidden);
+        loaded.save_to(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("hidden"), "{raw}");
     }
 }

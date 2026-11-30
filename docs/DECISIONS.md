@@ -1762,3 +1762,48 @@ updater. The website route needs neither.
   unpublished numbers. That is a different budget from the API's 60, a
   check sends at most two requests to it, and a `Retry-After` from it is
   read like the API's headers.
+
+## ADR-0035 — A dispatch's tab starts hidden; a hidden tab stays in its group
+
+**Date:** 2026-11-30
+**Status:** Accepted
+
+Each dispatch opened its session in a tab of the focused group, so three
+rounds at once filled the tab strip next to your own work. Closing such a
+tab was the only way to clear the strip, and closing ends the agent and
+the round with it (#579).
+
+**Decision:** a tab can be out of view while its terminal runs on.
+
+* `Tab::hidden` is a flag on a tab that stays in its `Group`. Every path
+  that follows a session (adoption and telemetry, the handover of the
+  next round's task, *Waits: quit what runs…*, cleanup closing the tabs,
+  the sidebar's session rows, the bell) walks `groups[*].tabs`, so a
+  hidden tab keeps all of them without a change. A separate list of
+  hidden tabs would need each of them to learn about it.
+* Only the strip's index code looks at the flag: the tabs it draws,
+  next/previous tab, Ctrl+Shift+1..9, the drop slot of a dragged tab,
+  *Close other tabs* and *Close tabs to the right* (which leave hidden
+  tabs running), and `Group::active`, which never returns a hidden tab.
+  The index math is `codescope_core::tab_strip`.
+* `activate_tab` shows a hidden tab. *Open tab* in the drawer, a bell
+  entry, the sidebar's session row, the command palette, the overview
+  and the status bar's list all end there, so each is a way back.
+* `deliver` hides a tab it opens for a round, a forwarded review or a
+  repair. A tab it types into keeps whatever it was. Opening a tab with
+  *Open tab* shows it.
+* *Hide tab* in the tab menu hides any tab. A group that shows no tab
+  keeps its place in the layout; it collapses, handing its hidden tabs to
+  the group that takes focus, when its last shown tab closes or moves.
+* `SessionPlacement::hidden` keeps the flag across a restart.
+* *N out of view* in the status bar opens a list of the hidden tabs with
+  their busy or idle dot. A hidden tab comes back only on a click: a
+  session that waits on you rings the bell as before.
+
+**Consequences:**
+
+* A hidden terminal is never drawn, so it never resizes: a dispatch's
+  terminal runs at its 100×30 spawn size until it is shown, the same as
+  any tab that was never in front.
+* A tab you hide and forget keeps its program running. The status bar's
+  count is there so that it isn't forgotten.

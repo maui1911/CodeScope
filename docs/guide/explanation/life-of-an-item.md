@@ -60,7 +60,7 @@ For Claude Code and Codex, that holds even when the session ended:
 - A Claude Code or Codex that waits for a prompt gets the task typed.
 - When the session ended but its tab is still open at the shell, CodeScope types the resume command
   there, such as `claude --resume <id> '<task>'` or `codex resume <id> '<task>'`.
-- When its tab was closed, CodeScope reopens the session in a new tab, resumed with the task.
+- When its tab was closed, CodeScope reopens the session in a new, hidden tab, resumed with the task.
 
 A new session starts in the same worktree, from the findings, when the old one is lost (its
 transcript is gone), when implementation runs another CLI than research, or when the CLI is neither

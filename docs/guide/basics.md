@@ -27,9 +27,19 @@ A tab is a terminal. A session is the agent conversation that runs in it. Each l
 row under its worktree in the sidebar, with a dot: busy or idle. Closed sessions stay under their
 worktree as history, and reopening one resumes the conversation.
 
-`Ctrl+Shift+\` splits the work area into groups of tabs side by side. A dispatch opens its session
-in a tab like any other, so you can read along and type into it at any time. *Open tab* in an item's
-drawer jumps to it.
+`Ctrl+Shift+\` splits the work area into groups of tabs side by side.
+
+A dispatch opens its session in a hidden tab: its agent works out of view, and the tab strip stays
+for your own work. *N out of view* in the status bar lists the hidden tabs with their busy or idle
+dot. Any of these shows a hidden tab, where you can read along and type into it:
+
+- *Open tab* in the item's drawer;
+- its entry in the bell, such as *#N is waiting for you*;
+- its session's row in the sidebar;
+- a pick from the *N out of view* list.
+
+*Hide tab* in a tab's right-click menu puts any tab out of view again. Closing a tab is different: it
+ends the agent in it, and with that the round that runs.
 
 ## Agents
 
