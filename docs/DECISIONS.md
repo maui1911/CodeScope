@@ -1641,7 +1641,7 @@ background executor.
 ## ADR-0033 — A project's dispatches can take turns in a pool of worktrees
 
 **Date:** 2026-11-30
-**Status:** Accepted
+**Status:** Superseded in part by ADR-0036
 
 ADR-0027 gives every dispatch a new worktree of its own and removes it
 at cleanup. In a repository whose build takes many minutes from
@@ -1807,3 +1807,71 @@ the round with it (#579).
   any tab that was never in front.
 * A tab you hide and forget keeps its program running. The status bar's
   count is there so that it isn't forgotten.
+
+## ADR-0036 — Dispatches take turns in worktrees the person names, with take and leave
+
+**Date:** 2026-11-30
+**Status:** Accepted
+
+ADR-0033 let a project's dispatches take turns in `pool-<n>` worktrees
+that CodeScope made itself. A repository whose worktrees come from its
+own tooling, each with its own ports, data folder or test environment,
+could not use them: CodeScope made new, bare folders, and the setup was
+the only command it ran, so the database and the services of one item
+stayed while the next item took the worktree (#589). The answers to the
+research on #589 (B1–B3) settle how it behaves.
+
+**Decision:** a project either makes a new worktree per item, or takes
+turns in existing worktrees the person names in *Project settings…*
+(`dispatch.pool.worktrees` in `projects.json`, in the order checked).
+
+* **No pool CodeScope makes.** `pool-<n>`, the pool's size and
+  `CODESCOPE_POOL_INDEX` go. `migrate` turns a pool of N into the list
+  of its `pool-<n>` worktrees that exist, so they stay warm. All named
+  worktrees have the same setup: CodeScope knows nothing of what tells
+  them apart, the tooling knows them by `CODESCOPE_WORKTREE`.
+* **Choosing** keys a worktree by its path: the one the item holds;
+  else the free one it held last; else the first free one in the list;
+  else *Waits for a free worktree*. A parked item remembers the path.
+* **Free** adds what a person's own use of the worktree needs: every
+  tab on it was opened by its holder's dispatch (`Session::item`), and
+  no Claude Code runs there that CodeScope didn't start (a live pid in
+  `~/.claude/sessions/*.json` with that `cwd`, outside every tab's
+  process tree). A tab the person opened keeps it busy and is never
+  closed or typed into: in a named worktree, only the holder's tabs
+  count as the round's.
+* **Take and leave** (B2), each the default branch's
+  `.codescope/take|leave.ps1|.sh`, or else the project's command, with
+  the item in `CODESCOPE_ITEM`, `_ITEM_URL`, `_BRANCH`, and for the
+  take `_ROUND`, `_LAST_ITEM`, `_LAST_BRANCH`, for the leave
+  `_NEXT_ITEM`. They run in every dispatch worktree, a new one per item
+  included, so there is one rule. A stamp in the worktree's git dir
+  names the item that took it: the take runs once per item and again
+  after a failure; the leave runs only after a take, and gets its item
+  from the stamp, so a failed leave runs again at the next hand-over.
+* **The leave runs only when the next item takes the worktree, and at
+  cleanup** (B1), not after each round: a draft for testing by hand and
+  the next round of the same item find the programs running. On a
+  hand-over: close the holder's tabs, leave, the git hand-over of
+  ADR-0033, setup when its stamp changed, take.
+* **Minutes** (B3): `setupMinutes` per project, default 30, limits the
+  setup, the take and the leave each.
+* **The list changes:** a worktree taken off the list goes back to the
+  person once its holder's round ended: the leave runs without a next
+  item, the holder is parked and the row loses its mark. A worktree
+  whose folder is gone parks its item in `sync_worktrees`, and one made
+  again at that path is taken like a new one.
+
+**Consequences:**
+
+* Cleanup never removes a row marked as a pool worktree. The mark
+  stays a number, so 0.9.1's cleanup keeps those rows too; 0.9.1 reads
+  a pool without a size as *A new worktree per item*.
+* Tabs that a build before this one opened carry no item. On a named
+  worktree, those count as the holder's only when they are the holder's
+  own session; any other keeps the worktree busy until it is closed.
+* The outside Claude Code check trusts a pid that is alive. A stale
+  session file whose pid was reused keeps a worktree busy until that
+  process ends.
+* Codex, an editor or a terminal outside CodeScope isn't seen, unless
+  it left changes.

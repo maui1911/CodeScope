@@ -1,11 +1,12 @@
 # Set up a project for dispatch
 
-Make a project ready for the board's dispatches: install what a fresh worktree needs, keep a pool
-of set-up worktrees, pick the agent CLI per phase, name the skills and the reviewers.
+Make a project ready for the board's dispatches: install what a fresh worktree needs, dispatch
+into worktrees you already have, pick the agent CLI per phase, name the skills and the reviewers.
 
 By default every dispatch works in a new worktree of its own, so whatever your build needs beyond
-`git worktree add` has to happen there first, before the agent starts. A project whose build is
-slow to start from nothing can keep a [pool of worktrees](#keep-a-pool-of-worktrees) instead.
+`git worktree add` has to happen there first, before the agent starts. A project whose worktrees
+take long to set up, or need tooling of their own, can have its dispatches take turns in
+[worktrees you already have](#dispatch-into-worktrees-you-already-have) instead.
 
 ## Add a setup script to the repository
 
@@ -33,9 +34,9 @@ The script runs in the new worktree with `CODESCOPE_PROJECT` (the project's fold
 the first failing command; pwsh 7.4 and later also stop at a failing program. A script without a
 shebang runs with `sh -e`.
 
-A setup that fails, or runs longer than 30 minutes, stops the round: the card says
-[Couldn't start](../reference/card-states.md#couldnt-start), and *Try again* on the card, or the
-next move, runs it again.
+A setup that fails, or runs longer than its [time limit](#give-the-setup-more-time), stops the
+round: the card says [Couldn't start](../reference/card-states.md#couldnt-start), and *Try again*
+on the card, or the next move, runs it again.
 Make sure what the script creates is ignored by git, or cleanup keeps the worktree for it.
 
 ## Or set a setup command for yourself
@@ -43,52 +44,106 @@ Make sure what the script creates is ignored by git, or cleanup keeps the worktr
 When you can't add a script to the repository:
 
 1. Right-click the project in the sidebar and choose *Project settings…*.
-2. Under *SETUP*, enter the command, such as `npm ci`.
+2. Under *SETUP*, enter the *Setup command*, such as `npm ci`.
 3. Click *Save*.
 
 It runs the same way, but only in your CodeScope, and only when the default branch has no setup
 script. It runs again in a worktree once you change it.
 
-## Keep a pool of worktrees
+## Run a script each time an item takes a worktree
 
-A pool is a few worktrees that the project's items take turns in. The build output and the
-installed packages stay in each worktree, so the next item starts warm instead of from nothing.
+A take script runs each time an item takes a worktree, after its branch is checked out and after
+the setup. A leave script runs before the next item takes that worktree, while the branch of the
+item that leaves is still checked out, and at the item's cleanup, before its branch goes. Use them
+for what follows an item rather than the worktree, such as a database with the item's migrations,
+or services that hold files open.
 
-1. Open *Project settings…*.
-2. Under *WORKTREES*, choose *A pool of* and enter how many. It starts at *Dispatches at the same
-   time* from *Settings → Boards*.
-3. Under *Set up again when these change*, enter the files and folders the setup depends on, such
+1. Add `.codescope/take.ps1` and `.codescope/leave.ps1` for Windows, `.codescope/take.sh` and
+   `.codescope/leave.sh` for macOS and Linux, or only the ones you need.
+2. Merge them into the default branch.
+
+Or, when you can't add them to the repository, enter a *Take command* and a *Leave command* under
+*SETUP* in *Project settings…*. Like the setup command, each runs only when the default branch has
+no script of its own.
+
+They run in the worktree with the setup's `CODESCOPE_PROJECT` and `CODESCOPE_WORKTREE`, and:
+
+| Variable | Take | Leave | What it holds |
+| --- | --- | --- | --- |
+| `CODESCOPE_ITEM` | yes | yes | The issue or pull request number of the item that takes or leaves. |
+| `CODESCOPE_ITEM_URL` | yes | yes | Its issue or pull request. |
+| `CODESCOPE_BRANCH` | yes | yes | Its local branch. |
+| `CODESCOPE_ROUND` | yes | | `research`, `implementation` or `review`. |
+| `CODESCOPE_LAST_ITEM`, `CODESCOPE_LAST_BRANCH` | yes | | The item that left the worktree last and its branch, or empty. |
+| `CODESCOPE_NEXT_ITEM` | | yes | The item that takes the worktree next, or empty at cleanup or when the worktree goes back to you. |
+
+The take runs once per item: the next round of the same item finds the worktree as its take left
+it. The leave runs only after a take, so a worktree no item took runs none. Their output goes to
+`.codescope/take.log` and `.codescope/leave.log`.
+
+A take that fails, or runs longer than the time limit, stops the round the way a failed setup
+does, and *Try again* runs it again. A leave that fails before another item takes the worktree
+stops that item's start, and the worktree stays with the item that holds it. A leave that fails at
+cleanup keeps the worktree and its branch, and the next cleanup runs it again.
+
+## Give the setup more time
+
+The setup, the take and the leave each stop after 30 minutes. To change that, enter the minutes
+next to *Stop after* under *SETUP* in *Project settings…*, up to 1440.
+
+## Dispatch into worktrees you already have
+
+When your worktrees are set up by your own tooling, such as with their own ports, data folders or
+test environments, the project's dispatches can take turns in them instead of making a new one
+per item. The build output and the installed packages stay in each worktree, so the next item
+starts warm.
+
+1. Make the worktrees, with `git worktree add` or your tooling, and give them all the same setup.
+   CodeScope adds each one to the project's list in the sidebar.
+2. Open *Project settings…*.
+3. Under *WORKTREES*, choose *These worktrees* and check the worktrees the dispatches may use, in
+   the order you want them taken.
+4. Under *Set up again when these change*, enter the files and folders the setup depends on, such
    as `Cargo.lock` or `package-lock.json`, separated by commas.
-4. Click *Save*.
+5. Click *Save*.
 
-CodeScope makes a pool worktree when a round needs one, up to the number you entered, in
-`pool-1`, `pool-2` and so on under the project's worktree folder. A round takes a worktree like
-this:
+A round takes a worktree like this:
 
 - the one its item holds, so the session goes on;
 - else the free one its item held last;
-- else the free one with the lowest number;
-- else a new one, while the pool has fewer than its size;
+- else the first free one in the order you checked them;
 - else it [waits for a free worktree](../reference/card-states.md#waits-for-a-free-worktree).
 
-A pool worktree is free once the round of the item that holds it ended, nothing works in its tabs
-and it has no uncommitted changes. A draft pull request for testing by hand keeps it until the
-draft is marked ready. The pool is separate from *Dispatches at the same time*: a round needs a
-place under that limit and a free pool worktree.
+A worktree is free once all of these hold:
 
-When an item takes a worktree another item held, CodeScope closes that item's tabs, puts its
-findings aside and checks out the new item's branch: its own local branch as it is, or a new one
-from the default branch. It never commits or throws away work: a worktree with uncommitted changes
-stays with its item. What git ignores, such as `target` or `node_modules`, stays.
+- the round of the item that holds it ended;
+- it has no changes, and no files that git doesn't ignore;
+- every tab on it was opened by that item's dispatch, and nothing works in it;
+- no Claude Code runs in it that CodeScope didn't start;
+- its folder is there.
 
-The setup runs in a new pool worktree, and again only when the setup script, the setup command or
-one of the files and folders you listed changed. A failed setup runs again next time. The script
-gets `CODESCOPE_POOL_INDEX`, the pool worktree's number, so it can give each one its own database
-name or ports. Because the script runs again in a warm worktree, write it so it can.
+A tab you opened on the worktree keeps it busy, even an idle shell, and CodeScope never closes it
+or types into it. So does a Claude Code you started there yourself. Another editor or terminal
+isn't seen, unless it left changes. A draft pull request for testing by hand keeps the worktree
+until the draft is marked ready. The worktrees are separate from *Dispatches at the same time*: a
+round needs a place under that limit and a free worktree.
 
-Once an item's work ended, its branch goes and the pool worktree stays for the next item. Worktrees
-you made yourself stay out of the pool. A smaller number takes no worktree away; the pool just
-uses only the lowest numbers from then on.
+When an item takes a worktree another item held, CodeScope closes that item's tabs, runs its
+leave, puts its findings aside and checks out the new item's branch: its own local branch as it
+is, or a new one from the default branch. It never commits or throws away work: a worktree with
+uncommitted changes stays with its item. What git ignores, such as `target` or `node_modules`,
+stays. Make sure what your tooling writes there, such as env files and data folders, is ignored by
+git too, or the worktree never passes to the next item.
+
+The setup runs in a worktree the first time an item takes it, and again only when the setup
+script, the setup command or one of the files and folders you listed changed. A failed setup runs
+again next time. Because it runs again in a warm worktree, write it so it can.
+
+Once an item's work ended, its leave runs, its branch goes and the worktree stays for the next
+item. CodeScope never removes a worktree you named, not even one you uncheck later. An unchecked
+worktree goes back to you once the round of the item that holds it ended: the item's leave runs,
+and its next round, repair or reply takes another worktree. A worktree whose folder is gone does
+the same for its item; the next one made at the same path is taken like a new one.
 
 ## Pick the agent CLI per phase
 
