@@ -407,7 +407,7 @@ pub(crate) fn render_palette(
         .child(render_input_content(
             &state.query,
             SharedString::from("Type to filter…"),
-            query_style,
+            query_style.typing(&focus_handle),
         ));
 
     // Result rows. Iterate the filtered indices so the order matches

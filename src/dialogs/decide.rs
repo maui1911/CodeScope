@@ -246,7 +246,7 @@ impl AppShell {
             .child(render_input_content(
                 &dialog.note,
                 SharedString::from("Anything the agent should know"),
-                focused_caret_style(theme, self.text_blink_phase),
+                focused_caret_style(theme, self.text_blink_phase).typing(&dialog.focus_handle),
             ));
         let note = div()
             .px_5()

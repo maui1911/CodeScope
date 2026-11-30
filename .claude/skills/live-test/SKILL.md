@@ -9,7 +9,7 @@ The user works next to the window you test, in the installed build and in the do
 
 ## Steps
 
-1. **Sort the steps.** Go through the change's manual steps. Everything you can do with a click, the wheel or a look is yours. Only these go under *Test by hand*: typing into a terminal (posted keys never reach it without focus), a second GitHub account, and another OS.
+1. **Sort the steps.** Go through the change's manual steps. Everything you can do with a click, the wheel, typing into a dialog's text field or a look is yours. Only these go under *Test by hand*: typing into a terminal (posted keys never reach it without focus), a key with a modifier (Ctrl+V, Shift+Tab), a second GitHub account, and another OS.
 
 2. **Start a copy of your build**, so the running exe never locks your next build. Build in the worktree's own `target` and copy the exe into a folder for the slot. The exe has its assets built in, so the copy runs on its own:
 
@@ -36,6 +36,8 @@ The user works next to the window you test, in the installed build and in the do
    Save-LiveShot -Slot w535 -Path $png                      # add -Region x,y,w,h to read less
    Send-LiveClick -Slot w535 -X 850 -Y 380                  # -Button Right, -Double
    Send-LiveWheel -Slot w535 -X 1266 -Y 700 -Notches -3     # negative scrolls down
+   Send-LiveText -Slot w535 -Text 'https://example.com/a'   # into the focused text field; click it first
+                                                            # no Enter, Tab or Escape: click the button instead
    Open-LiveTab -Slot w535                                  # finds the tab strip's + by its pixels
    ```
 
@@ -84,7 +86,7 @@ A board item that a test dispatches starts a real agent in a worktree, so:
 ## Why it works this way
 
 - **DPI.** Windows rescales a posted click by the display scale when the sending process isn't DPI aware. At 125%, a click aimed at `+` then lands 25% further out and does nothing. The module makes its process per-monitor aware at import and refuses to load otherwise. A script of your own that posts clicks needs `SetProcessDpiAwarenessContext(-4)` first.
-- **Posted input.** Clicks are `WM_MOUSEMOVE`, then `WM_LBUTTONDOWN` (wParam 1) and `WM_LBUTTONUP`, in client coordinates. `WM_MOUSEWHEEL` takes screen coordinates and ±120 per notch in wParam's high word. `WM_CHAR` and `WM_KEYDOWN` never reach a terminal tab without focus.
+- **Posted input.** Clicks are `WM_MOUSEMOVE`, then `WM_LBUTTONDOWN` (wParam 1) and `WM_LBUTTONUP`, in client coordinates. `WM_MOUSEWHEEL` takes screen coordinates and ±120 per notch in wParam's high word. Text is `WM_CHAR`, one per UTF-16 unit. GPUI hands it only to an input handler, and only a dialog's focused text field registers one (`text_field::TypedText`, #596), which types each character as a key press. A terminal tab has none, so posted text never reaches it. A posted `WM_KEYDOWN` reads Shift and Ctrl from `GetKeyState`, which posting doesn't change, so it can't press a key with a modifier.
 - **Shots.** `PrintWindow` with `PW_RENDERFULLCONTENT` renders the window even when others cover it.
 - **Console.** A debug build is a console app. Started in a console of its own, it opens a Windows Terminal window that takes the foreground. `Start-LiveSlot` starts it in the caller's hidden console, with stdout and stderr going to the state folder.
 - **The slot.** `Start-LiveSlot` sets `CODESCOPE_DEV` itself. A tab of CodeScope clears it, so you can't rely on it from your environment (#534).

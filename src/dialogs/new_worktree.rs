@@ -850,6 +850,9 @@ impl Sidebar {
             let is_focused = focused == this_field && !base_popup_open;
             let mut style = focused_caret_style(theme, blink_phase);
             style.show_caret = is_focused && blink_phase;
+            if is_focused {
+                style = style.typing(&focus_handle);
+            }
             div()
                 .id(id)
                 .px_3()
@@ -1222,6 +1225,9 @@ impl Sidebar {
         let mut search_style = focused_caret_style(theme, self.text_blink_phase);
         search_style.show_caret = self.text_blink_phase
             && state.focused_field == DialogField::BasePopupSearch;
+        if state.focused_field == DialogField::BasePopupSearch {
+            search_style = search_style.typing(&state.focus_handle);
+        }
         let search = div()
             .flex()
             .flex_row()
