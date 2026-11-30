@@ -1256,7 +1256,7 @@ pub struct AppShell {
     update_state: crate::update::UpdateState,
     /// Starts a check now, for *Check for updates* in the palette.
     update_trigger: crate::update::CheckTrigger,
-    /// *Check for updates* runs: its answer toasts even when the build is up to date.
+    /// Set while a check from *Check for updates* runs, so even an up-to-date answer toasts.
     update_check_asked: bool,
     /// Tag (or sentinel string) of the most-recently-surfaced
     /// "update available" / "ready" / "failed" toast. Keeps the
