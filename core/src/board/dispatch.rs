@@ -45,13 +45,16 @@ const SKILL_FOLDERS: [&str; 6] = [
     ".opencode",
     ".github",
 ];
-const EXCLUDED_FILES: [&str; 6] = [
+const EXCLUDED_FILES: [&str; 9] = [
     "/.codescope/dispatch.md",
     "/.codescope/findings.md",
     "/.codescope/reply.md",
     "/.codescope/setup.log",
     "/.codescope/.setup.ps1",
     "/.codescope/.setup.sh",
+    "/.codescope/teardown.log",
+    "/.codescope/.teardown.ps1",
+    "/.codescope/.teardown.sh",
 ];
 
 /// The last move of an item on one board, from its issue's timeline.
@@ -3666,13 +3669,16 @@ mod tests {
         let existing = "# git ls-files\n*.log";
         let added = handover_exclude_lines(existing).unwrap();
         let all = "/.codescope/dispatch.md\n/.codescope/findings.md\n/.codescope/reply.md\n\
-                   /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n";
+                   /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
+                   /.codescope/teardown.log\n/.codescope/.teardown.ps1\n\
+                   /.codescope/.teardown.sh\n";
         assert_eq!(added, format!("\n{all}"));
         assert_eq!(handover_exclude_lines(&format!("{existing}{added}")), None);
         assert_eq!(
             handover_exclude_lines("/.codescope/dispatch.md\n/.codescope/findings.md\n").unwrap(),
             "/.codescope/reply.md\n/.codescope/setup.log\n/.codescope/.setup.ps1\n\
-             /.codescope/.setup.sh\n"
+             /.codescope/.setup.sh\n/.codescope/teardown.log\n/.codescope/.teardown.ps1\n\
+             /.codescope/.teardown.sh\n"
         );
         assert_eq!(handover_exclude_lines("").unwrap(), all);
     }
@@ -3690,7 +3696,8 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&exclude).unwrap(),
             "*.log\n/.codescope/dispatch.md\n/.codescope/findings.md\n/.codescope/reply.md\n\
-             /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n"
+             /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
+             /.codescope/teardown.log\n/.codescope/.teardown.ps1\n/.codescope/.teardown.sh\n"
         );
     }
 
