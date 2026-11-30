@@ -637,9 +637,12 @@ impl AppShell {
             div()
                 .id(input.id())
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .px_3()
                 .h(px(32.0))
                 .bg(canvas)
+
                 .border_1()
                 .border_color(if focused { accent } else { divider })
                 .rounded(px(6.0))
@@ -777,18 +780,27 @@ impl AppShell {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font(theme::font_mono())
-                        .text_color(if checked { ink } else { ink_dim })
-                        .child(choice.path.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(if choice.missing { theme::danger() } else { ink_ghost })
-                        .child(branch),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font(theme::font_mono())
+                                .text_color(if checked { ink } else { ink_dim })
+                                .child(choice.path.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(if choice.missing {
+                                    theme::danger()
+                                } else {
+                                    ink_ghost
+                                })
+                                .child(branch),
+                        ),
                 )
         };
         let mode_chip = |id: &'static str, label: &'static str, pooled: bool| {
