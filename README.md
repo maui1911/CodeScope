@@ -54,6 +54,8 @@ Not every project is a local git repository. *Add project* has three modes: an e
 
 *Board* in the sidebar footer, or *Toggle board* in the palette, opens a GitHub Projects board, or a Gitea 28 project board, that hands out work. Paste its URL, and CodeScope reads it every 30 s through the GitHub CLI (`gh`), or Gitea's `tea`, and lays its columns out by role. Moving an issue into *Research* or *Ready* yourself starts a dispatch: a worktree of its own, the issue assigned to you and moved on, and an agent session with the task.
 
+![The board panel with cards in Todo, Research, Implementation and Done](docs/screenshots/board.png)
+
 When a research session is done, CodeScope posts its `.codescope/findings.md` on the issue as you, with mentions, slash commands, HTML and images shown as plain text, and moves the item to *Needs decision*. When it can't post them yet, it tells an idle Claude Code session on the worktree what to fix, or you otherwise. When implementation starts on an issue, its branch is created on GitHub, linked to the issue, so the issue lists it under *Development* before the pull request exists.
 
 A worktree the dispatch creates first runs the repository's `.codescope/setup.ps1` (Windows) or `.codescope/setup.sh`, as the default branch has it, or else the setup command from *Project settings…* in the project's context menu, so dependencies are in place before the agent starts. In the same dialog you can pick another agent CLI for research or for implementation, which then starts in a new tab in the same worktree, and rename the skill each round tells the agent to use: `research`, `implement`, `address-review` or `repair` by default, and name the reviewers CodeScope asks for the pull request each time it moves the item on to *In review*.
