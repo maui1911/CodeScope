@@ -60,6 +60,8 @@ When a research session is done, CodeScope posts its `.codescope/findings.md` on
 
 A worktree the dispatch creates first runs the repository's `.codescope/setup.ps1` (Windows) or `.codescope/setup.sh`, as the default branch has it, or else the setup command from *Project settings…* in the project's context menu, so dependencies are in place before the agent starts. In the same dialog you can pick another agent CLI for research or for implementation, which then starts in a new tab in the same worktree, and rename the skill each round tells the agent to use: `research`, `implement`, `address-review` or `repair` by default, and name the reviewers CodeScope asks for the pull request each time it moves the item on to *In review*.
 
+*Project settings…* can also keep a pool of worktrees instead of a new one per item. The project's items take turns in `pool-1`, `pool-2` and so on, each one free again after a round, so build output and installed packages stay warm, and the setup runs again only when a file you named under *Set up again when these change* has changed ([ADR-0033](docs/DECISIONS.md#adr-0033--a-projects-dispatches-can-take-turns-in-a-pool-of-worktrees)).
+
 At most three run at once (`dispatchLimit` in `settings.json`; research whose findings are posted no longer counts), and a start waits while its worktree's drive has less than 5 GB free (`dispatchFreeSpaceGb`); `gh` needs the `project` scope ([ADR-0027](docs/DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)), and a Gitea board a `tea login add` ([ADR-0029](docs/DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea)). The [board guide](docs/guide/README.md) explains every column, card line, bell and setting.
 
 ### Diff viewer
