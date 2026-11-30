@@ -244,10 +244,15 @@ impl AppShell {
             .then(|| self.column_target(board_url, ColumnRole::Todo))
             .flatten()
             .map(|_| BackToTodo {
-                hint: if dispatch.is_some() {
-                    "CodeScope sends nothing more into its session. The tab and the worktree stay."
-                } else {
-                    "Nothing starts from it until it is moved again."
+                hint: match &dispatch {
+                    Some((_, Some(_), _, _)) => {
+                        "CodeScope sends nothing more into its session. The tab and the worktree \
+                         stay."
+                    }
+                    Some((_, None, _, _)) => {
+                        "CodeScope sends nothing more into its session. Its branch stays."
+                    }
+                    None => "Nothing starts from it until it is moved again.",
                 },
                 moving,
             });

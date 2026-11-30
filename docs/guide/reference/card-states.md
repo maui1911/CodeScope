@@ -778,9 +778,12 @@ write access, goes into the session.
 
 - **Means:** someone moved a dispatched item to Todo, by hand or with *Move back to Todo* in the
   drawer. CodeScope sends nothing more into its session, posts nothing for it and rings nothing.
-  The tab and the worktree stay.
+  The tab and the worktree stay. In a pool, another item can take the worktree meanwhile; then
+  its tab closes and only its branch stays.
 - **Next:** nothing.
-- **You can:** move it to Research or Ready to go on, in the same worktree.
+- **You can:** move it to Research or Ready to go on, in the same worktree. In a pool it goes on in
+  its last pool worktree when that one is free, else in another free one, and its session resumes
+  only in the worktree it ran in.
 
 ## Cleanup
 
