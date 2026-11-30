@@ -45,13 +45,19 @@ const SKILL_FOLDERS: [&str; 6] = [
     ".opencode",
     ".github",
 ];
-const EXCLUDED_FILES: [&str; 6] = [
+const EXCLUDED_FILES: [&str; 12] = [
     "/.codescope/dispatch.md",
     "/.codescope/findings.md",
     "/.codescope/reply.md",
     "/.codescope/setup.log",
     "/.codescope/.setup.ps1",
     "/.codescope/.setup.sh",
+    "/.codescope/take.log",
+    "/.codescope/.take.ps1",
+    "/.codescope/.take.sh",
+    "/.codescope/leave.log",
+    "/.codescope/.leave.ps1",
+    "/.codescope/.leave.sh",
 ];
 
 /// The last move of an item on one board, from its issue's timeline.
@@ -3663,17 +3669,27 @@ mod tests {
     fn excludes_the_handover_files_once() {
         let existing = "# git ls-files\n*.log";
         let added = handover_exclude_lines(existing).unwrap();
-        let all = "/.codescope/dispatch.md\n/.codescope/findings.md\n/.codescope/reply.md\n\
-                   /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n";
+        let all = ALL_EXCLUDED;
         assert_eq!(added, format!("\n{all}"));
         assert_eq!(handover_exclude_lines(&format!("{existing}{added}")), None);
+        let before_the_take = "/.codescope/dispatch.md\n/.codescope/findings.md\n\
+                               /.codescope/reply.md\n/.codescope/setup.log\n\
+                               /.codescope/.setup.ps1\n/.codescope/.setup.sh\n";
         assert_eq!(
-            handover_exclude_lines("/.codescope/dispatch.md\n/.codescope/findings.md\n").unwrap(),
-            "/.codescope/reply.md\n/.codescope/setup.log\n/.codescope/.setup.ps1\n\
-             /.codescope/.setup.sh\n"
+            handover_exclude_lines(before_the_take).unwrap(),
+            "/.codescope/take.log\n/.codescope/.take.ps1\n/.codescope/.take.sh\n\
+             /.codescope/leave.log\n/.codescope/.leave.ps1\n/.codescope/.leave.sh\n",
+            "a worktree set up before the take and leave gets only their lines"
         );
         assert_eq!(handover_exclude_lines("").unwrap(), all);
     }
+
+    const ALL_EXCLUDED: &str = "/.codescope/dispatch.md\n/.codescope/findings.md\n\
+                                /.codescope/reply.md\n/.codescope/setup.log\n\
+                                /.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
+                                /.codescope/take.log\n/.codescope/.take.ps1\n\
+                                /.codescope/.take.sh\n/.codescope/leave.log\n\
+                                /.codescope/.leave.ps1\n/.codescope/.leave.sh\n";
 
     #[test]
     fn excluding_the_handover_files_keeps_the_lines_already_there() {
@@ -3685,11 +3701,8 @@ mod tests {
         std::fs::write(&exclude, "*.log").unwrap();
         exclude_handover_files(repo).unwrap();
         exclude_handover_files(repo).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&exclude).unwrap(),
-            "*.log\n/.codescope/dispatch.md\n/.codescope/findings.md\n/.codescope/reply.md\n\
-             /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n"
-        );
+        let expected = format!("*.log\n{ALL_EXCLUDED}");
+        assert_eq!(std::fs::read_to_string(&exclude).unwrap(), expected);
     }
 
     fn git(cwd: &Path, args: &[&str]) {
