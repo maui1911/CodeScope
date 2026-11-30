@@ -59,6 +59,7 @@ empty keeps the default.
 | Section | Label | Key | Default | What it does |
 | --- | --- | --- | --- | --- |
 | SETUP | Setup command | `setupCommand` | Nothing runs | Runs in each new worktree whose default branch has no setup script, before the agent starts: with PowerShell on Windows, `sh -e` elsewhere. |
+| SETUP | Teardown command | `teardownCommand` | Nothing runs | Runs the same way right before a worktree where a setup ran is removed, when the default branch has no teardown script. |
 | WORKTREES | A new worktree per item, or A pool of | `pool.size` | A new worktree per item | How many pool worktrees the project's items take turns in. See [Keep a pool of worktrees](../how-to/project-settings.md#keep-a-pool-of-worktrees). |
 | WORKTREES | Set up again when these change | `pool.setupInputs` | Only a changed setup runs again | Files and folders, relative to the repository, whose change at a pool worktree's commit runs its setup again. |
 | AGENTS | Research | `agents.research` | Project's agent | The CLI that runs the research round. |
@@ -107,3 +108,4 @@ A built-in profile you only gave arguments keeps following CodeScope.
 | 3 min | How long a session goes mid-turn with nothing new before it [may be waiting for you](card-states.md#may-be-waiting-for-you). |
 | 2 | Repairs in a row before the card says [Failed after two repairs](card-states.md#failed-after-two-repairs). |
 | 30 min | How long a setup may run before it stops the round. |
+| 5 min | How long a teardown may run before it is stopped and its worktree goes anyway. |
