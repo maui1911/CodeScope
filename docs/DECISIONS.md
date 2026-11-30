@@ -1904,12 +1904,15 @@ CodeScope removes a worktree where a setup ran.
   `CODESCOPE_PROJECT`, `CODESCOPE_WORKTREE` and, in a pool worktree,
   `CODESCOPE_POOL_INDEX` set, the output in `.codescope/teardown.log`,
   and the worktree still on disk so the script can read its `.env`.
-* **Which remote.** Cleanup passes the dispatch's remote. *Delete
-  worktree* doesn't know it, so the setup now keeps the remote it ran
-  from in the worktree's git folder (`codescope-setup-remote`); a
+* **Which remote.** Cleanup passes the dispatch's remote. *Remove
+  worktree…* doesn't know it, so the setup now keeps the remote it ran
+  from in the worktree's git folder (`codescope-setup-remote`), used
+  only while the repository still has a remote of that name; a
   worktree set up by an older build falls back to the repository's
   only remote, else `origin`. Out of reach, the default branch as last
   fetched counts, so an offline removal still tears down.
+* **Only in a worktree git knows.** A folder git let go of, or one
+  inside another repository, gets no teardown.
 * **Where a setup ran** means `.codescope/setup.log` is there, failed
   setups included, since a failed setup may have started half a stack.
   A worktree you made yourself has none and gets no teardown.
@@ -1923,14 +1926,23 @@ CodeScope removes a worktree where a setup ran.
 * **Never in the way.** A teardown that fails, or runs past 5 minutes,
   is stopped and the removal goes on. Cleanup rings the *A dispatch
   needs you* bell, *The teardown of #N failed*, with the end of the
-  log, since the log goes with the worktree; *Remove worktree…* toasts
-  it. Afterwards the worktree no longer counts as set up, so a worktree
-  that stays (a refused remove) runs its setup again on its next round.
+  log, since the log goes with the worktree, and the *Cleaned up #N*
+  toast says it too, for whoever turned that bell off; *Remove
+  worktree…* toasts it.
+* **Once per setup.** A teardown that ran, whatever it did, leaves
+  `codescope-torn-down` in the git folder and the worktree no longer
+  counts as set up, so a removal that keeps failing doesn't run it on
+  every retry, and a worktree that stays runs its setup again on its
+  next round, which runs the teardown again later. Without a teardown
+  the worktree stays set up.
 
 **Consequences:**
 
-* A teardown should be safe to run twice: a removal that fails after
-  it, then succeeds on a later try, runs it again.
+* A teardown that leaves an untracked file that git doesn't ignore, or
+  changes a tracked one, makes the remove without `--force` refuse, and
+  cleanup keeps the worktree for those changes.
+* A failed teardown isn't tried again before the next setup: the bell
+  or the toast is the one chance to notice.
 * *Remove worktree…* can now take up to 5 minutes before git runs, with
   nothing on the row to say so.
 * The teardown's own log is gone once the worktree is; only the two

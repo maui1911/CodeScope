@@ -70,11 +70,15 @@ while that is still there, so it can read the worktree's own files, such as a `.
 variables as the setup, `CODESCOPE_POOL_INDEX` included, and the output in
 `.codescope/teardown.log`.
 
-A teardown never keeps the worktree: one that fails, or runs longer than 5 minutes, is stopped and
-the worktree goes anyway. After cleanup the bell says
+A teardown that fails, or runs longer than 5 minutes, is stopped and the worktree goes anyway.
+After cleanup the bell says
 [The teardown of #N failed](../reference/notifications.md#a-dispatch-needs-you), with the last
-lines of its output; after *Remove worktree…* a toast says it. Whatever the setup started may then
-still run, so look after it by hand.
+lines of its output, and the *Cleaned up* toast says the teardown failed; after *Remove worktree…*
+a toast says it. Whatever the setup started may then still run, so look after it by hand. A
+teardown runs once per setup: it isn't tried again, even when the removal is.
+
+Like the setup's, what the teardown writes in the worktree should be ignored by git: a new file
+that git doesn't ignore, or a changed one, keeps the worktree.
 
 No teardown runs:
 

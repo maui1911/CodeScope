@@ -52,6 +52,7 @@ const COMMAND_ENCODING_MARK: &str = "\u{feff}";
 const COMMAND_ENCODING_MARK: &str = "";
 const SETUP_DONE: &str = "codescope-setup-done";
 const SETUP_REMOTE: &str = "codescope-setup-remote";
+const TORN_DOWN: &str = "codescope-torn-down";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SETUP_POLL: Duration = Duration::from_millis(200);
@@ -211,8 +212,9 @@ fn run_setup_within(
     if std::fs::read_to_string(&done).is_ok_and(|ran| ran.trim() == ran_for) {
         return Ok(());
     }
-    // The teardown takes its script from this remote too.
+    // The teardown takes its script from this remote too, and runs again after this setup.
     let _ = std::fs::write(git_dir.join(SETUP_REMOTE), remote);
+    let _ = std::fs::remove_file(git_dir.join(TORN_DOWN));
     run_hook(repo, worktree, &setup, &SETUP, pool.map(|pool| pool.index), limit)?;
     let _ = std::fs::write(&done, &ran_for);
     Ok(())
@@ -227,8 +229,14 @@ fn run_teardown_within(
     if linked_part(worktree, SETUP_LOG).is_some() || !worktree.join(SETUP_LOG).is_file() {
         return Ok(());
     }
-    let git_dir = git_dir(worktree)?;
-    let _ = std::fs::remove_file(git_dir.join(SETUP_DONE));
+    // A folder git let go of, or one inside another repository, is no worktree to tear down.
+    let Some(git_dir) = own_git_dir(worktree) else {
+        return Ok(());
+    };
+    let torn_down = git_dir.join(TORN_DOWN);
+    if torn_down.exists() {
+        return Ok(());
+    }
     let remote = match teardown.remote {
         Some(remote) => remote.to_string(),
         None => setup_remote(repo, &git_dir)?,
@@ -239,19 +247,32 @@ fn run_teardown_within(
     };
     // A worktree set up by an older build excludes the setup's files but not these.
     exclude_handover_files(worktree)?;
-    run_hook(repo, worktree, &source, &TEARDOWN, teardown.pool_index, limit)
+    let _ = std::fs::remove_file(git_dir.join(SETUP_DONE));
+    // Once, whatever it did: a removal that fails after it doesn't run it again on each retry.
+    let ran = run_hook(repo, worktree, &source, &TEARDOWN, teardown.pool_index, limit);
+    let _ = std::fs::write(&torn_down, "");
+    ran
 }
 
-/// The remote a setup in the worktree of `git_dir` ran from; for one set up before CodeScope
-/// kept that, the repository's only remote, or else `origin`.
+/// The git folder of `worktree` when git knows it as a worktree at that very path.
+fn own_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let top = run_git(worktree, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let worktree_text = worktree.to_string_lossy();
+    crate::path_canon::paths_match(&top, &worktree_text).then_some(())?;
+    git_dir(worktree).ok()
+}
+
+/// The remote a setup in the worktree of `git_dir` ran from, while the repository still has it;
+/// for one set up before CodeScope kept that, the repository's only remote, or else `origin`.
 fn setup_remote(repo: &Path, git_dir: &Path) -> Result<String> {
-    let kept = std::fs::read_to_string(git_dir.join(SETUP_REMOTE)).unwrap_or_default();
-    if !kept.trim().is_empty() {
-        return Ok(kept.trim().to_string());
-    }
     let listed = run_git(repo, &["remote"])?;
     let text = String::from_utf8_lossy(&listed.stdout);
     let remotes: Vec<&str> = text.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+    let kept = std::fs::read_to_string(git_dir.join(SETUP_REMOTE)).unwrap_or_default();
+    if remotes.contains(&kept.trim()) {
+        return Ok(kept.trim().to_string());
+    }
     match remotes.as_slice() {
         [only] => Ok(only.to_string()),
         _ if remotes.contains(&"origin") => Ok("origin".to_string()),
@@ -1115,6 +1136,65 @@ mod tests {
         };
         run_teardown(&repos.repo, &repos.worktree, teardown).unwrap();
         assert_eq!(torn(&repos).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_teardown_runs_once_until_the_next_setup() {
+        let Some(repos) = repos() else { return };
+        write_setup(&repos.upstream, "Set-Content -Path ran.txt -Value x\n", "echo x > ran.txt\n");
+        write_teardown(
+            &repos.upstream,
+            "Add-Content -Path ../torn.txt -Value down\n",
+            "echo down >> ../torn.txt\n",
+        );
+        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert_eq!(torn(&repos).unwrap().lines().count(), 1, "a retried removal");
+        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert_eq!(torn(&repos).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn without_a_teardown_the_worktree_stays_set_up() {
+        let Some(repos) = repos() else { return };
+        write_setup(
+            &repos.upstream,
+            "Add-Content -Path ../count.txt -Value one\n",
+            "echo one >> ../count.txt\n",
+        );
+        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        let count = std::fs::read_to_string(repos.worktree.with_file_name("count.txt")).unwrap();
+        assert_eq!(count.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_kept_remote_the_repository_doesn_t_have_counts_for_nothing() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        let git_dir = git_dir(&repos.worktree).unwrap();
+        std::fs::write(git_dir.join(SETUP_REMOTE), "--upload-pack=evil").unwrap();
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert!(torn(&repos).is_some(), "it tore down from origin");
+    }
+
+    #[test]
+    fn a_folder_that_is_no_worktree_gets_no_teardown() {
+        let Some(repos) = repos() else { return };
+        set_up_with_teardown(&repos);
+        let folder = repos.repo.with_file_name("plain");
+        std::fs::create_dir_all(folder.join(".codescope")).unwrap();
+        std::fs::write(folder.join(SETUP_LOG), "set up").unwrap();
+        run_teardown(&repos.repo, &folder, no_teardown()).unwrap();
+        let inside = repos.repo.join("inside");
+        std::fs::create_dir_all(inside.join(".codescope")).unwrap();
+        std::fs::write(inside.join(SETUP_LOG), "set up").unwrap();
+        run_teardown(&repos.repo, &inside, no_teardown()).unwrap();
+        assert_eq!(torn(&repos), None);
+        assert!(!repos.repo.with_file_name("torn.txt").exists());
     }
 
     #[test]

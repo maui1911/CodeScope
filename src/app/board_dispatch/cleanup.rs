@@ -375,6 +375,11 @@ impl AppShell {
                         format!("{done} here; it stays on {remote}: {err:#}"),
                     ),
                 };
+                // Said in the toast too, which shows when that bell is turned off.
+                let (kind, detail) = match &torn_down {
+                    Ok(()) => (kind, detail),
+                    Err(_) => (ToastKind::Err, format!("{detail} Its teardown failed.")),
+                };
                 self.push_toast(kind, title, Some(detail.into()), cx);
                 if let Err(err) = torn_down {
                     let (title, detail) = teardown_bell(number, &err);

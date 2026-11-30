@@ -135,7 +135,7 @@ attention in a tab, and a new CodeScope release. See
 
 | Toast | Says |
 | --- | --- |
-| Cleaned up #N | *Removed its worktree and the branch `<branch>`*, and whether the branch on GitHub went too. |
+| Cleaned up #N | *Removed its worktree and the branch `<branch>`*, and whether the branch on GitHub went too. *Its teardown failed.* when it did, with the reason in the bell. |
 | Kept the worktree of #N | *It has uncommitted changes.* or *Its branch has commits that neither the merge nor the default branch holds.* |
 | Couldn't clean up #N | git's error. |
 | The teardown in `<worktree>` failed | Why, after *Remove worktree…* in the sidebar. The worktree goes anyway. |
