@@ -37,7 +37,7 @@ const AFTER_RESET: Duration = Duration::from_secs(60);
 /// poller (Idle / Checking ↔ Available / UpToDate / CheckFailed) and
 /// the installer (Available → Downloading → Installing → Ready, or
 /// any → Failed).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum UpdateStatus {
     Idle,
     Checking,
@@ -75,6 +75,20 @@ pub fn new_state() -> UpdateState {
 /// is the heaviest payload, ~200 bytes).
 pub fn snapshot(state: &UpdateState) -> UpdateStatus {
     state.read().clone()
+}
+
+const WATCH_BUSY: Duration = Duration::from_millis(250);
+const WATCH_SETTLED: Duration = Duration::from_secs(2);
+
+/// How long the window waits before it looks at the status again: 250 ms while a check or an
+/// install runs, 2 s otherwise.
+pub fn watch_interval(status: &UpdateStatus) -> Duration {
+    match status {
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing => {
+            WATCH_BUSY
+        }
+        _ => WATCH_SETTLED,
+    }
 }
 
 /// Wakes the poll thread for a check right away, as *Check for updates* does.
@@ -1028,6 +1042,28 @@ mod poll_tests {
         wait_for(&woken, Duration::from_millis(200));
 
         assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn window_looks_often_while_a_check_or_install_runs() {
+        let busy = [
+            UpdateStatus::Checking,
+            UpdateStatus::Downloading { received: 1, total: None },
+            UpdateStatus::Installing,
+        ];
+        for status in busy {
+            assert_eq!(watch_interval(&status), WATCH_BUSY, "{status:?}");
+        }
+        let settled = [
+            UpdateStatus::Idle,
+            UpdateStatus::UpToDate,
+            UpdateStatus::Available(release("v0.10.0")),
+            UpdateStatus::CheckFailed { message: "limit".into() },
+            UpdateStatus::Ready(release("v0.10.0")),
+        ];
+        for status in settled {
+            assert_eq!(watch_interval(&status), WATCH_SETTLED, "{status:?}");
+        }
     }
 
     #[test]

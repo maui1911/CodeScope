@@ -1928,6 +1928,7 @@ impl AppShell {
             last_announced_update: None,
             update_progress_toast_id: None,
         };
+        shell.start_update_watch(cx);
         shell.start_telemetry_poll(cx);
         shell.start_status_poll(cx);
         shell.start_bots_poll(cx);
@@ -7110,6 +7111,56 @@ impl AppShell {
         (busy, idle)
     }
 
+    /// Repaint when the updater's status changes. Its threads can't notify
+    /// the window, and `surface_update_state` only runs on a repaint.
+    fn start_update_watch(&mut self, cx: &mut Context<Self>) {
+        let state = self.update_state.clone();
+        cx.spawn(async move |this, cx| {
+            let mut seen = crate::update::snapshot(&state);
+            loop {
+                cx.background_executor()
+                    .timer(crate::update::watch_interval(&seen))
+                    .await;
+                let now = crate::update::snapshot(&state);
+                if now == seen {
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                seen = now;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Repaint once the check *Check for updates* started has answered. The
+    /// watcher above can miss it: a check that answers within its interval
+    /// leaves the status as it found it.
+    fn repaint_when_check_ends(&mut self, cx: &mut Context<Self>) {
+        let state = self.update_state.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let status = crate::update::snapshot(&state);
+                cx.background_executor()
+                    .timer(crate::update::watch_interval(&status))
+                    .await;
+                if !matches!(crate::update::snapshot(&state), crate::update::UpdateStatus::Checking)
+                {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                    break;
+                }
+                if this.upgrade().is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Snapshot the updater state slot and surface any state-machine
     /// transitions as toasts / notifications. Called every render
     /// tick — cheap because the snapshot is just an `Arc::read +
@@ -9212,6 +9263,9 @@ impl AppShell {
                     self.last_announced_update = None;
                     self.update_check_asked =
                         self.update_trigger.check_now(&self.update_state);
+                    if self.update_check_asked {
+                        self.repaint_when_check_ends(cx);
+                    }
                 }
             },
         }
