@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use codescope_core::board::dispatch::Round;
 use codescope_core::board::dispatch_settings::{
-    DispatchSettings, PhaseAgents, REPAIR_SKILL, SkillNames, is_reviewer, is_skill_name,
-    reviewers_in,
+    DispatchSettings, PhaseAgents, REPAIR_SKILL, SkillNames, WorktreePool, is_reviewer,
+    is_skill_name, reviewers_in,
 };
 use codescope_core::board::setup::SETUP_SCRIPT;
 use codescope_core::{ProjectsConfig, Theme};
@@ -24,9 +24,13 @@ use crate::theme;
 const BESIDE_THE_BODY: f32 = 250.0;
 const BODY_AT_LEAST: f32 = 160.0;
 
+const MOST_POOL_WORKTREES: u32 = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Input {
     SetupCommand,
+    PoolSize,
+    SetupInputs,
     Research,
     Implement,
     AddressReview,
@@ -34,7 +38,18 @@ enum Input {
     Reviewers,
 }
 
-const INPUTS: [Input; 6] = [
+const INPUTS: [Input; 8] = [
+    Input::SetupCommand,
+    Input::PoolSize,
+    Input::SetupInputs,
+    Input::Research,
+    Input::Implement,
+    Input::AddressReview,
+    Input::Repair,
+    Input::Reviewers,
+];
+
+const SETTING_INPUTS: [Input; 6] = [
     Input::SetupCommand,
     Input::Research,
     Input::Implement,
@@ -56,6 +71,8 @@ impl Input {
     fn label(self) -> &'static str {
         match self {
             Input::SetupCommand => "Setup command",
+            Input::PoolSize => "Pool size",
+            Input::SetupInputs => "Set up again when these change",
             Input::Research => "Research",
             Input::Implement => "Implementation",
             Input::AddressReview => "Review",
@@ -66,7 +83,7 @@ impl Input {
 
     fn default_skill(self) -> &'static str {
         match self {
-            Input::SetupCommand | Input::Reviewers => "",
+            Input::SetupCommand | Input::PoolSize | Input::SetupInputs | Input::Reviewers => "",
             Input::Research => Round::Research.skill(),
             Input::Implement => Round::Implementation.skill(),
             Input::AddressReview => Round::Review.skill(),
@@ -77,14 +94,17 @@ impl Input {
     fn section(self) -> usize {
         match self {
             Input::SetupCommand => 0,
-            Input::Research | Input::Implement | Input::AddressReview | Input::Repair => 2,
-            Input::Reviewers => 3,
+            Input::PoolSize | Input::SetupInputs => 1,
+            Input::Research | Input::Implement | Input::AddressReview | Input::Repair => 3,
+            Input::Reviewers => 4,
         }
     }
 
     fn id(self) -> &'static str {
         match self {
             Input::SetupCommand => "project-settings-setup",
+            Input::PoolSize => "project-settings-pool-size",
+            Input::SetupInputs => "project-settings-setup-inputs",
             Input::Research => "project-settings-research",
             Input::Implement => "project-settings-implement",
             Input::AddressReview => "project-settings-review",
@@ -169,9 +189,10 @@ pub(crate) struct ProjectSettingsDialogState {
     project_id: String,
     project_name: String,
     focused: Input,
-    fields: [TextField; 6],
+    fields: [TextField; 8],
     scroll: ScrollHandle,
     stored_command: Option<String>,
+    pooled: bool,
     agents: PhaseAgents,
     agent_choices: Vec<(String, String)>,
     own_agent: Option<String>,
@@ -195,7 +216,7 @@ fn one_line(text: &str) -> String {
 
 fn pasted_line(input: Input, text: &str) -> Result<String, String> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    if input == Input::Reviewers {
+    if matches!(input, Input::Reviewers | Input::SetupInputs) {
         return Ok(lines.collect::<Vec<_>>().join(", "));
     }
     let first = lines.next().unwrap_or_default().to_string();
@@ -211,13 +232,18 @@ fn pasted_line(input: Input, text: &str) -> Result<String, String> {
     })
 }
 
-fn fields_of(settings: &DispatchSettings) -> [TextField; 6] {
+fn fields_of(settings: &DispatchSettings, default_size: usize) -> [TextField; 8] {
     let text = |value: &Option<String>| {
         TextField::with_text(value.as_deref().map(one_line).unwrap_or_default())
     };
     let skills = &settings.skills;
+    let pool = settings.pool.as_ref();
+    let size = pool.map_or(default_size.max(1), |pool| pool.size() as usize);
+    let inputs = pool.map(|pool| pool.setup_inputs.join(", ")).unwrap_or_default();
     [
         text(&settings.setup_command),
+        TextField::with_text(size.to_string()),
+        TextField::with_text(inputs),
         text(&skills.research),
         text(&skills.implement),
         text(&skills.address_review),
@@ -278,6 +304,27 @@ fn read_settings(
     })
 }
 
+/// The pool `size` and `inputs` say, when `pooled`: a whole number of worktrees, and files and
+/// folders separated by commas; else why they can't.
+fn read_pool(pooled: bool, size: &str, inputs: &str) -> Result<Option<WorktreePool>, String> {
+    if !pooled {
+        return Ok(None);
+    }
+    let size = size.trim();
+    let most = MOST_POOL_WORKTREES;
+    let Some(size) = size.parse::<u32>().ok().filter(|size| (1..=most).contains(size)) else {
+        return Err(format!(
+            "\u{201c}{size}\u{201d} can't be the pool's size: enter a number from 1 to {most}."
+        ));
+    };
+    let setup_inputs = inputs
+        .split(',')
+        .map(|input| input.trim().replace('\\', "/"))
+        .filter(|input| !input.is_empty())
+        .collect();
+    Ok(Some(WorktreePool { size, setup_inputs }))
+}
+
 impl AppShell {
     pub(crate) fn open_project_settings_dialog(
         &mut self,
@@ -312,9 +359,10 @@ impl AppShell {
             project_id: project.id.clone(),
             project_name: project.name.clone(),
             focused: Input::SetupCommand,
-            fields: fields_of(&project.dispatch),
+            fields: fields_of(&project.dispatch, self.settings.dispatch_limit),
             scroll: ScrollHandle::new(),
             stored_command: project.dispatch.setup_command.clone(),
+            pooled: project.dispatch.pool.is_some(),
             agents: project.dispatch.agents.clone(),
             agent_choices,
             own_agent,
@@ -333,10 +381,14 @@ impl AppShell {
         let Some(state) = self.project_settings_dialog.as_mut() else {
             return;
         };
-        let texts = INPUTS.map(|input| state.field(input).text());
-        let settings = match read_settings(texts, state.stored_command.as_deref()) {
-            Ok(settings) => DispatchSettings {
+        let texts = SETTING_INPUTS.map(|input| state.field(input).text());
+        let (size, inputs) = (state.field(Input::PoolSize), state.field(Input::SetupInputs));
+        let pool = read_pool(state.pooled, size.text(), inputs.text());
+        let read = read_settings(texts, state.stored_command.as_deref());
+        let settings = match read.and_then(|settings| Ok((settings, pool?))) {
+            Ok((settings, pool)) => DispatchSettings {
                 agents: state.agents.clone(),
+                pool,
                 ..settings
             },
             Err(err) => {
@@ -367,6 +419,14 @@ impl AppShell {
             }
         }
         cx.notify();
+    }
+
+    fn choose_pool(&mut self, pooled: bool, cx: &mut Context<Self>) {
+        if let Some(state) = self.project_settings_dialog.as_mut() {
+            state.pooled = pooled;
+            state.error = None;
+            cx.notify();
+        }
     }
 
     fn choose_round_agent(&mut self, phase: Phase, id: Option<String>, cx: &mut Context<Self>) {
@@ -428,6 +488,8 @@ impl AppShell {
             style.show_caret = focused && blink_phase;
             let placeholder = match input {
                 Input::SetupCommand => "Nothing runs",
+                Input::PoolSize => "1",
+                Input::SetupInputs => "Cargo.lock, package-lock.json",
                 Input::Reviewers => "Nobody is asked",
                 _ => input.default_skill(),
             };
@@ -499,6 +561,58 @@ impl AppShell {
                 "Runs with {shell} in each new worktree whose default branch has no \
                  {SETUP_SCRIPT}, before the agent starts."
             )));
+
+        let mode_chip = |id: &'static str, label: &'static str, pooled: bool| {
+            let chosen = state.pooled == pooled;
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.0))
+                .text_size(px(12.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(if chosen { accent } else { divider })
+                .text_color(if chosen { ink } else { ink_dim })
+                .when(chosen, |chip| chip.bg(frost))
+                .cursor_pointer()
+                .hover(move |style| style.text_color(ink))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.choose_pool(pooled, cx);
+                    }),
+                )
+                .child(label)
+        };
+        let worktrees = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("WORKTREES"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(mode_chip("project-settings-fresh", "A new worktree per item", false))
+                    .child(mode_chip("project-settings-pool", "A pool of", true))
+                    .child(div().w(px(64.0)).flex().child(input_box(Input::PoolSize))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(ink_dim)
+                    .child(Input::SetupInputs.label()),
+            )
+            .child(input_box(Input::SetupInputs))
+            .child(hint(
+                "A pool's worktrees keep their build between items: a round takes a free one, \
+                 or waits for one. The setup runs again there only when it changed, or one of \
+                 these files or folders did. Worktrees you made yourself stay out."
+                    .to_string(),
+            ));
 
         let agent_row = |phase: Phase| {
             let chips = agent_chips(
@@ -611,6 +725,7 @@ impl AppShell {
             .flex_col()
             .gap_3()
             .child(setup)
+            .child(worktrees)
             .child(agents)
             .child(skills)
             .child(reviewers);
@@ -796,6 +911,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_is_read_only_when_chosen_and_its_size_is_a_number_from_1() {
+        assert_eq!(read_pool(false, "3", "Cargo.lock"), Ok(None));
+        let pool = read_pool(true, " 2 ", " Cargo.lock, ,schema\\sql ,").unwrap().unwrap();
+        assert_eq!(pool.size, 2);
+        assert_eq!(pool.setup_inputs, ["Cargo.lock", "schema/sql"]);
+        assert_eq!(read_pool(true, "1", "").unwrap().unwrap().setup_inputs, Vec::<String>::new());
+        for bad in ["0", "", "two", "-1", "33"] {
+            let err = read_pool(true, bad, "").unwrap_err();
+            assert!(err.contains("can't be the pool's size"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_pool_opens_as_it_was_saved_or_at_the_dispatch_limit() {
+        let fresh = fields_of(&DispatchSettings::default(), 3);
+        assert_eq!(fresh[Input::PoolSize.index()].text(), "3");
+        assert_eq!(fresh[Input::SetupInputs.index()].text(), "");
+        let pooled = DispatchSettings {
+            pool: Some(WorktreePool {
+                size: 2,
+                setup_inputs: vec!["Cargo.lock".into(), "schema".into()],
+            }),
+            ..DispatchSettings::default()
+        };
+        let fields = fields_of(&pooled, 3);
+        assert_eq!(fields[Input::PoolSize.index()].text(), "2");
+        assert_eq!(fields[Input::SetupInputs.index()].text(), "Cargo.lock, schema");
+        let pasted = pasted_line(Input::SetupInputs, "Cargo.lock\npackage-lock.json\n").unwrap();
+        assert_eq!(pasted, "Cargo.lock, package-lock.json");
+    }
+
+    #[test]
     fn a_name_that_can_t_name_a_skill_says_which_and_why() {
         let err = read_settings(["", "", "", "", "Fix CI", ""], None).unwrap_err();
         assert_eq!(
@@ -816,8 +963,8 @@ mod tests {
             reviewers: vec!["ana".into(), "acme/web".into()],
             ..DispatchSettings::default()
         };
-        let fields = fields_of(&settings);
-        let texts = INPUTS.map(|input| fields[input.index()].text());
+        let fields = fields_of(&settings, 3);
+        let texts = SETTING_INPUTS.map(|input| fields[input.index()].text());
         assert_eq!(texts, ["npm ci", "", "build-it", "", "", "ana, acme/web"]);
         assert_eq!(read_settings(texts, None).unwrap(), settings);
     }
@@ -828,7 +975,7 @@ mod tests {
             reviewers: vec!["ana".into(), "ana k".into(), "acme/web".into()],
             ..DispatchSettings::default()
         };
-        let fields = fields_of(&settings);
+        let fields = fields_of(&settings, 3);
         assert_eq!(fields[Input::Reviewers.index()].text(), "ana, acme/web");
     }
 
@@ -839,7 +986,7 @@ mod tests {
             setup_command: Some(stored.into()),
             ..DispatchSettings::default()
         };
-        let fields = fields_of(&settings);
+        let fields = fields_of(&settings, 3);
         let shown = fields[Input::SetupCommand.index()].text();
         assert_eq!(shown, "npm ci; npm run build");
         let kept = read_settings([shown, "", "", "", "", ""], Some(stored)).unwrap();
@@ -905,7 +1052,8 @@ mod tests {
 
     #[test]
     fn tab_goes_round_the_fields_both_ways() {
-        assert_eq!(Input::SetupCommand.after(1), Input::Research);
+        assert_eq!(Input::SetupCommand.after(1), Input::PoolSize);
+        assert_eq!(Input::SetupInputs.after(1), Input::Research);
         assert_eq!(Input::Repair.after(1), Input::Reviewers);
         assert_eq!(Input::Reviewers.after(1), Input::SetupCommand);
         assert_eq!(Input::SetupCommand.after(-1), Input::Reviewers);
