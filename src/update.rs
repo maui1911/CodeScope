@@ -183,7 +183,8 @@ fn check_outcome(result: Result<Checked, CheckError>, now: u64) -> (UpdateStatus
             let until_reset = Duration::from_secs(reset_at.saturating_sub(now));
             let delay = (until_reset + AFTER_RESET).min(POLL_INTERVAL);
             let message = format!(
-                "GitHub's limit for checks without sign-in is used up on this network.                  Trying again at {}.",
+                "GitHub's limit for checks without sign-in is used up on this network. \
+                 Trying again at {}.",
                 crate::notifications::format_hhmm(now + delay.as_secs())
             );
             (UpdateStatus::CheckFailed { message }, delay)
@@ -910,11 +911,13 @@ mod poll_tests {
 
         let (delay, status) = &waits[0];
         assert_eq!(*delay, Duration::from_secs(1_200), "a minute after the reset");
-        let message = failure(status);
-        assert!(message.contains("used up on this network"), "{message}");
-        assert!(
-            message.ends_with(&format!("Trying again at {}.", format_hhmm(NOW + 1_200))),
-            "{message}"
+        assert_eq!(
+            failure(status),
+            format!(
+                "GitHub's limit for checks without sign-in is used up on this network. \
+                 Trying again at {}.",
+                format_hhmm(NOW + 1_200)
+            )
         );
         assert!(
             matches!(&waits[1].1, UpdateStatus::Available(info) if info.tag == "v0.10.0"),
