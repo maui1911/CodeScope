@@ -10,12 +10,13 @@
 //! `RwLock` because reads are frequent (every frame snapshots the
 //! state) and writes are rare (~1 per state transition).
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::ops::ControlFlow;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 
-use codescope_core::update_check::{self, ReleaseInfo};
+use codescope_core::update_check::{self, CheckError, Checked, Endpoints, ReleaseInfo, Route};
 use semver::Version;
 
 /// The running binary's semver, parsed from `CARGO_PKG_VERSION`. Lives
@@ -28,16 +29,24 @@ fn current_version() -> Version {
         .expect("CARGO_PKG_VERSION must be valid semver")
 }
 
+const STARTUP_DELAY: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+const AFTER_RESET: Duration = Duration::from_secs(60);
+
 /// State machine for the updater. Transitions are driven by the
-/// poller (Idle / Checking ↔ Available / UpToDate) and the
-/// installer (Available → Downloading → Installing → Ready, or any
-/// → Failed).
+/// poller (Idle / Checking ↔ Available / UpToDate / CheckFailed) and
+/// the installer (Available → Downloading → Installing → Ready, or
+/// any → Failed).
 #[derive(Clone, Debug)]
 pub enum UpdateStatus {
     Idle,
     Checking,
     UpToDate,
     Available(ReleaseInfo),
+    /// The check got no answer; `message` says why, and when it tries again sooner than usual.
+    CheckFailed {
+        message: String,
+    },
     Downloading {
         /// Bytes received so far.
         received: u64,
@@ -48,6 +57,7 @@ pub enum UpdateStatus {
     Installing,
     /// Atomic swap done; awaiting user-triggered restart.
     Ready(ReleaseInfo),
+    /// The install stopped; `message` says where.
     Failed {
         message: String,
     },
@@ -67,28 +77,121 @@ pub fn snapshot(state: &UpdateState) -> UpdateStatus {
     state.read().clone()
 }
 
-/// Spawn the polling thread. Polls once after a brief startup delay,
-/// then every 3 hours. Updates the state slot on each check.
-/// Returns immediately; the thread runs detached.
+/// Wakes the poll thread for a check right away, as *Check for updates* does.
+pub struct CheckTrigger(mpsc::Sender<()>);
+
+impl CheckTrigger {
+    /// Marks `state` Checking and wakes the poll thread; `false`, with `state` untouched, while
+    /// an install is downloading, installing or waiting for a restart.
+    pub fn check_now(&self, state: &UpdateState) -> bool {
+        {
+            let mut guard = state.write();
+            if install_in_flight(&guard) {
+                return false;
+            }
+            *guard = UpdateStatus::Checking;
+        }
+        let _ = self.0.send(());
+        true
+    }
+}
+
+/// Spawn the polling thread: a check 15 seconds after start, then every
+/// 3 hours, or after GitHub lifts its rate limit when that comes sooner.
+/// The returned trigger starts a check at once.
 ///
 /// Dev override: `CODESCOPE_DEV_FAKE_UPDATE_TOAST=1` short-circuits
-/// the poll and writes a synthetic `Available` status pointing at
-/// version 99.0.0 with the current platform's archive suffix. Used
-/// by RELEASE-VALIDATION.md to exercise the toast without staging a
-/// real release.
-pub fn start_poll(state: UpdateState) {
+/// the check with a synthetic release 99.0.0 for the current
+/// platform's archive. Used by RELEASE-VALIDATION.md to exercise the
+/// toast without staging a real release.
+pub fn start_poll(state: UpdateState) -> CheckTrigger {
+    let (wake, woken) = mpsc::channel();
     std::thread::Builder::new()
         .name("update-poll".into())
         .spawn(move || {
-            // Brief startup delay so the gpui main thread can finish
-            // first-frame work without competing for network.
-            std::thread::sleep(Duration::from_secs(15));
-            loop {
-                run_one_poll(&state);
-                std::thread::sleep(Duration::from_secs(3 * 60 * 60));
-            }
+            wait_for(&woken, STARTUP_DELAY);
+            poll_loop(&state, check_github, unix_now, |delay| {
+                wait_for(&woken, delay);
+                ControlFlow::Continue(())
+            });
         })
         .expect("spawn update-poll thread");
+    CheckTrigger(wake)
+}
+
+/// Sleep for `delay` or until a [`CheckTrigger`] fires, whichever comes
+/// first; requests that piled up meanwhile count as one.
+fn wait_for(woken: &mpsc::Receiver<()>, delay: Duration) {
+    if let Err(mpsc::RecvTimeoutError::Disconnected) = woken.recv_timeout(delay) {
+        std::thread::sleep(delay);
+    }
+    while woken.try_recv().is_ok() {}
+}
+
+fn poll_loop(
+    state: &UpdateState,
+    mut check: impl FnMut() -> Result<Checked, CheckError>,
+    mut now: impl FnMut() -> u64,
+    mut wait: impl FnMut(Duration) -> ControlFlow<()>,
+) {
+    loop {
+        let delay = poll_once(state, &mut check, &mut now);
+        if wait(delay).is_break() {
+            return;
+        }
+    }
+}
+
+/// One check: marks `state` Checking, stores the answer, and returns how
+/// long to wait for the next one.
+fn poll_once(
+    state: &UpdateState,
+    check: &mut impl FnMut() -> Result<Checked, CheckError>,
+    now: &mut impl FnMut() -> u64,
+) -> Duration {
+    // Atomically: bail if an install is in flight, otherwise mark
+    // Checking. Doing both under one write lock closes the race where
+    // the user clicks Update between a separate read-guard and the
+    // Checking write — the install thread's Downloading state would
+    // otherwise be clobbered.
+    {
+        let mut guard = state.write();
+        if install_in_flight(&guard) {
+            return POLL_INTERVAL;
+        }
+        *guard = UpdateStatus::Checking;
+    }
+
+    let (next, delay) = check_outcome(check(), now());
+
+    // Commit the result only if we're still Checking. A click during
+    // the (blocking, possibly multi-second) check may have
+    // transitioned us to Downloading/Installing; the check-and-set
+    // under the write lock ensures we never overwrite that newer state.
+    let mut guard = state.write();
+    if matches!(*guard, UpdateStatus::Checking) {
+        *guard = next;
+    }
+    delay
+}
+
+fn check_outcome(result: Result<Checked, CheckError>, now: u64) -> (UpdateStatus, Duration) {
+    match result {
+        Ok(Checked { update: Some(info), .. }) => (UpdateStatus::Available(info), POLL_INTERVAL),
+        Ok(Checked { update: None, .. }) => (UpdateStatus::UpToDate, POLL_INTERVAL),
+        Err(CheckError::RateLimited { reset_at }) => {
+            let until_reset = Duration::from_secs(reset_at.saturating_sub(now));
+            let delay = (until_reset + AFTER_RESET).min(POLL_INTERVAL);
+            let message = format!(
+                "GitHub's limit for checks without sign-in is used up on this network.                  Trying again at {}.",
+                crate::notifications::format_hhmm(now + delay.as_secs())
+            );
+            (UpdateStatus::CheckFailed { message }, delay)
+        }
+        Err(CheckError::Failed(err)) => {
+            (UpdateStatus::CheckFailed { message: format!("{err:#}") }, POLL_INTERVAL)
+        }
+    }
 }
 
 /// True when the user has an install in flight or awaiting restart —
@@ -100,46 +203,65 @@ fn install_in_flight(status: &UpdateStatus) -> bool {
     )
 }
 
-fn run_one_poll(state: &UpdateState) {
-    if std::env::var("CODESCOPE_DEV_FAKE_UPDATE_TOAST").is_ok() {
-        // Dev path. Still respect an in-flight install so a fake-toast
-        // poll can't stomp a dev install test mid-flight.
-        let mut guard = state.write();
-        if !install_in_flight(&guard) {
-            *guard = UpdateStatus::Available(fake_release_info());
-        }
-        return;
-    }
-
-    // Atomically: bail if an install is in flight, otherwise mark
-    // Checking. Doing both under one write lock closes the race where
-    // the user clicks Update between a separate read-guard and the
-    // Checking write — the install thread's Downloading state would
-    // otherwise be clobbered.
-    {
-        let mut guard = state.write();
-        if install_in_flight(&guard) {
-            return;
-        }
-        *guard = UpdateStatus::Checking;
-    }
-
-    let next = match update_check::check_latest(&current_version()) {
-        Ok(Some(info)) => UpdateStatus::Available(info),
-        Ok(None) => UpdateStatus::UpToDate,
-        Err(err) => UpdateStatus::Failed {
-            message: format!("Update check failed: {err:#}"),
-        },
+fn check_github() -> Result<Checked, CheckError> {
+    let result = if std::env::var("CODESCOPE_DEV_FAKE_UPDATE_TOAST").is_ok() {
+        Ok(Checked {
+            update: Some(fake_release_info()),
+            route: Route::Web,
+        })
+    } else {
+        update_check::check_latest_at(&release_endpoints(), &current_version(), unix_now())
     };
+    log_update(&describe_check(&result));
+    result
+}
 
-    // Commit the result only if we're still Checking. A click during
-    // the (blocking, possibly multi-second) check_latest call may have
-    // transitioned us to Downloading/Installing; the check-and-set
-    // under the write lock ensures we never overwrite that newer state.
-    let mut guard = state.write();
-    if matches!(*guard, UpdateStatus::Checking) {
-        *guard = next;
+fn describe_check(result: &Result<Checked, CheckError>) -> String {
+    let found = |update: &Option<ReleaseInfo>| match update {
+        Some(info) => format!("{} available", info.tag),
+        None => "up to date".to_owned(),
+    };
+    match result {
+        Ok(Checked { update, route: Route::Web }) => {
+            format!("check: {} (website)", found(update))
+        }
+        Ok(Checked { update, route: Route::Api { web_error } }) => {
+            format!("check: {} (API; the website failed: {web_error})", found(update))
+        }
+        Err(CheckError::RateLimited { reset_at }) => format!(
+            "check failed: rate limited until {}",
+            codescope_core::time::iso8601_from_unix_secs(*reset_at as i64)
+        ),
+        Err(CheckError::Failed(err)) => format!("check failed: {err:#}"),
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or_default()
+}
+
+/// Dev-only stand-in for GitHub (`CODESCOPE_DEV_UPDATE_BASE`, the root of
+/// a local server that answers the website's paths and the API's under
+/// `/api`), so a live test can show what a used-up rate limit looks
+/// like. Compiled out of release builds for the same reason as
+/// `dev_update_url_override`.
+#[cfg(debug_assertions)]
+fn release_endpoints() -> Endpoints {
+    match std::env::var("CODESCOPE_DEV_UPDATE_BASE") {
+        Ok(base) => Endpoints {
+            api: format!("{base}/api"),
+            web: base,
+        },
+        Err(_) => Endpoints::github(),
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn release_endpoints() -> Endpoints {
+    Endpoints::github()
 }
 
 fn fake_release_info() -> ReleaseInfo {
@@ -147,10 +269,7 @@ fn fake_release_info() -> ReleaseInfo {
         version: Version::parse("99.0.0").unwrap(),
         tag: "v99.0.0".into(),
         archive_url: "http://127.0.0.1:0/fake".into(),
-        archive_name: format!(
-            "CodeScope-v99.0.0{}",
-            update_check::target_archive_suffix()
-        ),
+        archive_name: update_check::archive_name("v99.0.0").unwrap_or_default(),
         release_notes_url: "https://github.com/maui1911/CodeScope/releases".into(),
     }
 }
@@ -365,16 +484,10 @@ fn download_once(
         format!("Could not create archive file {}: {err:#}", archive_path.display())
     })?;
 
-    // `Accept: application/octet-stream` is MANDATORY, not decoration.
-    // `ReleaseInfo::archive_url` is GitHub's *API* asset URL
-    // (`api.github.com/repos/…/releases/assets/{id}`) — `self_update`'s
-    // GitHub backend reads `asset["url"]`, not `browser_download_url`.
-    // Without this header that URL answers 200 with ~1.6 KB of asset
-    // *metadata JSON*, which sails past `error_for_status` and
-    // `verify_complete` (received == Content-Length) and only blows up
-    // in the extractor as "Could not find EOCD". `self_update`'s own
-    // downloader sets the same header; we lost it when we replaced it
-    // with this hand-rolled stream to drive byte-progress.
+    // GitHub's API asset URL (`api.github.com/…/releases/assets/{id}`)
+    // answers a GET without this header with metadata JSON; the
+    // `releases/download` URL in `ReleaseInfo::archive_url` serves the
+    // archive either way.
     let mut response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/octet-stream")
@@ -719,5 +832,220 @@ mod tests {
 
         let written = std::fs::read(&archive_path).expect("read archive");
         assert_eq!(written, ARCHIVE_BYTES, "server served the metadata JSON path");
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use crate::notifications::format_hhmm;
+
+    const NOW: u64 = 1_796_030_000;
+
+    fn release(tag: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            version: Version::parse(tag.trim_start_matches('v')).unwrap(),
+            tag: tag.into(),
+            archive_url: format!("https://github.com/o/r/releases/download/{tag}/a.zip"),
+            archive_name: "a.zip".into(),
+            release_notes_url: format!("https://github.com/o/r/releases/tag/{tag}"),
+        }
+    }
+
+    fn offered(tag: &str) -> Result<Checked, CheckError> {
+        Ok(Checked {
+            update: Some(release(tag)),
+            route: Route::Web,
+        })
+    }
+
+    fn current() -> Result<Checked, CheckError> {
+        Ok(Checked {
+            update: None,
+            route: Route::Web,
+        })
+    }
+
+    fn limited(reset_at: u64) -> Result<Checked, CheckError> {
+        Err(CheckError::RateLimited { reset_at })
+    }
+
+    /// Runs the poll loop over `answers`, one per check, and returns each wait with the status
+    /// it left behind.
+    fn run(
+        state: &UpdateState,
+        answers: Vec<Result<Checked, CheckError>>,
+    ) -> Vec<(Duration, UpdateStatus)> {
+        let checks = answers.len();
+        let mut answers = answers.into_iter();
+        let mut waits = Vec::new();
+        poll_loop(
+            state,
+            || answers.next().expect("one answer per check"),
+            || NOW,
+            |delay| {
+                waits.push((delay, snapshot(state)));
+                if waits.len() == checks {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        waits
+    }
+
+    fn failure(status: &UpdateStatus) -> &str {
+        match status {
+            UpdateStatus::CheckFailed { message } => message,
+            other => panic!("expected CheckFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn used_up_limit_says_when_it_tries_again_and_does() {
+        let state = new_state();
+
+        let waits = run(&state, vec![limited(NOW + 1_140), offered("v0.10.0")]);
+
+        let (delay, status) = &waits[0];
+        assert_eq!(*delay, Duration::from_secs(1_200), "a minute after the reset");
+        let message = failure(status);
+        assert!(message.contains("used up on this network"), "{message}");
+        assert!(
+            message.ends_with(&format!("Trying again at {}.", format_hhmm(NOW + 1_200))),
+            "{message}"
+        );
+        assert!(
+            matches!(&waits[1].1, UpdateStatus::Available(info) if info.tag == "v0.10.0"),
+            "the check after the wait ran: {:?}",
+            waits[1].1
+        );
+    }
+
+    #[test]
+    fn far_reset_waits_no_longer_than_the_usual_interval() {
+        let waits = run(&new_state(), vec![limited(NOW + 5 * 60 * 60)]);
+
+        let (delay, status) = &waits[0];
+        assert_eq!(*delay, POLL_INTERVAL);
+        let retry_at = NOW + POLL_INTERVAL.as_secs();
+        assert!(failure(status).contains(format_hhmm(retry_at).as_ref()), "{status:?}");
+    }
+
+    #[test]
+    fn lifted_limit_retries_a_minute_later() {
+        let waits = run(&new_state(), vec![limited(NOW - 10)]);
+
+        assert_eq!(waits[0].0, AFTER_RESET);
+    }
+
+    #[test]
+    fn other_failure_waits_the_usual_interval() {
+        let answer = Err(CheckError::Failed(anyhow::anyhow!("github.com answered 503")));
+
+        let waits = run(&new_state(), vec![answer]);
+
+        assert_eq!(waits[0].0, POLL_INTERVAL);
+        assert_eq!(failure(&waits[0].1), "github.com answered 503");
+    }
+
+    #[test]
+    fn up_to_date_waits_the_usual_interval() {
+        let waits = run(&new_state(), vec![current()]);
+
+        assert_eq!(waits[0].0, POLL_INTERVAL);
+        assert!(matches!(waits[0].1, UpdateStatus::UpToDate), "{:?}", waits[0].1);
+    }
+
+    #[test]
+    fn install_in_flight_skips_the_check() {
+        let state = new_state();
+        *state.write() = UpdateStatus::Ready(release("v0.10.0"));
+        let mut waits = Vec::new();
+
+        poll_loop(
+            &state,
+            || panic!("no check while an install waits for a restart"),
+            || NOW,
+            |delay| {
+                waits.push(delay);
+                ControlFlow::Break(())
+            },
+        );
+
+        assert_eq!(waits, vec![POLL_INTERVAL]);
+        assert!(matches!(snapshot(&state), UpdateStatus::Ready(_)));
+    }
+
+    #[test]
+    fn check_now_marks_checking_and_wakes_the_poll_thread() {
+        let (wake, woken) = mpsc::channel();
+        let state = new_state();
+        *state.write() = UpdateStatus::CheckFailed { message: "limit".into() };
+
+        assert!(CheckTrigger(wake).check_now(&state));
+
+        assert!(matches!(snapshot(&state), UpdateStatus::Checking));
+        assert!(woken.try_recv().is_ok());
+    }
+
+    #[test]
+    fn check_now_leaves_an_install_alone() {
+        let (wake, woken) = mpsc::channel();
+        let state = new_state();
+        *state.write() = UpdateStatus::Downloading { received: 1, total: Some(2) };
+
+        assert!(!CheckTrigger(wake).check_now(&state));
+
+        assert!(matches!(snapshot(&state), UpdateStatus::Downloading { .. }));
+        assert!(woken.try_recv().is_err());
+    }
+
+    #[test]
+    fn trigger_ends_the_wait_and_counts_once() {
+        let (wake, woken) = mpsc::channel();
+        for _ in 0..3 {
+            wake.send(()).unwrap();
+        }
+        let started = std::time::Instant::now();
+
+        wait_for(&woken, Duration::from_secs(30));
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(woken.try_recv().is_err(), "the extra requests were drained");
+    }
+
+    #[test]
+    fn wait_without_a_trigger_still_lasts_the_delay() {
+        let (wake, woken) = mpsc::channel::<()>();
+        drop(wake);
+        let started = std::time::Instant::now();
+
+        wait_for(&woken, Duration::from_millis(200));
+
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn log_names_the_route_and_why_the_website_failed() {
+        let checked = Ok(Checked {
+            update: Some(release("v0.10.0")),
+            route: Route::Api { web_error: "github.com answered 503".into() },
+        });
+
+        let line = describe_check(&checked);
+
+        assert!(line.contains("v0.10.0"), "{line}");
+        assert!(line.contains("API"), "{line}");
+        assert!(line.contains("github.com answered 503"), "{line}");
+    }
+
+    #[test]
+    fn log_says_until_when_the_limit_holds() {
+        let line = describe_check(&limited(NOW + 1_140));
+
+        let until = codescope_core::time::iso8601_from_unix_secs((NOW + 1_140) as i64);
+        assert!(line.contains(&until), "{line}");
     }
 }

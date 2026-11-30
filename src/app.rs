@@ -7179,6 +7179,22 @@ impl AppShell {
                     cx,
                 );
             }
+            crate::update::UpdateStatus::CheckFailed { message } => {
+                // Keyed on the message, which names the retry time: the
+                // same failure on every poll stays quiet for the session,
+                // a new one shows.
+                let sentinel = format!("check-failed:{message}");
+                if self.last_announced_update.as_deref() == Some(sentinel.as_str()) {
+                    return;
+                }
+                self.last_announced_update = Some(sentinel);
+                self.push_toast(
+                    ToastKind::Err,
+                    "Update check failed",
+                    Some(message.into()),
+                    cx,
+                );
+            }
             crate::update::UpdateStatus::Failed { message } => {
                 if let Some(id) = self.update_progress_toast_id.take() {
                     self.toasts.retain(|t| t.id != id);
@@ -7187,9 +7203,7 @@ impl AppShell {
                 // surfaces a new toast. `last_announced_update` is not
                 // cleared on dismiss, so an *identical* message stays
                 // de-duped for the rest of the session — including after
-                // the user dismisses the toast. That's deliberate:
-                // re-toasting the same error every 3h poll would be spam.
-                // A genuinely new error (different message) still shows.
+                // the user dismisses the toast.
                 let sentinel = format!("failed:{message}");
                 if self.last_announced_update.as_deref() == Some(sentinel.as_str()) {
                     return;
