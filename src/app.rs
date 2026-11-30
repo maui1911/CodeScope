@@ -1254,6 +1254,10 @@ pub struct AppShell {
     /// render to decide whether to surface the update toast.
     /// Initialized and handed to `start_poll` in `AppShell::new`.
     update_state: crate::update::UpdateState,
+    /// Starts a check now, for *Check for updates* in the palette.
+    update_trigger: crate::update::CheckTrigger,
+    /// *Check for updates* runs: its answer toasts even when the build is up to date.
+    update_check_asked: bool,
     /// Tag (or sentinel string) of the most-recently-surfaced
     /// "update available" / "ready" / "failed" toast. Keeps the
     /// per-frame `surface_update_state` from spam-pushing the same
@@ -1852,7 +1856,7 @@ impl AppShell {
         // ~15s startup delay so it stays off the first-frame
         // critical path.
         let update_state = crate::update::new_state();
-        crate::update::start_poll(update_state.clone());
+        let update_trigger = crate::update::start_poll(update_state.clone());
 
         let mut shell = Self {
             groups,
@@ -1919,6 +1923,8 @@ impl AppShell {
             taskbar_badge: crate::taskbar_badge::TaskbarBadge::new(window),
             suppress_layout_save: false,
             update_state,
+            update_trigger,
+            update_check_asked: false,
             last_announced_update: None,
             update_progress_toast_id: None,
         };
@@ -7114,7 +7120,17 @@ impl AppShell {
     fn surface_update_state(&mut self, cx: &mut Context<Self>) {
         let snapshot = crate::update::snapshot(&self.update_state);
         match snapshot {
+            crate::update::UpdateStatus::UpToDate if self.update_check_asked => {
+                self.update_check_asked = false;
+                self.push_toast(
+                    ToastKind::Ok,
+                    "CodeScope is up to date",
+                    Some(concat!("v", env!("CARGO_PKG_VERSION")).into()),
+                    cx,
+                );
+            }
             crate::update::UpdateStatus::Available(info) => {
+                self.update_check_asked = false;
                 if self.last_announced_update.as_deref() == Some(info.tag.as_str()) {
                     return;
                 }
@@ -7180,6 +7196,7 @@ impl AppShell {
                 );
             }
             crate::update::UpdateStatus::CheckFailed { message } => {
+                self.update_check_asked = false;
                 // Keyed on the message, which names the retry time: the
                 // same failure on every poll stays quiet for the session,
                 // a new one shows.
@@ -9191,6 +9208,11 @@ impl AppShell {
                 BuiltInCommand::OpenPullRequestInBrowser => {
                     self.open_active_tab_pr_in_browser(cx);
                 }
+                BuiltInCommand::CheckForUpdates => {
+                    self.last_announced_update = None;
+                    self.update_check_asked =
+                        self.update_trigger.check_now(&self.update_state);
+                }
             },
         }
     }
@@ -9230,6 +9252,7 @@ impl AppShell {
             BuiltInCommand::ReloadTheme,
             BuiltInCommand::OpenRemoteInBrowser,
             BuiltInCommand::OpenPullRequestInBrowser,
+            BuiltInCommand::CheckForUpdates,
         ] {
             out.push(PaletteAction {
                 kind: PaletteActionKind::Command(cmd),
