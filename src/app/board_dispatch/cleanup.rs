@@ -9,7 +9,9 @@ use codescope_core::board::ItemKind;
 use codescope_core::board::cleanup::{
     Dispatched, Ended, Kept, clean_up, clean_up_in_pool, ended, kept, remove_linked_branch,
 };
+use codescope_core::board::attention::Attention;
 use codescope_core::board::dispatch::{Hold, WorktreeDispatch, projects_for_repository};
+use codescope_core::board::setup::{Teardown, run_teardown};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::projects::ProjectsConfig;
@@ -17,6 +19,7 @@ use codescope_core::worktree_create::forget_pool_dispatch;
 use gpui::{App, AppContext as _, AsyncApp, Context, Window};
 
 use crate::guide::CardState;
+use crate::notifications::{NotificationKind, NotificationTarget};
 
 use super::{
     AppShell, CardNote, NoteTone, RoundKey, TabAtHandover, ToastKind, Turn, round_key, tab_free,
@@ -48,6 +51,7 @@ struct Target {
     project_id: String,
     dispatched: Dispatched,
     pool: Option<InPool>,
+    teardown_command: Option<String>,
 }
 
 /// How a dispatch in a pool (ADR-0033) is cleaned up.
@@ -64,6 +68,7 @@ struct Swept {
     target: Target,
     found: anyhow::Result<Option<Kept>>,
     on_remote: anyhow::Result<()>,
+    torn_down: anyhow::Result<()>,
 }
 
 impl AppShell {
@@ -117,6 +122,7 @@ impl AppShell {
             project_id,
             dispatched,
             pool,
+            teardown_command: project.dispatch.teardown_command.clone(),
         })
     }
 
@@ -200,16 +206,29 @@ impl AppShell {
             let found = cx
                 .background_spawn(async move {
                     let d = &target.dispatched;
+                    let mut torn_down = Ok(());
                     let found = match (removable, target.pool) {
                         (true, Some(pool)) => clean_up_in_pool(d, &ended, pool == InPool::Holds),
-                        (true, None) => clean_up(d, &ended),
+                        (true, None) => clean_up(d, &ended, || {
+                            let teardown = Teardown {
+                                remote: Some(&d.remote),
+                                command: target.teardown_command.as_deref(),
+                                pool_index: None,
+                            };
+                            torn_down = run_teardown(&d.repo, &d.path, teardown);
+                        }),
                         (false, _) => kept(d, &ended),
                     };
                     let on_remote = match found {
                         Ok(None) if removable => remove_linked_branch(&target.dispatched),
                         _ => Ok(()),
                     };
-                    Swept { target, found, on_remote }
+                    Swept {
+                        target,
+                        found,
+                        on_remote,
+                        torn_down,
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -291,7 +310,12 @@ impl AppShell {
         item_id: &str,
         round: &RoundKey,
         removed: bool,
-        Swept { target, found: result, on_remote }: Swept,
+        Swept {
+            target,
+            found: result,
+            on_remote,
+            torn_down,
+        }: Swept,
         cx: &mut Context<Self>,
     ) {
         let current = self.dispatch_record(item_id, cx).map(|(_, _, _, record)| record);
@@ -351,7 +375,21 @@ impl AppShell {
                         format!("{done} here; it stays on {remote}: {err:#}"),
                     ),
                 };
+                // Said in the toast too, which shows when that bell is turned off.
+                let (kind, detail) = match &torn_down {
+                    Ok(()) => (kind, detail),
+                    Err(_) => (ToastKind::Err, format!("{detail} Its teardown failed.")),
+                };
                 self.push_toast(kind, title, Some(detail.into()), cx);
+                if let Err(err) = torn_down {
+                    let (title, detail) = teardown_bell(number, &err);
+                    let card = NotificationTarget::BoardItem {
+                        board_url: record.board_url.clone(),
+                        item_id: record.item_id.clone(),
+                    };
+                    let kind = NotificationKind::SessionWaiting;
+                    self.ring_away(Attention::NeedsYou, kind, title, detail, Some(card), cx);
+                }
             }
             Some(kept) => {
                 state.removable = false;
@@ -447,6 +485,13 @@ pub(super) async fn wait_for_exit(processes: Vec<u32>, cx: &mut AsyncApp) {
     }
 }
 
+/// The bell after cleanup removed the worktree of #`number` although its teardown failed.
+fn teardown_bell(number: u32, err: &anyhow::Error) -> (String, String) {
+    let title = format!("The teardown of #{number} failed");
+    let detail = format!("{err:#}. What its setup started may still run.");
+    (title, detail)
+}
+
 fn kept_reason(kept: Kept) -> &'static str {
     match kept {
         Kept::Changes => "It has uncommitted changes.",
@@ -482,6 +527,18 @@ fn cleanup_note(kept: Option<Kept>, state: Option<&Cleanup>) -> Option<CardNote>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_teardown_rings_with_its_reason() {
+        let err = anyhow::anyhow!(".codescope/teardown.ps1 exited with 1: no such service");
+        let (title, detail) = teardown_bell(598, &err);
+        assert_eq!(title, "The teardown of #598 failed");
+        assert_eq!(
+            detail,
+            ".codescope/teardown.ps1 exited with 1: no such service. What its setup started may \
+             still run."
+        );
+    }
 
     #[test]
     fn a_cleanup_s_card_says_what_it_does_and_why_it_kept_the_worktree() {

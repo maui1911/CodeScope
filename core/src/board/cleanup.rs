@@ -152,12 +152,18 @@ fn is_ancestor(repo: &Path, commit: &str, of: &str) -> bool {
     run_git(repo, &["merge-base", "--is-ancestor", commit, of]).is_ok()
 }
 
-/// Remove the worktree and its branch once [`kept`] finds nothing; otherwise remove nothing and
-/// say what it found. A folder git let go of but Windows still holds gets 10 s to come free.
-pub fn clean_up(d: &Dispatched, ended: &Ended) -> Result<Option<Kept>> {
+/// Remove the worktree and its branch once [`kept`] finds nothing, calling `before_removal` first
+/// while the worktree is still there (for its teardown); otherwise remove nothing and say what it
+/// found. A folder git let go of but Windows still holds gets 10 s to come free.
+pub fn clean_up(
+    d: &Dispatched,
+    ended: &Ended,
+    before_removal: impl FnOnce(),
+) -> Result<Option<Kept>> {
     if let Some(found) = kept(d, ended)? {
         return Ok(Some(found));
     }
+    before_removal();
     if let Err(err) = remove_worktree(&d.repo, &d.path, false)
         && !git_let_go(d)?
     {
@@ -209,6 +215,16 @@ pub fn remove_linked_branch(d: &Dispatched) -> Result<()> {
     let lease = format!("--force-with-lease={reference}:{linked_at}");
     let delete = format!(":{reference}");
     run_git(&d.repo, &["push", "--quiet", &lease, &d.remote, &delete]).map(|_| ())
+}
+
+/// Remove the empty folder git left at `path` after it removed the worktree there; one Windows
+/// still holds, as it can right after a teardown wrote in it, gets 10 s to come free. A folder
+/// with anything in it stays.
+pub fn remove_left_folder(path: &Path) -> Result<()> {
+    match std::fs::read_dir(path).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => remove_folder(path),
+        _ => Ok(()),
+    }
 }
 
 fn remove_folder(path: &Path) -> Result<()> {
@@ -414,7 +430,7 @@ mod tests {
         commit(&d.path, "after the merge");
         git(&d.path, &["switch", "-q", "--detach", &head]);
         assert_eq!(kept(d, &merged(&head)).unwrap(), Some(Kept::OwnCommits));
-        assert_eq!(clean_up(d, &merged(&head)).unwrap(), Some(Kept::OwnCommits));
+        assert_eq!(clean_up(d, &merged(&head), || {}).unwrap(), Some(Kept::OwnCommits));
         assert!(has_branch(d));
     }
 
@@ -451,14 +467,51 @@ mod tests {
         let d = &repos.dispatched;
         let head = commit(&d.path, "the pull request");
         std::fs::write(d.path.join("notes.txt"), "mine").unwrap();
-        assert_eq!(clean_up(d, &merged(&head)).unwrap(), Some(Kept::Changes));
+        assert_eq!(clean_up(d, &merged(&head), || {}).unwrap(), Some(Kept::Changes));
         assert!(d.path.exists());
         std::fs::remove_file(d.path.join("notes.txt")).unwrap();
-        assert_eq!(clean_up(d, &merged(&head)).unwrap(), None);
+        assert_eq!(clean_up(d, &merged(&head), || {}).unwrap(), None);
         assert!(!d.path.exists());
         assert!(!has_branch(d));
         let listed = git(&d.repo, &["worktree", "list", "--porcelain"]);
         assert_eq!(listed.matches("worktree ").count(), 1);
+    }
+
+    #[test]
+    fn only_an_empty_left_folder_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        remove_left_folder(&empty).unwrap();
+        assert!(!empty.exists());
+        let full = dir.path().join("full");
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("mine.txt"), "x").unwrap();
+        remove_left_folder(&full).unwrap();
+        assert!(full.join("mine.txt").exists());
+        remove_left_folder(&dir.path().join("gone")).unwrap();
+    }
+
+    #[test]
+    fn the_teardown_runs_in_the_worktree_only_once_it_is_removed() {
+        let Some(repos) = dispatched() else { return };
+        let d = &repos.dispatched;
+        let head = commit(&d.path, "the pull request");
+        std::fs::write(d.path.join("notes.txt"), "mine").unwrap();
+        let mut calls = 0;
+        clean_up(d, &merged(&head), || calls += 1).unwrap();
+        assert_eq!(calls, 0, "a kept worktree isn't torn down");
+        std::fs::remove_file(d.path.join("notes.txt")).unwrap();
+        let mut found_there = false;
+        let removed = clean_up(d, &merged(&head), || {
+            found_there = d.path.join(".git").exists();
+            crate::board::dispatch::exclude_handover_files(&d.path).unwrap();
+            std::fs::create_dir_all(d.path.join(".codescope")).unwrap();
+            std::fs::write(d.path.join(".codescope/teardown.log"), "stopped").unwrap();
+        });
+        assert_eq!(removed.unwrap(), None, "its log doesn't keep the worktree");
+        assert!(found_there);
+        assert!(!d.path.exists());
     }
 
     fn on_the_remote(repos: &Repos) -> Option<String> {
@@ -473,7 +526,7 @@ mod tests {
         let base = git(&repos.dispatched.path, &["rev-parse", "HEAD"]);
         git(&repos.upstream, &["branch", &repos.dispatched.branch, &base]);
         repos.dispatched.linked_at = Some(base.clone());
-        assert_eq!(clean_up(&repos.dispatched, &Ended::Closed).unwrap(), None);
+        assert_eq!(clean_up(&repos.dispatched, &Ended::Closed, || {}).unwrap(), None);
         assert_eq!(on_the_remote(&repos), Some(base), "cleaning up leaves the remote alone");
         remove_linked_branch(&repos.dispatched).unwrap();
         assert_eq!(on_the_remote(&repos), None);
@@ -486,7 +539,7 @@ mod tests {
         let base = git(&repos.dispatched.path, &["rev-parse", "HEAD"]);
         let branch = repos.dispatched.branch.clone();
         git(&repos.upstream, &["branch", &branch, &base]);
-        assert_eq!(clean_up(&repos.dispatched, &Ended::Closed).unwrap(), None);
+        assert_eq!(clean_up(&repos.dispatched, &Ended::Closed, || {}).unwrap(), None);
         remove_linked_branch(&repos.dispatched).unwrap();
         assert_eq!(on_the_remote(&repos), Some(base), "not made by CodeScope");
 
@@ -496,7 +549,7 @@ mod tests {
         let pushed = git(&repos.upstream, &["commit-tree", "-p", &base, "-m", "pushed", &tree]);
         git(&repos.upstream, &["branch", &branch, &pushed]);
         repos.dispatched.linked_at = Some(base);
-        assert_eq!(clean_up(&repos.dispatched, &Ended::Closed).unwrap(), None);
+        assert_eq!(clean_up(&repos.dispatched, &Ended::Closed, || {}).unwrap(), None);
         remove_linked_branch(&repos.dispatched).unwrap();
         assert_eq!(on_the_remote(&repos), Some(pushed), "someone pushed to it");
     }
@@ -529,7 +582,7 @@ mod tests {
             path: link.join("456-clean-up"),
             ..real.clone()
         };
-        assert!(clean_up(&d, &merged(&head)).is_err());
+        assert!(clean_up(&d, &merged(&head), || {}).is_err());
         assert!(real.path.join(".git").exists());
         assert!(has_branch(real));
     }
@@ -542,7 +595,7 @@ mod tests {
         std::fs::remove_file(d.path.join(".git")).unwrap();
         git(&d.repo, &["worktree", "prune"]);
         assert_eq!(kept(d, &merged(&head)).unwrap(), None);
-        assert_eq!(clean_up(d, &merged(&head)).unwrap(), None);
+        assert_eq!(clean_up(d, &merged(&head), || {}).unwrap(), None);
         assert!(!d.path.exists());
         assert!(!has_branch(d));
     }
@@ -559,7 +612,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        assert_eq!(clean_up(d, &merged(&head)).unwrap(), None);
+        assert_eq!(clean_up(d, &merged(&head), || {}).unwrap(), None);
         shell.wait().unwrap();
         assert!(!d.path.exists());
         assert!(!has_branch(d));

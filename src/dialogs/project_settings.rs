@@ -8,7 +8,7 @@ use codescope_core::board::dispatch_settings::{
     DispatchSettings, PhaseAgents, REPAIR_SKILL, SkillNames, WorktreePool, is_reviewer,
     is_skill_name, reviewers_in,
 };
-use codescope_core::board::setup::SETUP_SCRIPT;
+use codescope_core::board::setup::{SETUP_SCRIPT, TEARDOWN_SCRIPT};
 use codescope_core::{ProjectsConfig, Theme};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -29,6 +29,7 @@ const MOST_POOL_WORKTREES: u32 = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Input {
     SetupCommand,
+    TeardownCommand,
     PoolSize,
     SetupInputs,
     Research,
@@ -38,8 +39,9 @@ enum Input {
     Reviewers,
 }
 
-const INPUTS: [Input; 8] = [
+const INPUTS: [Input; 9] = [
     Input::SetupCommand,
+    Input::TeardownCommand,
     Input::PoolSize,
     Input::SetupInputs,
     Input::Research,
@@ -71,6 +73,7 @@ impl Input {
     fn label(self) -> &'static str {
         match self {
             Input::SetupCommand => "Setup command",
+            Input::TeardownCommand => "Teardown command",
             Input::PoolSize => "Pool size",
             Input::SetupInputs => "Set up again when these change",
             Input::Research => "Research",
@@ -83,7 +86,11 @@ impl Input {
 
     fn default_skill(self) -> &'static str {
         match self {
-            Input::SetupCommand | Input::PoolSize | Input::SetupInputs | Input::Reviewers => "",
+            Input::SetupCommand
+            | Input::TeardownCommand
+            | Input::PoolSize
+            | Input::SetupInputs
+            | Input::Reviewers => "",
             Input::Research => Round::Research.skill(),
             Input::Implement => Round::Implementation.skill(),
             Input::AddressReview => Round::Review.skill(),
@@ -93,7 +100,7 @@ impl Input {
 
     fn section(self) -> usize {
         match self {
-            Input::SetupCommand => 0,
+            Input::SetupCommand | Input::TeardownCommand => 0,
             Input::PoolSize | Input::SetupInputs => 1,
             Input::Research | Input::Implement | Input::AddressReview | Input::Repair => 3,
             Input::Reviewers => 4,
@@ -103,6 +110,7 @@ impl Input {
     fn id(self) -> &'static str {
         match self {
             Input::SetupCommand => "project-settings-setup",
+            Input::TeardownCommand => "project-settings-teardown",
             Input::PoolSize => "project-settings-pool-size",
             Input::SetupInputs => "project-settings-setup-inputs",
             Input::Research => "project-settings-research",
@@ -189,9 +197,10 @@ pub(crate) struct ProjectSettingsDialogState {
     project_id: String,
     project_name: String,
     focused: Input,
-    fields: [TextField; 8],
+    fields: [TextField; 9],
     scroll: ScrollHandle,
     stored_command: Option<String>,
+    stored_teardown: Option<String>,
     pooled: bool,
     agents: PhaseAgents,
     agent_choices: Vec<(String, String)>,
@@ -228,11 +237,15 @@ fn pasted_line(input: Input, text: &str) -> Result<String, String> {
             "The setup command is one line: separate commands with ; or put them in \
              {SETUP_SCRIPT}."
         ),
+        Input::TeardownCommand => format!(
+            "The teardown command is one line: separate commands with ; or put them in \
+             {TEARDOWN_SCRIPT}."
+        ),
         _ => "A skill's name is one line.".to_string(),
     })
 }
 
-fn fields_of(settings: &DispatchSettings, default_size: usize) -> [TextField; 8] {
+fn fields_of(settings: &DispatchSettings, default_size: usize) -> [TextField; 9] {
     let text = |value: &Option<String>| {
         TextField::with_text(value.as_deref().map(one_line).unwrap_or_default())
     };
@@ -242,6 +255,7 @@ fn fields_of(settings: &DispatchSettings, default_size: usize) -> [TextField; 8]
     let inputs = pool.map(|pool| pool.setup_inputs.join(", ")).unwrap_or_default();
     [
         text(&settings.setup_command),
+        text(&settings.teardown_command),
         TextField::with_text(size.to_string()),
         TextField::with_text(inputs),
         text(&skills.research),
@@ -282,10 +296,6 @@ fn read_settings(
     stored_command: Option<&str>,
 ) -> Result<DispatchSettings, String> {
     let [command, research, implement, address_review, repair, reviewers] = texts;
-    let command = match stored_command {
-        Some(stored) if command == one_line(stored) => stored.trim(),
-        _ => command.trim(),
-    };
     Ok(DispatchSettings {
         skills: SkillNames {
             research: skill_name(Input::Research, research)?,
@@ -293,7 +303,7 @@ fn read_settings(
             address_review: skill_name(Input::AddressReview, address_review)?,
             repair: skill_name(Input::Repair, repair)?,
         },
-        setup_command: (!command.is_empty()).then(|| command.to_string()),
+        setup_command: command_in(command, stored_command),
         reviewers: reviewers_in(reviewers).map_err(|name| {
             format!(
                 "\u{201c}{name}\u{201d} can't be a reviewer: a reviewer is a GitHub login, or \
@@ -302,6 +312,16 @@ fn read_settings(
         })?,
         ..DispatchSettings::default()
     })
+}
+
+/// The command a field holds: the `stored` one while the field still shows it on one line, so
+/// a command of several lines stays as it was.
+fn command_in(text: &str, stored: Option<&str>) -> Option<String> {
+    let command = match stored {
+        Some(stored) if text == one_line(stored) => stored.trim(),
+        _ => text.trim(),
+    };
+    (!command.is_empty()).then(|| command.to_string())
 }
 
 /// The pool `size` and `inputs` say, when `pooled`: a whole number of worktrees, and files and
@@ -362,6 +382,7 @@ impl AppShell {
             fields: fields_of(&project.dispatch, self.settings.dispatch_limit),
             scroll: ScrollHandle::new(),
             stored_command: project.dispatch.setup_command.clone(),
+            stored_teardown: project.dispatch.teardown_command.clone(),
             pooled: project.dispatch.pool.is_some(),
             agents: project.dispatch.agents.clone(),
             agent_choices,
@@ -385,8 +406,10 @@ impl AppShell {
         let (size, inputs) = (state.field(Input::PoolSize), state.field(Input::SetupInputs));
         let pool = read_pool(state.pooled, size.text(), inputs.text());
         let read = read_settings(texts, state.stored_command.as_deref());
+        let teardown = state.field(Input::TeardownCommand).text();
         let settings = match read.and_then(|settings| Ok((settings, pool?))) {
             Ok((settings, pool)) => DispatchSettings {
+                teardown_command: command_in(teardown, state.stored_teardown.as_deref()),
                 agents: state.agents.clone(),
                 pool,
                 ..settings
@@ -490,7 +513,7 @@ impl AppShell {
                 style = style.typing(&state.focus_handle);
             }
             let placeholder = match input {
-                Input::SetupCommand => "Nothing runs",
+                Input::SetupCommand | Input::TeardownCommand => "Nothing runs",
                 Input::PoolSize => "1",
                 Input::SetupInputs => "Cargo.lock, package-lock.json",
                 Input::Reviewers => "Nobody is asked",
@@ -563,6 +586,18 @@ impl AppShell {
             .child(hint(format!(
                 "Runs with {shell} in each new worktree whose default branch has no \
                  {SETUP_SCRIPT}, before the agent starts."
+            )))
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .text_color(ink_dim)
+                    .child(Input::TeardownCommand.label()),
+            )
+            .child(input_box(Input::TeardownCommand))
+            .child(hint(format!(
+                "Runs the same way, with no {TEARDOWN_SCRIPT} there, right before a worktree \
+                 where a setup ran is removed: to stop what the setup started."
             )));
 
         let mode_chip = |id: &'static str, label: &'static str, pooled: bool| {
@@ -1001,6 +1036,23 @@ mod tests {
     }
 
     #[test]
+    fn the_teardown_command_shows_in_its_own_field_and_reads_back() {
+        let stored = "docker compose down\n  docker volume prune -f\n";
+        let settings = DispatchSettings {
+            teardown_command: Some(stored.into()),
+            ..DispatchSettings::default()
+        };
+        let fields = fields_of(&settings, 3);
+        let shown = fields[Input::TeardownCommand.index()].text();
+        assert_eq!(shown, "docker compose down; docker volume prune -f");
+        assert_eq!(fields[Input::SetupCommand.index()].text(), "");
+        assert_eq!(command_in(shown, Some(stored)).as_deref(), Some(stored.trim()));
+        assert_eq!(command_in(" ", Some(stored)), None);
+        let pasted = pasted_line(Input::TeardownCommand, "a\nb").unwrap_err();
+        assert!(pasted.starts_with("The teardown command is one line"), "{pasted}");
+    }
+
+    #[test]
     fn a_paste_takes_one_line() {
         assert_eq!(pasted_line(Input::Research, "dig\r\n"), Ok("dig".to_string()));
         assert_eq!(pasted_line(Input::SetupCommand, "\n npm ci \n"), Ok("npm ci".to_string()));
@@ -1055,7 +1107,8 @@ mod tests {
 
     #[test]
     fn tab_goes_round_the_fields_both_ways() {
-        assert_eq!(Input::SetupCommand.after(1), Input::PoolSize);
+        assert_eq!(Input::SetupCommand.after(1), Input::TeardownCommand);
+        assert_eq!(Input::TeardownCommand.after(1), Input::PoolSize);
         assert_eq!(Input::SetupInputs.after(1), Input::Research);
         assert_eq!(Input::Repair.after(1), Input::Reviewers);
         assert_eq!(Input::Reviewers.after(1), Input::SetupCommand);
