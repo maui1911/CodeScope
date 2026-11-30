@@ -85,14 +85,14 @@ impl AppShell {
             };
             self.clean_up_dispatch(target, &record, ended, window, cx);
         }
-        self.give_back_worktrees(cx);
+        self.give_back_worktrees(window, cx);
     }
 
     /// Give back each worktree a dispatch took as a pool worktree that its project no longer
-    /// names, once no round of its holder runs and nothing works in that dispatch's tabs: the
-    /// leave runs, the holder is parked and the row loses its mark (ADR-0036). A failed leave
-    /// tries again after a minute.
-    fn give_back_worktrees(&mut self, cx: &mut Context<Self>) {
+    /// names, once no round of its holder runs and nothing works in that dispatch's tabs: those
+    /// tabs close, the leave runs, the holder is parked and the row loses its mark (ADR-0036). A
+    /// failed leave tries again after a minute.
+    fn give_back_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.board.dispatch;
         let mut due = Vec::new();
         for project in &self.current_projects(cx).projects {
@@ -120,8 +120,11 @@ impl AppShell {
         }
         for (project_id, repo, path, remote, take_leave) in due {
             let told = self.board.dispatch.giving_back.insert(path.clone(), None).is_some();
+            let worktree = PathBuf::from(&path);
+            let processes = self.tab_processes(&worktree, cx);
+            self.close_tabs_on(&worktree, window, cx);
             cx.spawn(async move |this, cx| {
-                let worktree = PathBuf::from(&path);
+                wait_for_exit(processes, cx).await;
                 let left = match remote {
                     Some(remote) => {
                         cx.background_spawn(async move {
@@ -136,12 +139,17 @@ impl AppShell {
                         this.board.dispatch.giving_back.insert(path.clone(), Some(Instant::now()));
                         if !told {
                             let title = format!("Couldn't give back {path}");
-                            this.push_toast(ToastKind::Err, title, Some(format!("{err:#}").into()), cx);
+                            let detail = Some(format!("{err:#}").into());
+                            this.push_toast(ToastKind::Err, title, detail, cx);
                         }
                         return;
                     }
                     this.board.dispatch.giving_back.remove(&path);
-                    let given = this.edit_projects(|config| Ok(give_back(config, &project_id, &path)), cx);
+                    let given = this.edit_projects(
+                        |config: &mut ProjectsConfig| Ok(give_back(config, &project_id, &path)),
+                        cx,
+                    );
+
                     if let Err(err) = given {
                         eprintln!("warning: couldn't give back {path}: {err}");
                     }

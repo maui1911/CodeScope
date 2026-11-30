@@ -1857,10 +1857,13 @@ turns in existing worktrees the person names in *Project settings…*
 * **Minutes** (B3): `setupMinutes` per project, default 30, limits the
   setup, the take and the leave each.
 * **The list changes:** a worktree taken off the list goes back to the
-  person once its holder's round ended: the leave runs without a next
-  item, the holder is parked and the row loses its mark. A worktree
-  whose folder is gone parks its item in `sync_worktrees`, and one made
-  again at that path is taken like a new one.
+  person once its holder's round ended: the holder's tabs close, so no
+  orphan tab keeps it busy when it is named again, the leave runs
+  without a next item, the holder is parked and the row loses its mark.
+  Nothing is switched, so the parked item's cleanup leaves its branch
+  while that worktree has it checked out. A worktree whose folder is
+  gone parks its item in `sync_worktrees`, and one made again at that
+  path is taken like a new one.
 
 **Consequences:**
 
