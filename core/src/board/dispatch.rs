@@ -287,6 +287,8 @@ pub enum Hold {
     OtherProgram,
     /// The drive of the item's worktree has `free` bytes, less than a start needs.
     LowDiskSpace { free: u64, place: String },
+    /// Every worktree of the project's pool (ADR-0033) is busy, and the pool is full.
+    NoFreeWorktree,
 }
 
 impl Hold {
@@ -306,6 +308,7 @@ impl Hold {
                 | Hold::OtherProgram
                 | Hold::LowDiskSpace { .. }
                 | Hold::LimitReached(_)
+                | Hold::NoFreeWorktree
                 | Hold::MoveNotShownYet
                 | Hold::AccessUnknown(_)
                 | Hold::PullRequestUnread
@@ -389,6 +392,7 @@ impl Hold {
             Hold::LowDiskSpace { free, place } => {
                 format!("Waits: {} free on {place}", gigabytes(*free))
             }
+            Hold::NoFreeWorktree => "Waits for a free worktree".into(),
         }
     }
 }
