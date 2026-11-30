@@ -1,6 +1,6 @@
 # The life of an item
 
-A dispatch is the work on one board item: one worktree on your computer and the agent session in
+A dispatch is the work on one board item: a worktree on your computer and the agent session in
 it. It goes through two phases, research and implementation, in rounds. Each round starts on one
 event and ends with one result.
 
@@ -30,7 +30,9 @@ progress columns, and GitHub's workflows the move to Done.
 
 A move into Research starts the research round. CodeScope creates a worktree on a local branch
 named `<number>-<slug>`, the name `gh issue develop` would pick, runs the setup, and hands the
-`research` skill to a session there. The agent works out the cause and an approach without
+`research` skill to a session there. A project with a
+[pool of worktrees](../how-to/project-settings.md#keep-a-pool-of-worktrees) takes a free pool
+worktree instead, and its setup runs only when what it depends on changed. The agent works out the cause and an approach without
 changing code, and writes them to `.codescope/findings.md`.
 
 When the session is idle with that file written, CodeScope checks its shape, posts it on the issue
@@ -106,6 +108,11 @@ It removes nothing that is still yours: a worktree with uncommitted changes, or 
 neither the merge nor the default branch holds, stays, and its card says
 [Kept its worktree](../reference/card-states.md#kept-its-worktree). It never closes a tab whose
 session works.
+
+A pool worktree stays for the next item: only the item's local branch goes. In a pool, a round's
+worktree is free again as soon as the round ended, so another item can take it before the merge.
+Its tabs close then, and the item takes a pool worktree again for its next round, repair or reply,
+preferring the one it held last so its session goes on.
 
 ## Moving an item out of the way
 

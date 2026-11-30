@@ -52,6 +52,7 @@ card_states! {
     NoProgressColumn => "progress-column-missing",
     WaitsForSlot => "waits-for-a-slot",
     WaitsForDiskSpace => "waits-for-disk-space",
+    WaitsForFreeWorktree => "waits-for-a-free-worktree",
     PullRequestElsewhere => "pull-request-open-elsewhere",
     MovedWhilePullRequestOpen => "moved-while-a-pull-request-was-open",
     PullRequestUnread => "waits-for-its-pull-request-to-be-read",
@@ -158,6 +159,7 @@ pub(crate) fn hold_state(hold: &Hold) -> CardState {
         Hold::SessionStopped => CardState::SessionStopped,
         Hold::OtherProgram => CardState::OtherProgram,
         Hold::LowDiskSpace { .. } => CardState::WaitsForDiskSpace,
+        Hold::NoFreeWorktree => CardState::WaitsForFreeWorktree,
     }
 }
 

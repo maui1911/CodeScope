@@ -24,7 +24,7 @@ isolation. Ships on Windows, macOS (arm64 + x64), and Linux x64.
 - `serde_json` for on-disk state — do not introduce other JSON crates
 - `self_update` crate for the in-app update's extract + self-replace;
   detection asks github.com's release pages through `reqwest`
-  ([ADR-0033](docs/DECISIONS.md)). Inno Setup for the Windows
+  ([ADR-0034](docs/DECISIONS.md)). Inno Setup for the Windows
   installer. Velopack was retired in #244 after three release-cycle
   crashes; do not reintroduce it.
 

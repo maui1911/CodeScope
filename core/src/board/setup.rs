@@ -1,6 +1,7 @@
 //! The setup command (ADR-0027): a dispatch's new worktree runs the repository's own setup
 //! script, as the remote's default branch has it, or else the project's setup command, before
-//! its session gets the task.
+//! its session gets the task. A pool worktree (ADR-0033) runs it again only once what it
+//! depends on changed.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -48,7 +49,29 @@ static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// neither is there or this worktree already ran that same one at its current commit. An error
 /// says why it failed.
 pub fn run_setup(repo: &Path, worktree: &Path, remote: &str, command: Option<&str>) -> Result<()> {
-    run_setup_within(repo, worktree, remote, command, SETUP_TIMEOUT)
+    run_setup_within(repo, worktree, remote, command, None, SETUP_TIMEOUT)
+}
+
+/// What a setup in a pool worktree (ADR-0033) depends on.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolSetup<'a> {
+    /// The pool worktree's number, which the script gets as `CODESCOPE_POOL_INDEX`.
+    pub index: u32,
+    /// Files and folders, relative to the repository, whose change at the worktree's commit
+    /// runs the setup again.
+    pub inputs: &'a [String],
+}
+
+/// Run the setup as [`run_setup`] does, in a pool worktree: again only once the script, the
+/// command or one of `pool`'s inputs at the worktree's commit changed, or the last one failed.
+pub fn run_pool_setup(
+    repo: &Path,
+    worktree: &Path,
+    remote: &str,
+    command: Option<&str>,
+    pool: PoolSetup<'_>,
+) -> Result<()> {
+    run_setup_within(repo, worktree, remote, command, Some(pool), SETUP_TIMEOUT)
 }
 
 /// Stop every setup still running, with all it started; for when CodeScope quits.
@@ -92,6 +115,7 @@ fn run_setup_within(
     worktree: &Path,
     remote: &str,
     command: Option<&str>,
+    pool: Option<PoolSetup<'_>>,
     limit: Duration,
 ) -> Result<()> {
     let default_branch = remote_default_branch(repo, remote)?;
@@ -103,8 +127,13 @@ fn run_setup_within(
         (None, None) => return Ok(()),
     };
     let done = git_dir(worktree)?.join(SETUP_DONE);
-    let head = run_git(worktree, &["rev-parse", "HEAD"])?.stdout;
-    let ran_for = setup.ran_for(String::from_utf8_lossy(&head).trim());
+    let ran_for = match pool {
+        Some(pool) => setup.ran_for(&inputs_at_head(worktree, pool.inputs)),
+        None => {
+            let head = run_git(worktree, &["rev-parse", "HEAD"])?.stdout;
+            setup.ran_for(String::from_utf8_lossy(&head).trim())
+        }
+    };
     if std::fs::read_to_string(&done).is_ok_and(|ran| ran.trim() == ran_for) {
         return Ok(());
     }
@@ -115,7 +144,8 @@ fn run_setup_within(
         .with_context(|| format!("write {}", copy.display()));
     drop(file);
     let name = setup.name();
-    let ran = written.and_then(|()| run_script(repo, worktree, &copy, name, limit));
+    let index = pool.map(|pool| pool.index);
+    let ran = written.and_then(|()| run_script(repo, worktree, &copy, name, index, limit));
     let _ = std::fs::remove_file(&copy);
     match ran? {
         Ran::Exited(status) if status.success() => {
@@ -127,6 +157,24 @@ fn run_setup_within(
             Err(failed(worktree, name, &format!("was stopped after {}", duration(limit))))
         }
     }
+}
+
+fn inputs_at_head(worktree: &Path, inputs: &[String]) -> String {
+    let ids: Vec<String> = inputs
+        .iter()
+        .map(|input| input.trim().trim_matches('/'))
+        .filter(|input| !input.is_empty())
+        .map(|input| {
+            let at_head = format!("HEAD:{input}");
+            let id = run_git(worktree, &["rev-parse", "--verify", "--quiet", &at_head])
+                .map_or_else(
+                    |_| "-".to_string(),
+                    |output| String::from_utf8_lossy(&output.stdout).trim().to_string(),
+                );
+            format!("{input}={id}")
+        })
+        .collect();
+    format!("pool {}", ids.join(" "))
 }
 
 fn script_at(repo: &Path, base: &str) -> Result<Option<String>> {
@@ -196,10 +244,14 @@ fn run_script(
     worktree: &Path,
     script: &Path,
     name: &str,
+    pool_index: Option<u32>,
     limit: Duration,
 ) -> Result<Ran> {
     let (_, output) = create_fresh(worktree, SETUP_LOG)?;
     let mut child = spawn_script(script, name, |command| {
+        if let Some(index) = pool_index {
+            command.env("CODESCOPE_POOL_INDEX", index.to_string());
+        }
         command
             .current_dir(worktree)
             .env("CODESCOPE_PROJECT", repo)
@@ -610,6 +662,59 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_worktree_runs_its_setup_again_only_for_a_changed_input_or_script() {
+        let Some(repos) = repos_in("pool-2") else { return };
+        let counts = (
+            "Add-Content -Path count.txt -Value $env:CODESCOPE_POOL_INDEX\n",
+            "echo \"$CODESCOPE_POOL_INDEX\" >> count.txt\n",
+        );
+        write_setup(&repos.upstream, counts.0, counts.1);
+        let inputs = ["Cargo.lock".to_string(), "schema/".to_string()];
+        let pool = PoolSetup {
+            index: 2,
+            inputs: &inputs,
+        };
+        let commit = |file: &str, text: &str| {
+            let path = repos.worktree.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            git(&repos.worktree, &["add", file]);
+            git(&repos.worktree, &["commit", "-q", "-m", file]);
+        };
+        let set_up = || run_pool_setup(&repos.repo, &repos.worktree, "origin", None, pool);
+
+        set_up().unwrap();
+        assert_eq!(ran(&repos, "count.txt").unwrap().trim(), "2");
+        commit("src/next-item.rs", "fn main() {}");
+        set_up().unwrap();
+        assert_eq!(lines_in(&repos, "count.txt"), 1, "a new commit alone runs nothing");
+        commit("Cargo.lock", "version = 4");
+        set_up().unwrap();
+        assert_eq!(lines_in(&repos, "count.txt"), 2, "an input appeared");
+        commit("schema/one.sql", "create table one;");
+        set_up().unwrap();
+        assert_eq!(lines_in(&repos, "count.txt"), 3, "a folder that is an input changed");
+        set_up().unwrap();
+        assert_eq!(lines_in(&repos, "count.txt"), 3);
+        let changed = ("Add-Content -Path count.txt -Value again\n", "echo again >> count.txt\n");
+        write_setup(&repos.upstream, changed.0, changed.1);
+        set_up().unwrap();
+        assert_eq!(lines_in(&repos, "count.txt"), 4, "the script changed");
+    }
+
+    #[test]
+    fn a_setup_outside_a_pool_gets_no_pool_index() {
+        let Some(repos) = repos() else { return };
+        let writes_index = (
+            "Set-Content -Path index.txt -Value \"[$env:CODESCOPE_POOL_INDEX]\"\n",
+            "echo \"[$CODESCOPE_POOL_INDEX]\" > index.txt\n",
+        );
+        write_setup(&repos.upstream, writes_index.0, writes_index.1);
+        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        assert_eq!(ran(&repos, "index.txt").unwrap().trim(), "[]");
+    }
+
+    #[test]
     fn a_long_log_line_is_cut_short_in_the_error() {
         let Some(repos) = repos() else { return };
         let powershell = "Write-Output ('x' * 5000)\nexit 1\n";
@@ -729,7 +834,7 @@ mod tests {
         let started = Instant::now();
         let limit = Duration::from_secs(3);
         let err =
-            run_setup_within(&repos.repo, &repos.worktree, "origin", None, limit).unwrap_err();
+            run_setup_within(&repos.repo, &repos.worktree, "origin", None, None, limit).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(30));
         let message = format!("{err:#}");
         assert!(message.contains("was stopped after 3 s"), "{message}");

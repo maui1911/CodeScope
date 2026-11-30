@@ -50,6 +50,18 @@ Not every project is a local git repository. *Add project* has three modes: an e
 
 ![Overview grid](docs/screenshots/overview.png)
 
+### Board (experimental)
+
+*Board* in the sidebar footer, or *Toggle board* in the palette, opens a GitHub Projects board, or a Gitea 28 project board, that hands out work. Paste its URL, and CodeScope reads it every 30 s through the GitHub CLI (`gh`), or Gitea's `tea`, and lays its columns out by role. Moving an issue into *Research* or *Ready* yourself starts a dispatch: a worktree of its own, the issue assigned to you and moved on, and an agent session with the task.
+
+![The board panel with cards in Todo, Research, Implementation and Done](docs/screenshots/board.png)
+
+When a research session is done, CodeScope posts its `.codescope/findings.md` on the issue as you, with mentions, slash commands, HTML and images shown as plain text, and moves the item to *Needs decision*. When it can't post them yet, it tells an idle Claude Code session on the worktree what to fix, or you otherwise. When implementation starts on an issue, its branch is created on GitHub, linked to the issue, so the issue lists it under *Development* before the pull request exists.
+
+A worktree the dispatch creates first runs the repository's `.codescope/setup.ps1` (Windows) or `.codescope/setup.sh`, as the default branch has it, or else the setup command from *Project settings…* in the project's context menu, so dependencies are in place before the agent starts. In the same dialog you can pick another agent CLI for research or for implementation, which then starts in a new tab in the same worktree, and rename the skill each round tells the agent to use: `research`, `implement`, `address-review` or `repair` by default, and name the reviewers CodeScope asks for the pull request each time it moves the item on to *In review*.
+
+At most three run at once (`dispatchLimit` in `settings.json`; research whose findings are posted no longer counts), and a start waits while its worktree's drive has less than 5 GB free (`dispatchFreeSpaceGb`); `gh` needs the `project` scope ([ADR-0027](docs/DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)), and a Gitea board a `tea login add` ([ADR-0029](docs/DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea)). The [board guide](docs/guide/README.md) explains every column, card line, bell and setting.
+
 ### Diff viewer
 
 `Ctrl+Shift+D` (or a worktree's *View changes*) shows the focused worktree's changes against `HEAD`, untracked files included: a resizable file list with per-file `+`/`−` counts on the left, the hunks with line-number gutters and intraline highlights on the right.
@@ -66,7 +78,7 @@ The same dialog picks the terminal font from a searchable list of installed font
 
 ### Updates
 
-CodeScope checks GitHub Releases in the background (15 s after launch, then every 3 hours); *Check for updates* in the command palette (`Ctrl+Shift+P`) checks at once. When a newer version is out, a toast offers *Update*: on Windows and Linux it downloads the release, swaps the executable in place and offers *Restart*, which relaunches the new version; on macOS it opens the release page in your browser. The check and the download go through github.com's release pages, not the API, so a network that used up GitHub's API limit without sign-in can still update ([ADR-0033](docs/DECISIONS.md#adr-0033--the-update-check-reads-githubcoms-release-redirect-not-the-api)).
+CodeScope checks GitHub Releases in the background (15 s after launch, then every 3 hours); *Check for updates* in the command palette (`Ctrl+Shift+P`) checks at once. When a newer version is out, a toast offers *Update*: on Windows and Linux it downloads the release, swaps the executable in place and offers *Restart*, which relaunches the new version; on macOS it opens the release page in your browser. The check and the download go through github.com's release pages, not the API, so a network that used up GitHub's API limit without sign-in can still update ([ADR-0034](docs/DECISIONS.md#adr-0034--the-update-check-reads-githubcoms-release-redirect-not-the-api)).
 
 ### Also in the box
 
@@ -77,7 +89,6 @@ CodeScope checks GitHub Releases in the background (15 s after launch, then ever
 - **Notifications** — when an agent finishes its turn, or a Claude Code session waits on you with a question or a permission prompt, while CodeScope isn't the active window, an OS notification fires; the status-bar bell keeps the history with an unread dot. The taskbar / dock badge counts busy agents.
 - **Clickable terminal output** — `Ctrl+click` opens URLs and file paths.
 - **Bots inbox** (experimental, `Ctrl+Shift+I`) — a read-only view of the task board for projects that carry a `labs/agent-bots/.state` control plane ([ADR-0023](docs/DECISIONS.md#adr-0023--bots-inbox-is-a-read-only-view-of-the-lab-control-plane)). Hidden for every other project.
-- **Board** (experimental, *Board* in the sidebar footer or *Toggle board* in the palette) — a GitHub Projects board, or a Gitea 28 project board, that hands out work. Paste its URL, and CodeScope reads it every 30 s through the GitHub CLI (`gh`), or Gitea's `tea`, and lays its columns out by role. Moving an issue into *Research* or *Ready* yourself starts a dispatch: a worktree of its own, the issue assigned to you and moved on, and an agent session with the task. When a research session is done, CodeScope posts its `.codescope/findings.md` on the issue as you, with mentions, slash commands, HTML and images shown as plain text, and moves the item to *Needs decision*. When it can't post them yet, it tells an idle Claude Code session on the worktree what to fix, or you otherwise. A worktree the dispatch creates first runs the repository's `.codescope/setup.ps1` (Windows) or `.codescope/setup.sh`, as the default branch has it, or else the setup command from *Project settings…* in the project's context menu, so dependencies are in place before the agent starts. In the same dialog you can pick another agent CLI for research or for implementation, which then starts in a new tab in the same worktree, and rename the skill each round tells the agent to use: `research`, `implement`, `address-review` or `repair` by default, and name the reviewers CodeScope asks for the pull request each time it moves the item on to *In review*. When implementation starts on an issue, its branch is created on GitHub, linked to the issue, so the issue lists it under *Development* before the pull request exists. At most three run at once (`dispatchLimit` in `settings.json`; research whose findings are posted no longer counts), and a start waits while its worktree's drive has less than 5 GB free (`dispatchFreeSpaceGb`); `gh` needs the `project` scope ([ADR-0027](docs/DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)), and a Gitea board a `tea login add` ([ADR-0029](docs/DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea)). The [board guide](docs/guide/README.md) explains every column, card line, bell and setting.
 - **Multi-pane layout persisted** — groups, tabs, widths, focus — all restored on restart.
 
 ## Install

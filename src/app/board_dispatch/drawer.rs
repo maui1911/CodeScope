@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use codescope_core::board::dispatch::Round;
+use codescope_core::board::dispatch::{Hold, Round};
 use codescope_core::board::pull_request::{
     Checks, PullRequest, PullRequestState, moves_to_in_review,
 };
@@ -137,7 +137,8 @@ impl AppShell {
         }
         let mut needs_link = None;
         if let Some((project_id, path, branch, record)) = &dispatch {
-            rows.push(Row::new("Worktree", worktree_label(path)));
+            let waits = self.board.dispatch.holds.get(item_id) == Some(&Hold::NoFreeWorktree);
+            rows.push(Row::new("Worktree", worktree_label(path.as_deref(), waits)));
             if let Some(branch) = branch {
                 let linked = record.linked_at.is_some().then(|| ("linked".into(), Mark::Good));
                 rows.push(Row::new("Branch", branch.clone()).marked(linked));
@@ -166,8 +167,10 @@ impl AppShell {
                 rows.push(Row::new("Agent", agent));
             }
             let agent = record.agent.as_deref();
-            let tabs: Vec<_> = self
-                .tabs_on(path)
+            let tabs: Vec<_> = path
+                .as_deref()
+                .map(|path| self.tabs_on(path))
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|tab| !super::runs_another_agent(tab.agent_profile_id.as_deref(), agent))
                 .collect();
@@ -241,10 +244,15 @@ impl AppShell {
             .then(|| self.column_target(board_url, ColumnRole::Todo))
             .flatten()
             .map(|_| BackToTodo {
-                hint: if dispatch.is_some() {
-                    "CodeScope sends nothing more into its session. The tab and the worktree stay."
-                } else {
-                    "Nothing starts from it until it is moved again."
+                hint: match &dispatch {
+                    Some((_, Some(_), _, _)) => {
+                        "CodeScope sends nothing more into its session. The tab and the worktree \
+                         stay."
+                    }
+                    Some((_, None, _, _)) => {
+                        "CodeScope sends nothing more into its session. Its branch stays."
+                    }
+                    None => "Nothing starts from it until it is moved again.",
                 },
                 moving,
             });
@@ -497,7 +505,14 @@ fn assigned(assignees: &[String], viewer: Option<&str>) -> String {
 }
 
 /// The worktree's folder with its parent, as `codescope.worktrees/411-fuzzy-paths`.
-fn worktree_label(path: &Path) -> String {
+fn worktree_label(path: Option<&Path>, waits: bool) -> String {
+    let Some(path) = path else {
+        let now = match waits {
+            true => "waits for a free worktree",
+            false => "another item has its pool worktree",
+        };
+        return format!("None · {now}");
+    };
     let name = path.file_name().map(|n| n.to_string_lossy());
     let parent = path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy());
     match (parent, name) {
@@ -616,7 +631,9 @@ mod tests {
     #[test]
     fn a_worktree_shows_as_its_folder_with_its_parent() {
         let path = Path::new("D:/Dev/CodeScope.worktrees/411-fuzzy-paths");
-        assert_eq!(worktree_label(path), "CodeScope.worktrees/411-fuzzy-paths");
+        assert_eq!(worktree_label(Some(path), false), "CodeScope.worktrees/411-fuzzy-paths");
+        assert_eq!(worktree_label(None, true), "None · waits for a free worktree");
+        assert_eq!(worktree_label(None, false), "None · another item has its pool worktree");
     }
 
     #[test]

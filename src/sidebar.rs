@@ -1784,6 +1784,12 @@ impl Sidebar {
     /// the consumer — the cache itself is populated by the polling
     /// loop and remains useful for the next consumer to pick up.
     #[allow(dead_code)]
+    /// Whether the worktree at `path` had uncommitted changes or untracked files at the last
+    /// poll; `None` before one saw it.
+    pub fn is_dirty(&self, path: &str) -> Option<bool> {
+        self.dirty_state.get(path).copied()
+    }
+
     pub fn git_status_for(&self, path: &str) -> Option<&GitStatus> {
         self.git_status.get(path)
     }

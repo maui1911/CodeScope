@@ -251,9 +251,11 @@ mod tests {
                 branch: None,
                 is_primary: true,
                 dispatch: None,
+                pool: None,
             }],
             group_id: None,
             dispatch: Default::default(),
+            parked: Vec::new(),
         }
     }
 
@@ -371,6 +373,7 @@ mod tests {
             branch: None,
             is_primary: false,
             dispatch: None,
+            pool: None,
         });
         p.sessions = vec![s];
         let cfg = ProjectsConfig { version: 1, agents: vec![], projects: vec![p], project_groups: Vec::new() };
@@ -391,6 +394,7 @@ mod tests {
             branch: Some("feat/x".into()),
             is_primary: false,
             dispatch: None,
+            pool: None,
         });
         p.sessions = vec![s];
         let cfg = ProjectsConfig { version: 1, agents: vec![], projects: vec![p], project_groups: Vec::new() };
