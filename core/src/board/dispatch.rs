@@ -287,6 +287,8 @@ pub enum Hold {
     OtherProgram,
     /// The drive of the item's worktree has `free` bytes, less than a start needs.
     LowDiskSpace { free: u64, place: String },
+    /// Every worktree of the project's pool (ADR-0033) is busy, and the pool is full.
+    NoFreeWorktree,
 }
 
 impl Hold {
@@ -306,6 +308,7 @@ impl Hold {
                 | Hold::OtherProgram
                 | Hold::LowDiskSpace { .. }
                 | Hold::LimitReached(_)
+                | Hold::NoFreeWorktree
                 | Hold::MoveNotShownYet
                 | Hold::AccessUnknown(_)
                 | Hold::PullRequestUnread
@@ -389,6 +392,7 @@ impl Hold {
             Hold::LowDiskSpace { free, place } => {
                 format!("Waits: {} free on {place}", gigabytes(*free))
             }
+            Hold::NoFreeWorktree => "Waits for a free worktree".into(),
         }
     }
 }
@@ -1223,14 +1227,7 @@ pub fn handover_exclude_lines(existing: &str) -> Option<String> {
 
 /// Keep the handover files out of `git status` in every worktree of the repository.
 pub fn exclude_handover_files(worktree: &Path) -> Result<()> {
-    let output = run_git(worktree, &["rev-parse", "--git-common-dir"])?;
-    let common = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let common = if common.is_absolute() {
-        common
-    } else {
-        worktree.join(common)
-    };
-    let path = common.join("info").join("exclude");
+    let path = common_dir(worktree)?.join("info").join("exclude");
     let existing = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1254,6 +1251,14 @@ pub fn exclude_handover_files(worktree: &Path) -> Result<()> {
 /// when their folder is a link, and of a linked file removes only the link.
 pub fn clear_findings(worktree: &Path) -> Result<()> {
     clear_handover_file(worktree, FINDINGS_FILE)
+}
+
+/// Remove [`TASK_FILE`], [`FINDINGS_FILE`] and [`REPLY_FILE`], once the worktree passes to the
+/// next item. Refuses as [`clear_findings`] does.
+pub fn clear_handover_files(worktree: &Path) -> Result<()> {
+    [TASK_FILE, FINDINGS_FILE, REPLY_FILE]
+        .into_iter()
+        .try_for_each(|file| clear_handover_file(worktree, file))
 }
 
 /// Remove [`REPLY_FILE`]: one an earlier round left, or one CodeScope posted. Refuses as
@@ -1304,13 +1309,29 @@ pub(crate) fn linked_part(worktree: &Path, relative: &str) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Which folder a dispatch's worktree is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    /// One of its own: new, or already on its branch.
+    Own,
+    /// A pool worktree (ADR-0033): new, or taken from the item it was on. That passes only
+    /// without changes or files git doesn't ignore; the local branch is checked out as it is.
+    Pool,
+}
+
 /// Create a dispatch's worktree at `path` on `branch`, from `remote`'s own default branch,
 /// fetched first and not tracked. A local `branch`, and a worktree of `repo` already at `path` on
 /// it, are used only when the remote's default branch contains the branch.
-pub fn add_dispatch_worktree(repo: &Path, path: &Path, branch: &str, remote: &str) -> Result<()> {
+pub fn add_dispatch_worktree(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    remote: &str,
+    folder: Folder,
+) -> Result<()> {
     let default_branch = remote_default_branch(repo, remote)?;
     let base = fetch_branch(repo, remote, &default_branch)?;
-    add_worktree_from(repo, path, branch, &base, &format!("{remote}/{default_branch}"))
+    add_worktree_from(repo, path, branch, &base, &format!("{remote}/{default_branch}"), folder)
 }
 
 /// Create a pull request item's worktree at `path` on the pull request's `branch`, fetched from
@@ -1321,9 +1342,10 @@ pub fn add_pull_request_worktree(
     path: &Path,
     branch: &str,
     remote: &str,
+    folder: Folder,
 ) -> Result<()> {
     let base = fetch_branch(repo, remote, branch)?;
-    add_worktree_from(repo, path, branch, &base, &format!("{remote}/{branch}"))?;
+    add_worktree_from(repo, path, branch, &base, &format!("{remote}/{branch}"), folder)?;
     set_upstream_of_same_name(repo, remote, branch)
 }
 
@@ -1399,9 +1421,10 @@ pub fn add_fork_worktree(
     branch: &str,
     remote: &str,
     number: u32,
+    folder: Folder,
 ) -> Result<()> {
     let base = fetch_pull(repo, remote, number)?;
-    add_worktree_from(repo, path, branch, &base, &format!("pull request #{number}"))?;
+    add_worktree_from(repo, path, branch, &base, &format!("pull request #{number}"), folder)?;
     run_git(repo, &["config", &format!("branch.{branch}.remote"), remote])?;
     let merge = format!("refs/pull/{number}/head");
     run_git(repo, &["config", &format!("branch.{branch}.merge"), &merge]).map(|_| ())
@@ -1518,7 +1541,11 @@ fn add_worktree_from(
     branch: &str,
     base: &str,
     base_name: &str,
+    folder: Folder,
 ) -> Result<()> {
+    if folder == Folder::Pool {
+        return take_pool_worktree(repo, path, branch, base, base_name);
+    }
     let local = format!("refs/heads/{branch}");
     let held_here = path.exists() && is_worktree_on(repo, path, branch);
     if ref_exists(repo, &local)
@@ -1554,6 +1581,119 @@ fn add_worktree_from(
         &["worktree", "add", "--no-track", "-B", branch, &path_arg, base],
     )
     .map(|_| ())
+}
+
+fn take_pool_worktree(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base: &str,
+    base_name: &str,
+) -> Result<()> {
+    let local = format!("refs/heads/{branch}");
+    let has_local = ref_exists(repo, &local);
+    if !path.exists() {
+        let path_arg = path.to_string_lossy();
+        if has_local {
+            run_git(repo, &["worktree", "add", "--quiet", &path_arg, branch])?;
+        } else {
+            let add = ["worktree", "add", "--quiet", "--no-track", "-b", branch, &path_arg, base];
+            run_git(repo, &add)?;
+        }
+        bring_findings_back(path, branch)?;
+    } else if !is_worktree_on(repo, path, branch) {
+        if !is_worktree_of(repo, path) {
+            bail!("{} isn't a worktree of {}", path.display(), repo.display());
+        }
+        let status = run_git(path, &["status", "--porcelain", "--untracked-files=all"])?;
+        if !status.stdout.is_empty() {
+            bail!(
+                "{} has uncommitted changes, so it stays with the item that made them",
+                path.display()
+            );
+        }
+        put_findings_aside(path)?;
+        clear_handover_file(path, TASK_FILE)?;
+        clear_handover_file(path, REPLY_FILE)?;
+        if has_local {
+            run_git(path, &["switch", "--quiet", branch])?;
+        } else {
+            run_git(path, &["switch", "--quiet", "--no-track", "-c", branch, base])?;
+        }
+        run_git(path, &["clean", "-fdq"])?;
+        bring_findings_back(path, branch)?;
+    } else if has_changes(path)? {
+        return Ok(());
+    }
+    if has_local && run_git(repo, &["merge-base", "--is-ancestor", &local, base]).is_ok() {
+        run_git(path, &["merge", "--ff-only", "--quiet", base])
+            .with_context(|| format!("bring {} up to {base_name}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn put_findings_aside(worktree: &Path) -> Result<()> {
+    let findings = worktree.join(FINDINGS_FILE);
+    let on = run_git(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let branch = on.map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    match branch.filter(|_| findings.is_file() && linked_part(worktree, FINDINGS_FILE).is_none()) {
+        Some(branch) => {
+            let aside = findings_aside(worktree, &branch)?;
+            if let Some(folder) = aside.parent() {
+                std::fs::create_dir_all(folder)
+                    .with_context(|| format!("create {}", folder.display()))?;
+            }
+            std::fs::rename(&findings, &aside)
+                .with_context(|| format!("move {} to {}", findings.display(), aside.display()))
+        }
+        None => clear_findings(worktree),
+    }
+}
+
+fn bring_findings_back(worktree: &Path, branch: &str) -> Result<()> {
+    let aside = findings_aside(worktree, branch)?;
+    if !aside.is_file() {
+        return Ok(());
+    }
+    let findings = worktree.join(FINDINGS_FILE);
+    if let Some(folder) = findings.parent() {
+        std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+    }
+    std::fs::rename(&aside, &findings)
+        .with_context(|| format!("move {} to {}", aside.display(), findings.display()))
+}
+
+/// Remove the findings a pool worktree put aside for `branch` of `repo`, once its item's work
+/// ended.
+pub fn forget_findings_aside(repo: &Path, branch: &str) -> Result<()> {
+    let aside = findings_aside(repo, branch)?;
+    match std::fs::remove_file(&aside) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("remove {}", aside.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn findings_aside(worktree: &Path, branch: &str) -> Result<PathBuf> {
+    let file = format!("{}.md", branch.replace('%', "%25").replace('/', "%2F"));
+    Ok(common_dir(worktree)?.join("codescope").join("findings").join(file))
+}
+
+fn common_dir(worktree: &Path) -> Result<PathBuf> {
+    let output = run_git(worktree, &["rev-parse", "--git-common-dir"])?;
+    let common = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    Ok(if common.is_absolute() { common } else { worktree.join(common) })
+}
+
+fn is_worktree_of(repo: &Path, path: &Path) -> bool {
+    let Ok(output) = run_git(repo, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
+    let wanted = place(path);
+    parse_worktree_porcelain(&String::from_utf8_lossy(&output.stdout))
+        .into_iter()
+        .any(|w| place(Path::new(&w.path)) == wanted)
 }
 
 fn has_changes(worktree: &Path) -> Result<bool> {
@@ -3587,7 +3727,7 @@ mod tests {
         git(&upstream, &["commit", "--allow-empty", "-m", "two", "-q"]);
 
         let path = dir.path().join("repo.worktrees").join("411-fuzzy-paths");
-        add_dispatch_worktree(&repo, &path, "411-fuzzy-paths", "origin").unwrap();
+        add_dispatch_worktree(&repo, &path, "411-fuzzy-paths", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "HEAD"));
         assert!(run_git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err());
 
@@ -3600,15 +3740,15 @@ mod tests {
         assert!(!path.join(FINDINGS_FILE).exists());
         clear_findings(&path).unwrap();
 
-        add_dispatch_worktree(&repo, &path, "411-fuzzy-paths", "origin").unwrap();
+        add_dispatch_worktree(&repo, &path, "411-fuzzy-paths", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "HEAD"), "its own worktree is kept");
         git(&repo, &["worktree", "remove", "--force", &path.to_string_lossy()]);
-        add_dispatch_worktree(&repo, &path, "411-fuzzy-paths", "origin").unwrap();
+        add_dispatch_worktree(&repo, &path, "411-fuzzy-paths", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "HEAD"));
 
         let foreign = dir.path().join("repo.worktrees").join("412-other");
         std::fs::create_dir_all(&foreign).unwrap();
-        let err = add_dispatch_worktree(&repo, &foreign, "412-other", "origin").unwrap_err();
+        let err = add_dispatch_worktree(&repo, &foreign, "412-other", "origin", Folder::Own).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
@@ -3630,12 +3770,12 @@ mod tests {
 
         let taken = dir.path().join("repo.worktrees").join("411-taken");
         std::fs::create_dir_all(&taken).unwrap();
-        let refused = add_dispatch_worktree(&repo, &taken, "411-taken", "origin").unwrap_err();
+        let refused = add_dispatch_worktree(&repo, &taken, "411-taken", "origin", Folder::Own).unwrap_err();
         assert!(!StartFailure::of(&refused).transient, "{refused:#}");
 
         std::fs::rename(&upstream, dir.path().join("moved")).unwrap();
         let path = dir.path().join("repo.worktrees").join("412-offline");
-        let offline = add_dispatch_worktree(&repo, &path, "412-offline", "origin").unwrap_err();
+        let offline = add_dispatch_worktree(&repo, &path, "412-offline", "origin", Folder::Own).unwrap_err();
         assert!(StartFailure::of(&offline).transient, "{offline:#}");
         let fetch = fetch_branch_head(&repo, "origin", "main").unwrap_err();
         assert!(StartFailure::of(&fetch).transient, "{fetch:#}");
@@ -3666,7 +3806,7 @@ mod tests {
                     let path = dir.path().join("repo.worktrees").join(&branch);
                     scope.spawn(move || {
                         start.wait();
-                        add_dispatch_worktree(repo, &path, &branch, "origin").map(|()| path)
+                        add_dispatch_worktree(repo, &path, &branch, "origin", Folder::Own).map(|()| path)
                     })
                 });
                 starts.map(|started| started.join().unwrap().unwrap_or_else(|e| panic!("{e:#}")))
@@ -3696,11 +3836,11 @@ mod tests {
         git(&repo, &["remote", "add", "upstream", &upstream.to_string_lossy()]);
 
         let path = dir.path().join("repo.worktrees").join("7-seven");
-        add_dispatch_worktree(&repo, &path, "7-seven", "upstream").unwrap();
+        add_dispatch_worktree(&repo, &path, "7-seven", "upstream", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "HEAD"));
 
         let elsewhere = dir.path().join("x").join("8-x");
-        let gone = add_dispatch_worktree(&repo, &elsewhere, "8-x", "nowhere");
+        let gone = add_dispatch_worktree(&repo, &elsewhere, "8-x", "nowhere", Folder::Own);
         assert!(gone.is_err(), "a remote that can't be read is an error, not a fallback");
     }
 
@@ -3726,11 +3866,11 @@ mod tests {
         git(&repo, &["checkout", "-q", "main"]);
 
         let behind = dir.path().join("repo.worktrees").join("9-behind");
-        add_dispatch_worktree(&repo, &behind, "9-behind", "origin").unwrap();
+        add_dispatch_worktree(&repo, &behind, "9-behind", "origin", Folder::Own).unwrap();
         assert_eq!(head(&behind, "HEAD"), head(&upstream, "HEAD"));
 
         let theirs = dir.path().join("repo.worktrees").join("10-theirs");
-        let err = add_dispatch_worktree(&repo, &theirs, "10-theirs", "origin").unwrap_err();
+        let err = add_dispatch_worktree(&repo, &theirs, "10-theirs", "origin", Folder::Own).unwrap_err();
         assert!(err.to_string().contains("10-theirs"), "{err}");
         assert!(!theirs.exists());
 
@@ -3738,7 +3878,7 @@ mod tests {
         let checked_out_arg = checked_out.to_string_lossy().into_owned();
         git(&repo, &["worktree", "add", "-q", "-b", "11-checked-out", &checked_out_arg]);
         git(&checked_out, &["commit", "--allow-empty", "-m", "someone else's", "-q"]);
-        let err = add_dispatch_worktree(&repo, &checked_out, "11-checked-out", "origin")
+        let err = add_dispatch_worktree(&repo, &checked_out, "11-checked-out", "origin", Folder::Own)
             .unwrap_err();
         assert!(err.to_string().contains("11-checked-out"), "{err}");
     }
@@ -3771,7 +3911,7 @@ mod tests {
         git(&upstream, &["update-ref", "refs/pull/421/head", &first]);
 
         let path = dir.path().join("repo.worktrees").join("octo-main");
-        add_fork_worktree(&repo, &path, "octo/main", "origin", 421).unwrap();
+        add_fork_worktree(&repo, &path, "octo/main", "origin", 421, Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), first);
         let merge = run_git(&repo, &["config", "branch.octo/main.merge"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&merge.stdout).trim(), "refs/pull/421/head");
@@ -3802,7 +3942,7 @@ mod tests {
         git(dir.path(), &["clone", "-q", "--bare", "upstream", "fork.git"]);
         let fork = dir.path().join("fork.git");
         let path = dir.path().join("repo.worktrees").join("octo-theirs");
-        add_fork_worktree(&repo, &path, "octo/theirs", "origin", 421).unwrap();
+        add_fork_worktree(&repo, &path, "octo/theirs", "origin", 421, Folder::Own).unwrap();
 
         let push = ForkPush {
             branch: "theirs".into(),
@@ -3837,14 +3977,14 @@ mod tests {
         git(&upstream, &["checkout", "-q", "main"]);
 
         let path = dir.path().join("repo.worktrees").join("keep-palette-open");
-        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin").unwrap();
+        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "keep-palette-open"));
         let tracked = run_git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&tracked.stdout).trim(), "origin/keep-palette-open");
         let push = run_git(&repo, &["config", "branch.keep-palette-open.pushRemote"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&push.stdout).trim(), "origin", "over pushDefault");
 
-        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin").unwrap();
+        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "keep-palette-open"), "kept");
 
         git(&upstream, &["checkout", "-q", "keep-palette-open"]);
@@ -3862,7 +4002,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (upstream, repo) = upstream_with_branch(dir.path(), "keep-palette-open");
         let issue = dir.path().join("repo.worktrees").join("14-palette");
-        add_dispatch_worktree(&repo, &issue, "14-palette", "origin").unwrap();
+        add_dispatch_worktree(&repo, &issue, "14-palette", "origin", Folder::Own).unwrap();
         let left_at = head(&issue, "HEAD");
         git(&issue, &["commit", "--allow-empty", "-m", "mine", "-q"]);
         git(&upstream, &["commit", "--allow-empty", "-m", "merged meanwhile", "-q"]);
@@ -3877,7 +4017,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (upstream, repo) = upstream_with_branch(dir.path(), "keep-palette-open");
         let issue = dir.path().join("repo.worktrees").join("14-palette");
-        add_dispatch_worktree(&repo, &issue, "14-palette", "origin").unwrap();
+        add_dispatch_worktree(&repo, &issue, "14-palette", "origin", Folder::Own).unwrap();
         assert_eq!(remote_branch_tip(&repo, "origin", "14-palette").unwrap(), None);
         let base = branch_base(&repo, &issue, "origin").unwrap();
         git(&upstream, &["branch", "14-palette", &base]);
@@ -3904,17 +4044,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (upstream, repo) = upstream_with_branch(dir.path(), "keep-palette-open");
         let path = dir.path().join("repo.worktrees").join("keep-palette-open");
-        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin").unwrap();
+        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin", Folder::Own).unwrap();
         git(&upstream, &["checkout", "-q", "keep-palette-open"]);
         git(&upstream, &["commit", "--allow-empty", "-m", "pushed after a failed start", "-q"]);
         git(&upstream, &["checkout", "-q", "main"]);
-        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin").unwrap();
+        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "keep-palette-open"));
 
         let issue = dir.path().join("repo.worktrees").join("14-palette");
-        add_dispatch_worktree(&repo, &issue, "14-palette", "origin").unwrap();
+        add_dispatch_worktree(&repo, &issue, "14-palette", "origin", Folder::Own).unwrap();
         git(&upstream, &["commit", "--allow-empty", "-m", "merged meanwhile", "-q"]);
-        add_dispatch_worktree(&repo, &issue, "14-palette", "origin").unwrap();
+        add_dispatch_worktree(&repo, &issue, "14-palette", "origin", Folder::Own).unwrap();
         assert_eq!(head(&issue, "HEAD"), head(&upstream, "main"));
     }
 
@@ -3926,12 +4066,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (upstream, repo) = upstream_with_branch(dir.path(), "keep-palette-open");
         let path = dir.path().join("repo.worktrees").join("keep-palette-open");
-        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin").unwrap();
+        add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin", Folder::Own).unwrap();
         git(&upstream, &["checkout", "-q", "keep-palette-open"]);
         git(&upstream, &["reset", "-q", "--hard", "main"]);
         git(&upstream, &["commit", "--allow-empty", "-m", "rewritten", "-q"]);
         git(&upstream, &["checkout", "-q", "main"]);
-        let err = add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin")
+        let err = add_pull_request_worktree(&repo, &path, "keep-palette-open", "origin", Folder::Own)
             .unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains(&path.display().to_string()), "{message}");
@@ -3997,12 +4137,12 @@ mod tests {
         git(&upstream, &["add", "notes.txt"]);
         git(&upstream, &["commit", "-q", "-m", "notes"]);
         let issue = dir.path().join("repo.worktrees").join("14-palette");
-        add_dispatch_worktree(&repo, &issue, "14-palette", "origin").unwrap();
+        add_dispatch_worktree(&repo, &issue, "14-palette", "origin", Folder::Own).unwrap();
         let started = head(&issue, "HEAD");
         std::fs::write(issue.join("notes.txt"), "mine\n").unwrap();
         std::fs::write(upstream.join("notes.txt"), "theirs\n").unwrap();
         git(&upstream, &["commit", "-q", "-am", "merged meanwhile"]);
-        add_dispatch_worktree(&repo, &issue, "14-palette", "origin").unwrap();
+        add_dispatch_worktree(&repo, &issue, "14-palette", "origin", Folder::Own).unwrap();
         assert_eq!(head(&issue, "HEAD"), started);
         let notes = std::fs::read_to_string(issue.join("notes.txt")).unwrap();
         assert_eq!(notes, "mine\n");
@@ -4017,7 +4157,7 @@ mod tests {
         let (upstream, repo) = upstream_with_branch(dir.path(), "keep-palette-open");
         git(&repo, &["branch", "keep-palette-open", "origin/main"]);
         let behind = dir.path().join("repo.worktrees").join("keep-palette-open");
-        add_pull_request_worktree(&repo, &behind, "keep-palette-open", "origin").unwrap();
+        add_pull_request_worktree(&repo, &behind, "keep-palette-open", "origin", Folder::Own).unwrap();
         assert_eq!(head(&behind, "HEAD"), head(&upstream, "keep-palette-open"), "fast-forwarded");
         git(&repo, &["worktree", "remove", "--force", &behind.to_string_lossy()]);
 
@@ -4026,7 +4166,7 @@ mod tests {
         git(&repo, &["commit", "--allow-empty", "-m", "mine", "-q"]);
         git(&repo, &["checkout", "-q", "main"]);
         let ahead = dir.path().join("repo.worktrees").join("ahead");
-        let err = add_pull_request_worktree(&repo, &ahead, "keep-palette-open", "origin")
+        let err = add_pull_request_worktree(&repo, &ahead, "keep-palette-open", "origin", Folder::Own)
             .unwrap_err();
         assert!(err.to_string().contains("has commits origin/keep-palette-open doesn't"), "{err}");
         assert!(!ahead.exists());
@@ -4034,7 +4174,7 @@ mod tests {
         git(&repo, &["branch", "-f", "keep-palette-open", "origin/keep-palette-open"]);
         git(&repo, &["checkout", "-q", "keep-palette-open"]);
         let elsewhere = dir.path().join("repo.worktrees").join("elsewhere");
-        let err = add_pull_request_worktree(&repo, &elsewhere, "keep-palette-open", "origin")
+        let err = add_pull_request_worktree(&repo, &elsewhere, "keep-palette-open", "origin", Folder::Own)
             .unwrap_err();
         assert!(format!("{err:#}").contains("keep-palette-open"), "{err:#}");
         assert!(!elsewhere.exists());
@@ -4059,7 +4199,7 @@ mod tests {
         git(&upstream, &["commit", "--allow-empty", "-m", "two", "-q"]);
 
         let path = dir.path().join("repo.worktrees").join("13-fresh");
-        add_dispatch_worktree(&repo, &path, "13-fresh", "origin").unwrap();
+        add_dispatch_worktree(&repo, &path, "13-fresh", "origin", Folder::Own).unwrap();
         assert_eq!(head(&path, "HEAD"), head(&upstream, "HEAD"));
     }
 
@@ -4080,8 +4220,8 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let repo = link.join("repo");
         let path = link.join("repo.worktrees").join("14-linked");
-        add_dispatch_worktree(&repo, &path, "14-linked", "origin").unwrap();
-        add_dispatch_worktree(&repo, &path, "14-linked", "origin").unwrap();
+        add_dispatch_worktree(&repo, &path, "14-linked", "origin", Folder::Own).unwrap();
+        add_dispatch_worktree(&repo, &path, "14-linked", "origin", Folder::Own).unwrap();
     }
 
     fn link_folder(target: &Path, link: &Path) {
@@ -4192,5 +4332,118 @@ mod tests {
         clear_findings(&worktree).unwrap();
         assert!(std::fs::symlink_metadata(worktree.join(FINDINGS_FILE)).is_err());
         assert!(elsewhere.join("keep.md").exists());
+    }
+
+    fn pool_repository(dir: &Path) -> (PathBuf, PathBuf) {
+        let upstream = dir.join("upstream");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git(&upstream, &["-c", "init.defaultBranch=main", "init", "-q"]);
+        git(&upstream, &["config", "user.email", "test@example.invalid"]);
+        git(&upstream, &["config", "user.name", "Test"]);
+        std::fs::write(upstream.join(".gitignore"), "target/\n").unwrap();
+        git(&upstream, &["add", ".gitignore"]);
+        git(&upstream, &["commit", "-m", "one", "-q"]);
+        git(dir, &["clone", "-q", "upstream", "repo"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        (upstream, repo)
+    }
+
+    fn checked_out(worktree: &Path) -> String {
+        let output = run_git(worktree, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_pool_worktree_passes_to_the_next_item_and_keeps_what_git_ignores() {
+        if no_window_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, repo) = pool_repository(dir.path());
+        let pool = dir.path().join("repo.worktrees").join("pool-1");
+        add_dispatch_worktree(&repo, &pool, "1-first", "origin", Folder::Pool).unwrap();
+        assert_eq!(checked_out(&pool), "1-first");
+        exclude_handover_files(&pool).unwrap();
+        std::fs::create_dir_all(pool.join("target")).unwrap();
+        std::fs::write(pool.join("target").join("build.out"), "warm").unwrap();
+        write_task_file(&pool, "# Research\n").unwrap();
+        std::fs::write(pool.join(FINDINGS_FILE), "## Cause\n\nFirst.\n").unwrap();
+        std::fs::write(pool.join(REPLY_FILE), "Thanks\n").unwrap();
+        git(&upstream, &["commit", "--allow-empty", "-m", "two", "-q"]);
+
+        add_dispatch_worktree(&repo, &pool, "2-second", "origin", Folder::Pool).unwrap();
+        assert_eq!(checked_out(&pool), "2-second");
+        assert_eq!(head(&pool, "HEAD"), head(&upstream, "HEAD"));
+        assert!(run_git(&pool, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err());
+        assert_eq!(std::fs::read_to_string(pool.join("target").join("build.out")).unwrap(), "warm");
+        for file in [TASK_FILE, FINDINGS_FILE, REPLY_FILE] {
+            assert!(!pool.join(file).exists(), "{file}");
+        }
+
+        add_dispatch_worktree(&repo, &pool, "1-first", "origin", Folder::Pool).unwrap();
+        assert_eq!(checked_out(&pool), "1-first");
+        assert_eq!(head(&pool, "HEAD"), head(&upstream, "HEAD"), "brought up to the default");
+        let findings = std::fs::read_to_string(pool.join(FINDINGS_FILE)).unwrap();
+        assert_eq!(findings, "## Cause\n\nFirst.\n", "its own findings come back");
+    }
+
+    #[test]
+    fn a_pool_worktree_with_uncommitted_changes_stays_with_its_item() {
+        if no_window_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_, repo) = pool_repository(dir.path());
+        let pool = dir.path().join("repo.worktrees").join("pool-1");
+        add_dispatch_worktree(&repo, &pool, "1-first", "origin", Folder::Pool).unwrap();
+        std::fs::create_dir_all(pool.join("src")).unwrap();
+        std::fs::write(pool.join("src").join("new.rs"), "fn main() {}").unwrap();
+
+        let err = add_dispatch_worktree(&repo, &pool, "2-second", "origin", Folder::Pool)
+            .unwrap_err();
+        assert!(err.to_string().contains("uncommitted changes"), "{err:#}");
+        assert_eq!(checked_out(&pool), "1-first");
+        assert!(pool.join("src").join("new.rs").exists());
+        assert!(!ref_exists(&repo, "refs/heads/2-second"));
+
+        let foreign = dir.path().join("repo.worktrees").join("pool-2");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let err = add_dispatch_worktree(&repo, &foreign, "2-second", "origin", Folder::Pool)
+            .unwrap_err();
+        assert!(err.to_string().contains("isn't a worktree"), "{err:#}");
+    }
+
+    #[test]
+    fn an_item_s_own_commits_come_along_into_the_next_pool_worktree_it_takes() {
+        if no_window_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, repo) = pool_repository(dir.path());
+        let root = dir.path().join("repo.worktrees");
+        let (one, two) = (root.join("pool-1"), root.join("pool-2"));
+        add_dispatch_worktree(&repo, &one, "1-first", "origin", Folder::Pool).unwrap();
+        git(&one, &["commit", "--allow-empty", "-m", "its own work", "-q"]);
+        let own = head(&one, "HEAD");
+        exclude_handover_files(&one).unwrap();
+        write_task_file(&one, "# Research\n").unwrap();
+        std::fs::write(one.join(FINDINGS_FILE), "## Cause\n").unwrap();
+        git(&upstream, &["commit", "--allow-empty", "-m", "two", "-q"]);
+        add_dispatch_worktree(&repo, &one, "2-second", "origin", Folder::Pool).unwrap();
+
+        add_dispatch_worktree(&repo, &two, "1-first", "origin", Folder::Pool).unwrap();
+        assert_eq!(checked_out(&two), "1-first");
+        assert_eq!(head(&two, "HEAD"), own, "its commits stay as they are");
+        assert!(two.join(FINDINGS_FILE).exists());
+
+        forget_findings_aside(&repo, "2-second").unwrap();
+        git(&repo, &["worktree", "remove", "--force", &two.to_string_lossy()]);
+        add_dispatch_worktree(&repo, &one, "1-first", "origin", Folder::Pool).unwrap();
+        assert!(!one.join(FINDINGS_FILE).exists(), "they went along to pool-2");
+        add_dispatch_worktree(&repo, &one, "2-second", "origin", Folder::Pool).unwrap();
+        forget_findings_aside(&repo, "1-first").unwrap();
+        assert!(!findings_aside(&repo, "1-first").unwrap().exists());
     }
 }

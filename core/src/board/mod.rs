@@ -13,6 +13,7 @@ pub mod forward;
 pub mod gitea;
 pub mod github;
 pub mod host;
+pub mod pool;
 pub mod pull_request;
 pub mod repair;
 pub mod reply;

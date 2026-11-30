@@ -59,6 +59,8 @@ empty keeps the default.
 | Section | Label | Key | Default | What it does |
 | --- | --- | --- | --- | --- |
 | SETUP | Setup command | `setupCommand` | Nothing runs | Runs in each new worktree whose default branch has no setup script, before the agent starts: with PowerShell on Windows, `sh -e` elsewhere. |
+| WORKTREES | A new worktree per item, or A pool of | `pool.size` | A new worktree per item | How many pool worktrees the project's items take turns in. See [Keep a pool of worktrees](../how-to/project-settings.md#keep-a-pool-of-worktrees). |
+| WORKTREES | Set up again when these change | `pool.setupInputs` | Only a changed setup runs again | Files and folders, relative to the repository, whose change at a pool worktree's commit runs its setup again. |
 | AGENTS | Research | `agents.research` | Project's agent | The CLI that runs the research round. |
 | AGENTS | Implementation | `agents.implementation` | Project's agent | The CLI that runs implementation, the review rounds and the repairs. |
 | SKILLS | Research | `skills.research` | `research` | The skill the research round tells the agent to use. |

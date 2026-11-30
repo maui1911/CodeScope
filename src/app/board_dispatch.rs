@@ -15,9 +15,11 @@ use anyhow::Context as _;
 use codescope_core::agents::claude::live_session;
 use codescope_core::agents::claude::telemetry::subagents_written;
 use codescope_core::agents::claude::title::TitleWatch;
+use codescope_core::board::pool::{PoolChoice, PoolWorktree, choose, pool_folder};
+use codescope_core::board::setup::{PoolSetup, run_pool_setup};
 use codescope_core::board::dispatch::{
-    FINDINGS_FILE, Facts, FoundSkill, HandoverSession, Hold, OwnPullRequest, PostedFindings,
-    ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
+    FINDINGS_FILE, Facts, Folder, FoundSkill, HandoverSession, Hold, OwnPullRequest,
+    PostedFindings, ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
     add_dispatch_worktree, add_fork_worktree, add_pull_request_worktree, branch_base, branch_name,
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
     fetch_branch_head, fetch_pull_head, find_skill, fork_branch, fork_push, gigabytes,
@@ -64,7 +66,10 @@ use codescope_core::agents::codex::is_codex_process;
 use codescope_core::process_tree::{self, ProcessNames};
 use codescope_core::{AgentId, AgentProfile, Session, SessionState, Settings, TelemetrySnapshot};
 use codescope_core::projects::{Project, ProjectKind, ProjectsConfig};
-use codescope_core::worktree_create::{PendingId, record_dispatch, record_posted_findings};
+use codescope_core::worktree_create::{
+    PendingId, park_dispatch, record_dispatch, record_parked,
+    record_pool_worktree, record_posted_findings,
+};
 use codescope_terminal::TerminalView;
 use futures_channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Window};
@@ -113,6 +118,11 @@ pub(crate) struct DispatchState {
     starting: HashMap<String, Round>,
     /// Items of `starting` whose new worktree runs its setup.
     setting_up: HashSet<String>,
+    /// Item id → the pool worktree its start, repair or reply is taking (ADR-0033), until its
+    /// dispatch is kept on that worktree's row.
+    taking: HashMap<String, PathBuf>,
+    /// Items whose repair or reply waits for a free pool worktree.
+    pool_waits: HashSet<String>,
     /// Item id → the start that failed, for the move it was made for.
     failed: HashMap<String, FailedStart>,
     /// Item id → the move whose start tries again by itself, and how often it did so far.
@@ -914,6 +924,7 @@ struct Start {
     head: Option<PullRequestHead>,
     round: Round,
     trigger_at: String,
+    place: Place,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -965,11 +976,14 @@ impl MovedInSetup {
 
 struct Job {
     host: Host,
+    project_id: String,
     repo: PathBuf,
     path: PathBuf,
     branch: String,
     remote: String,
     create: bool,
+    folder: Folder,
+    pool: Option<PoolPlace>,
     /// The create the sidebar shows as in flight, while `create` runs.
     pending: Option<PendingId>,
     record: WorktreeDispatch,
@@ -1207,11 +1221,25 @@ fn findings_gate(tabs: &[(TabAtHandover, Turn)]) -> FindingsGate {
     FindingsGate::Settled(idle.map_or(RemindBy::Notice, RemindBy::Typing))
 }
 
+#[derive(Clone)]
 struct Place {
     create: bool,
     project_id: String,
     path: PathBuf,
     branch: String,
+    pool: Option<PoolPlace>,
+    /// Whether its dispatch is parked, so its local branch is checked out as it is.
+    parked: bool,
+}
+
+/// The pool worktree a start takes (ADR-0033).
+#[derive(Clone)]
+struct PoolPlace {
+    index: u32,
+    /// Whether its folder is new.
+    made: bool,
+    /// The branch of the item that holds it now, whose dispatch is parked once it is taken.
+    holder_branch: Option<String>,
 }
 
 struct SessionOf {
@@ -1519,26 +1547,67 @@ fn answers_for_task(job: &Job, from: &AnswersFrom) -> String {
 }
 
 fn create_worktree(job: &Job) -> anyhow::Result<()> {
-    let number = job.record.number;
+    let (repo, path, branch, remote) = (&job.repo, &job.path, &job.branch, &job.remote);
     if job.create {
-        let (repo, path, branch, remote) = (&job.repo, &job.path, &job.branch, &job.remote);
-        match job.record.kind {
-            ItemKind::PullRequest if job.record.fork.is_some() => {
-                add_fork_worktree(repo, path, branch, remote, number)?
-            }
-            ItemKind::PullRequest => add_pull_request_worktree(repo, path, branch, remote)?,
-            ItemKind::Issue | ItemKind::Draft => add_dispatch_worktree(repo, path, branch, remote)?,
-        }
+        check_out(repo, path, branch, remote, &job.record, job.folder)?;
     }
     if let Some(fork) = &job.record.fork {
-        set_fork_push(&job.repo, &job.branch, number, fork)?;
+        set_fork_push(repo, branch, job.record.number, fork)?;
     }
-    exclude_handover_files(&job.path)
+    exclude_handover_files(path)
+}
+
+fn check_out(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    remote: &str,
+    record: &WorktreeDispatch,
+    folder: Folder,
+) -> anyhow::Result<()> {
+    match record.kind {
+        ItemKind::PullRequest if record.fork.is_some() => {
+            add_fork_worktree(repo, path, branch, remote, record.number, folder)
+        }
+        ItemKind::PullRequest => add_pull_request_worktree(repo, path, branch, remote, folder),
+        ItemKind::Issue | ItemKind::Draft => {
+            add_dispatch_worktree(repo, path, branch, remote, folder)
+        }
+    }
+}
+
+/// Take pool worktree `back.pool` for a parked dispatch: its branch checked out, set up.
+fn take_back(back: &TakeBack) -> anyhow::Result<()> {
+    let (repo, path, branch, remote) = (&back.repo, &back.path, &back.branch, &back.remote);
+    check_out(repo, path, branch, remote, &back.record, Folder::Pool)?;
+    if let Some(fork) = &back.record.fork {
+        set_fork_push(repo, branch, back.record.number, fork)?;
+    }
+    exclude_handover_files(path)?;
+    let command = back.settings.setup_command.as_deref();
+    let inputs = back.settings.pool.as_ref().map_or(&[][..], |p| &p.setup_inputs);
+    let setup = PoolSetup {
+        index: back.pool.index,
+        inputs,
+    };
+    run_pool_setup(repo, path, remote, command, setup)
+}
+
+/// A parked dispatch taking a pool worktree back for a repair or a reply.
+struct TakeBack {
+    project_id: String,
+    repo: PathBuf,
+    path: PathBuf,
+    branch: String,
+    remote: String,
+    pool: PoolPlace,
+    settings: DispatchSettings,
+    record: WorktreeDispatch,
 }
 
 fn set_up_worktree(job: &mut Job) -> anyhow::Result<()> {
     if job.create {
-        run_setup(&job.repo, &job.path, &job.remote, job.settings.setup_command.as_deref())?;
+        prepare_worktree(job)?;
     }
     let number = job.record.number;
     let from_fork = job.record.fork.is_some();
@@ -1572,6 +1641,22 @@ fn set_up_worktree(job: &mut Job) -> anyhow::Result<()> {
     let answers = job.answers_from.as_ref().map(|from| answers_for_task(job, from));
     let task = task_file(&job.host.cli(), &job.record, skill, answers.as_deref());
     write_task_file(&job.path, &task)
+}
+
+fn prepare_worktree(job: &Job) -> anyhow::Result<()> {
+    let (repo, path, remote) = (&job.repo, &job.path, &job.remote);
+    let command = job.settings.setup_command.as_deref();
+    match &job.pool {
+        Some(pool) => {
+            let inputs = job.settings.pool.as_ref().map_or(&[][..], |p| &p.setup_inputs);
+            let setup = PoolSetup {
+                index: pool.index,
+                inputs,
+            };
+            run_pool_setup(repo, path, remote, command, setup)
+        }
+        None => run_setup(repo, path, remote, command),
+    }
 }
 
 fn link_branch(job: &mut Job) -> anyhow::Result<()> {
@@ -1813,29 +1898,41 @@ impl AppShell {
         self.board.dispatch.viewers.get(&host).map(|(viewer, _)| viewer)
     }
 
+    /// Every dispatch with its project, the worktree it holds and its branch: `None` for one whose
+    /// pool worktree went to another item (ADR-0033).
     fn dispatch_records(
         &self,
         cx: &App,
-    ) -> Vec<(String, PathBuf, Option<String>, WorktreeDispatch)> {
+    ) -> Vec<(String, Option<PathBuf>, Option<String>, WorktreeDispatch)> {
         self.current_projects(cx)
             .projects
             .iter()
             .flat_map(|p| {
-                p.worktrees.iter().filter_map(|wt| {
+                let held = p.worktrees.iter().filter_map(|wt| {
                     let dispatch = wt.dispatch.clone()?;
-                    Some((p.id.clone(), PathBuf::from(&wt.path), wt.branch.clone(), dispatch))
-                })
+                    let path = Some(PathBuf::from(&wt.path));
+                    Some((p.id.clone(), path, wt.branch.clone(), dispatch))
+                });
+                let parked = p.parked.iter().map(|parked| {
+                    let branch = Some(parked.branch.clone());
+                    (p.id.clone(), None, branch, parked.dispatch.clone())
+                });
+                held.chain(parked).collect::<Vec<_>>()
             })
             .collect()
     }
 
+    /// Where the next round of `item` works: the worktree its dispatch holds; else, for a project
+    /// with a pool (ADR-0033), a pool worktree that neither `claimed` nor a start takes, or the
+    /// hold while none is free; else a new worktree named for its branch.
     fn place_of(
         &self,
         board_url: &str,
         item: &BoardItem,
         head: Option<&PullRequestHead>,
+        claimed: &HashSet<PathBuf>,
         cx: &App,
-    ) -> Option<Place> {
+    ) -> Option<Result<Place, Hold>> {
         let number = item.number?;
         let new_branch = match item.kind {
             ItemKind::PullRequest => head.map(|head| {
@@ -1851,24 +1948,122 @@ impl AppShell {
             .dispatch_records(cx)
             .into_iter()
             .find(|(_, _, _, r)| r.board_url == board_url && r.item_id == item.id);
-        if let Some((project_id, path, branch, _)) = existing {
-            return Some(Place {
-                create: false,
+        let parked = existing.as_ref().is_some_and(|(_, path, ..)| path.is_none());
+        let (project_id, branch) = match existing {
+            Some((project_id, Some(path), branch, _)) => {
+                return Some(Ok(Place {
+                    create: false,
+                    project_id,
+                    path,
+                    branch: branch.or(new_branch)?,
+                    pool: None,
+                    parked: false,
+                }));
+            }
+            Some((project_id, None, branch, _)) => (project_id, branch.or(new_branch)?),
+            None => {
+                let (matched, _) = self.project_of(board_url, item, None).ok()?;
+                (matched.project_id.clone(), new_branch?)
+            }
+        };
+        let project = self.current_projects(cx).project(&project_id)?;
+        let root = PathBuf::from(project.worktree_root_path());
+        let Some(settings) = &project.dispatch.pool else {
+            return Some(Ok(Place {
+                create: true,
+                path: root.join(sanitize_branch_to_folder(&branch)),
                 project_id,
-                path,
-                branch: branch.or(new_branch)?,
-            });
-        }
-        let (matched, _) = self.project_of(board_url, item, None).ok()?;
-        let project = self.current_projects(cx).project(&matched.project_id)?;
-        let branch = new_branch?;
-        let folder = sanitize_branch_to_folder(&branch);
-        Some(Place {
+                branch,
+                pool: None,
+                parked,
+            }));
+        };
+        let last = project
+            .parked
+            .iter()
+            .map(|parked| (&parked.dispatch, parked.pool))
+            .find(|(record, _)| record.board_url == board_url && record.item_id == item.id)
+            .and_then(|(_, pool)| pool);
+        let worktrees = self.pool_worktrees(project, claimed, cx);
+        let facts: Vec<PoolWorktree> = worktrees.iter().map(|(facts, ..)| facts.clone()).collect();
+        let at = |index: u32| worktrees.iter().find(|(facts, ..)| facts.index == index);
+        let (path, pool) = match choose(&item.id, last, &facts, settings.size()) {
+            PoolChoice::Held(index) | PoolChoice::Take(index) => {
+                let (facts, path, holder_branch) = at(index)?;
+                let holder_branch = facts.holder.as_ref().and(holder_branch.clone());
+                (path.clone(), PoolPlace { index, made: false, holder_branch })
+            }
+            PoolChoice::Make(index) => {
+                let made = PoolPlace { index, made: true, holder_branch: None };
+                (root.join(pool_folder(index)), made)
+            }
+            PoolChoice::Wait => return Some(Err(Hold::NoFreeWorktree)),
+        };
+        Some(Ok(Place {
             create: true,
-            project_id: project.id.clone(),
-            path: PathBuf::from(project.worktree_root_path()).join(folder),
+            project_id,
+            path,
             branch,
-        })
+            pool: Some(pool),
+            parked,
+        }))
+    }
+
+    /// The pool worktrees of `project`, each with its folder and the branch it is on. One is free
+    /// once no start takes it or `claimed` it, no round of the item that holds it runs, nothing
+    /// works in its tabs and it has no uncommitted changes as far as the last poll saw.
+    fn pool_worktrees(
+        &self,
+        project: &Project,
+        claimed: &HashSet<PathBuf>,
+        cx: &App,
+    ) -> Vec<(PoolWorktree, PathBuf, Option<String>)> {
+        let taking = &self.board.dispatch.taking;
+        let sidebar = self.sidebar.read(cx);
+        project
+            .worktrees
+            .iter()
+            .filter_map(|wt| {
+                let index = wt.pool?;
+                let path = PathBuf::from(&wt.path);
+                let taken = claimed
+                    .iter()
+                    .chain(taking.values())
+                    .any(|taken| paths_match(&taken.to_string_lossy(), &wt.path));
+                let holder = wt.dispatch.as_ref();
+                let free = !taken
+                    && holder.is_none_or(|record| !self.round_runs(record))
+                    && sidebar.is_dirty(&wt.path) != Some(true)
+                    && self.tabs_out_of_the_way(&path, cx);
+                let facts = PoolWorktree {
+                    index,
+                    holder: holder.map(|record| record.item_id.clone()),
+                    free,
+                };
+                Some((facts, path, wt.branch.clone()))
+            })
+            .collect()
+    }
+
+    /// Whether the round of `record` may still run: it is starting, or it counts towards the
+    /// dispatch limit, or its board isn't read.
+    fn round_runs(&self, record: &WorktreeDispatch) -> bool {
+        self.board.dispatch.starting.contains_key(&record.item_id)
+            || (record.findings.is_none() && self.counts_now(record) != Some(false))
+    }
+
+    /// Whether the item of `record` counts towards the dispatch limit; `None` while its board
+    /// isn't read.
+    fn counts_now(&self, record: &WorktreeDispatch) -> Option<bool> {
+        let read = self.board.reads_by_url.get(&record.board_url)?;
+        let settings = self.settings.boards.iter().find(|b| b.url == record.board_url)?;
+        let board = read.last_good.as_ref()?;
+        let change = read.triggers.as_ref().and_then(|t| t.changes.get(&record.content_id));
+        let item = board.items.iter().find(|item| item.id == record.item_id);
+        Some(item.is_some_and(|item| {
+            let mapping = effective_mapping(board, &settings.columns);
+            counts_towards_limit(board, &mapping, item, record, change)
+        }))
     }
 
     /// The projects with a remote for `repository`, each with the name of that remote.
@@ -1903,27 +2098,7 @@ impl AppShell {
             .dispatch_records(cx)
             .iter()
             .filter(|(_, _, _, record)| record.findings.is_none())
-            .filter(|(_, _, _, record)| {
-                let Some(read) = self.board.reads_by_url.get(&record.board_url) else {
-                    return false;
-                };
-                let settings = self.settings.boards.iter().find(|b| b.url == record.board_url);
-                let (Some(board), Some(settings)) = (&read.last_good, settings) else {
-                    return false;
-                };
-                let change = read
-                    .triggers
-                    .as_ref()
-                    .and_then(|t| t.changes.get(&record.content_id));
-                board
-                    .items
-                    .iter()
-                    .find(|item| item.id == record.item_id)
-                    .is_some_and(|item| {
-                        let mapping = effective_mapping(board, &settings.columns);
-                        counts_towards_limit(board, &mapping, item, record, change)
-                    })
-            })
+            .filter(|(_, _, _, record)| self.counts_now(record) == Some(true))
             .count();
         on_board + self.board.dispatch.starting.len()
     }
@@ -1944,6 +2119,7 @@ impl AppShell {
         let mut retrying = Vec::new();
         let mut short_of_space: BTreeMap<String, SpaceWait> = BTreeMap::new();
         let mut roomy = HashSet::new();
+        let mut claimed = HashSet::new();
         let needed_gb = self.settings.dispatch_free_space_gb;
         let clock = Instant::now();
         let state = &self.board.dispatch;
@@ -2045,7 +2221,15 @@ impl AppShell {
                             }
                             retrying.push(item.id.clone());
                         }
-                        let place = self.place_of(&settings.url, item, head, cx);
+                        let place = match self.place_of(&settings.url, item, head, &claimed, cx) {
+                            Some(Err(hold)) => {
+                                holds.insert(item.id.clone(), hold);
+                                continue;
+                            }
+                            Some(Ok(place)) => place,
+                            None => continue,
+                        };
+                        let place = Some(place);
                         let target = place.as_ref().map(|place| {
                             let agent = self.round_agent_of(&place.project_id, round, cx);
                             let wanted = agent.as_ref().map(|profile| profile.id.as_str());
@@ -2077,6 +2261,10 @@ impl AppShell {
                                 }
                             }
                         }
+                        let Some(place) = place else { continue };
+                        if place.pool.is_some() {
+                            claimed.insert(place.path.clone());
+                        }
                         running += 1;
                         starts.push(Start {
                             viewer: viewer.clone(),
@@ -2086,6 +2274,7 @@ impl AppShell {
                             head: head.cloned(),
                             round,
                             trigger_at: change.created_at.clone(),
+                            place,
                         });
                     }
                 }
@@ -2156,6 +2345,7 @@ impl AppShell {
         let state = &mut self.board.dispatch;
         state.starting.remove(item_id);
         state.setting_up.remove(item_id);
+        state.taking.remove(item_id);
         let tries = state
             .retried
             .get(item_id)
@@ -2199,6 +2389,7 @@ impl AppShell {
             head,
             round,
             trigger_at,
+            place,
         } = start;
         let Some(host) = self.host_for(&board_url) else {
             return;
@@ -2265,12 +2456,20 @@ impl AppShell {
             return;
         };
 
-        let Some(Place { create, path, branch, .. }) =
-            self.place_of(&board_url, &item, head.as_ref(), cx)
-        else {
-            return;
+        let Place { create, path, branch, pool, parked, .. } = place;
+        let folder = if pool.is_some() || parked { Folder::Pool } else { Folder::Own };
+        let made = pool.as_ref().is_none_or(|pool| pool.made);
+        let reclaimed = if pool.as_ref().is_some_and(|pool| !pool.made) {
+            let processes = self.tab_processes(&path, cx);
+            self.close_tabs_on(&path, window, cx);
+            processes
+        } else {
+            Vec::new()
         };
-        let pending = if create {
+        if pool.is_some() {
+            self.board.dispatch.taking.insert(item.id.clone(), path.clone());
+        }
+        let pending = if create && made {
             let path = path.to_string_lossy().into_owned();
             let begun = self.sidebar.update(cx, |sidebar, cx| {
                 cx.notify();
@@ -2336,11 +2535,14 @@ impl AppShell {
         };
         let job = Job {
             host,
+            project_id: project_id.clone(),
             repo: PathBuf::from(&project.path),
             path,
             branch,
             remote,
             create,
+            folder,
+            pool,
             pending,
             record: WorktreeDispatch {
                 board_url,
@@ -2384,6 +2586,7 @@ impl AppShell {
 
         let item_id = item.id.clone();
         cx.spawn_in(window, async move |this, cx| {
+            cleanup::wait_for_exit(reclaimed, cx).await;
             let (job, created) = cx
                 .background_spawn(async move {
                     let created = create_worktree(&job).map_err(|err| StartFailure::of(&err));
@@ -2446,6 +2649,13 @@ impl AppShell {
             self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
             return None;
         }
+        if let Some(pool) = &job.pool
+            && let Err(err) = self.keep_pool_worktree(&job, pool, cx)
+        {
+            let failure = StartFailure::new(format!("couldn't keep its pool worktree: {err}"));
+            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
+            return None;
+        }
         if let Some(why) = self.unwanted_start(record) {
             self.drop_start(record, why, cx);
             return None;
@@ -2455,6 +2665,27 @@ impl AppShell {
             cx.notify();
         }
         Some(job)
+    }
+
+    /// Note in `projects.json` that `job` took pool worktree `pool`: the dispatch of the item that
+    /// held it is parked, and the row carries its number.
+    fn keep_pool_worktree(
+        &mut self,
+        job: &Job,
+        pool: &PoolPlace,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (project_id, path) = (job.project_id.as_str(), job.path.to_string_lossy());
+        let kept = self.edit_projects(
+            |config| {
+                if let Some(holder_branch) = &pool.holder_branch {
+                    park_dispatch(config, project_id, &path, holder_branch);
+                }
+                Ok(record_pool_worktree(config, project_id, &path, &job.branch, pool.index))
+            },
+            cx,
+        )?;
+        kept.then_some(()).ok_or_else(|| "the project is gone".to_string())
     }
 
     fn unwanted_start(&self, record: &WorktreeDispatch) -> Option<&'static str> {
@@ -2477,6 +2708,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.board.dispatch.starting.remove(&record.item_id);
+        self.board.dispatch.taking.remove(&record.item_id);
         self.forget_start_choices(&record.item_id);
         let round = record.round.label().to_lowercase();
         let title = format!("Didn't start {round} on #{}", record.number);
@@ -2535,6 +2767,7 @@ impl AppShell {
             HandoverTarget::Wait(hold) => {
                 let state = &mut self.board.dispatch;
                 state.starting.remove(&record.item_id);
+                state.taking.remove(&record.item_id);
                 state.holds.insert(record.item_id.clone(), hold);
                 cx.notify();
                 return None;
@@ -2549,6 +2782,7 @@ impl AppShell {
             return None;
         }
         self.board.dispatch.starting.remove(&record.item_id);
+        self.board.dispatch.taking.remove(&record.item_id);
         self.forget_start_choices(&record.item_id);
         self.board.dispatch.seen_from_start.insert(round_key(record));
         let task = task_message(record.kind, record.number);
@@ -2740,7 +2974,8 @@ impl AppShell {
         cx: &App,
     ) -> HandoverTarget {
         let on_path = self.round_tabs(path, wanted, cx);
-        let resume = session.zip(wanted).and_then(|(row, wanted)| self.resumable(row, wanted));
+        let resume =
+            session.zip(wanted).and_then(|(row, wanted)| self.resumable(row, wanted, path));
         let rows: Vec<(&str, bool)> = on_path
             .iter()
             .map(|tab| (tab.session_id.as_str(), tab.terminal.read(cx).typed_since_submit()))
@@ -2761,9 +2996,16 @@ impl AppShell {
         }
     }
 
-    fn resumable(&self, row: &str, wanted: &str) -> Option<Resume> {
+    /// The session `row` resumed with agent `wanted`, when it ran in the worktree at `path`: an
+    /// agent keeps its transcripts per folder, and a pool worktree's earlier sessions are another
+    /// item's.
+    fn resumable(&self, row: &str, wanted: &str, path: &Path) -> Option<Resume> {
         let profile = self.agent_registry.get_by_id(wanted)?;
-        resume_of(self.lookup_session_by_id(row)?, profile, has_transcript)
+        let session = self.lookup_session_by_id(row)?;
+        if !paths_match(&session.worktree_path, &path.to_string_lossy()) {
+            return None;
+        }
+        resume_of(session, profile, has_transcript)
     }
 
     fn submit_line(terminal: &Entity<TerminalView>, line: String, cx: &mut Context<Self>) {
@@ -2797,7 +3039,8 @@ impl AppShell {
         state.findings_announced.retain(|key| awaiting.contains(key));
         let held_before = std::mem::take(&mut state.findings_held);
 
-        for (_, path, _, record) in records {
+        let placed = records.into_iter().filter_map(|(_, path, _, r)| Some((path?, r)));
+        for (path, record) in placed {
             let key = round_key(&record);
             let state = &self.board.dispatch;
             let waiting_to_retry = state
@@ -3169,11 +3412,46 @@ impl AppShell {
         Ok(())
     }
 
+    /// [`Self::save_record`] for a dispatch that holds the worktree at `path`, else for one whose
+    /// pool worktree went to another item.
+    fn save_any_record(
+        &mut self,
+        project_id: &str,
+        path: Option<&Path>,
+        branch: &str,
+        record: WorktreeDispatch,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(path) = path {
+            return self.save_record(project_id, path, branch, record, cx);
+        }
+        self.edit_projects(|config| Ok(record_parked(config, project_id, record)), cx)?
+            .then_some(())
+            .ok_or_else(|| "the project no longer keeps the dispatch".to_string())
+    }
+
+    /// Edit `projects.json` as reloaded from disk and show the result; what `edit` returned.
+    fn edit_projects(
+        &mut self,
+        edit: impl FnOnce(&mut ProjectsConfig) -> anyhow::Result<bool>,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let (next, edited) = ProjectsConfig::reload_and_edit(self.paths.as_ref(), edit)
+            .map_err(|err| format!("{err:#}"))?;
+        self.projects = next.clone();
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.note_worktree_edit();
+            sidebar.replace_projects(next);
+            cx.notify();
+        });
+        Ok(edited)
+    }
+
     fn dispatch_record(
         &self,
         item_id: &str,
         cx: &App,
-    ) -> Option<(String, PathBuf, Option<String>, WorktreeDispatch)> {
+    ) -> Option<(String, Option<PathBuf>, Option<String>, WorktreeDispatch)> {
         self.dispatch_records(cx)
             .into_iter()
             .find(|(_, _, _, r)| r.item_id == item_id)
@@ -3207,8 +3485,10 @@ impl AppShell {
         self.board
             .dispatch
             .stalls
-            .retain(|id, _| records.iter().any(|(_, _, _, r)| r.item_id == *id));
-        for (_, path, _, record) in records {
+            .retain(|id, _| {
+                records.iter().any(|(_, path, _, r)| path.is_some() && r.item_id == *id)
+            });
+        for (path, record) in records.into_iter().filter_map(|(_, path, _, r)| Some((path?, r))) {
             let agent = record.agent.as_deref();
             let session = self.round_session(&path, agent, cx);
             let look = session
@@ -3287,8 +3567,9 @@ impl AppShell {
                 continue;
             };
             let role = self.item_role(&record.board_url, &record.item_id);
-            let session = self
-                .telemetry_at(&path, record.agent.as_deref(), cx)
+            let session = path
+                .as_deref()
+                .and_then(|path| self.telemetry_at(path, record.agent.as_deref(), cx))
                 .map(|snapshot| (super::notified_state(&snapshot), snapshot.turn_count));
             let claude = session.is_some();
             let seen_from_start = self.board.dispatch.seen_from_start.contains(&round_key(&record));
@@ -3339,6 +3620,9 @@ impl AppShell {
             if move_it {
                 self.move_to_in_review(&record, cx);
             }
+            let Some(path) = path else {
+                continue;
+            };
             if ring {
                 let bell_target = self.bell_target_at(&path, record.agent.as_deref());
                 self.ring_away(
@@ -3544,7 +3828,7 @@ impl AppShell {
         } = ended;
         if reply_url.is_some() {
             watch.review_reply_url.clone_from(&reply_url);
-            if let Err(err) = clear_reply(&path) {
+            if let Some(Err(err)) = path.as_deref().map(clear_reply) {
                 eprintln!("warning: couldn't remove {REPLY_FILE}: {err:#}");
             }
         }
@@ -3559,7 +3843,8 @@ impl AppShell {
                 watch.stop_without_result = stop;
                 let ring = !parked && watch.review_stop() == stop && watch.ring_once(stop);
                 if ring {
-                    let bell_target = self.bell_target_at(&path, record.agent.as_deref());
+                    let agent = record.agent.as_deref();
+                    let bell_target = path.as_deref().and_then(|p| self.bell_target_at(p, agent));
                     self.ring_away(
                         Attention::NeedsYou,
                         NotificationKind::SessionWaiting,
@@ -3588,11 +3873,12 @@ impl AppShell {
         review.reply_url = reply_url.or(review.reply_url.take());
         review.report_url.clone_from(&report_url);
         let branch = branch.unwrap_or_default();
-        if let Err(err) = self.save_record(&project_id, &path, &branch, record.clone(), cx) {
+        let saved = self.save_any_record(&project_id, path.as_deref(), &branch, record.clone(), cx);
+        if let Err(err) = saved {
             eprintln!("warning: couldn't record the review round: {err}");
         }
         if report_url.is_some() {
-            self.announce_pull_request(&pr, &record, &path, "updated for", cx);
+            self.announce_pull_request(&pr, &record, path.as_deref(), "updated for", cx);
         }
     }
 
@@ -3713,14 +3999,14 @@ impl AppShell {
         let Some((_, path, _, record)) = self.dispatch_record(item_id, cx) else {
             return;
         };
-        self.announce_pull_request(&pr, &record, &path, "for", cx);
+        self.announce_pull_request(&pr, &record, path.as_deref(), "for", cx);
     }
 
     fn announce_pull_request(
         &mut self,
         pr: &PullRequest,
         record: &WorktreeDispatch,
-        path: &Path,
+        path: Option<&Path>,
         relation: &str,
         cx: &mut Context<Self>,
     ) {
@@ -3752,7 +4038,13 @@ impl AppShell {
             )
         };
         self.push_toast(toast, title.clone(), Some(detail.clone().into()), cx);
-        let bell_target = self.bell_target_at(path, record.agent.as_deref());
+        let bell_target = match path {
+            Some(path) => self.bell_target_at(path, record.agent.as_deref()),
+            None => Some(NotificationTarget::BoardItem {
+                board_url: record.board_url.clone(),
+                item_id: record.item_id.clone(),
+            }),
+        };
         if pr.is_draft {
             self.ring_away(Attention::NeedsYou, kind, title, detail, bell_target, cx);
         } else {
@@ -3767,7 +4059,7 @@ impl AppShell {
             Some((project_id, path, branch, mut record)) => {
                 record.pull_request = Some(posted.clone());
                 let branch = branch.unwrap_or_default();
-                self.save_record(&project_id, &path, &branch, record, cx)
+                self.save_any_record(&project_id, path.as_deref(), &branch, record, cx)
             }
             None => Err("the worktree is gone".to_string()),
         };
@@ -3929,6 +4221,12 @@ impl AppShell {
             .into_iter()
             .find(|(_, _, _, r)| r.board_url == board_url && r.item_id == item_id)
         else {
+            return;
+        };
+        let Some(path) = path else {
+            let detail = "Its pool worktree went to another item. Its next round, repair or reply \
+                          takes a free pool worktree.";
+            self.push_toast(ToastKind::Info, "It holds no worktree now", Some(detail.into()), cx);
             return;
         };
         if !path.is_dir() {
@@ -4155,10 +4453,23 @@ impl AppShell {
             .into_iter()
             .filter(|(_, _, _, r)| watches.get(&r.item_id).is_some_and(|w| takes_handovers(r, w)))
             .collect();
+        let parked_before = self.board.dispatch.pool_waits.clone();
         for (project_id, path, branch, record) in records {
             let Some(branch) = branch else {
                 continue;
             };
+            let Some(path) = path else {
+                self.hand_over_parked(&project_id, &branch, record, window, cx);
+                continue;
+            };
+            self.board.dispatch.pool_waits.remove(&record.item_id);
+            let here = path.to_string_lossy();
+            let taken = self.board.dispatch.taking.iter().any(|(item_id, taking)| {
+                *item_id != record.item_id && paths_match(&taking.to_string_lossy(), &here)
+            });
+            if taken {
+                continue;
+            }
             let place = (project_id.as_str(), path.as_path(), branch.as_str());
             let mut working = SessionOf {
                 agent: record.agent.clone(),
@@ -4167,6 +4478,154 @@ impl AppShell {
             let record = self.forward_comments(place, record, &mut working, window, cx);
             self.run_repair(place, &record, &mut working, window, cx);
         }
+        if self.board.dispatch.pool_waits != parked_before {
+            cx.notify();
+        }
+    }
+
+    /// For a dispatch whose pool worktree went to another item: once a repair or comments are due,
+    /// take a pool worktree back, so a later pass hands them over there; a repair no longer due
+    /// is forgotten.
+    fn hand_over_parked(
+        &mut self,
+        project_id: &str,
+        branch: &str,
+        record: WorktreeDispatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut working = SessionOf {
+            agent: record.agent.clone(),
+            working: Some(false),
+        };
+        let forward = self.next_forward(&record, None, &mut working, cx);
+        let repair = self.next_repair(&record, None, &mut working, cx);
+        if matches!(repair, Some((_, RepairStep::Clear))) {
+            let healthy = WorktreeDispatch {
+                repair: None,
+                ..record.clone()
+            };
+            if let Err(err) = self.save_any_record(project_id, None, branch, healthy, cx) {
+                eprintln!("warning: couldn't forget the repairs of #{}: {err}", record.number);
+            }
+        }
+        let due = matches!(forward, Some((_, ForwardStep::Forward(_))))
+            || matches!(repair, Some((_, RepairStep::Start { .. })));
+        if !due {
+            self.board.dispatch.pool_waits.remove(&record.item_id);
+            return;
+        }
+        self.take_pool_worktree_back(project_id, branch, record, window, cx);
+    }
+
+    fn take_pool_worktree_back(
+        &mut self,
+        project_id: &str,
+        branch: &str,
+        record: WorktreeDispatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item_id = record.item_id.clone();
+        if self.board.dispatch.taking.contains_key(&item_id) {
+            return;
+        }
+        let Some(project) = self.current_projects(cx).project(project_id).cloned() else {
+            return;
+        };
+        let remote = projects_for_repository(&self.board.dispatch.remotes, &record.repository)
+            .into_iter()
+            .find(|(remotes, _)| remotes.project_id == project_id)
+            .map(|(_, remote)| remote.to_string());
+        let (Some(settings), Some(remote)) = (&project.dispatch.pool, remote) else {
+            return;
+        };
+        let last = project
+            .parked
+            .iter()
+            .find(|parked| parked.dispatch.item_id == item_id)
+            .and_then(|parked| parked.pool);
+        let worktrees = self.pool_worktrees(&project, &HashSet::new(), cx);
+        let facts: Vec<PoolWorktree> = worktrees.iter().map(|(facts, ..)| facts.clone()).collect();
+        let root = PathBuf::from(project.worktree_root_path());
+        let (path, pool) = match choose(&item_id, last, &facts, settings.size()) {
+            PoolChoice::Held(index) | PoolChoice::Take(index) => {
+                let Some((facts, path, holder_branch)) =
+                    worktrees.iter().find(|(facts, ..)| facts.index == index)
+                else {
+                    return;
+                };
+                let holder_branch = facts.holder.as_ref().and(holder_branch.clone());
+                (path.clone(), PoolPlace { index, made: false, holder_branch })
+            }
+            PoolChoice::Make(index) => {
+                let made = PoolPlace { index, made: true, holder_branch: None };
+                (root.join(pool_folder(index)), made)
+            }
+            PoolChoice::Wait => {
+                if self.board.dispatch.pool_waits.insert(item_id) {
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        self.board.dispatch.pool_waits.remove(&item_id);
+        let processes = self.tab_processes(&path, cx);
+        if !pool.made {
+            self.close_tabs_on(&path, window, cx);
+        }
+        self.board.dispatch.taking.insert(item_id.clone(), path.clone());
+        cx.notify();
+        let back = TakeBack {
+            project_id: project_id.to_string(),
+            repo: PathBuf::from(&project.path),
+            path,
+            branch: branch.to_string(),
+            remote,
+            pool,
+            settings: project.dispatch.clone(),
+            record,
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            cleanup::wait_for_exit(processes, cx).await;
+            let taken = on_own_thread(move || {
+                let taken = take_back(&back);
+                (back, taken)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.board.dispatch.taking.remove(&item_id);
+                cx.notify();
+                let Some((back, taken)) = taken else {
+                    return;
+                };
+                let kept = taken.map_err(|err| format!("{err:#}")).and_then(|()| {
+                    this.keep_taken_back(&back, cx)
+                });
+                if let Err(err) = kept {
+                    let title = format!("Couldn't take a worktree for #{}", back.record.number);
+                    this.push_toast(ToastKind::Err, title, Some(err.into()), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn keep_taken_back(&mut self, back: &TakeBack, cx: &mut Context<Self>) -> Result<(), String> {
+        let (project_id, path) = (back.project_id.as_str(), back.path.to_string_lossy());
+        let kept = self.edit_projects(
+            |config| {
+                if let Some(holder_branch) = &back.pool.holder_branch {
+                    park_dispatch(config, project_id, &path, holder_branch);
+                }
+                let marked =
+                    record_pool_worktree(config, project_id, &path, &back.branch, back.pool.index);
+                let record = back.record.clone();
+                Ok(marked && record_dispatch(config, project_id, &path, &back.branch, record))
+            },
+            cx,
+        )?;
+        kept.then_some(()).ok_or_else(|| "the project is gone".to_string())
     }
 
     fn is_working(&self, path: &Path, cx: &App, session: &mut SessionOf) -> bool {
@@ -4212,7 +4671,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> WorktreeDispatch {
         let path = place.1;
-        let Some((pr, step)) = self.next_forward(&record, path, working, cx) else {
+        let Some((pr, step)) = self.next_forward(&record, Some(path), working, cx) else {
             self.note_forward(&record, path, None, cx);
             return record;
         };
@@ -4247,7 +4706,7 @@ impl AppShell {
     fn next_forward(
         &mut self,
         record: &WorktreeDispatch,
-        path: &Path,
+        path: Option<&Path>,
         working: &mut SessionOf,
         cx: &App,
     ) -> Option<(PullRequest, ForwardStep)> {
@@ -4257,7 +4716,7 @@ impl AppShell {
         let forwarded = record.forwarded.as_ref();
         let since = round_comments_since(record, posted.reported_at.as_deref()).map(String::from);
         let unreplied = forwarded.is_some_and(|last| last.reply_url.is_none());
-        let reply = read_reply(path).filter(|_| unreplied);
+        let reply = path.and_then(read_reply).filter(|_| unreplied);
         let open = forwarded.is_some_and(|last| last.is_open(&pr));
         let now = Instant::now();
         let outsider = |login: &str| {
@@ -4273,7 +4732,7 @@ impl AppShell {
             return Some((pr, ForwardStep::Nothing));
         }
         let role = self.item_role(&record.board_url, &record.item_id);
-        let working = self.is_working(path, cx, working);
+        let working = path.is_some_and(|path| self.is_working(path, cx, working));
         let state = &mut self.board.dispatch;
         let watch = state.watches.get_mut(&record.item_id)?;
         let turns = watch.turns;
@@ -4425,11 +4884,11 @@ impl AppShell {
         last.reply_url = Some(url);
         let names = named(&last.authors);
         let branch = branch.unwrap_or_default();
-        if let Err(err) = self.save_record(&project_id, &path, &branch, record, cx) {
+        if let Err(err) = self.save_any_record(&project_id, path.as_deref(), &branch, record, cx) {
             eprintln!("warning: couldn't record the reply on PR #{number}: {err}");
             return;
         }
-        if let Err(err) = clear_reply(&path) {
+        if let Some(Err(err)) = path.as_deref().map(clear_reply) {
             eprintln!("warning: couldn't remove {REPLY_FILE}: {err:#}");
         }
         let title = format!("Reply posted on PR #{number}");
@@ -4499,7 +4958,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let (project_id, path, branch) = place;
-        let Some((pr, step)) = self.next_repair(record, path, working, cx) else {
+        let Some((pr, step)) = self.next_repair(record, Some(path), working, cx) else {
             self.note_repair(record, path, None, cx);
             return;
         };
@@ -4533,7 +4992,7 @@ impl AppShell {
     fn next_repair(
         &mut self,
         record: &WorktreeDispatch,
-        path: &Path,
+        path: Option<&Path>,
         working: &mut SessionOf,
         cx: &App,
     ) -> Option<(PullRequest, RepairStep)> {
@@ -4545,7 +5004,7 @@ impl AppShell {
             return Some((pr, RepairStep::Nothing));
         }
         let role = self.item_role(&record.board_url, &record.item_id);
-        let working = self.is_working(path, cx, working);
+        let working = path.is_some_and(|path| self.is_working(path, cx, working));
         let forward_open = record.forwarded.as_ref().is_some_and(|last| last.is_open(&pr));
         let watch = self.board.dispatch.watches.get_mut(&record.item_id)?;
         let forward_holds = forward_open || watch.forward_note == Some(ForwardNote::FixReply);
@@ -4769,6 +5228,14 @@ impl AppShell {
                 let startable = state.startable.contains_key(item_id);
                 notes.insert(item_id.clone(), hold_note(hold, startable));
             }
+        }
+        for item_id in &state.pool_waits {
+            notes.insert(item_id.clone(), hold_note(&Hold::NoFreeWorktree, false));
+        }
+        for item_id in state.taking.keys().filter(|id| !state.starting.contains_key(*id)) {
+            let text = "Setting up a pool worktree for its repair or reply…";
+            let note = CardNote::new(CardState::SettingUp, text, NoteTone::Working);
+            notes.insert(item_id.clone(), note);
         }
         for (item_id, moved) in &state.moved_in_setup {
             notes.insert(item_id.clone(), moved.note());

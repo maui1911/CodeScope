@@ -861,9 +861,11 @@ mod tests {
                 branch: None,
                 is_primary: true,
                 dispatch: None,
+                pool: None,
             }],
             group_id: None,
             dispatch: Default::default(),
+            parked: Vec::new(),
         }
     }
 

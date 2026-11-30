@@ -233,6 +233,21 @@ The card shows the line of the round that started.
   drive: see [A dispatch needs you](notifications.md#a-dispatch-needs-you).
 - **You can:** free space on that drive, or lower the setting. 0 turns the check off.
 
+### Waits for a free worktree
+
+`Waits for a free worktree`
+
+- **Means:** the project keeps a pool of worktrees, and every one of them is busy. A pool worktree
+  is busy while the round of the item that holds it runs, while something works in one of its tabs,
+  and while it has uncommitted changes. The pool already has as many worktrees as its size. Repairs
+  and replies to review comments for an item whose pool worktree went to another item wait the same
+  way.
+- **Next:** it starts at a board read once a pool worktree is free. It takes the worktree it held
+  last when that one is free, so its session goes on.
+- **You can:** wait, commit or discard the changes in a pool worktree that holds some, or raise the
+  pool's size in *Project settings…*. See
+  [Keep a pool of worktrees](../how-to/project-settings.md#keep-a-pool-of-worktrees).
+
 ### Pull request open elsewhere
 
 `Pull request #N is open for it: add that to the board to work on it`, or `Pull requests #N and #M
@@ -763,9 +778,12 @@ write access, goes into the session.
 
 - **Means:** someone moved a dispatched item to Todo, by hand or with *Move back to Todo* in the
   drawer. CodeScope sends nothing more into its session, posts nothing for it and rings nothing.
-  The tab and the worktree stay.
+  The tab and the worktree stay. In a pool, another item can take the worktree meanwhile; then
+  its tab closes and only its branch stays.
 - **Next:** nothing.
-- **You can:** move it to Research or Ready to go on, in the same worktree.
+- **You can:** move it to Research or Ready to go on, in the same worktree. In a pool it goes on in
+  its last pool worktree when that one is free, else in another free one, and its session resumes
+  only in the worktree it ran in.
 
 ## Cleanup
 

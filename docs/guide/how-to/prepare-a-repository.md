@@ -15,7 +15,10 @@ Work through the steps in order. Each one links to the page or section that cove
 3. [Add the board](add-a-board.md#add-the-board), [add its missing columns](add-a-board.md#add-the-missing-columns)
    and [check its workflows](add-a-board.md#check-the-boards-workflows).
 4. Add a [setup script](project-settings.md#add-a-setup-script-to-the-repository) that installs what
-   a fresh worktree needs, and make git ignore what it creates.
+   a fresh worktree needs, and make git ignore what it creates. For a
+   [pool of worktrees](project-settings.md#keep-a-pool-of-worktrees), make it safe to run again in
+   a set-up worktree, and give each pool worktree its own database name or ports, based on
+   `CODESCOPE_POOL_INDEX`.
 5. [Write instructions for the agent](#write-instructions-for-the-agent).
 6. [Let the agent run and test the app](#let-the-agent-run-and-test-the-app).
 7. [Run checks on pull requests](#run-checks-on-pull-requests).

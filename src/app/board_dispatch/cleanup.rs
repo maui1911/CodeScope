@@ -1,17 +1,19 @@
 //! Cleanup (ADR-0027): once the work of a dispatch ended and its session is done, its tabs close
-//! and its worktree and branch go, unless something there is its own; then the row says why.
+//! and its worktree and branch go, unless something there is its own; then the row says why. A
+//! pool worktree (ADR-0033) stays for the next item; only the branch goes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use codescope_core::board::ItemKind;
 use codescope_core::board::cleanup::{
-    Dispatched, Ended, Kept, clean_up, ended, kept, remove_linked_branch,
+    Dispatched, Ended, Kept, clean_up, clean_up_in_pool, ended, kept, remove_linked_branch,
 };
 use codescope_core::board::dispatch::{Hold, WorktreeDispatch, projects_for_repository};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::projects::ProjectsConfig;
+use codescope_core::worktree_create::forget_pool_dispatch;
 use gpui::{App, AppContext as _, AsyncApp, Context, Window};
 
 use crate::guide::CardState;
@@ -45,6 +47,17 @@ enum InTheWay {
 struct Target {
     project_id: String,
     dispatched: Dispatched,
+    pool: Option<InPool>,
+}
+
+/// How a dispatch in a pool (ADR-0033) is cleaned up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPool {
+    /// It holds the pool worktree at the target's path, which stays.
+    Holds,
+    /// Its pool worktree went to another item; the target's path is the project's own folder,
+    /// which cleanup doesn't touch.
+    Parked,
 }
 
 struct Swept {
@@ -56,8 +69,9 @@ struct Swept {
 impl AppShell {
     pub(crate) fn run_cleanups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (project_id, path, branch, record) in self.dispatch_records(cx) {
+            let path = path.as_deref();
             let target = branch
-                .and_then(|branch| self.cleanup_target(project_id, &path, branch, &record, cx))
+                .and_then(|branch| self.cleanup_target(project_id, path, branch, &record, cx))
                 .filter(|target| target.dispatched.path.exists())
                 .filter(|_| !self.round_to_come(&record.item_id));
             let Some((target, ended)) = target.zip(self.dispatch_ended(&record)) else {
@@ -71,22 +85,30 @@ impl AppShell {
     fn cleanup_target(
         &self,
         project_id: String,
-        path: &Path,
+        path: Option<&Path>,
         branch: String,
         record: &WorktreeDispatch,
         cx: &App,
     ) -> Option<Target> {
         let project = self.current_projects(cx).project(&project_id)?;
-        if paths_match(&project.path, &path.to_string_lossy()) {
-            return None;
-        }
+        let pool = match path {
+            Some(path) if paths_match(&project.path, &path.to_string_lossy()) => return None,
+            Some(path) => project
+                .worktrees
+                .iter()
+                .find(|wt| paths_match(&wt.path, &path.to_string_lossy()))
+                .and_then(|wt| wt.pool)
+                .map(|_| InPool::Holds),
+            None => Some(InPool::Parked),
+        };
+        let path = path.map_or_else(|| PathBuf::from(&project.path), Path::to_path_buf);
         let remote = projects_for_repository(&self.board.dispatch.remotes, &record.repository)
             .into_iter()
             .find(|(remotes, _)| remotes.project_id == project_id)
             .map(|(_, remote)| remote.to_string())?;
         let dispatched = Dispatched {
             repo: project.path.clone().into(),
-            path: path.to_path_buf(),
+            path,
             branch,
             remote,
             linked_at: record.linked_at.clone(),
@@ -94,6 +116,7 @@ impl AppShell {
         Some(Target {
             project_id,
             dispatched,
+            pool,
         })
     }
 
@@ -130,8 +153,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let path = target.dispatched.path.clone();
-        let tabs_open = !self.tabs_on(&path).is_empty();
-        let in_the_way = self.tabs_in_the_way(&path, cx);
+        let parked = target.pool == Some(InPool::Parked);
+        let tabs_open = !parked && !self.tabs_on(&path).is_empty();
+        let in_the_way = if parked { InTheWay::Nothing } else { self.tabs_in_the_way(&path, cx) };
         let every = match record.kept {
             Some(Kept::OwnCommits) => CHECK_OWN_COMMITS_EVERY,
             _ => CHECK_EVERY,
@@ -152,7 +176,7 @@ impl AppShell {
         let lately =
             |at: Option<Instant>, every: Duration| at.is_some_and(|at| at.elapsed() < every);
         let failed_at = state.failed.as_ref().map(|(at, _)| *at);
-        let removable = state.removable;
+        let removable = state.removable || parked;
         if state.running
             || lately(failed_at, CHECK_EVERY)
             || (!removable && lately(state.checked_at, every))
@@ -161,7 +185,7 @@ impl AppShell {
             return;
         }
         state.running = true;
-        let processes = if removable {
+        let processes = if removable && !parked {
             let processes = self.tab_processes(&path, cx);
             self.close_tabs_on(&path, window, cx);
             processes
@@ -175,10 +199,11 @@ impl AppShell {
             wait_for_exit(processes, cx).await;
             let found = cx
                 .background_spawn(async move {
-                    let found = if removable {
-                        clean_up(&target.dispatched, &ended)
-                    } else {
-                        kept(&target.dispatched, &ended)
+                    let d = &target.dispatched;
+                    let found = match (removable, target.pool) {
+                        (true, Some(pool)) => clean_up_in_pool(d, &ended, pool == InPool::Holds),
+                        (true, None) => clean_up(d, &ended),
+                        (false, _) => kept(d, &ended),
                     };
                     let on_remote = match found {
                         Ok(None) if removable => remove_linked_branch(&target.dispatched),
@@ -192,6 +217,11 @@ impl AppShell {
             });
         })
         .detach();
+    }
+
+    /// Whether every tab on `path` is free: a shell, or an agent whose turn ended.
+    pub(super) fn tabs_out_of_the_way(&self, path: &Path, cx: &App) -> bool {
+        matches!(self.tabs_in_the_way(path, cx), InTheWay::Nothing)
     }
 
     fn tabs_in_the_way(&self, path: &Path, cx: &App) -> InTheWay {
@@ -219,7 +249,7 @@ impl AppShell {
         }
     }
 
-    fn tab_processes(&self, path: &Path, cx: &App) -> Vec<u32> {
+    pub(super) fn tab_processes(&self, path: &Path, cx: &App) -> Vec<u32> {
         let table = process_tree::process_table();
         self.tabs_on(path)
             .iter()
@@ -232,7 +262,12 @@ impl AppShell {
             .collect()
     }
 
-    fn close_tabs_on(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tabs_on(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let wanted = path.to_string_lossy();
         let mut open = Vec::new();
         for (group_idx, group) in self.groups.iter().enumerate() {
@@ -292,10 +327,23 @@ impl AppShell {
             None if !removed => state.removable = true,
             None => {
                 self.board.dispatch.cleanups.remove(item_id);
-                self.forget_worktree(&target, cx);
                 let title = format!("Cleaned up #{number}");
                 let (branch, remote) = (&target.dispatched.branch, &target.dispatched.remote);
-                let done = format!("Removed its worktree and the branch {branch}");
+                let done = match target.pool {
+                    None => {
+                        self.forget_worktree(&target, cx);
+                        format!("Removed its worktree and the branch {branch}")
+                    }
+                    Some(pool) => {
+                        self.forget_pool_record(&target, &record, cx);
+                        match pool {
+                            InPool::Holds => {
+                                format!("Removed the branch {branch}; its pool worktree stays")
+                            }
+                            InPool::Parked => format!("Removed the branch {branch}"),
+                        }
+                    }
+                };
                 let (kind, detail) = match on_remote {
                     Ok(()) => (ToastKind::Ok, format!("{done}.")),
                     Err(err) => (
@@ -317,7 +365,8 @@ impl AppShell {
                     kept: Some(kept),
                     ..record
                 };
-                let saved = self.save_record(&target.project_id, &d.path, &d.branch, marked, cx);
+                let held = (target.pool != Some(InPool::Parked)).then_some(d.path.as_path());
+                let saved = self.save_any_record(&target.project_id, held, &d.branch, marked, cx);
                 if let Err(err) = saved {
                     eprintln!("warning: couldn't mark the worktree of #{number} as kept: {err}");
                 }
@@ -351,6 +400,21 @@ impl AppShell {
         }
     }
 
+    fn forget_pool_record(
+        &mut self,
+        target: &Target,
+        record: &WorktreeDispatch,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = target.project_id.as_str();
+        let forget =
+            |config: &mut ProjectsConfig| Ok(forget_pool_dispatch(config, project_id, record));
+        let forgot = self.edit_projects(forget, cx);
+        if let Err(err) = forgot {
+            eprintln!("warning: couldn't forget the dispatch of #{}: {err}", record.number);
+        }
+    }
+
     pub(super) fn cleanup_card(&self, record: &WorktreeDispatch) -> Option<CardNote> {
         cleanup_note(record.kept, self.board.dispatch.cleanups.get(&record.item_id))
     }
@@ -366,7 +430,7 @@ fn unreadable_tab(tabs: &[(TabAtHandover, Turn, bool)]) -> Option<usize> {
     })
 }
 
-async fn wait_for_exit(processes: Vec<u32>, cx: &mut AsyncApp) {
+pub(super) async fn wait_for_exit(processes: Vec<u32>, cx: &mut AsyncApp) {
     let started = Instant::now();
     while !processes.is_empty() && started.elapsed() < EXIT_WAIT {
         let pids = processes.clone();

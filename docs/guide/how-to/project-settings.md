@@ -1,10 +1,11 @@
 # Set up a project for dispatch
 
-Make a project ready for the board's dispatches: install what a fresh worktree needs, pick the
-agent CLI per phase, name the skills and the reviewers.
+Make a project ready for the board's dispatches: install what a fresh worktree needs, keep a pool
+of set-up worktrees, pick the agent CLI per phase, name the skills and the reviewers.
 
-Every dispatch works in a new worktree of its own, so whatever your build needs beyond `git
-worktree add` has to happen there first, before the agent starts.
+By default every dispatch works in a new worktree of its own, so whatever your build needs beyond
+`git worktree add` has to happen there first, before the agent starts. A project whose build is
+slow to start from nothing can keep a [pool of worktrees](#keep-a-pool-of-worktrees) instead.
 
 ## Add a setup script to the repository
 
@@ -47,6 +48,47 @@ When you can't add a script to the repository:
 
 It runs the same way, but only in your CodeScope, and only when the default branch has no setup
 script. It runs again in a worktree once you change it.
+
+## Keep a pool of worktrees
+
+A pool is a few worktrees that the project's items take turns in. The build output and the
+installed packages stay in each worktree, so the next item starts warm instead of from nothing.
+
+1. Open *Project settings…*.
+2. Under *WORKTREES*, choose *A pool of* and enter how many. It starts at *Dispatches at the same
+   time* from *Settings → Boards*.
+3. Under *Set up again when these change*, enter the files and folders the setup depends on, such
+   as `Cargo.lock` or `package-lock.json`, separated by commas.
+4. Click *Save*.
+
+CodeScope makes a pool worktree when a round needs one, up to the number you entered, in
+`pool-1`, `pool-2` and so on under the project's worktree folder. A round takes a worktree like
+this:
+
+- the one its item holds, so the session goes on;
+- else the free one its item held last;
+- else the free one with the lowest number;
+- else a new one, while the pool has fewer than its size;
+- else it [waits for a free worktree](../reference/card-states.md#waits-for-a-free-worktree).
+
+A pool worktree is free once the round of the item that holds it ended, nothing works in its tabs
+and it has no uncommitted changes. A draft pull request for testing by hand keeps it until the
+draft is marked ready. The pool is separate from *Dispatches at the same time*: a round needs a
+place under that limit and a free pool worktree.
+
+When an item takes a worktree another item held, CodeScope closes that item's tabs, puts its
+findings aside and checks out the new item's branch: its own local branch as it is, or a new one
+from the default branch. It never commits or throws away work: a worktree with uncommitted changes
+stays with its item. What git ignores, such as `target` or `node_modules`, stays.
+
+The setup runs in a new pool worktree, and again only when the setup script, the setup command or
+one of the files and folders you listed changed. A failed setup runs again next time. The script
+gets `CODESCOPE_POOL_INDEX`, the pool worktree's number, so it can give each one its own database
+name or ports. Because the script runs again in a warm worktree, write it so it can.
+
+Once an item's work ended, its branch goes and the pool worktree stays for the next item. Worktrees
+you made yourself stay out of the pool. A smaller number takes no worktree away; the pool just
+uses only the lowest numbers from then on.
 
 ## Pick the agent CLI per phase
 

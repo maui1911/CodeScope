@@ -49,8 +49,12 @@ _Avoid_: API, contract, integration
 ### Dispatch
 
 **Dispatch**:
-The work on one board item for the person it is assigned to: one worktree on that person's computer and the agent session working in it, going through phases, in a tab they can open and steer at any time.
+The work on one board item for the person it is assigned to: a worktree on that person's computer and the agent session working in it, going through phases, in a tab they can open and steer at any time.
 _Avoid_: assign, pick up, run, bot task
+
+**Pool worktree**:
+One of a few set-up worktrees that the dispatches of a project take turns in, so a round starts with the build of the item before it instead of from nothing; a project's set of them is its **pool**. An item holds a pool worktree while its round runs and gives it up only when another item takes it.
+_Avoid_: slot, lane, seat, workbench
 
 **Phase**:
 One stage of a dispatch: research, which ends with the findings, or implementation, which ends when its pull request is merged or closed.
