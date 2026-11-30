@@ -1,7 +1,7 @@
 //! What a project sets for the dispatches on it (ADR-0027): the skill each round runs, the setup
 //! command for a repository whose default branch has no setup script, the agent each phase
-//! runs and who reviews the pull requests. Kept on the project in `projects.json`, empty by
-//! default.
+//! runs, who reviews the pull requests and whether its dispatches share a pool of worktrees
+//! (ADR-0033). Kept on the project in `projects.json`, empty by default.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -34,6 +34,29 @@ pub struct DispatchSettings {
     /// review: GitHub logins, and teams as `org/team`.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
     pub reviewers: Vec<String>,
+    /// Set when the dispatches take turns in a pool of worktrees instead of a new worktree per
+    /// item (ADR-0033).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
+    pub pool: Option<WorktreePool>,
+}
+
+/// A project's pool of worktrees (ADR-0033).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePool {
+    /// How many pool worktrees the project has at most; 0 counts as 1.
+    pub size: u32,
+    /// Files and folders, relative to the repository, whose change at a pool worktree's commit
+    /// runs its setup again, such as `Cargo.lock`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
+    pub setup_inputs: Vec<String>,
+}
+
+impl WorktreePool {
+    /// How many pool worktrees the project has at most, at least 1.
+    pub fn size(&self) -> u32 {
+        self.size.max(1)
+    }
 }
 
 /// Agents a project sets per phase, by their id in the agent list; `None` or an empty id runs
@@ -327,6 +350,28 @@ mod tests {
         let json = serde_json::to_string(&reviewers).unwrap();
         assert_eq!(json, r#"{"reviewers":["ana","acme/web"]}"#);
         assert_eq!(serde_json::from_str::<DispatchSettings>(&json).unwrap(), reviewers);
+        let pool = DispatchSettings {
+            pool: Some(WorktreePool {
+                size: 2,
+                setup_inputs: vec!["Cargo.lock".into()],
+            }),
+            ..DispatchSettings::default()
+        };
+        let json = serde_json::to_string(&pool).unwrap();
+        assert_eq!(json, r#"{"pool":{"size":2,"setupInputs":["Cargo.lock"]}}"#);
+        assert_eq!(serde_json::from_str::<DispatchSettings>(&json).unwrap(), pool);
+    }
+
+    #[test]
+    fn a_pool_this_build_can_t_read_counts_as_a_new_worktree_per_item() {
+        for json in [r#"{"pool":3}"#, r#"{"pool":{"setupInputs":[]}}"#, r#"{"pool":null}"#] {
+            let settings = serde_json::from_str::<DispatchSettings>(json).unwrap();
+            assert_eq!(settings.pool, None, "{json}");
+        }
+        let bare = serde_json::from_str::<DispatchSettings>(r#"{"pool":{"size":0}}"#).unwrap();
+        let pool = bare.pool.unwrap();
+        assert!(pool.setup_inputs.is_empty());
+        assert_eq!(pool.size(), 1, "0 counts as 1");
     }
 
     #[test]

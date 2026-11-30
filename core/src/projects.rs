@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::dispatch::WorktreeDispatch;
 use crate::board::dispatch_settings::DispatchSettings;
+use crate::board::pool::ParkedDispatch;
 use crate::git::WorktreeInfo;
 use crate::paths::AppPaths;
 
@@ -105,6 +106,14 @@ pub struct Project {
         deserialize_with = "crate::board::dispatch_settings::or_default"
     )]
     pub dispatch: DispatchSettings,
+    /// The dispatches whose pool worktree went to another item (ADR-0033); one this build can't
+    /// read is left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::board::pool::parked_or_skipped"
+    )]
+    pub parked: Vec<ParkedDispatch>,
 }
 
 fn default_branch() -> String { "main".to_string() }
@@ -135,6 +144,7 @@ impl Project {
             branch: None,
             is_primary: true,
             dispatch: None,
+            pool: None,
         };
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -150,6 +160,7 @@ impl Project {
             worktrees: vec![primary],
             group_id: None,
             dispatch: DispatchSettings::default(),
+            parked: Vec::new(),
         }
     }
 
@@ -174,6 +185,7 @@ impl Project {
             worktrees: Vec::new(),
             group_id: None,
             dispatch: DispatchSettings::default(),
+            parked: Vec::new(),
         }
     }
 
@@ -272,6 +284,7 @@ impl Project {
                 branch: info.branch.clone(),
                 is_primary: false,
                 dispatch: None,
+                pool: None,
             });
             added += 1;
         }
@@ -370,6 +383,14 @@ pub struct Worktree {
         deserialize_with = "dispatch_or_none"
     )]
     pub dispatch: Option<WorktreeDispatch>,
+    /// Its number in the project's pool of worktrees (ADR-0033); `None` for a worktree outside
+    /// the pool.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::board::dispatch_settings::or_default"
+    )]
+    pub pool: Option<u32>,
 }
 
 fn dispatch_or_none<'de, D: serde::Deserializer<'de>>(
@@ -502,6 +523,7 @@ impl ProjectsConfig {
                         branch: None,
                         is_primary: true,
                         dispatch: None,
+                        pool: None,
                     },
                 );
             }
@@ -888,6 +910,7 @@ mod tests {
             branch: None,
             is_primary: false,
             dispatch: None,
+            pool: None,
         }
     }
 
@@ -1347,9 +1370,11 @@ mod tests {
                     branch: Some("main".into()),
                     is_primary: true,
                     dispatch: None,
+                    pool: None,
                 }],
                 group_id: None,
                 dispatch: DispatchSettings::default(),
+                parked: Vec::new(),
             }],
             project_groups: Vec::new(),
         };
@@ -1442,6 +1467,7 @@ mod tests {
             branch: Some("feat".into()),
             is_primary: false,
             dispatch: None,
+            pool: None,
         });
         let pid = seed.id.clone();
         ProjectsConfig { projects: vec![seed], ..ProjectsConfig::default() }
@@ -1625,6 +1651,7 @@ mod tests {
                 worktrees: Vec::new(),
                 group_id: None,
                 dispatch: DispatchSettings::default(),
+                parked: Vec::new(),
             }],
             project_groups: Vec::new(),
         };
@@ -1932,9 +1959,11 @@ mod tests {
                     branch: None,
                     is_primary: true,
                     dispatch: None,
+                    pool: None,
                 }],
                 group_id: None,
                 dispatch: DispatchSettings::default(),
+                parked: Vec::new(),
             }],
             project_groups: Vec::new(),
         };
@@ -2054,6 +2083,7 @@ mod tests {
             branch: Some("feature".into()),
             is_primary: false,
             dispatch: None,
+            pool: None,
         });
         let cfg = ProjectsConfig {
             version: CURRENT_VERSION,

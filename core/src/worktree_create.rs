@@ -199,6 +199,7 @@ pub fn record_created_worktree(
         branch: Some(branch.to_string()),
         is_primary: false,
         dispatch: None,
+        pool: None,
     });
     RecordOutcome::Added
 }
@@ -409,6 +410,7 @@ mod tests {
             branch: Some("feat".into()),
             is_primary: false,
             dispatch: None,
+            pool: None,
         });
         assert_eq!(
             record_created_worktree(&mut cfg, &id, "/repo.worktrees/feat", "feat"),
