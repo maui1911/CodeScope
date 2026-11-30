@@ -1,5 +1,5 @@
-//! A Gitea project board, Gitea 28 and later, read and written through `tea api` as a `tea`
-//! login (ADR-0029). Ids that leave this module: a board is its API path, an item the API URL of
+//! A Gitea project board, Gitea 28 and later, read and written through `gt api` as a `gt`
+//! account (ADR-0029, ADR-0036). Ids that leave this module: a board is its API path, an item the API URL of
 //! the issue on that board, an issue or pull request its `html_url`; times are UTC.
 
 use std::collections::HashMap;
@@ -34,58 +34,89 @@ const MERGE_CHECK_SECS: f64 = 120.0;
 const LAST_COMMENTS: usize = 50;
 const MAX_LINKED: usize = 10;
 
-/// A login `tea` keeps, as `tea logins list` shows it.
+/// An account `gt` keeps on a Gitea instance, as `gt auth status` lists it. A board's settings
+/// keep it as `gitea`; a board added through `tea` kept `tea` with the login's name besides, which
+/// reads as the same account (ADR-0036).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TeaLogin {
-    /// What `tea --login` takes.
-    pub name: String,
-    /// The instance's base URL, sub-path included.
+pub struct GiteaAccount {
+    /// The instance's base URL, sub-path included: what `gt --host` takes.
     pub url: String,
-    /// The Gitea user the login signs in as.
+    /// The Gitea user the account signs in as: what `gt --user` takes. Empty leaves the choice to
+    /// `gt`, which takes the instance's active account.
     pub user: String,
 }
 
-impl TeaLogin {
-    /// Whether `url` lies on this login's instance.
+impl GiteaAccount {
+    /// Whether `url` lies on this account's instance.
     pub fn covers(&self, url: &str) -> bool {
         after_base(url, &self.url).is_some()
     }
+
+    /// The `gt` flags that pick this account, as words of a command line.
+    fn flags(&self) -> Vec<&str> {
+        let mut flags = vec!["--host", self.url.as_str()];
+        if !self.user.is_empty() {
+            flags.extend(["--user", self.user.as_str()]);
+        }
+        flags
+    }
 }
 
-/// The logins `tea` keeps.
-pub fn tea_logins() -> Result<Vec<TeaLogin>> {
-    let output = no_window_command("tea")
-        .args(["logins", "list", "--output", "json"])
+/// The accounts `gt` can sign in with.
+pub fn gt_accounts() -> Result<Vec<GiteaAccount>> {
+    let output = gt_command()
+        .args(["auth", "status", "--no-input", "--json", "host,user,active,credential_available"])
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => anyhow!("the Gitea CLI (tea) is not installed"),
-            _ => anyhow!(err).context("run tea"),
-        })?;
+        .map_err(gt_not_run)?;
     if !output.status.success() {
-        bail!("{}", first_line(&output.stderr, "tea logins list failed"));
+        bail!("{}", first_line(&output.stderr, "gt auth status failed"));
     }
-    parse_tea_logins(&String::from_utf8_lossy(&output.stdout))
+    parse_gt_accounts(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Parse `tea logins list --output json`, which prints every value as a string.
-pub fn parse_tea_logins(json: &str) -> Result<Vec<TeaLogin>> {
+/// Parse `gt auth status --json host,user,active,credential_available`, keeping the accounts
+/// whose credential `gt` has, an instance's active account first.
+pub fn parse_gt_accounts(json: &str) -> Result<Vec<GiteaAccount>> {
     #[derive(Deserialize)]
     struct Row {
-        name: String,
-        url: String,
+        host: String,
         #[serde(default)]
         user: String,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        credential_available: bool,
     }
-    let rows: Vec<Row> = serde_json::from_str(json).context("parse tea's list of logins")?;
+    let rows: Option<Vec<Row>> =
+        serde_json::from_str(json).context("parse gt's list of accounts")?;
+    let mut rows = rows.unwrap_or_default();
+    rows.sort_by_key(|row| !row.active);
     Ok(rows
         .into_iter()
-        .map(|row| TeaLogin {
-            name: row.name,
-            url: row.url.trim_end_matches('/').to_string(),
+        .filter(|row| row.credential_available)
+        .map(|row| GiteaAccount {
+            url: row.host.trim_end_matches('/').to_string(),
             user: row.user,
         })
         .collect())
+}
+
+/// `gt`, with its colour and error format pinned so its stderr reads the same everywhere.
+fn gt_command() -> std::process::Command {
+    let mut command = no_window_command("gt");
+    command.env("NO_COLOR", "1").env("GITEA_CLI_ERROR_FORMAT", "text");
+    command
+}
+
+fn gt_not_run(err: std::io::Error) -> anyhow::Error {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow!(
+            "the Gitea CLI (gt) is not installed, or not on CodeScope's PATH; CodeScope no longer \
+             uses tea, which is archived"
+        ),
+        _ => anyhow!(err).context("run gt"),
+    }
 }
 
 /// A Gitea board as its URL names it: `{base}/{owner}/{repo}/projects/{id}` for a repository's
@@ -240,23 +271,24 @@ pub struct Reply {
     pub body: String,
 }
 
-/// How the adapter reaches the API: `tea api`, or a fake in tests.
+/// How the adapter reaches the API: `gt api`, or a fake in tests.
 pub trait Transport: Send + Sync {
     /// Call `path` under `/api/v1/` with a JSON `body`; `Err` when the call never got an answer.
     fn send(&self, method: &str, path: &str, body: Option<String>) -> Result<Reply>;
 }
 
-/// `tea api` as one login.
-pub struct TeaApi {
-    pub login: String,
+/// `gt api` as one account.
+pub struct GtApi {
+    pub account: GiteaAccount,
 }
 
-impl Transport for TeaApi {
+impl Transport for GtApi {
     fn send(&self, method: &str, path: &str, body: Option<String>) -> Result<Reply> {
-        let mut command = no_window_command("tea");
-        command.args(["api", "--login", &self.login, "--include", "--method", method]);
+        let mut command = gt_command();
+        command.arg("api").args(self.account.flags());
+        command.args(["--no-input", "--include", "--method", method]);
         if body.is_some() {
-            command.args(["--data", "@-"]);
+            command.args(["--input", "-"]);
         }
         command.arg(path);
         let mut child = command
@@ -268,44 +300,43 @@ impl Transport for TeaApi {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => anyhow!("the Gitea CLI (tea) is not installed"),
-                _ => anyhow!(err).context("run tea"),
-            })?;
+            .map_err(gt_not_run)?;
         let writer = match (body, child.stdin.take()) {
             (Some(body), Some(mut stdin)) => {
                 Some(std::thread::spawn(move || stdin.write_all(body.as_bytes())))
             }
             _ => None,
         };
-        let output = child.wait_with_output().context("wait for tea")?;
+        let output = child.wait_with_output().context("wait for gt")?;
         let written = writer.map(std::thread::JoinHandle::join);
-        let reply = tea_reply(output.status.success(), &output.stdout, &output.stderr)?;
+        let reply = gt_reply(output.status.success(), &output.stdout, &output.stderr)?;
         if let Some(written) = written {
-            written.map_err(|_| anyhow!("writing to tea panicked"))?.context("write to tea")?;
+            written.map_err(|_| anyhow!("writing to gt panicked"))?.context("write to gt")?;
         }
         Ok(reply)
     }
 }
 
-/// What `tea api --include` printed: it exits 0 on any HTTP status and writes the status line to
-/// stderr.
-pub fn tea_reply(exited_ok: bool, stdout: &[u8], stderr: &[u8]) -> Result<Reply> {
-    if !exited_ok {
-        bail!("{}", first_line(stderr, "tea failed"));
-    }
-    let stderr = String::from_utf8_lossy(stderr);
-    let status = stderr
-        .lines()
-        .find_map(|line| {
-            let mut words = line.split_whitespace();
-            let proto = words.next()?;
-            proto.starts_with("HTTP/").then_some(())?;
-            words.next()?.parse::<u16>().ok()
-        })
-        .ok_or_else(|| anyhow!("tea printed no HTTP status"))?;
+/// What `gt api --include` printed: the status line and headers on stderr, the body on stdout. It
+/// exits 1 on an answer outside 2xx, with both printed, so a status line is an answer whatever
+/// the exit code; without one, `gt` failed before Gitea answered, such as for want of an account
+/// (exit 4).
+pub fn gt_reply(exited_ok: bool, stdout: &[u8], stderr: &[u8]) -> Result<Reply> {
+    let text = String::from_utf8_lossy(stderr);
+    let status = text.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let proto = words.next()?;
+        proto.starts_with("HTTP/").then_some(())?;
+        words.next()?.parse::<u16>().ok()
+    });
+    let Some(status) = status else {
+        if exited_ok {
+            bail!("gt printed no HTTP status");
+        }
+        bail!("{}", first_line(stderr, "gt failed"));
+    };
     let body =
-        String::from_utf8(stdout.to_vec()).context("tea printed something other than UTF-8")?;
+        String::from_utf8(stdout.to_vec()).context("gt printed something other than UTF-8")?;
     Ok(Reply { status, body })
 }
 
@@ -333,7 +364,7 @@ fn refusal(reply: &Reply) -> anyhow::Error {
 static VERSIONS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
 static BOARD_PATHS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-/// A Gitea instance as one `tea` login sees it.
+/// A Gitea instance as one `gt` account sees it.
 pub struct Gitea {
     base: String,
     host_key: String,
@@ -343,12 +374,12 @@ pub struct Gitea {
 }
 
 impl Gitea {
-    /// The instance at `base` through `tea api --login <login>`.
-    pub fn new(base: &str, login: &str) -> Gitea {
+    /// The instance `account` signs in to, through `gt api` as that account.
+    pub fn new(account: &GiteaAccount) -> Gitea {
         Gitea::with_transport(
-            base,
-            Box::new(TeaApi {
-                login: login.to_string(),
+            &account.url,
+            Box::new(GtApi {
+                account: account.clone(),
             }),
         )
     }
@@ -1375,29 +1406,61 @@ mod tests {
     }
 
     #[test]
-    fn tea_logins_come_from_its_json_list() {
-        let json = r#"[{"name":"work","url":"https://git.example.com/",
-            "ssh_host":"git.example.com","user":"dev","default":"true"}]"#;
+    fn gt_accounts_with_a_credential_come_from_its_json_list() {
+        let json = r#"[{"host":"https://git.example.com/","user":"bot","active":false,
+                "credential_available":true},
+            {"host":"https://git.example.com/","user":"dev","active":true,
+                "credential_available":true},
+            {"host":"https://other.example.com","user":"gone","active":true,
+                "credential_available":false}]"#;
+        let account = |user: &str| GiteaAccount {
+            url: "https://git.example.com".into(),
+            user: user.into(),
+        };
+        assert_eq!(parse_gt_accounts(json).unwrap(), vec![account("dev"), account("bot")]);
+        assert_eq!(parse_gt_accounts("null").unwrap(), Vec::new());
+        assert_eq!(parse_gt_accounts("[]").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn a_tea_login_reads_as_the_account_of_its_url_and_user() {
+        let login = r#"{"name":"work","url":"https://git.example.com","user":"dev"}"#;
+        let account: GiteaAccount = serde_json::from_str(login).unwrap();
         assert_eq!(
-            parse_tea_logins(json).unwrap(),
-            vec![TeaLogin {
-                name: "work".into(),
+            account,
+            GiteaAccount {
                 url: "https://git.example.com".into(),
                 user: "dev".into(),
-            }]
+            }
         );
     }
 
     #[test]
-    fn a_login_covers_the_urls_under_its_base() {
-        let login = TeaLogin {
-            name: "work".into(),
+    fn an_account_picks_its_host_and_user_unless_it_has_none() {
+        let account = GiteaAccount {
             url: "https://git.example.com/gitea".into(),
             user: "dev".into(),
         };
-        assert!(login.covers("https://Git.Example.com/gitea/acme/-/projects/3"));
-        assert!(!login.covers("https://git.example.com/gitea2/acme/-/projects/3"));
-        assert!(!login.covers("https://github.com/orgs/acme/projects/3"));
+        assert_eq!(
+            account.flags(),
+            ["--host", "https://git.example.com/gitea", "--user", "dev"]
+        );
+        let active = GiteaAccount {
+            user: String::new(),
+            ..account
+        };
+        assert_eq!(active.flags(), ["--host", "https://git.example.com/gitea"]);
+    }
+
+    #[test]
+    fn an_account_covers_the_urls_under_its_base() {
+        let account = GiteaAccount {
+            url: "https://git.example.com/gitea".into(),
+            user: "dev".into(),
+        };
+        assert!(account.covers("https://Git.Example.com/gitea/acme/-/projects/3"));
+        assert!(!account.covers("https://git.example.com/gitea2/acme/-/projects/3"));
+        assert!(!account.covers("https://github.com/orgs/acme/projects/3"));
     }
 
     #[test]
@@ -1466,19 +1529,30 @@ mod tests {
     }
 
     #[test]
-    fn tea_reports_the_http_status_on_stderr_and_fails_only_on_its_own_errors() {
-        let stderr = b"HTTP/1.1 403 Forbidden\nContent-Type: x\n\n";
-        let reply = tea_reply(true, b"{}", stderr).unwrap();
+    fn gt_reports_the_http_status_on_stderr_and_an_answer_outside_2xx_is_no_failure() {
+        // As gt 2.0.0 printed them against Gitea 28.4.0.
+        let ok = b"HTTP/2.0 200 OK\nContent-Type: application/json;charset=utf-8\n\n";
+        let reply = gt_reply(true, br#"{"version":"28.4.0"}"#, ok).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, r#"{"version":"28.4.0"}"#);
+        let missing = b"HTTP/2.0 404 Not Found\nContent-Length: 72\n\n\
+            Error: not found (HTTP 404 GET /api/v1/orgs/acme)\n";
+        let reply = gt_reply(false, br#"{"message":"not found"}"#, missing).unwrap();
         assert_eq!(
             reply,
             Reply {
-                status: 403,
-                body: "{}".into(),
+                status: 404,
+                body: r#"{"message":"not found"}"#.into(),
             }
         );
-        let err = tea_reply(false, b"", b"Error: no such login\n").unwrap_err();
-        assert_eq!(err.to_string(), "no such login");
-        assert!(tea_reply(true, b"{}", b"").is_err());
+        let signed_out = b"Error: account \"dev\" is not logged in on https://git.example.com \
+            (accounts: lead)\n";
+        let err = gt_reply(false, b"", signed_out).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "account \"dev\" is not logged in on https://git.example.com (accounts: lead)"
+        );
+        assert!(gt_reply(true, b"{}", b"").is_err());
     }
 
     #[test]

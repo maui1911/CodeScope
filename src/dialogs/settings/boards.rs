@@ -135,12 +135,16 @@ pub(crate) fn notify_text(attention: Attention) -> (&'static str, &'static str) 
     }
 }
 
-/// Who owns the board, and for a Gitea board the `tea` login it is read with.
+/// Who owns the board, and for a Gitea board the `gt` account it is read with.
 fn owner_label(settings: &BoardSettings) -> String {
-    match &settings.tea {
-        Some(login) => {
-            let owner = GiteaBoard::parse(&settings.url, &login.url).map(|b| b.owner);
-            format!("{} · tea login {}", owner.unwrap_or_default(), login.name)
+    match &settings.gitea {
+        Some(account) => {
+            let owner = GiteaBoard::parse(&settings.url, &account.url).map(|b| b.owner);
+            let owner = owner.unwrap_or_default();
+            match account.user.as_str() {
+                "" => format!("{owner} · gt"),
+                user => format!("{owner} · gt as {user}"),
+            }
         }
         None => BoardRef::parse_url(&settings.url).map(|r| r.owner).unwrap_or_default(),
     }
@@ -213,7 +217,7 @@ impl AppShell {
         };
 
         let boards = &self.settings_ref().boards;
-        let on_github = boards.is_empty() || boards.iter().any(|b| b.tea.is_none());
+        let on_github = boards.is_empty() || boards.iter().any(|b| b.gitea.is_none());
         let banner = match &state.sign_in {
             SignInRead::Read(Some(sign_in)) if on_github => {
                 let (good, text) = sign_in_banner(sign_in);
@@ -243,7 +247,7 @@ impl AppShell {
         let rows = boards.iter().enumerate().map(|(i, settings)| {
             let read = self.board.reads_by_url.get(&settings.url);
             let board = read.and_then(|r| r.last_good.as_ref());
-            if settings.tea.is_none() {
+            if settings.gitea.is_none() {
                 item_counts.push(board.map(|b| b.items.len()));
             }
             let owner = owner_label(settings);
@@ -508,17 +512,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_gitea_board_names_its_owner_and_tea_login() {
-        let gitea = BoardSettings {
+    fn a_gitea_board_names_its_owner_and_gt_account() {
+        let mut gitea = BoardSettings {
             url: "https://git.example.com/acme/-/projects/3".into(),
-            tea: Some(codescope_core::board::gitea::TeaLogin {
-                name: "work".into(),
+            gitea: Some(codescope_core::board::gitea::GiteaAccount {
                 url: "https://git.example.com".into(),
                 user: "dev".into(),
             }),
             ..BoardSettings::default()
         };
-        assert_eq!(owner_label(&gitea), "acme · tea login work");
+        assert_eq!(owner_label(&gitea), "acme · gt as dev");
+        if let Some(account) = gitea.gitea.as_mut() {
+            account.user.clear();
+        }
+        assert_eq!(owner_label(&gitea), "acme · gt");
         let github = BoardSettings {
             url: "https://github.com/orgs/acme/projects/7".into(),
             ..BoardSettings::default()
