@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::answers::Comment;
 use super::dispatch::StatusChange;
 use super::dispatch_settings::ReviewRequest;
-use super::gitea::{Gitea, GiteaBoard, TeaLogin, host_key, issue_path, owner_name};
+use super::gitea::{Gitea, GiteaAccount, GiteaBoard, host_key, issue_path, owner_name};
 use super::pull_request::{LinkedPullRequest, PullRequest, PullRequestHead};
 use super::turn::OpenPullRequest;
 use super::{Board, BoardRef, BoardSettings};
@@ -19,16 +19,16 @@ use super::{Board, BoardRef, BoardSettings};
 pub enum Host {
     /// github.com, through `gh`.
     GitHub,
-    /// A Gitea instance, through `tea` as this login.
-    Gitea(TeaLogin),
+    /// A Gitea instance, through `gt` as this account.
+    Gitea(GiteaAccount),
 }
 
 impl Host {
     /// The host of the board `settings` names; `None` when its URL is no board CodeScope knows.
     pub fn of(settings: &BoardSettings) -> Option<Host> {
-        match &settings.tea {
-            Some(login) => GiteaBoard::parse(&settings.url, &login.url)
-                .map(|_| Host::Gitea(login.clone())),
+        match &settings.gitea {
+            Some(account) => GiteaBoard::parse(&settings.url, &account.url)
+                .map(|_| Host::Gitea(account.clone())),
             None => Host::of_url(&settings.url),
         }
     }
@@ -47,28 +47,29 @@ impl Host {
             .or_else(|| Host::of_url(url))
     }
 
-    /// The board a pasted URL names, on github.com or on the instance of one of `logins`: its
-    /// host, and its URL as settings keep it. Of several logins, the one with the longest base
+    /// The board a pasted URL names, on github.com or on the instance of one of `accounts`: its
+    /// host, and its URL as settings keep it. Of several accounts, the one with the longest base
     /// URL wins, and of those the first.
-    pub fn board_at(url: &str, logins: &[TeaLogin]) -> Option<(Host, String)> {
+    pub fn board_at(url: &str, accounts: &[GiteaAccount]) -> Option<(Host, String)> {
         if let Some(board) = BoardRef::parse_url(url) {
             return Some((Host::GitHub, board.url()));
         }
-        let mut found: Option<(&TeaLogin, GiteaBoard)> = None;
-        for login in logins {
-            let longer = found.as_ref().is_none_or(|(best, _)| login.url.len() > best.url.len());
-            if let Some(board) = GiteaBoard::parse(url, &login.url).filter(|_| longer) {
-                found = Some((login, board));
+        let mut found: Option<(&GiteaAccount, GiteaBoard)> = None;
+        for account in accounts {
+            let longer =
+                found.as_ref().is_none_or(|(best, _)| account.url.len() > best.url.len());
+            if let Some(board) = GiteaBoard::parse(url, &account.url).filter(|_| longer) {
+                found = Some((account, board));
             }
         }
-        found.map(|(login, board)| (Host::Gitea(login.clone()), board.url(&login.url)))
+        found.map(|(account, board)| (Host::Gitea(account.clone()), board.url(&account.url)))
     }
 
     /// The adapter that reads and writes this host.
     pub fn api(&self) -> Box<dyn BoardHost> {
         match self {
             Host::GitHub => Box::new(super::github::GitHub),
-            Host::Gitea(login) => Box::new(Gitea::new(&login.url, &login.name)),
+            Host::Gitea(account) => Box::new(Gitea::new(account)),
         }
     }
 
@@ -84,9 +85,10 @@ impl Host {
     pub fn clone_url(&self, repository: &str) -> String {
         match self {
             Host::GitHub => format!("https://github.com/{repository}.git"),
-            Host::Gitea(login) => {
-                let repo = owner_name(repository, &host_key(&login.url)).unwrap_or(repository);
-                format!("{}/{repo}.git", login.url.trim_end_matches('/'))
+            Host::Gitea(account) => {
+                let repo =
+                    owner_name(repository, &host_key(&account.url)).unwrap_or(repository);
+                format!("{}/{repo}.git", account.url.trim_end_matches('/'))
             }
         }
     }
@@ -95,10 +97,10 @@ impl Host {
     pub fn cli(&self) -> AgentCli {
         match self {
             Host::GitHub => AgentCli::Gh,
-            Host::Gitea(login) => AgentCli::Tea {
-                login: login.name.clone(),
-                host_key: host_key(&login.url),
-                user: login.user.clone(),
+            Host::Gitea(account) => AgentCli::Gt {
+                url: account.url.clone(),
+                host_key: host_key(&account.url),
+                user: account.user.clone(),
             },
         }
     }
@@ -110,9 +112,10 @@ impl Host {
 pub enum AgentCli {
     /// The GitHub CLI.
     Gh,
-    /// The Gitea CLI, as `tea` login `login`, which signs in as `user`.
-    Tea {
-        login: String,
+    /// The Gitea CLI, `gt`, signed in to the instance at `url` as `user`; an empty `user` is the
+    /// instance's active account.
+    Gt {
+        url: String,
         /// What qualifies the instance's repositories, as [`host_key`] gives it.
         host_key: String,
         user: String,
@@ -127,11 +130,12 @@ impl AgentCli {
                 format!("`gh pr view {url} --json title,body,author,comments`")
             }
             AgentCli::Gh => format!("`gh issue view {url} --json title,body,author,comments`"),
-            AgentCli::Tea { login, .. } => {
+            AgentCli::Gt { .. } => {
                 let (repo, number) = numbered(url);
+                let api = self.gt_api();
                 format!(
-                    "`tea api --login {login} repos/{repo}/issues/{number}` and \
-                     `tea api --login {login} repos/{repo}/issues/{number}/comments`"
+                    "`{api} repos/{repo}/issues/{number}` and \
+                     `{api} repos/{repo}/issues/{number}/comments`"
                 )
             }
         }
@@ -141,7 +145,7 @@ impl AgentCli {
     pub fn comment_fields(&self) -> (&'static str, &'static str) {
         match self {
             AgentCli::Gh => ("author", "createdAt"),
-            AgentCli::Tea { .. } => ("user", "created_at"),
+            AgentCli::Gt { .. } => ("user", "created_at"),
         }
     }
 
@@ -149,11 +153,12 @@ impl AgentCli {
     pub fn read_pull_request_comments(&self, url: &str) -> String {
         match self {
             AgentCli::Gh => format!("`gh pr view {url} --comments`"),
-            AgentCli::Tea { login, .. } => {
+            AgentCli::Gt { .. } => {
                 let (repo, number) = numbered(url);
+                let api = self.gt_api();
                 format!(
-                    "`tea api --login {login} repos/{repo}/issues/{number}/comments` and \
-                     `tea api --login {login} repos/{repo}/pulls/{number}/reviews`"
+                    "`{api} repos/{repo}/issues/{number}/comments` and \
+                     `{api} repos/{repo}/pulls/{number}/reviews`"
                 )
             }
         }
@@ -165,9 +170,10 @@ impl AgentCli {
             AgentCli::Gh => format!(
                 "`gh api --hostname github.com repos/{repository}/pulls/{number}/comments`"
             ),
-            AgentCli::Tea { login, .. } => format!(
-                "`tea api --login {login} repos/{repo}/pulls/{number}/reviews/<review id>/\
-                 comments` for each review",
+            AgentCli::Gt { .. } => format!(
+                "`{api} repos/{repo}/pulls/{number}/reviews/<review id>/comments` for each \
+                 review",
+                api = self.gt_api(),
                 repo = self.repo(repository),
             ),
         }
@@ -180,9 +186,10 @@ impl AgentCli {
                 "`gh api --hostname github.com repos/{repository}/pulls/{number}/comments/<id>/\
                  replies -f body=<reply>`"
             ),
-            AgentCli::Tea { login, .. } => format!(
-                "`tea api --login {login} --method POST repos/{repo}/pulls/{number}/comments/\
-                 <id>/replies -f body=<reply>`",
+            AgentCli::Gt { .. } => format!(
+                "`{api} -X POST repos/{repo}/pulls/{number}/comments/<id>/replies \
+                 -f body=<reply>`",
+                api = self.gt_api(),
                 repo = self.repo(repository),
             ),
         }
@@ -194,8 +201,9 @@ impl AgentCli {
             AgentCli::Gh => {
                 format!("`gh pr create --repo github.com/{repository} --assignee @me`")
             }
-            AgentCli::Tea { login, user, .. } => format!(
-                "`tea pr create --login {login} --repo {repo} --assignees {user}`",
+            AgentCli::Gt { .. } => format!(
+                "`gt pr create {account} --repo {repo} --assignee @me`",
+                account = self.gt_account(),
                 repo = self.repo(repository),
             ),
         }
@@ -205,7 +213,7 @@ impl AgentCli {
     pub fn pull_request_command(&self) -> &'static str {
         match self {
             AgentCli::Gh => "`gh pr create`",
-            AgentCli::Tea { .. } => "`tea pr create`",
+            AgentCli::Gt { .. } => "`gt pr create`",
         }
     }
 
@@ -219,9 +227,10 @@ impl AgentCli {
                 ),
                 "admin, maintain or write",
             ),
-            AgentCli::Tea { login, .. } => (
+            AgentCli::Gt { .. } => (
                 format!(
-                    "`tea api --login {login} repos/{repo}/collaborators/<login>/permission`",
+                    "`{api} repos/{repo}/collaborators/<login>/permission`",
+                    api = self.gt_api(),
                     repo = self.repo(repository),
                 ),
                 "owner, admin or write",
@@ -236,11 +245,12 @@ impl AgentCli {
                 "See them with `gh pr checks {url}`, and the log of a failed run with \
                  `gh run view <run id> --log-failed`."
             ),
-            AgentCli::Tea { login, .. } => {
+            AgentCli::Gt { .. } => {
                 let (repo, _) = numbered(url);
                 format!(
-                    "See them with `tea api --login {login} repos/{repo}/commits/<head commit>/\
-                     status`; each failed status links its log as `target_url`."
+                    "See them with `{api} repos/{repo}/commits/<head commit>/status`; each \
+                     failed status links its log as `target_url`.",
+                    api = self.gt_api(),
                 )
             }
         }
@@ -250,17 +260,31 @@ impl AgentCli {
     pub fn host_name(&self) -> &'static str {
         match self {
             AgentCli::Gh => "GitHub",
-            AgentCli::Tea { .. } => "Gitea",
+            AgentCli::Gt { .. } => "Gitea",
         }
     }
 
     fn repo<'a>(&self, repository: &'a str) -> &'a str {
         match self {
-            AgentCli::Tea { host_key, .. } => {
+            AgentCli::Gt { host_key, .. } => {
                 owner_name(repository, host_key).unwrap_or(repository)
             }
             AgentCli::Gh => repository,
         }
+    }
+
+    /// `--host <url> --user <user>`, which pick the account; without a user, only the host.
+    fn gt_account(&self) -> String {
+        match self {
+            AgentCli::Gt { url, user, .. } if user.is_empty() => format!("--host {url}"),
+            AgentCli::Gt { url, user, .. } => format!("--host {url} --user {user}"),
+            AgentCli::Gh => String::new(),
+        }
+    }
+
+    /// `gt api` as the account.
+    fn gt_api(&self) -> String {
+        format!("gt api {}", self.gt_account())
     }
 }
 
@@ -423,90 +447,101 @@ pub trait BoardHost: Send + Sync {
 mod tests {
     use super::*;
 
-    fn login() -> TeaLogin {
-        TeaLogin {
-            name: "work".into(),
+    fn account() -> GiteaAccount {
+        GiteaAccount {
             url: "https://git.example.com/gitea".into(),
             user: "dev".into(),
         }
     }
 
     #[test]
-    fn a_board_with_a_tea_login_lives_on_gitea_when_its_url_is_under_the_login() {
+    fn a_board_with_a_gt_account_lives_on_gitea_when_its_url_is_under_the_account() {
         let mut settings = BoardSettings {
             url: "https://git.example.com/gitea/acme/-/projects/3".into(),
-            tea: Some(login()),
+            gitea: Some(account()),
             ..BoardSettings::default()
         };
-        assert_eq!(Host::of(&settings), Some(Host::Gitea(login())));
+        assert_eq!(Host::of(&settings), Some(Host::Gitea(account())));
         settings.url = "https://other.example.com/acme/-/projects/3".into();
         assert_eq!(Host::of(&settings), None);
-        settings.tea = None;
+        settings.gitea = None;
         settings.url = "https://github.com/orgs/acme/projects/3".into();
         assert_eq!(Host::of(&settings), Some(Host::GitHub));
         assert_eq!(Host::of_url("https://git.example.com/gitea/acme/-/projects/3"), None);
     }
 
     #[test]
-    fn tea_commands_name_the_login_and_the_repository_without_its_host() {
-        let cli = Host::Gitea(login()).cli();
+    fn gt_commands_name_the_account_and_the_repository_without_its_host() {
+        let cli = Host::Gitea(account()).cli();
         let repository = "git.example.com/gitea/acme/app";
         let issue = "https://git.example.com/gitea/acme/app/issues/5";
+        let api = "gt api --host https://git.example.com/gitea --user dev";
         assert_eq!(
             cli.read_item(issue, false),
-            "`tea api --login work repos/acme/app/issues/5` and \
-             `tea api --login work repos/acme/app/issues/5/comments`"
+            format!("`{api} repos/acme/app/issues/5` and `{api} repos/acme/app/issues/5/comments`")
         );
         assert_eq!(cli.comment_fields(), ("user", "created_at"));
         assert_eq!(
             cli.create_pull_request(repository),
-            "`tea pr create --login work --repo acme/app --assignees dev`"
+            "`gt pr create --host https://git.example.com/gitea --user dev --repo acme/app \
+             --assignee @me`"
         );
-        assert_eq!(cli.pull_request_command(), "`tea pr create`");
+        assert_eq!(cli.pull_request_command(), "`gt pr create`");
         assert_eq!(
             cli.reply_in_thread(repository, "7"),
-            "`tea api --login work --method POST repos/acme/app/pulls/7/comments/<id>/replies \
-             -f body=<reply>`"
+            format!("`{api} -X POST repos/acme/app/pulls/7/comments/<id>/replies -f body=<reply>`")
         );
         let (check, writes) = cli.permission(repository);
-        assert_eq!(
-            check,
-            "`tea api --login work repos/acme/app/collaborators/<login>/permission`"
-        );
+        assert_eq!(check, format!("`{api} repos/acme/app/collaborators/<login>/permission`"));
         assert_eq!(writes, "owner, admin or write");
         assert_eq!(cli.host_name(), "Gitea");
     }
 
     #[test]
-    fn a_pasted_url_names_a_github_board_or_a_board_under_a_tea_login() {
-        let root = TeaLogin {
-            name: "root".into(),
+    fn without_a_user_gt_commands_take_the_instance_s_active_account() {
+        let active = GiteaAccount {
+            user: String::new(),
+            ..account()
+        };
+        let cli = Host::Gitea(active).cli();
+        assert_eq!(
+            cli.create_pull_request("git.example.com/gitea/acme/app"),
+            "`gt pr create --host https://git.example.com/gitea --repo acme/app --assignee @me`"
+        );
+    }
+
+    #[test]
+    fn a_pasted_url_names_a_github_board_or_a_board_under_a_gt_account() {
+        let root = GiteaAccount {
             url: "https://git.example.com".into(),
             user: "dev".into(),
         };
-        let logins = [root.clone(), login()];
+        let accounts = [root.clone(), account()];
         assert_eq!(
-            Host::board_at("git.example.com/gitea/acme/-/projects/3/", &logins),
+            Host::board_at("git.example.com/gitea/acme/-/projects/3/", &accounts),
             Some((
-                Host::Gitea(login()),
+                Host::Gitea(account()),
                 "https://git.example.com/gitea/acme/-/projects/3".to_string()
             ))
         );
         assert_eq!(
-            Host::board_at("https://git.example.com/acme/app/projects/2", &logins),
+            Host::board_at("https://git.example.com/acme/app/projects/2", &accounts),
             Some((Host::Gitea(root), "https://git.example.com/acme/app/projects/2".to_string()))
         );
         assert_eq!(
             Host::board_at("github.com/orgs/acme/projects/7/views/1", &[]),
             Some((Host::GitHub, "https://github.com/orgs/acme/projects/7".to_string()))
         );
-        assert_eq!(Host::board_at("https://other.example.com/acme/-/projects/3", &logins), None);
+        assert_eq!(
+            Host::board_at("https://other.example.com/acme/-/projects/3", &accounts),
+            None
+        );
     }
 
     #[test]
     fn a_repository_clones_from_its_host() {
         assert_eq!(
-            Host::Gitea(login()).clone_url("git.example.com/gitea/acme/app"),
+            Host::Gitea(account()).clone_url("git.example.com/gitea/acme/app"),
             "https://git.example.com/gitea/acme/app.git"
         );
         assert_eq!(

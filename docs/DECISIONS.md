@@ -1384,7 +1384,10 @@ that its transcript says goes on (`agents::claude::title`,
 ## ADR-0029 — Gitea is a second board host, through `tea`
 
 **Date:** 2026-11-29
-**Status:** Accepted
+**Status:** Accepted; the transport (B1) is superseded by
+[ADR-0036](#adr-0036--gitea-is-reached-through-gt-not-the-archived-tea):
+CodeScope and the agent reach Gitea through `gt`, not `tea`. The rest
+holds.
 
 ADR-0027 put board access behind one seam so a second host could
 follow GitHub. Gitea 28 has a REST API for project boards at
@@ -1807,3 +1810,72 @@ the round with it (#579).
   any tab that was never in front.
 * A tab you hide and forget keeps its program running. The status bar's
   count is there so that it isn't forgotten.
+
+## ADR-0036 — Gitea is reached through `gt`, not the archived `tea`
+
+**Date:** 2026-11-30
+**Status:** Accepted
+
+ADR-0029 reached Gitea with `tea api --login <name>`. `gitea/tea` was
+archived on 2026-10-29; its replacement is `gt`
+([gitea.com/gitea/cli](https://gitea.com/gitea/cli)), whose 2.0.0 of
+2026-11-18 is the official Gitea CLI and needs Gitea 28, the floor of
+ADR-0029 B5. Whoever installs a Gitea CLI today gets `gt`, and a `tea`
+before 0.12 has no `tea api` at all (#594).
+
+**Decision:** the Gitea adapter, the add-board dialog and the agent's
+task use `gt` alone; `tea` is not a fallback.
+
+* **Transport.** `gt api --host <url> [--user <user>] --no-input
+  --include --method <m> [--input -] <path>`, one process per call as
+  before, with `NO_COLOR=1` and `GITEA_CLI_ERROR_FORMAT=text` so its
+  stderr reads the same whatever the user's environment sets. Checked
+  against gt 2.0.0 on Gitea 28.4.0: the status line (`HTTP/2.0 200 OK`)
+  and headers go to stderr, the body to stdout. Unlike `tea`, an answer
+  outside 2xx exits 1 with both printed, so a status line is an answer
+  whatever the exit code. Without one, `gt` failed before Gitea
+  answered, as for an account it hasn't got (exit 4), and its `Error:`
+  line is the reason.
+* **Accounts.** A board's settings keep the instance URL and user
+  (`BoardSettings.gitea`, a `GiteaAccount`), never a token; `gt` keeps
+  the credential in the OS keyring. *+ Add board* reads `gt auth status
+  --json host,user,active,credential_available`, drops accounts without
+  a credential and puts an instance's active account first. An empty
+  user leaves the choice to `gt`, which takes the active account.
+* **Boards added through `tea`.** `BoardSettings.tea` (name, URL, user)
+  reads as the same account through a serde alias: the URL and user
+  carry over, the login's name is dropped, and the next save writes
+  `gitea`. Once `gt` is signed in to that instance as that user, the
+  board reads on; until then it shows `gt`'s reason.
+* **Agent.** The task names `gt api --host <url> --user <user> …` for
+  reads, replies and the permission check, and `gt pr create --host
+  <url> --user <user> --repo <owner/name> --assignee @me` for the pull
+  request.
+
+**Alternatives:**
+
+* *Keep `tea` while it is installed:* two transports to test, and
+  `tea`'s reply differs (exit 0 on every status). There is no new `tea`
+  to wait for.
+* *`reqwest` with the token `gt` keeps:* the token is in the keyring, a
+  second sign-in path to maintain; ADR-0029's reasons still hold.
+* *Use `gt`'s own commands (`gt issue view`, `gt pr checks`) in the
+  task:* shorter for the agent, but the adapter's recorded API shapes
+  would no longer describe what the agent reads. `gt api` keeps them
+  one.
+
+**Consequences:**
+
+* A machine with only `tea` can't read a Gitea board; the board says
+  that `gt` is missing and that `tea` is no longer used.
+* `gt` has to be on CodeScope's `PATH` when CodeScope starts: its
+  installer adds itself to the user `PATH`, which a running CodeScope
+  and the sessions it started don't see until it restarts.
+* A build before this one finds no `tea` key on a board saved since,
+  so it can't read that board; it keeps the `gitea` key in the file
+  among the keys it doesn't know, and this build reads it again.
+* Moves, comments, permissions and pull requests through `gt` are
+  tested against the recorded API shapes as before; on a live Gitea
+  only the transport was run (version, viewer, a 404, a POST with a
+  body, a paged read and a missing account), since no board existed
+  there to dispatch from.

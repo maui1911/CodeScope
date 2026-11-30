@@ -52,7 +52,7 @@ Not every project is a local git repository. *Add project* has three modes: an e
 
 ### Board (experimental)
 
-*Board* in the sidebar footer, or *Toggle board* in the palette, opens a GitHub Projects board, or a Gitea 28 project board, that hands out work. Paste its URL, and CodeScope reads it every 30 s through the GitHub CLI (`gh`), or Gitea's `tea`, and lays its columns out by role. Moving an issue into *Research* or *Ready* yourself starts a dispatch: a worktree of its own, the issue assigned to you and moved on, and an agent session with the task.
+*Board* in the sidebar footer, or *Toggle board* in the palette, opens a GitHub Projects board, or a Gitea 28 project board, that hands out work. Paste its URL, and CodeScope reads it every 30 s through the GitHub CLI (`gh`), or Gitea's `gt`, and lays its columns out by role. Moving an issue into *Research* or *Ready* yourself starts a dispatch: a worktree of its own, the issue assigned to you and moved on, and an agent session with the task.
 
 ![The board panel with cards in Todo, Research, Implementation and Done](docs/screenshots/board.png)
 
@@ -62,7 +62,7 @@ A worktree the dispatch creates first runs the repository's `.codescope/setup.ps
 
 *Project settings…* can also keep a pool of worktrees instead of a new one per item. The project's items take turns in `pool-1`, `pool-2` and so on, each one free again after a round, so build output and installed packages stay warm, and the setup runs again only when a file you named under *Set up again when these change* has changed ([ADR-0033](docs/DECISIONS.md#adr-0033--a-projects-dispatches-can-take-turns-in-a-pool-of-worktrees)).
 
-At most three run at once (`dispatchLimit` in `settings.json`; research whose findings are posted no longer counts), and a start waits while its worktree's drive has less than 5 GB free (`dispatchFreeSpaceGb`); `gh` needs the `project` scope ([ADR-0027](docs/DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)), and a Gitea board a `tea login add` ([ADR-0029](docs/DECISIONS.md#adr-0029--gitea-is-a-second-board-host-through-tea)). The [board guide](docs/guide/README.md) explains every column, card line, bell and setting.
+At most three run at once (`dispatchLimit` in `settings.json`; research whose findings are posted no longer counts), and a start waits while its worktree's drive has less than 5 GB free (`dispatchFreeSpaceGb`); `gh` needs the `project` scope ([ADR-0027](docs/DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)), and a Gitea board a `gt auth login` ([ADR-0036](docs/DECISIONS.md#adr-0036--gitea-is-reached-through-gt-not-the-archived-tea)). The [board guide](docs/guide/README.md) explains every column, card line, bell and setting.
 
 ### Diff viewer
 
@@ -113,7 +113,7 @@ Every asset has a matching `.sha256` file, and `sha256.sum` lists them all. `Cod
 - `git` on `PATH`
 - At least one agent CLI on `PATH` (`claude`, `codex`, `copilot`, `opencode`, `pi`, `gemini`, etc.)
 - Optional: the GitHub CLI (`gh`), signed in, for the PR and CI status on worktree rows and for a GitHub board
-- Optional: Gitea's `tea`, signed in, for a Gitea board
+- Optional: Gitea's `gt` 2.0 or later, signed in, for a Gitea board
 - **Windows only:** PowerShell 7+ (`pwsh.exe`) on `PATH`. CodeScope spawns `pwsh.exe` for every terminal tab and for the `-Command "& { <agent> }"` wrapper that auto-types the agent CLI — legacy `powershell.exe` (Windows PowerShell 5.1) is not used. Override with the `CODESCOPE_SHELL` env var if you want a different shell.
 
 > **No Rust toolchain needed** — the release is self-contained.

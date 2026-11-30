@@ -1,7 +1,7 @@
 //! Boards on a host: the work intake for dispatch (ADR-0027, terms in
 //! `GLOSSARY.md`). This module is host-neutral; [`host`] is the seam a host
 //! adapter fills; [`github`] reads a GitHub Projects board through `gh`, and
-//! [`gitea`] a Gitea project board through `tea`.
+//! [`gitea`] a Gitea project board through `gt`.
 
 pub mod answers;
 pub mod attention;
@@ -382,9 +382,10 @@ pub struct BoardSettings {
     /// several projects have a remote for.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, String>,
-    /// The `tea` login a Gitea board is read and written with; `None` for a GitHub board.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tea: Option<gitea::TeaLogin>,
+    /// The `gt` account a Gitea board is read and written with; `None` for a GitHub board. A
+    /// board added through `tea` kept its login as `tea`, which reads as this.
+    #[serde(alias = "tea", skip_serializing_if = "Option::is_none")]
+    pub gitea: Option<gitea::GiteaAccount>,
     /// Keys this build doesn't know, kept so a save doesn't drop what a newer build wrote.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -916,6 +917,26 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains(r#""projects":{"Maui1911/codescope":"review"}"#), "{json}");
         assert_eq!(serde_json::from_str::<BoardSettings>(&json).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_board_added_through_a_tea_login_reads_as_its_gt_account() {
+        let json = r#"{"url":"https://git.example.com/acme/-/projects/3",
+            "tea":{"name":"work","url":"https://git.example.com","user":"dev"}}"#;
+        let settings: BoardSettings = serde_json::from_str(json).unwrap();
+        let account = gitea::GiteaAccount {
+            url: "https://git.example.com".into(),
+            user: "dev".into(),
+        };
+        assert_eq!(settings.gitea.as_ref(), Some(&account));
+        assert!(settings.extra.is_empty(), "{:?}", settings.extra);
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(
+            saved.contains(r#""gitea":{"url":"https://git.example.com","user":"dev"}"#),
+            "{saved}"
+        );
+        assert!(!saved.contains(r#""tea""#), "{saved}");
+        assert_eq!(serde_json::from_str::<BoardSettings>(&saved).unwrap(), settings);
     }
 
     #[test]
