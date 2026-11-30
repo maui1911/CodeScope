@@ -486,6 +486,9 @@ impl AppShell {
             let focused = state.focused == input;
             let mut style = focused_caret_style(theme, blink_phase);
             style.show_caret = focused && blink_phase;
+            if focused {
+                style = style.typing(&state.focus_handle);
+            }
             let placeholder = match input {
                 Input::SetupCommand => "Nothing runs",
                 Input::PoolSize => "1",

@@ -815,6 +815,9 @@ impl AppShell {
             let is_focused = focused_field == this_field && !font_popup_open;
             let mut style = focused_caret_style(theme, blink_phase);
             style.show_caret = is_focused && blink_phase;
+            if is_focused {
+                style = style.typing(&focus_handle);
+            }
             div()
                 .id(id)
                 .px_3()
@@ -1246,7 +1249,8 @@ impl AppShell {
         let current_family = state.draft.font.family.clone();
 
         // Search row — same caret discipline as the numeric inputs.
-        let mut search_style = focused_caret_style(theme, self.text_blink_phase);
+        let mut search_style =
+            focused_caret_style(theme, self.text_blink_phase).typing(&state.focus_handle);
         search_style.show_caret = self.text_blink_phase;
         let search = div()
             .flex()
