@@ -19,8 +19,9 @@
 //! adopts whatever git finished on disk at the next launch.
 
 use crate::board::dispatch::{PostedFindings, Round, WorktreeDispatch};
+use crate::board::pool::ParkedDispatch;
 use crate::git::WorktreeInfo;
-use crate::projects::{ProjectsConfig, Worktree, normalise_project_path};
+use crate::projects::{Project, ProjectsConfig, Worktree, normalise_project_path};
 
 /// Handle for one in-flight creation, unique for the life of a
 /// [`PendingWorktrees`].
@@ -204,8 +205,9 @@ pub fn record_created_worktree(
     RecordOutcome::Added
 }
 
-/// Keep `dispatch` on project `project_id`'s worktree row at `path`, first adding the row for a
-/// worktree git just created on `branch`. `false` when the project has no row there.
+/// Keep `dispatch` on project `project_id`'s worktree row at `path`, on `branch`, first adding the
+/// row for a worktree git just created; the item's parked dispatch goes. `false` when the project
+/// has no row there.
 pub fn record_dispatch(
     cfg: &mut ProjectsConfig,
     project_id: &str,
@@ -214,23 +216,110 @@ pub fn record_dispatch(
     dispatch: WorktreeDispatch,
 ) -> bool {
     record_created_worktree(cfg, project_id, path, branch);
-    let key = normalise_project_path(path);
-    let row = cfg
-        .projects
-        .iter_mut()
-        .find(|p| p.id == project_id)
-        .and_then(|p| {
-            p.worktrees
-                .iter_mut()
-                .find(|wt| normalise_project_path(&wt.path) == key)
-        });
-    match row {
+    let Some(project) = cfg.projects.iter_mut().find(|p| p.id == project_id) else {
+        return false;
+    };
+    project.parked.retain(|parked| !same_item(&parked.dispatch, &dispatch));
+    match row_at(project, path) {
         Some(row) => {
+            row.branch = Some(branch.to_string());
             row.dispatch = Some(dispatch);
             true
         }
         None => false,
     }
+}
+
+/// Mark project `project_id`'s row at `path` as pool worktree `index`, first adding the row for
+/// a worktree git just created on `branch`. `false` when the project has no row there.
+pub fn record_pool_worktree(
+    cfg: &mut ProjectsConfig,
+    project_id: &str,
+    path: &str,
+    branch: &str,
+    index: u32,
+) -> bool {
+    record_created_worktree(cfg, project_id, path, branch);
+    let row = cfg.projects.iter_mut().find(|p| p.id == project_id).and_then(|p| row_at(p, path));
+    match row {
+        Some(row) => {
+            row.pool = Some(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Move the dispatch on project `project_id`'s pool worktree at `path` to the project's parked
+/// dispatches, on `branch`, as another item takes that worktree. `false` when the row holds none.
+pub fn park_dispatch(cfg: &mut ProjectsConfig, project_id: &str, path: &str, branch: &str) -> bool {
+    let Some(project) = cfg.projects.iter_mut().find(|p| p.id == project_id) else {
+        return false;
+    };
+    let Some(row) = row_at(project, path) else {
+        return false;
+    };
+    let pool = row.pool;
+    let Some(dispatch) = row.dispatch.take() else {
+        return false;
+    };
+    project.parked.retain(|parked| !same_item(&parked.dispatch, &dispatch));
+    project.parked.push(ParkedDispatch {
+        branch: branch.to_string(),
+        pool,
+        dispatch,
+    });
+    true
+}
+
+/// Keep `dispatch` among project `project_id`'s parked dispatches, in place of the item's own;
+/// `false` when the item has none parked there.
+pub fn record_parked(cfg: &mut ProjectsConfig, project_id: &str, dispatch: WorktreeDispatch) -> bool {
+    let parked = cfg
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project_id)
+        .and_then(|p| p.parked.iter_mut().find(|parked| same_item(&parked.dispatch, &dispatch)));
+    match parked {
+        Some(parked) => {
+            parked.dispatch = dispatch;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Drop what project `project_id` keeps of `dispatch`'s item once its work ended: its parked
+/// dispatch, or else the dispatch on its pool worktree, whose row stays. `false` when there is
+/// neither.
+pub fn forget_pool_dispatch(
+    cfg: &mut ProjectsConfig,
+    project_id: &str,
+    dispatch: &WorktreeDispatch,
+) -> bool {
+    let Some(project) = cfg.projects.iter_mut().find(|p| p.id == project_id) else {
+        return false;
+    };
+    let before = project.parked.len();
+    project.parked.retain(|parked| !same_item(&parked.dispatch, dispatch));
+    if project.parked.len() != before {
+        return true;
+    }
+    let row = project
+        .worktrees
+        .iter_mut()
+        .filter(|wt| wt.pool.is_some())
+        .find(|wt| wt.dispatch.as_ref().is_some_and(|held| same_item(held, dispatch)));
+    row.and_then(|row| row.dispatch.take()).is_some()
+}
+
+fn row_at<'a>(project: &'a mut Project, path: &str) -> Option<&'a mut Worktree> {
+    let key = normalise_project_path(path);
+    project.worktrees.iter_mut().find(|wt| normalise_project_path(&wt.path) == key)
+}
+
+fn same_item(a: &WorktreeDispatch, b: &WorktreeDispatch) -> bool {
+    a.board_url == b.board_url && a.item_id == b.item_id
 }
 
 /// Note `findings` on the row whose dispatch is still the research round of board item `item_id`
@@ -469,6 +558,85 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].dispatch, Some(implementation.clone()));
         assert!(!record_dispatch(&mut cfg, "gone", path, "411-fuzzy-paths", implementation));
+    }
+
+    fn dispatch_of(item_id: &str, number: u32) -> WorktreeDispatch {
+        WorktreeDispatch {
+            board_url: "https://github.com/users/maui1911/projects/3".into(),
+            item_id: item_id.into(),
+            content_id: format!("I_{number}"),
+            kind: crate::board::ItemKind::Issue,
+            repository: "maui1911/CodeScope".into(),
+            number,
+            title: "Pool".into(),
+            url: format!("https://github.com/maui1911/CodeScope/issues/{number}"),
+            round: Round::Research,
+            trigger_at: "2026-11-30T10:00:00Z".into(),
+            agent: None,
+            session: None,
+            findings: None,
+            pull_request: None,
+            review: None,
+            fork: None,
+            repair: None,
+            forwarded: None,
+            kept: None,
+            linked_at: None,
+        }
+    }
+
+    #[test]
+    fn a_pool_worktree_passes_from_one_item_to_the_next_and_back() {
+        let (mut cfg, id) = config_with_project("/repo");
+        let pool = "/repo.worktrees/pool-1";
+        let (first, second) = (dispatch_of("PVTI_1", 1), dispatch_of("PVTI_2", 2));
+        assert!(record_pool_worktree(&mut cfg, &id, pool, "1-first", 1));
+        assert!(record_dispatch(&mut cfg, &id, pool, "1-first", first.clone()));
+        assert_eq!(cfg.projects[0].worktrees[1].pool, Some(1));
+
+        assert!(park_dispatch(&mut cfg, &id, pool, "1-first"));
+        assert!(!park_dispatch(&mut cfg, &id, pool, "1-first"), "it holds none now");
+        assert!(record_dispatch(&mut cfg, &id, pool, "2-second", second.clone()));
+        let project = &cfg.projects[0];
+        assert_eq!(project.worktrees.len(), 2);
+        assert_eq!(project.worktrees[1].dispatch, Some(second.clone()));
+        assert_eq!(project.worktrees[1].branch.as_deref(), Some("2-second"));
+        assert_eq!(project.parked.len(), 1);
+        assert_eq!(project.parked[0].branch, "1-first");
+        assert_eq!(project.parked[0].pool, Some(1));
+        assert_eq!(project.parked[0].dispatch, first);
+
+        let kept = WorktreeDispatch {
+            kept: Some(crate::board::cleanup::Kept::OwnCommits),
+            ..first.clone()
+        };
+        assert!(record_parked(&mut cfg, &id, kept.clone()));
+        assert!(!record_parked(&mut cfg, &id, dispatch_of("PVTI_3", 3)));
+        assert_eq!(cfg.projects[0].parked[0].dispatch, kept);
+
+        assert!(park_dispatch(&mut cfg, &id, pool, "2-second"));
+        assert!(record_dispatch(&mut cfg, &id, pool, "1-first", first.clone()));
+        let project = &cfg.projects[0];
+        assert_eq!(project.parked.len(), 1, "the first item's parked dispatch went");
+        assert_eq!(project.parked[0].dispatch, second);
+    }
+
+    #[test]
+    fn a_pool_dispatch_whose_work_ended_is_forgotten_but_its_worktree_stays() {
+        let (mut cfg, id) = config_with_project("/repo");
+        let pool = "/repo.worktrees/pool-1";
+        let (first, second) = (dispatch_of("PVTI_1", 1), dispatch_of("PVTI_2", 2));
+        record_pool_worktree(&mut cfg, &id, pool, "1-first", 1);
+        record_dispatch(&mut cfg, &id, pool, "1-first", first.clone());
+        park_dispatch(&mut cfg, &id, pool, "1-first");
+        record_dispatch(&mut cfg, &id, pool, "2-second", second.clone());
+
+        assert!(forget_pool_dispatch(&mut cfg, &id, &first));
+        assert!(cfg.projects[0].parked.is_empty());
+        assert!(forget_pool_dispatch(&mut cfg, &id, &second));
+        let row = &cfg.projects[0].worktrees[1];
+        assert_eq!((row.dispatch.as_ref(), row.pool), (None, Some(1)));
+        assert!(!forget_pool_dispatch(&mut cfg, &id, &second));
     }
 
     #[test]

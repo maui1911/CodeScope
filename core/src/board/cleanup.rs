@@ -1,5 +1,6 @@
 //! Cleanup (ADR-0027): once the pull request of a dispatch is merged or its issue is closed,
-//! CodeScope removes its worktree and branch, as long as nothing there is its own.
+//! CodeScope removes its worktree and branch, as long as nothing there is its own. A pool
+//! worktree (ADR-0033) stays for the next item; only the branch goes.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use super::ItemState;
 use super::pull_request::{PullRequest, PullRequestState};
-use super::dispatch::{fetch_branch_head, fetch_pull_head, remote_branch_tip, remote_default_branch};
+use super::dispatch::{
+    clear_handover_files, fetch_branch_head, fetch_pull_head, forget_findings_aside,
+    remote_branch_tip, remote_default_branch,
+};
 use crate::git::{list_worktrees, remove_worktree, run_git};
 use crate::projects::{PathOnDisk, worktree_is_listed};
 
@@ -169,6 +173,29 @@ pub fn clean_up(d: &Dispatched, ended: &Ended) -> Result<Option<Kept>> {
     Ok(None)
 }
 
+/// Clean up after a dispatch in a pool once nothing is its own: its branch goes, with the findings
+/// put aside for it. When `holds`, the pool worktree at [`Dispatched::path`] lets go of the branch
+/// and stays for the next item; else that path isn't read. Otherwise remove nothing and say what
+/// is its own.
+pub fn clean_up_in_pool(d: &Dispatched, ended: &Ended, holds: bool) -> Result<Option<Kept>> {
+    if holds {
+        if let Some(found) = kept(d, ended)? {
+            return Ok(Some(found));
+        }
+        run_git(&d.path, &["switch", "--detach", "--quiet"])?;
+        clear_handover_files(&d.path)?;
+    } else if let Some(tip) = branch_tip(d)?
+        && !held(d, &tip, ended)?
+    {
+        return Ok(Some(Kept::OwnCommits));
+    }
+    if branch_tip(d)?.is_some() {
+        run_git(&d.repo, &["branch", "-D", &d.branch])?;
+    }
+    forget_findings_aside(&d.repo, &d.branch)?;
+    Ok(None)
+}
+
 /// Remove the branch CodeScope made on the remote while it is still at [`Dispatched::linked_at`];
 /// nothing when it moved, is gone, or wasn't made here.
 pub fn remove_linked_branch(d: &Dispatched) -> Result<()> {
@@ -306,6 +333,35 @@ mod tests {
             upstream,
             dispatched,
         })
+    }
+
+    #[test]
+    fn a_pool_worktree_lets_go_of_an_ended_item_s_branch_and_stays() {
+        let Some(repos) = dispatched() else { return };
+        let d = &repos.dispatched;
+        let closed = Ended::Closed;
+        std::fs::write(d.path.join("new.txt"), "work").unwrap();
+        assert_eq!(clean_up_in_pool(d, &closed, true).unwrap(), Some(Kept::Changes));
+        std::fs::remove_file(d.path.join("new.txt")).unwrap();
+
+        assert_eq!(clean_up_in_pool(d, &closed, true).unwrap(), None);
+        assert!(d.path.exists(), "the pool worktree stays");
+        assert!(git(&d.path, &["branch", "--show-current"]).is_empty(), "it is detached");
+        assert!(git(&d.repo, &["branch", "--list", "456-clean-up"]).is_empty());
+        assert!(!d.path.join(".codescope").join("dispatch.md").exists());
+    }
+
+    #[test]
+    fn a_parked_item_s_branch_goes_unless_it_has_commits_of_its_own() {
+        let Some(repos) = dispatched() else { return };
+        let d = &repos.dispatched;
+        commit(&d.path, "its own work");
+        git(&d.path, &["switch", "--detach", "--quiet"]);
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), Some(Kept::OwnCommits));
+        git(&d.repo, &["branch", "-f", "456-clean-up", "origin/main"]);
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
+        assert!(git(&d.repo, &["branch", "--list", "456-clean-up"]).is_empty());
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None, "nothing left");
     }
 
     fn commit(path: &Path, message: &str) -> String {

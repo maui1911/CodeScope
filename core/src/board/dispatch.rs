@@ -1249,6 +1249,14 @@ pub fn clear_findings(worktree: &Path) -> Result<()> {
     clear_handover_file(worktree, FINDINGS_FILE)
 }
 
+/// Remove [`TASK_FILE`], [`FINDINGS_FILE`] and [`REPLY_FILE`], once the worktree passes to the
+/// next item. Refuses as [`clear_findings`] does.
+pub fn clear_handover_files(worktree: &Path) -> Result<()> {
+    [TASK_FILE, FINDINGS_FILE, REPLY_FILE]
+        .into_iter()
+        .try_for_each(|file| clear_handover_file(worktree, file))
+}
+
 /// Remove [`REPLY_FILE`]: one an earlier round left, or one CodeScope posted. Refuses as
 /// [`clear_findings`] does.
 pub fn clear_reply(worktree: &Path) -> Result<()> {
