@@ -16,7 +16,7 @@ use codescope_core::agents::claude::live_session;
 use codescope_core::agents::claude::telemetry::subagents_written;
 use codescope_core::agents::claude::title::TitleWatch;
 use codescope_core::board::dispatch::{
-    FINDINGS_FILE, Facts, FoundSkill, HandoverSession, Hold, OwnPullRequest, PostedFindings,
+    FINDINGS_FILE, Facts, Folder, FoundSkill, HandoverSession, Hold, OwnPullRequest, PostedFindings,
     ProjectRemotes, REPLY_FILE, ReviewRound, Round, StatusChange, WorktreeDispatch,
     add_dispatch_worktree, add_fork_worktree, add_pull_request_worktree, branch_base, branch_name,
     clear_findings, clear_reply, counts_towards_limit, decide, exclude_handover_files,
@@ -1524,10 +1524,10 @@ fn create_worktree(job: &Job) -> anyhow::Result<()> {
         let (repo, path, branch, remote) = (&job.repo, &job.path, &job.branch, &job.remote);
         match job.record.kind {
             ItemKind::PullRequest if job.record.fork.is_some() => {
-                add_fork_worktree(repo, path, branch, remote, number)?
+                add_fork_worktree(repo, path, branch, remote, number, Folder::Own)?
             }
-            ItemKind::PullRequest => add_pull_request_worktree(repo, path, branch, remote)?,
-            ItemKind::Issue | ItemKind::Draft => add_dispatch_worktree(repo, path, branch, remote)?,
+            ItemKind::PullRequest => add_pull_request_worktree(repo, path, branch, remote, Folder::Own)?,
+            ItemKind::Issue | ItemKind::Draft => add_dispatch_worktree(repo, path, branch, remote, Folder::Own)?,
         }
     }
     if let Some(fork) = &job.record.fork {
