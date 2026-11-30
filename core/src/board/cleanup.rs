@@ -180,8 +180,9 @@ pub fn clean_up(d: &Dispatched, ended: &Ended) -> Result<Option<Kept>> {
 
 /// Clean up after a dispatch in a pool once nothing is its own: its branch goes, with the findings
 /// put aside for it. When `holds`, the leave runs and the pool worktree at [`Dispatched::path`]
-/// lets go of the branch and stays for the next item; else that path isn't read. Otherwise remove
-/// nothing and say what is its own.
+/// lets go of the branch and stays for the next item; else that path isn't read, and the branch
+/// stays while a worktree given back has it checked out. Otherwise remove nothing and say what is
+/// its own.
 pub fn clean_up_in_pool(d: &Dispatched, ended: &Ended, holds: bool) -> Result<Option<Kept>> {
     if holds {
         if let Some(found) = kept(d, ended)? {
@@ -195,11 +196,16 @@ pub fn clean_up_in_pool(d: &Dispatched, ended: &Ended, holds: bool) -> Result<Op
     {
         return Ok(Some(Kept::OwnCommits));
     }
-    if branch_tip(d)?.is_some() {
+    if branch_tip(d)?.is_some() && !checked_out(d)? {
         run_git(&d.repo, &["branch", "-D", &d.branch])?;
     }
     forget_findings_aside(&d.repo, &d.branch)?;
     Ok(None)
+}
+
+fn checked_out(d: &Dispatched) -> Result<bool> {
+    let listed = list_worktrees(&d.repo)?;
+    Ok(listed.iter().any(|worktree| worktree.branch.as_deref() == Some(d.branch.as_str())))
 }
 
 /// Remove the branch CodeScope made on the remote while it is still at [`Dispatched::linked_at`];
@@ -431,6 +437,17 @@ mod tests {
         assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
         assert!(git(&d.repo, &["branch", "--list", "456-clean-up"]).is_empty());
         assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None, "nothing left");
+    }
+
+    #[test]
+    fn a_parked_item_s_branch_stays_while_a_worktree_given_back_has_it_checked_out() {
+        let Some(repos) = dispatched() else { return };
+        let d = &repos.dispatched;
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
+        assert_eq!(git(&d.path, &["branch", "--show-current"]), "456-clean-up");
+        git(&d.path, &["switch", "--detach", "--quiet"]);
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
+        assert!(!has_branch(d), "it goes once no worktree has it");
     }
 
     fn commit(path: &Path, message: &str) -> String {

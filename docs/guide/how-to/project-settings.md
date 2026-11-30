@@ -142,7 +142,8 @@ again next time. Because it runs again in a warm worktree, write it so it can.
 Once an item's work ended, its leave runs, its branch goes and the worktree stays for the next
 item. CodeScope never removes a worktree you named, not even one you uncheck later. An unchecked
 worktree goes back to you once the round of the item that holds it ended: the item's leave runs,
-and its next round, repair or reply takes another worktree. A worktree whose folder is gone does
+and its next round, repair or reply takes another worktree. The worktree keeps the item's branch
+checked out, and cleanup leaves that branch for as long as it does. A worktree whose folder is gone does
 the same for its item; the next one made at the same path is taken like a new one.
 
 ## Pick the agent CLI per phase
