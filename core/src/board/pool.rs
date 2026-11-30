@@ -1,14 +1,10 @@
-//! A project's pool of worktrees (ADR-0033): its dispatches take turns in a few set-up worktrees,
-//! so a round starts warm instead of in a new worktree per item.
+//! A project's pool (ADR-0036): worktrees it already has, which its dispatches take turns in, so
+//! a round starts warm instead of in a new worktree per item.
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::dispatch::WorktreeDispatch;
-
-/// The folder of pool worktree `index`, under the project's worktree root.
-pub fn pool_folder(index: u32) -> String {
-    format!("pool-{index}")
-}
+use crate::projects::normalise_project_path;
 
 /// An item whose pool worktree went to another item, kept on its project in `projects.json`
 /// until it takes a pool worktree again or its work ends.
@@ -17,60 +13,93 @@ pub fn pool_folder(index: u32) -> String {
 pub struct ParkedDispatch {
     /// The item's local branch, checked out again in the pool worktree it takes next.
     pub branch: String,
-    /// The pool worktree it held last, which it takes again when that one is free.
+    /// The folder of the pool worktree it held last, which it takes again when that one is free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool: Option<u32>,
+    pub worktree: Option<String>,
     pub dispatch: WorktreeDispatch,
 }
 
 /// A pool worktree as a round that looks for one sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolWorktree {
-    /// From 1 up; above the pool's size once that went down.
-    pub index: u32,
+    /// Its folder, as the project's settings name it.
+    pub path: String,
     /// The board item whose dispatch it holds.
     pub holder: Option<String>,
-    /// Whether another item may take it: no round of its holder runs, nothing works in its tabs
-    /// and it has no uncommitted changes.
+    /// Whether another item may take it, as [`is_free`] tells.
     pub free: bool,
 }
 
-/// The worktree a round takes in a pool.
+/// The pool worktree a round takes, by its place in the project's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolChoice {
     /// The pool worktree the item holds, whatever its state.
-    Held(u32),
+    Held(usize),
     /// A free pool worktree, which another item may hold.
-    Take(u32),
-    /// A new pool worktree with this number.
-    Make(u32),
-    /// None yet: every pool worktree is busy and the pool is full.
+    Take(usize),
+    /// None yet: every pool worktree is busy.
     Wait,
 }
 
-/// The worktree a round of `item_id` takes in `pool`, which holds at most `size` worktrees: the
-/// one it holds; else `last`, the one it held last, when that one is free; else the free one
-/// with the lowest number; else a new one while there are fewer than `size`. A size of 0 counts
-/// as 1.
-pub fn choose(item_id: &str, last: Option<u32>, pool: &[PoolWorktree], size: u32) -> PoolChoice {
-    if let Some(held) = pool.iter().find(|w| w.holder.as_deref() == Some(item_id)) {
-        return PoolChoice::Held(held.index);
+/// The worktree a round of `item_id` takes in `pool`, in the project's order: the one it holds;
+/// else `last`, the folder it held last, when that one is free; else the first free one.
+pub fn choose(item_id: &str, last: Option<&str>, pool: &[PoolWorktree]) -> PoolChoice {
+    if let Some(held) = pool.iter().position(|w| w.holder.as_deref() == Some(item_id)) {
+        return PoolChoice::Held(held);
     }
-    let size = size.max(1);
-    let free: Vec<&PoolWorktree> = pool.iter().filter(|w| w.free && w.index <= size).collect();
-    let last_one = free.iter().find(|w| Some(w.index) == last);
-    if let Some(taken) = last_one.or_else(|| free.iter().min_by_key(|w| w.index)) {
-        return PoolChoice::Take(taken.index);
-    }
-    (1..=size)
-        .find(|index| pool.iter().all(|w| w.index != *index))
-        .map_or(PoolChoice::Wait, PoolChoice::Make)
+    let last = last.map(normalise_project_path);
+    let last_one = pool
+        .iter()
+        .position(|w| w.free && Some(normalise_project_path(&w.path)) == last);
+    last_one
+        .or_else(|| pool.iter().position(|w| w.free))
+        .map_or(PoolChoice::Wait, PoolChoice::Take)
 }
 
-/// The pool worktree numbered in the folder name `folder`, as [`pool_folder`] makes it.
-pub fn pool_index_of(folder: &str) -> Option<u32> {
-    let index: u32 = folder.strip_prefix("pool-")?.parse().ok()?;
-    (index > 0 && pool_folder(index) == folder).then_some(index)
+/// What a round sees of a pool worktree when it asks whether another item may take it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeSeen {
+    /// Whether its folder is there.
+    pub exists: bool,
+    /// Whether a start takes it, or another round of this pass chose it.
+    pub taken: bool,
+    /// Whether a round of the item that holds it may still run.
+    pub round_runs: bool,
+    /// Whether the last poll saw changes in it, or files git doesn't ignore.
+    pub changed: bool,
+    /// The tabs open on it.
+    pub tabs: Vec<PoolTab>,
+    /// How many Claude Code sessions run in it that no tab started.
+    pub outside_sessions: usize,
+}
+
+/// A tab on a pool worktree, as [`is_free`] sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolTab {
+    /// The board item whose dispatch opened it; `None` for a tab a person opened.
+    pub item: Option<String>,
+    /// Its session's row id in `projects.json`.
+    pub session: Option<String>,
+    /// Whether nothing works in it: a shell, or an agent whose turn ended.
+    pub free: bool,
+}
+
+/// Whether another item may take a pool worktree that `holder` holds: its folder is there, no
+/// start takes it, no round of its holder runs, it has no changes, every tab on it is one its
+/// holder's dispatch opened and is free, and no Claude Code session runs in it from outside.
+pub fn is_free(holder: Option<&WorktreeDispatch>, seen: &WorktreeSeen) -> bool {
+    seen.exists
+        && !seen.taken
+        && !seen.round_runs
+        && !seen.changed
+        && seen.outside_sessions == 0
+        && seen.tabs.iter().all(|tab| tab.free && holder.is_some_and(|h| opened_by(tab, h)))
+}
+
+/// Whether the dispatch of `record` opened `tab`.
+pub fn opened_by(tab: &PoolTab, record: &WorktreeDispatch) -> bool {
+    tab.item.as_deref() == Some(record.item_id.as_str())
+        || (tab.session.is_some() && tab.session == record.session)
 }
 
 pub(crate) fn parked_or_skipped<'de, D: Deserializer<'de>>(
@@ -84,9 +113,9 @@ pub(crate) fn parked_or_skipped<'de, D: Deserializer<'de>>(
 mod tests {
     use super::*;
 
-    fn worktree(index: u32, holder: Option<&str>, free: bool) -> PoolWorktree {
+    fn worktree(path: &str, holder: Option<&str>, free: bool) -> PoolWorktree {
         PoolWorktree {
-            index,
+            path: path.into(),
             holder: holder.map(String::from),
             free,
         }
@@ -94,61 +123,109 @@ mod tests {
 
     #[test]
     fn a_round_goes_on_in_the_pool_worktree_its_item_holds_whatever_its_state() {
-        let pool = [worktree(1, Some("A"), false), worktree(2, Some("B"), true)];
-        assert_eq!(choose("B", None, &pool, 2), PoolChoice::Held(2));
-        assert_eq!(choose("A", Some(2), &pool, 2), PoolChoice::Held(1));
+        let pool = [worktree("D:/a", Some("A"), false), worktree("D:/b", Some("B"), true)];
+        assert_eq!(choose("B", None, &pool), PoolChoice::Held(1));
+        assert_eq!(choose("A", Some("D:/b"), &pool), PoolChoice::Held(0));
     }
 
     #[test]
-    fn a_round_takes_the_free_pool_worktree_with_the_lowest_number() {
+    fn a_round_takes_the_first_free_pool_worktree_in_the_project_s_order() {
         let pool = [
-            worktree(3, Some("C"), true),
-            worktree(1, Some("A"), false),
-            worktree(2, None, true),
+            worktree("D:/c", Some("A"), false),
+            worktree("D:/a", None, true),
+            worktree("D:/b", Some("C"), true),
         ];
-        assert_eq!(choose("D", None, &pool, 3), PoolChoice::Take(2));
+        assert_eq!(choose("D", None, &pool), PoolChoice::Take(1));
     }
 
     #[test]
     fn a_round_prefers_the_pool_worktree_its_item_held_last_when_that_one_is_free() {
-        let pool = [worktree(1, Some("A"), true), worktree(2, Some("B"), true)];
-        assert_eq!(choose("C", Some(2), &pool, 2), PoolChoice::Take(2));
-        let busy = [worktree(1, Some("A"), true), worktree(2, Some("B"), false)];
-        assert_eq!(choose("C", Some(2), &busy, 2), PoolChoice::Take(1));
+        let pool = [worktree("D:/a", Some("A"), true), worktree("D:/tool/B", Some("B"), true)];
+        assert_eq!(choose("C", Some("D:/tool/B"), &pool), PoolChoice::Take(1));
+        let spelled = if cfg!(windows) { r"d:\tool\b\" } else { "D:/tool/B/" };
+        assert_eq!(choose("C", Some(spelled), &pool), PoolChoice::Take(1));
+        let busy = [worktree("D:/a", Some("A"), true), worktree("D:/tool/B", Some("B"), false)];
+        assert_eq!(choose("C", Some("D:/tool/B"), &busy), PoolChoice::Take(0));
     }
 
     #[test]
-    fn a_round_makes_a_new_pool_worktree_only_while_there_are_fewer_than_the_size() {
-        assert_eq!(choose("A", None, &[], 2), PoolChoice::Make(1));
-        let one = [worktree(1, Some("A"), false)];
-        assert_eq!(choose("B", None, &one, 2), PoolChoice::Make(2));
-        let gap = [worktree(2, Some("B"), false)];
-        assert_eq!(choose("C", None, &gap, 2), PoolChoice::Make(1));
-        let full = [worktree(1, Some("A"), false), worktree(2, Some("B"), false)];
-        assert_eq!(choose("C", None, &full, 2), PoolChoice::Wait);
-        assert_eq!(choose("A", None, &[], 0), PoolChoice::Make(1), "a size of 0 counts as 1");
+    fn a_round_waits_while_every_pool_worktree_is_busy() {
+        assert_eq!(choose("A", None, &[]), PoolChoice::Wait);
+        let full = [worktree("D:/a", Some("A"), false), worktree("D:/b", None, false)];
+        assert_eq!(choose("C", Some("D:/b"), &full), PoolChoice::Wait);
     }
 
-    #[test]
-    fn a_pool_worktree_above_a_lowered_size_is_never_taken() {
-        let pool = [worktree(1, Some("A"), false), worktree(3, Some("C"), true)];
-        assert_eq!(choose("D", Some(3), &pool, 2), PoolChoice::Make(2));
-        let full = [
-            worktree(1, Some("A"), false),
-            worktree(2, Some("B"), false),
-            worktree(3, None, true),
-        ];
-        assert_eq!(choose("D", None, &full, 2), PoolChoice::Wait);
-        assert_eq!(choose("C", None, &pool, 2), PoolChoice::Held(3), "its holder still goes on");
+    fn holder() -> WorktreeDispatch {
+        serde_json::from_value(serde_json::json!({
+            "boardUrl": "https://github.com/users/maui1911/projects/3",
+            "itemId": "PVTI_1",
+            "contentId": "I_1",
+            "repository": "maui1911/CodeScope",
+            "number": 589,
+            "title": "Named worktrees",
+            "url": "https://github.com/maui1911/CodeScope/issues/589",
+            "round": "research",
+            "triggerAt": "2026-11-30T09:00:00Z",
+            "session": "s-research",
+        }))
+        .unwrap()
     }
 
-    #[test]
-    fn a_pool_folder_is_named_for_its_number() {
-        assert_eq!(pool_folder(2), "pool-2");
-        assert_eq!(pool_index_of("pool-2"), Some(2));
-        for other in ["pool-0", "pool-02", "pool-", "pool-x", "578-pool-2", "Pool-2"] {
-            assert_eq!(pool_index_of(other), None, "{other}");
+    fn quiet() -> WorktreeSeen {
+        WorktreeSeen {
+            exists: true,
+            ..WorktreeSeen::default()
         }
+    }
+
+    fn tab(item: Option<&str>, session: &str, free: bool) -> PoolTab {
+        PoolTab {
+            item: item.map(String::from),
+            session: Some(session.into()),
+            free,
+        }
+    }
+
+    #[test]
+    fn a_pool_worktree_is_free_once_nothing_of_its_holder_works_there() {
+        let holder = holder();
+        assert!(is_free(Some(&holder), &quiet()));
+        assert!(is_free(None, &quiet()));
+        let idle_own_tabs = WorktreeSeen {
+            tabs: vec![tab(Some("PVTI_1"), "s-impl", true), tab(None, "s-research", true)],
+            ..quiet()
+        };
+        assert!(is_free(Some(&holder), &idle_own_tabs), "its own idle tabs, marked or last");
+        for busy in [
+            WorktreeSeen { exists: false, ..quiet() },
+            WorktreeSeen { taken: true, ..quiet() },
+            WorktreeSeen { round_runs: true, ..quiet() },
+            WorktreeSeen { changed: true, ..quiet() },
+            WorktreeSeen { tabs: vec![tab(Some("PVTI_1"), "s-impl", false)], ..quiet() },
+        ] {
+            assert!(!is_free(Some(&holder), &busy), "{busy:?}");
+        }
+    }
+
+    #[test]
+    fn a_tab_a_person_opened_or_a_session_from_outside_keeps_a_pool_worktree() {
+        let holder = holder();
+        let shell = WorktreeSeen {
+            tabs: vec![tab(None, "s-mine", true)],
+            ..quiet()
+        };
+        assert!(!is_free(Some(&holder), &shell), "an idle shell of the person's");
+        assert!(!is_free(None, &shell), "a tab on a worktree nobody holds");
+        let other_item = WorktreeSeen {
+            tabs: vec![tab(Some("PVTI_2"), "s-other", true)],
+            ..quiet()
+        };
+        assert!(!is_free(Some(&holder), &other_item));
+        let outside = WorktreeSeen {
+            outside_sessions: 1,
+            ..quiet()
+        };
+        assert!(!is_free(Some(&holder), &outside), "Claude Code started from a terminal");
     }
 
     #[test]
@@ -158,27 +235,18 @@ mod tests {
             #[serde(default, deserialize_with = "parked_or_skipped")]
             parked: Vec<ParkedDispatch>,
         }
-        let dispatch = serde_json::json!({
-            "boardUrl": "https://github.com/users/maui1911/projects/3",
-            "itemId": "PVTI_1",
-            "contentId": "I_1",
-            "repository": "maui1911/CodeScope",
-            "number": 578,
-            "title": "Pool",
-            "url": "https://github.com/maui1911/CodeScope/issues/578",
-            "round": "research",
-            "triggerAt": "2026-11-30T09:00:00Z",
-        });
+        let dispatch = serde_json::to_value(holder()).unwrap();
         let json = serde_json::json!({
             "parked": [
+                { "branch": "589-named", "worktree": "D:/tool/a", "dispatch": dispatch },
                 { "branch": "578-pool", "pool": 1, "dispatch": dispatch },
                 { "branch": "579-other", "dispatch": "unreadable" },
             ]
         });
         let row: Row = serde_json::from_value(json).unwrap();
-        assert_eq!(row.parked.len(), 1);
-        assert_eq!(row.parked[0].branch, "578-pool");
-        assert_eq!(row.parked[0].pool, Some(1));
+        assert_eq!(row.parked.len(), 2);
+        assert_eq!(row.parked[0].worktree.as_deref(), Some("D:/tool/a"));
+        assert_eq!(row.parked[1].worktree, None, "a numbered pool worktree from 0.9.1");
         let written = serde_json::to_value(&row.parked[0]).unwrap();
         assert_eq!(serde_json::from_value::<ParkedDispatch>(written).unwrap(), row.parked[0]);
         let broken: Row = serde_json::from_value(serde_json::json!({ "parked": 3 })).unwrap();

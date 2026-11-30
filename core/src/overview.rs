@@ -271,6 +271,7 @@ mod tests {
             agent_session_id: None,
             closed_at: closed_at.map(|s| s.to_string()),
             title: None,
+            item: None,
         }
     }
 

@@ -881,6 +881,7 @@ mod tests {
             agent_session_id: None,
             closed_at: None,
             title: None,
+            item: None,
         }
     }
 
