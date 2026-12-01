@@ -2,6 +2,9 @@
 //! its drawer, and whether the failure may pass on its own.
 
 use std::fmt;
+use std::path::PathBuf;
+
+use super::setup::ScriptFailed;
 
 /// A failed step that talks to a remote, so it may pass once the network is back. Shows the
 /// error it wraps, as it is.
@@ -33,6 +36,8 @@ pub struct StartFailure {
     /// Set when the failed step may pass on its own: reaching a remote, or a create of the same
     /// worktree still in flight.
     pub transient: bool,
+    /// The log of the setup, take or leave that failed.
+    pub log: Option<PathBuf>,
 }
 
 impl StartFailure {
@@ -43,6 +48,7 @@ impl StartFailure {
             line: failure_line(&full),
             full,
             transient: false,
+            log: None,
         }
     }
 
@@ -58,6 +64,7 @@ impl StartFailure {
     pub fn of(err: &anyhow::Error) -> Self {
         Self {
             transient: err.downcast_ref::<Unreachable>().is_some(),
+            log: ScriptFailed::log_of(err).map(PathBuf::from),
             ..Self::new(format!("{err:#}"))
         }
     }
@@ -194,6 +201,22 @@ mod tests {
             "set up the worktree: git fetch --quiet origin x exited 128: fatal: unable to access"
         );
         assert_eq!(failure.line, "set up the worktree: git fetch: unable to access");
+    }
+
+    #[test]
+    fn a_failed_script_s_start_failure_keeps_the_path_of_its_log() {
+        let log = PathBuf::from("D:\\x\\.codescope\\take.log");
+        let take = ScriptFailed {
+            message: "The take command exited with 1: boom (see .codescope/take.log)".into(),
+            log: Some(log.clone()),
+        };
+        let failure = StartFailure::of(&anyhow::Error::new(take).context("set up the worktree"));
+        assert_eq!(failure.log, Some(log));
+        let full = "set up the worktree: The take command exited with 1: boom (see \
+                    .codescope/take.log)";
+        assert_eq!(failure.full, full);
+        assert_eq!(StartFailure::of(&anyhow!("D:\\x already exists")).log, None);
+        assert_eq!(StartFailure::new("refused").log, None);
     }
 
     #[test]
