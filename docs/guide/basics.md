@@ -41,6 +41,12 @@ dot. Any of these shows a hidden tab, where you can read along and type into it:
 *Hide tab* in a tab's right-click menu puts any tab out of view again. Closing a tab is different: it
 ends the agent in it, and with that the round that runs.
 
+The board takes the work area's place while it is open. *← Back to workspace* or *Board* in the
+sidebar footer brings your tabs back, and so does anything that shows a tab: a session's row in the
+sidebar, a double-click on a worktree or a closed session, *Open session* or *New session* in a
+sidebar menu, an entry in the bell, a pick from *N out of view*, or *Open tab* in an item's drawer.
+A click that only selects a project or a worktree leaves the board open.
+
 ## Agents
 
 An agent is a CLI that runs in a tab: `claude`, `codex`, `copilot`, `opencode`, `pi` and `gemini`
