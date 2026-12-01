@@ -10,6 +10,9 @@ item's number, `#M` the issue a pull request is for.
   entry does.
 - **Toast:** a short message in the CodeScope window that goes away on its own.
 
+Each error a toast, a bell entry or a card shows also gets a line in `board.log`, with the whole
+message. See [Files](files.md#in-codescopes-folders).
+
 Only your own dispatches ring. A bell that belongs to a *Notify me when* setting rings only while
 that setting is on. Turned off, it adds no bell entry and no OS notification. The settings are in
 *Settings → Boards* and are all on by default. See [Settings](settings.md).
