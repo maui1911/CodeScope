@@ -253,7 +253,15 @@ mod tests {
         let paths = rooted_for_tests(false, dir.path());
         paths.ensure_dirs().unwrap();
         let retired = ["terminal-resize.log", "terminal-resize.prev.log", "window-diag.log"];
-        let kept = ["boot.log", "boot.prev.log", "update.log", "crash.log", "layout.json"];
+        let kept = [
+            "boot.log",
+            "boot.prev.log",
+            "update.log",
+            "crash.log",
+            "board.log",
+            "board.prev.log",
+            "layout.json",
+        ];
         for name in retired.iter().chain(&kept) {
             std::fs::write(paths.state_dir.join(name), b"x").unwrap();
         }
