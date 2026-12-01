@@ -11,7 +11,8 @@ pub const SIZE_CAP: u64 = 1024 * 1024;
 /// An error the board shows, as `board.log` keeps it.
 #[derive(Debug, Clone, Copy)]
 pub struct BoardError<'a> {
-    /// The board's URL, or the host's for an error that is no one board's.
+    /// The board's URL; the host's for an error that is no one board's, and the item's id for an
+    /// item whose board is gone.
     pub board: &'a str,
     /// The item's number; `None` for an error of the board itself.
     pub number: Option<u32>,
@@ -42,6 +43,25 @@ impl BoardError<'_> {
         }
         line.push('\n');
         line
+    }
+}
+
+/// How a read CodeScope repeats changed, for `board.log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadChange<'a> {
+    /// It failed after it read well, with this message.
+    Failing(&'a str),
+    /// It read well after it failed.
+    ReadsAgain,
+}
+
+/// The change from a read that `failed_before` to its result `now`; `None` while it keeps
+/// failing or keeps reading well.
+pub fn read_change(failed_before: bool, now: Result<(), &str>) -> Option<ReadChange<'_>> {
+    match now {
+        Err(message) if !failed_before => Some(ReadChange::Failing(message)),
+        Ok(()) if failed_before => Some(ReadChange::ReadsAgain),
+        _ => None,
     }
 }
 
@@ -157,6 +177,14 @@ mod tests {
         };
         let line = error.line("2026-12-01T15:11:46Z");
         assert!(line.ends_with("#605 Couldn't start #605\n"), "{line}");
+    }
+
+    #[test]
+    fn a_read_is_logged_when_it_starts_failing_and_when_it_reads_again() {
+        assert_eq!(read_change(false, Err("HTTP 502")), Some(ReadChange::Failing("HTTP 502")));
+        assert_eq!(read_change(true, Err("HTTP 401")), None, "not on every poll");
+        assert_eq!(read_change(true, Ok(())), Some(ReadChange::ReadsAgain));
+        assert_eq!(read_change(false, Ok(())), None);
     }
 
     #[test]
