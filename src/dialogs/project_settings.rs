@@ -763,7 +763,7 @@ impl AppShell {
             .child(hint(format!(
                 "Runs the same way, with no {TEARDOWN_SCRIPT} there, right before a worktree \
                  where a setup ran is removed: to stop what the setup started. It stops after 5 \
-                 minutes, and never runs in a worktree named below."
+                 minutes."
             )));
 
         let check_row = |index: usize, choice: &WorktreeChoice| {

@@ -2754,7 +2754,6 @@ impl Sidebar {
             worktree_path: wt.path.clone(),
             display_label,
             teardown_command: project.dispatch.teardown_command.clone(),
-            named: project.dispatch.names_worktree(&wt.path),
         })
     }
 
@@ -6364,8 +6363,6 @@ struct WorktreeRemoveContext {
     display_label: String,
     /// The project's teardown command, for a default branch without a teardown script.
     teardown_command: Option<String>,
-    /// Whether the project names it for its dispatches (ADR-0038), so no teardown runs there.
-    named: bool,
 }
 
 /// Remove the empty folder git can leave behind when Windows still holds it, as it can right
@@ -6383,9 +6380,8 @@ async fn remove_left_folder(ctx: &WorktreeRemoveContext, cx: &mut gpui::AsyncApp
 }
 
 /// Run the teardown in the worktree of `ctx` before it is removed (ADR-0037), when a setup ran
-/// there and the project doesn't name it (ADR-0038); a failure is toasted and doesn't stop the
-/// removal. With `unless_dirty`, nothing runs in a worktree with changes, which the remove
-/// without `--force` refuses anyway.
+/// there; a failure is toasted and doesn't stop the removal. With `unless_dirty`, nothing runs
+/// in a worktree with changes, which the remove without `--force` refuses anyway.
 async fn tear_down_before_removal(
     this: &gpui::WeakEntity<Sidebar>,
     ctx: &WorktreeRemoveContext,
@@ -6394,9 +6390,6 @@ async fn tear_down_before_removal(
 ) {
     use codescope_core::board::setup::{Teardown, run_teardown};
 
-    if ctx.named {
-        return;
-    }
     let repo = std::path::PathBuf::from(&ctx.project_path);
     let wt_path = std::path::PathBuf::from(&ctx.worktree_path);
     let command = ctx.teardown_command.clone();

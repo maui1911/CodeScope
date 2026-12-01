@@ -11,7 +11,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::dispatch::Round;
 use super::setup::TakeLeave;
-use crate::path_canon::paths_match;
 
 /// The skill a repair runs unless the project names another.
 pub const REPAIR_SKILL: &str = "repair";
@@ -147,12 +146,6 @@ impl SkillNames {
 }
 
 impl DispatchSettings {
-    /// Whether `path` is one of the worktrees the project names for its dispatches (ADR-0038).
-    pub fn names_worktree(&self, path: &str) -> bool {
-        let pool = self.pool.as_ref();
-        pool.is_some_and(|pool| pool.worktrees.iter().any(|named| paths_match(named, path)))
-    }
-
     /// Whether nothing is set, so the project's row leaves the key out.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -357,21 +350,6 @@ mod tests {
         };
         assert_eq!(unset.agent(Round::Research), None);
         assert_eq!(unset.agent(Round::Implementation), None);
-    }
-
-    #[test]
-    fn a_worktree_is_named_only_while_the_list_has_it() {
-        let named = DispatchSettings {
-            pool: Some(WorktreePool {
-                worktrees: vec!["D:/code/app.tool-a".into()],
-                ..WorktreePool::default()
-            }),
-            ..DispatchSettings::default()
-        };
-        assert!(named.names_worktree("D:/code/app.tool-a"));
-        assert!(named.names_worktree("d:\\code\\app.tool-a"), "however the path is spelled");
-        assert!(!named.names_worktree("D:/code/app.tool-b"));
-        assert!(!DispatchSettings::default().names_worktree("D:/code/app.tool-a"));
     }
 
     #[test]
