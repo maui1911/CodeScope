@@ -1404,6 +1404,9 @@ impl AppShell {
         // which we need so the freshly-spawned terminal can grab
         // focus inline.
         cx.subscribe_in(&sidebar, window, |this, _sidebar, event, window, cx| {
+            if event.shows_tab() {
+                this.show_workspace(cx);
+            }
             match event {
                 SidebarEvent::OpenSession {
                     working_directory,
