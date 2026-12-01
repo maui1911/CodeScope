@@ -93,8 +93,9 @@ your network who use up the API's limit don't stop them. Each check's route and 
 
 ## Logs
 
-CodeScope keeps two logs in its state folder: `%LOCALAPPDATA%\CodeScope\` on Windows,
-`~/.local/state/CodeScope/` on Linux and `~/Library/Application Support/CodeScope/` on macOS.
+Two logs in CodeScope's state folder tell afterwards what happened: `%LOCALAPPDATA%\CodeScope\` on
+Windows, `~/.local/state/CodeScope/` on Linux and `~/Library/Application Support/CodeScope/` on
+macOS.
 
 | File | What it holds |
 | --- | --- |
