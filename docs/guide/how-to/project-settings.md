@@ -84,8 +84,9 @@ that git doesn't ignore, or a changed one, keeps the worktree.
 No teardown runs:
 
 - in a worktree where no setup ran, such as one you made yourself;
-- when a [worktree you named](#dispatch-into-worktrees-you-already-have) goes to the next item, so
-  its stack stays warm;
+- when the board is done with a [worktree you named](#dispatch-into-worktrees-you-already-have):
+  not when it goes to the next item, so its stack stays warm, and not at its item's cleanup, which
+  leaves the worktree. Only *Remove worktree…* tears it down;
 - when you remove a project from CodeScope, which leaves its folders on disk.
 
 Without a script in the repository, *Teardown command* under *SETUP* in *Project settings…* runs
