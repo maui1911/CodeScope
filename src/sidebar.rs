@@ -496,6 +496,30 @@ pub enum SidebarEvent {
     OpenRemoteShell { project_id: String, force_new: bool },
 }
 
+impl SidebarEvent {
+    /// True when the host answers with a tab in front, so the board, the Overview and the bots
+    /// inbox give the work area back to it.
+    pub(crate) fn shows_tab(&self) -> bool {
+        match self {
+            Self::OpenSession { .. }
+            | Self::OpenRemoteShell { .. }
+            | Self::ReopenSession { .. }
+            | Self::FocusTab { .. } => true,
+            Self::Toast { .. }
+            | Self::OpenOverview
+            | Self::OpenBots
+            | Self::OpenBoard
+            | Self::OpenBoardItem { .. }
+            | Self::OpenDiff { .. }
+            | Self::OpenRenameDialog { .. }
+            | Self::OpenSettings
+            | Self::OpenProjectSettings { .. }
+            | Self::OpenConfirmDialog { .. }
+            | Self::WorktreeBranchChanged { .. } => false,
+        }
+    }
+}
+
 /// What `SidebarEvent::OpenConfirmDialog` is asking to do after the
 /// user confirms. Keeps the dialog-host (AppShell) decoupled from the
 /// per-action sidebar mutation paths — AppShell only needs to fire
@@ -7493,6 +7517,56 @@ fn id_hash(id: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_that_activate_reopen_or_open_a_tab_show_a_tab() {
+        let open = |force_new| SidebarEvent::OpenSession {
+            working_directory: PathBuf::from("C:/repo"),
+            title: codescope_core::TabTitle::project("repo"),
+            auto_type: None,
+            agent_id: None,
+            force_new,
+            force_shell: false,
+        };
+        for event in [
+            SidebarEvent::FocusTab { tab_id: 7 },
+            SidebarEvent::ReopenSession { session_id: "s1".into() },
+            open(false),
+            open(true),
+            SidebarEvent::OpenRemoteShell { project_id: "p1".into(), force_new: false },
+            SidebarEvent::OpenRemoteShell { project_id: "p1".into(), force_new: true },
+        ] {
+            assert!(event.shows_tab(), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn events_that_open_no_tab_show_none() {
+        for event in [
+            SidebarEvent::Toast { kind: ToastSeverity::Ok, title: "t".into(), detail: None },
+            SidebarEvent::OpenOverview,
+            SidebarEvent::OpenBots,
+            SidebarEvent::OpenBoard,
+            SidebarEvent::OpenBoardItem { board_url: "u".into(), item_id: "i".into() },
+            SidebarEvent::OpenDiff { worktree_path: PathBuf::from("C:/repo") },
+            SidebarEvent::OpenRenameDialog {
+                target: RenameRequest::Project { project_id: "p1".into() },
+                current_name: "repo".into(),
+            },
+            SidebarEvent::OpenSettings,
+            SidebarEvent::OpenProjectSettings { project_id: "p1".into() },
+            SidebarEvent::OpenConfirmDialog {
+                spec: ConfirmSpec::destructive("t", "m"),
+                action: ConfirmAction::RemoveProject { project_id: "p1".into() },
+            },
+            SidebarEvent::WorktreeBranchChanged {
+                path: PathBuf::from("C:/repo"),
+                branch: "main".into(),
+            },
+        ] {
+            assert!(!event.shows_tab(), "{event:?}");
+        }
+    }
 
     #[test]
     fn only_http_and_https_urls_open_in_the_browser() {
