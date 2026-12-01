@@ -1171,9 +1171,9 @@ pub struct AppShell {
     /// above the bell via `gpui::anchored().position(...)`, mirroring
     /// the C# `BellPopup` `PlacementTarget=BellButton`,
     /// `Placement=Top`, `VerticalOffset=-6` rule. `None` until the
-    /// status bar has rendered at least once; the popover falls back
-    /// to a window-corner anchor in that case so it never renders at
-    /// (0, 0). Refreshed every frame, so window resizes / status-bar
+    /// status bar has rendered at least once; the popover then takes
+    /// the window's bottom-right corner above the status bar.
+    /// Refreshed every frame, so window resizes / status-bar
     /// reflows track the popover automatically.
     bell_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     /// Working set of this process, refreshed by `start_status_poll`.
@@ -5438,6 +5438,7 @@ impl AppShell {
     /// - Footer: 14 l/r, 8 t/b, 1 px top border, dim hint text
     fn render_notifications_popover(
         &self,
+        window: &Window,
         theme: &Arc<Theme>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
@@ -5727,45 +5728,27 @@ impl AppShell {
         // corner there.
         //
         // `bell_bounds` is `None` for the very first render before
-        // the canvas has had a chance to lay out; we fall back to a
-        // window-corner snap in that case so the popover never
-        // renders at (0, 0).
+        // the canvas has had a chance to lay out; the popover then
+        // takes the window's bottom-right corner above the status
+        // bar, the same corner as the toast stack.
         const POPOVER_GAP_PX: f32 = 6.0;
         const SNAP_MARGIN_PX: f32 = 8.0;
-        let snap_edges = gpui::Edges {
-            top: px(SNAP_MARGIN_PX),
-            right: px(SNAP_MARGIN_PX),
-            bottom: px(SNAP_MARGIN_PX),
-            left: px(SNAP_MARGIN_PX),
+        let anchor_point = match self.bell_bounds {
+            Some(bell) => {
+                let top_right = bell.top_right();
+                gpui::point(top_right.x, top_right.y - px(POPOVER_GAP_PX))
+            }
+            None => above_status_bar_corner(
+                window.viewport_size(),
+                px(SNAP_MARGIN_PX),
+                px(POPOVER_GAP_PX),
+            ),
         };
-        let anchored = if let Some(bell) = self.bell_bounds {
-            let top_right = bell.top_right();
-            let anchor_point = gpui::point(
-                top_right.x,
-                top_right.y - px(POPOVER_GAP_PX),
-            );
-            gpui::anchored()
-                .position(anchor_point)
-                .anchor(gpui::Corner::BottomRight)
-                .snap_to_window_with_margin(snap_edges)
-                .child(panel)
-        } else {
-            // Keep the panel clear of the bar by snapping above the
-            // bar plus the same 6 px gap (status bar height comes
-            // from the shared `STATUS_BAR_HEIGHT_PX` constant the
-            // bar's own `h(...)` uses, so they can't drift).
-            let fallback_edges = gpui::Edges {
-                top: px(SNAP_MARGIN_PX),
-                right: px(SNAP_MARGIN_PX),
-                bottom: px(STATUS_BAR_HEIGHT_PX + POPOVER_GAP_PX),
-                left: px(SNAP_MARGIN_PX),
-            };
-            gpui::anchored()
-                .position(gpui::point(px(0.0), px(0.0)))
-                .anchor(gpui::Corner::BottomRight)
-                .snap_to_window_with_margin(fallback_edges)
-                .child(panel)
-        };
+        let anchored = gpui::anchored()
+            .position(anchor_point)
+            .anchor(gpui::Corner::BottomRight)
+            .snap_to_window_with_margin(px(SNAP_MARGIN_PX))
+            .child(panel);
         Some(gpui::deferred(anchored).into_any_element())
     }
 
@@ -9142,7 +9125,7 @@ impl Render for AppShell {
             .children(self.render_tab_menu(&theme, cx))
             .children(self.render_hidden_tabs_list(&theme, cx))
             .children(self.render_toasts(window, &theme, cx))
-            .children(self.render_notifications_popover(&theme, cx))
+            .children(self.render_notifications_popover(window, &theme, cx))
             .children(self.render_command_palette(window, &theme, cx))
             .children(self.render_settings_dialog(window, &theme, cx))
             .children(self.render_rename_dialog(window, &theme, cx))
