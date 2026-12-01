@@ -80,6 +80,7 @@ const SETUP_DONE: &str = "codescope-setup-done";
 const TAKEN: &str = "codescope-taken";
 const SETUP_REMOTE: &str = "codescope-setup-remote";
 const TORN_DOWN: &str = "codescope-torn-down";
+const NAMED: &str = "codescope-named";
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SETUP_POLL: Duration = Duration::from_millis(200);
 const TAIL_LINES: usize = 2;
@@ -104,7 +105,8 @@ pub fn run_setup(
 
 /// Run the setup as [`run_setup`] does, in a pool worktree: again only once the script, the
 /// command or one of the `inputs` (files and folders relative to the repository) at the
-/// worktree's commit changed, or the last one failed.
+/// worktree's commit changed, or the last one failed. The worktree is marked as named, so no
+/// teardown runs there, not even once it is taken off the list.
 pub fn run_pool_setup(
     repo: &Path,
     worktree: &Path,
@@ -113,6 +115,8 @@ pub fn run_pool_setup(
     inputs: &[String],
     limit: Duration,
 ) -> Result<()> {
+    let named = git_dir(worktree)?.join(NAMED);
+    std::fs::write(&named, "").with_context(|| format!("write {}", named.display()))?;
     run_setup_within(repo, worktree, remote, command, Some(inputs), limit)
 }
 
@@ -127,9 +131,10 @@ pub struct Teardown<'a> {
 
 /// Run the teardown script of the remote's default branch in `worktree` of `repo` before it is
 /// removed, or the project's command when that branch has none, with the output in
-/// [`TEARDOWN_LOG`]; nothing in a worktree where no setup ran. Out of reach, the remote's
-/// default branch as last fetched counts. Afterwards the worktree counts as not set up, so a
-/// setup runs there again. Stopped after 5 minutes; an error says why it failed.
+/// [`TEARDOWN_LOG`]; nothing in a worktree where no setup ran, or whose setup ran as a named
+/// worktree's (ADR-0038). Out of reach, the remote's default branch as last fetched counts.
+/// Afterwards the worktree counts as not set up, so a setup runs there again. Stopped after 5
+/// minutes; an error says why it failed.
 pub fn run_teardown(repo: &Path, worktree: &Path, teardown: Teardown<'_>) -> Result<()> {
     run_teardown_within(repo, worktree, teardown, TEARDOWN_TIMEOUT)
 }
@@ -461,7 +466,7 @@ fn run_teardown_within(
         return Ok(());
     };
     let torn_down = git_dir.join(TORN_DOWN);
-    if torn_down.exists() {
+    if torn_down.exists() || git_dir.join(NAMED).exists() {
         return Ok(());
     }
     let remote = match teardown.remote {
@@ -1502,5 +1507,21 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
         let message = format!("{err:#}");
         assert!(message.contains("was stopped after 3 s"), "{message}");
+    }
+
+    #[test]
+    fn a_worktree_set_up_as_a_named_one_is_never_torn_down() {
+        let Some(repos) = repos() else { return };
+        write_setup(&repos.upstream, "Set-Content -Path ran.txt -Value x\n", "echo x > ran.txt\n");
+        write_teardown(
+            &repos.upstream,
+            "Set-Content -Path ../torn.txt -Value x\n",
+            "echo x > ../torn.txt\n",
+        );
+        run_pool_setup(&repos.repo, &repos.worktree, "origin", None, &[], LIMIT).unwrap();
+        assert!(repos.worktree.join(SETUP_LOG).exists(), "its setup ran");
+        run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
+        assert_eq!(torn(&repos), None);
+        assert!(!repos.worktree.join(TEARDOWN_LOG).exists());
     }
 }
