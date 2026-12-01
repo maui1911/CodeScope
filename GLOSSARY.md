@@ -53,8 +53,12 @@ The work on one board item for the person it is assigned to: a worktree on that 
 _Avoid_: assign, pick up, run, bot task
 
 **Pool worktree**:
-One of a few set-up worktrees that the dispatches of a project take turns in, so a round starts with the build of the item before it instead of from nothing; a project's set of them is its **pool**. An item holds a pool worktree while its round runs and gives it up only when another item takes it.
+One of the existing worktrees, set up by the person or their tooling, that the person names for the dispatches of a project to take turns in, so a round starts with the build of the item before it instead of from nothing; a project's set of them is its **pool**. An item holds a pool worktree while its round runs and gives it up only when another item takes it, or the person takes it off the list.
 _Avoid_: slot, lane, seat, workbench
+
+**Take**, **Leave**:
+The script or command that runs when an item takes a worktree, after its branch is checked out, and the one that runs before the next item takes it or at the item's cleanup, while its branch is still checked out. They prepare and clear what follows an item rather than the worktree, such as a database.
+_Avoid_: hook, enter, exit
 
 **Phase**:
 One stage of a dispatch: research, which ends with the findings, or implementation, which ends when its pull request is merged or closed.

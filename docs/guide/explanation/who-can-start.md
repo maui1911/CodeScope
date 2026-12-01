@@ -60,4 +60,4 @@ The setup script runs before the agent, outside its permission prompts. CodeScop
 from the remote's default branch, never from the item's branch: a pull request can't change what
 runs, and a script that is a link is refused. A setup command from *Project settings…* runs only in
 your own CodeScope, and only when the default branch has no script, so your command never replaces
-the team's setup.
+the team's setup. The take and leave scripts and commands follow the same rules.

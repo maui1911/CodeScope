@@ -1,8 +1,10 @@
-//! The setup command (ADR-0027): a dispatch's new worktree runs the repository's own setup
-//! script, as the remote's default branch has it, or else the project's setup command, before
-//! its session gets the task. A pool worktree (ADR-0033) runs it again only once what it
-//! depends on changed. Its counterpart, the teardown, runs the same way right before a worktree
-//! where a setup ran is removed (ADR-0037).
+//! The setup, take, leave and teardown commands (ADR-0027, ADR-0037, ADR-0038). A dispatch's new
+//! worktree runs the repository's own setup script, as the remote's default branch has it, or else
+//! the project's setup command, before its session gets the task; a pool worktree runs it again
+//! only once what it depends on changed. The take runs each time an item takes a worktree, after
+//! its branch is checked out, and the leave before the next item takes it or at cleanup, so the
+//! repository's tooling can start and stop what runs there. The setup's counterpart, the
+//! teardown, runs the same way right before a worktree where a setup ran is removed.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -12,9 +14,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 
 use super::dispatch::{
-    exclude_handover_files, fetch_branch_head, linked_part, remote_default_branch,
+    Round, exclude_handover_files, fetch_branch_head, linked_part, remote_default_branch,
 };
 use crate::git::run_git;
 use crate::process::no_window_command;
@@ -25,9 +28,24 @@ pub const SETUP_SCRIPT: &str = ".codescope/setup.ps1";
 /// The setup script this OS runs, relative to the repository.
 #[cfg(not(windows))]
 pub const SETUP_SCRIPT: &str = ".codescope/setup.sh";
+/// The take script this OS runs, relative to the repository.
+#[cfg(windows)]
+pub const TAKE_SCRIPT: &str = ".codescope/take.ps1";
+/// The take script this OS runs, relative to the repository.
+#[cfg(not(windows))]
+pub const TAKE_SCRIPT: &str = ".codescope/take.sh";
+/// The leave script this OS runs, relative to the repository.
+#[cfg(windows)]
+pub const LEAVE_SCRIPT: &str = ".codescope/leave.ps1";
+/// The leave script this OS runs, relative to the repository.
+#[cfg(not(windows))]
+pub const LEAVE_SCRIPT: &str = ".codescope/leave.sh";
 /// Where the setup's output goes, relative to the worktree.
 pub const SETUP_LOG: &str = ".codescope/setup.log";
-
+/// Where the take's output goes, relative to the worktree.
+pub const TAKE_LOG: &str = ".codescope/take.log";
+/// Where the leave's output goes, relative to the worktree.
+pub const LEAVE_LOG: &str = ".codescope/leave.log";
 /// The teardown script this OS runs, relative to the repository.
 #[cfg(windows)]
 pub const TEARDOWN_SCRIPT: &str = ".codescope/teardown.ps1";
@@ -42,6 +60,14 @@ const SETUP_COPY: &str = ".codescope/.setup.ps1";
 #[cfg(not(windows))]
 const SETUP_COPY: &str = ".codescope/.setup.sh";
 #[cfg(windows)]
+const TAKE_COPY: &str = ".codescope/.take.ps1";
+#[cfg(not(windows))]
+const TAKE_COPY: &str = ".codescope/.take.sh";
+#[cfg(windows)]
+const LEAVE_COPY: &str = ".codescope/.leave.ps1";
+#[cfg(not(windows))]
+const LEAVE_COPY: &str = ".codescope/.leave.sh";
+#[cfg(windows)]
 const TEARDOWN_COPY: &str = ".codescope/.teardown.ps1";
 #[cfg(not(windows))]
 const TEARDOWN_COPY: &str = ".codescope/.teardown.sh";
@@ -51,9 +77,9 @@ const COMMAND_ENCODING_MARK: &str = "\u{feff}";
 #[cfg(not(windows))]
 const COMMAND_ENCODING_MARK: &str = "";
 const SETUP_DONE: &str = "codescope-setup-done";
+const TAKEN: &str = "codescope-taken";
 const SETUP_REMOTE: &str = "codescope-setup-remote";
 const TORN_DOWN: &str = "codescope-torn-down";
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SETUP_POLL: Duration = Duration::from_millis(200);
 const TAIL_LINES: usize = 2;
@@ -63,33 +89,31 @@ const TAIL_BYTES: u64 = 64 * 1024;
 static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Run the setup script of `remote`'s default branch in the new `worktree` of `repo`, or the
-/// project's `command` when that branch has none, with the output in [`SETUP_LOG`]; nothing when
-/// neither is there or this worktree already ran that same one at its current commit. An error
-/// says why it failed.
-pub fn run_setup(repo: &Path, worktree: &Path, remote: &str, command: Option<&str>) -> Result<()> {
-    run_setup_within(repo, worktree, remote, command, None, SETUP_TIMEOUT)
-}
-
-/// What a setup in a pool worktree (ADR-0033) depends on.
-#[derive(Debug, Clone, Copy)]
-pub struct PoolSetup<'a> {
-    /// The pool worktree's number, which the script gets as `CODESCOPE_POOL_INDEX`.
-    pub index: u32,
-    /// Files and folders, relative to the repository, whose change at the worktree's commit
-    /// runs the setup again.
-    pub inputs: &'a [String],
+/// project's `command` when that branch has none, with the output in [`SETUP_LOG`], for at most
+/// `limit`; nothing when neither is there or this worktree already ran that same one at its
+/// current commit. An error says why it failed.
+pub fn run_setup(
+    repo: &Path,
+    worktree: &Path,
+    remote: &str,
+    command: Option<&str>,
+    limit: Duration,
+) -> Result<()> {
+    run_setup_within(repo, worktree, remote, command, None, limit)
 }
 
 /// Run the setup as [`run_setup`] does, in a pool worktree: again only once the script, the
-/// command or one of `pool`'s inputs at the worktree's commit changed, or the last one failed.
+/// command or one of the `inputs` (files and folders relative to the repository) at the
+/// worktree's commit changed, or the last one failed.
 pub fn run_pool_setup(
     repo: &Path,
     worktree: &Path,
     remote: &str,
     command: Option<&str>,
-    pool: PoolSetup<'_>,
+    inputs: &[String],
+    limit: Duration,
 ) -> Result<()> {
-    run_setup_within(repo, worktree, remote, command, Some(pool), SETUP_TIMEOUT)
+    run_setup_within(repo, worktree, remote, command, Some(inputs), limit)
 }
 
 /// What a teardown goes by besides its worktree; each part may be left out.
@@ -99,8 +123,6 @@ pub struct Teardown<'a> {
     pub remote: Option<&'a str>,
     /// The project's teardown command, for a default branch without a teardown script.
     pub command: Option<&'a str>,
-    /// The pool worktree's number (ADR-0033), which the script gets as `CODESCOPE_POOL_INDEX`.
-    pub pool_index: Option<u32>,
 }
 
 /// Run the teardown script of the remote's default branch in `worktree` of `repo` before it is
@@ -112,7 +134,8 @@ pub fn run_teardown(repo: &Path, worktree: &Path, teardown: Teardown<'_>) -> Res
     run_teardown_within(repo, worktree, teardown, TEARDOWN_TIMEOUT)
 }
 
-/// Stop every setup or teardown still running, with all it started; for when CodeScope quits.
+/// Stop every setup, take, leave and teardown still running, with all it started; for when
+/// CodeScope quits.
 pub fn stop_running_setups() {
     let running = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(PoisonError::into_inner));
     for pid in running {
@@ -120,31 +143,199 @@ pub fn stop_running_setups() {
     }
 }
 
-/// The files of the setup or the teardown.
-struct Hook {
-    script: &'static str,
-    copy: &'static str,
-    log: &'static str,
-    command: &'static str,
-    /// Whether the log is still there to read once it ran; a teardown's goes with its worktree.
-    log_stays: bool,
+/// The take and leave commands a project sets (ADR-0038), for a repository whose default branch
+/// has no take or leave script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeLeave {
+    /// Runs each time an item takes a worktree, after its branch is checked out.
+    pub take: Option<String>,
+    /// Runs before another item takes the worktree, and at cleanup.
+    pub leave: Option<String>,
+    /// How long the setup, the take and the leave may each run.
+    pub limit: Duration,
 }
 
-const SETUP: Hook = Hook {
-    script: SETUP_SCRIPT,
-    copy: SETUP_COPY,
-    log: SETUP_LOG,
-    command: "the setup command",
-    log_stays: true,
-};
+/// An item as the take and leave commands get it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeItem {
+    /// Its issue or pull request number: `CODESCOPE_ITEM`.
+    pub number: u32,
+    /// Its issue or pull request: `CODESCOPE_ITEM_URL`.
+    pub url: String,
+    /// The local branch it works on: `CODESCOPE_BRANCH`.
+    pub branch: String,
+}
 
-const TEARDOWN: Hook = Hook {
-    script: TEARDOWN_SCRIPT,
-    copy: TEARDOWN_COPY,
-    log: TEARDOWN_LOG,
-    command: "the teardown command",
-    log_stays: false,
-};
+/// Run the take in `worktree` for `item`, whose branch is checked out there for a `round`: the
+/// take script of `remote`'s default branch, or else `take_leave.take`, with the output in
+/// [`TAKE_LOG`]. Nothing runs when its take ran well there already, so the next round of the same
+/// item runs none. An error says why it failed, and the next call for `item` runs it again.
+pub fn run_take(
+    repo: &Path,
+    worktree: &Path,
+    remote: &str,
+    take_leave: &TakeLeave,
+    item: &WorktreeItem,
+    round: Round,
+) -> Result<()> {
+    let stamp = read_stamp(worktree)?;
+    let last = match stamp {
+        Some(stamp) if stamp.item == *item && stamp.state == Holding::Taken => return Ok(()),
+        Some(stamp) if stamp.item == *item => stamp.last,
+        Some(stamp) => Some(stamp.item),
+        None => None,
+    };
+    let source = source_of(repo, remote, Step::Take, take_leave.take.as_deref())?;
+    let mut stamp = Stamp {
+        state: Holding::Taking,
+        item: item.clone(),
+        last,
+    };
+    write_stamp(worktree, &stamp)?;
+    if let Some(source) = source {
+        let last = stamp.last.as_ref();
+        let mut env = item_env(item);
+        env.extend([
+            ("CODESCOPE_ROUND", round_name(round).to_string()),
+            ("CODESCOPE_LAST_ITEM", last.map(|last| last.number.to_string()).unwrap_or_default()),
+            ("CODESCOPE_LAST_BRANCH", last.map(|last| last.branch.clone()).unwrap_or_default()),
+        ]);
+        run_source(repo, worktree, Step::Take, &source, &env, take_leave.limit)?;
+    }
+    stamp.state = Holding::Taken;
+    write_stamp(worktree, &stamp)
+}
+
+/// Run the leave in `worktree` for the item whose take ran there last, before `next` takes it, or
+/// at cleanup when `next` is `None`: the leave script of `remote`'s default branch, or else
+/// `take_leave.leave`, with the output in [`LEAVE_LOG`]. Nothing runs when no take ran there since
+/// the last leave, when that take was `next`'s own, or when `worktree` is gone. An error says why
+/// it failed, and the next call runs it again.
+pub fn run_leave(
+    repo: &Path,
+    worktree: &Path,
+    remote: &str,
+    take_leave: &TakeLeave,
+    next: Option<&WorktreeItem>,
+) -> Result<()> {
+    if !worktree.join(".git").exists() {
+        return Ok(());
+    }
+    let Some(stamp) = read_stamp(worktree)? else {
+        return Ok(());
+    };
+    if stamp.state == Holding::Left || next == Some(&stamp.item) {
+        return Ok(());
+    }
+    if let Some(source) = source_of(repo, remote, Step::Leave, take_leave.leave.as_deref())? {
+        let mut env = item_env(&stamp.item);
+        let next = next.map(|next| next.number.to_string()).unwrap_or_default();
+        env.push(("CODESCOPE_NEXT_ITEM", next));
+        run_source(repo, worktree, Step::Leave, &source, &env, take_leave.limit)?;
+    }
+    let left = Stamp {
+        state: Holding::Left,
+        item: stamp.item,
+        last: None,
+    };
+    write_stamp(worktree, &left)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Holding {
+    Taking,
+    Taken,
+    Left,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stamp {
+    state: Holding,
+    item: WorktreeItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<WorktreeItem>,
+}
+
+fn read_stamp(worktree: &Path) -> Result<Option<Stamp>> {
+    let text = std::fs::read_to_string(git_dir(worktree)?.join(TAKEN)).unwrap_or_default();
+    Ok(serde_json::from_str(&text).ok())
+}
+
+fn write_stamp(worktree: &Path, stamp: &Stamp) -> Result<()> {
+    let path = git_dir(worktree)?.join(TAKEN);
+    let text = serde_json::to_string(stamp)?;
+    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))
+}
+
+fn item_env(item: &WorktreeItem) -> Vec<(&'static str, String)> {
+    vec![
+        ("CODESCOPE_ITEM", item.number.to_string()),
+        ("CODESCOPE_ITEM_URL", item.url.clone()),
+        ("CODESCOPE_BRANCH", item.branch.clone()),
+    ]
+}
+
+fn round_name(round: Round) -> &'static str {
+    match round {
+        Round::Research => "research",
+        Round::Implementation => "implementation",
+        Round::Review => "review",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Setup,
+    Take,
+    Leave,
+    Teardown,
+}
+
+impl Step {
+    fn script(self) -> &'static str {
+        match self {
+            Step::Setup => SETUP_SCRIPT,
+            Step::Take => TAKE_SCRIPT,
+            Step::Leave => LEAVE_SCRIPT,
+            Step::Teardown => TEARDOWN_SCRIPT,
+        }
+    }
+
+    fn copy(self) -> &'static str {
+        match self {
+            Step::Setup => SETUP_COPY,
+            Step::Take => TAKE_COPY,
+            Step::Leave => LEAVE_COPY,
+            Step::Teardown => TEARDOWN_COPY,
+        }
+    }
+
+    fn log(self) -> &'static str {
+        match self {
+            Step::Setup => SETUP_LOG,
+            Step::Take => TAKE_LOG,
+            Step::Leave => LEAVE_LOG,
+            Step::Teardown => TEARDOWN_LOG,
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Step::Setup => "the setup command",
+            Step::Take => "the take command",
+            Step::Leave => "the leave command",
+            Step::Teardown => "the teardown command",
+        }
+    }
+
+    /// Whether the log is still there to read once it ran; a teardown's goes with its worktree.
+    fn log_stays(self) -> bool {
+        self != Step::Teardown
+    }
+}
 
 enum Source {
     Script { blob: String },
@@ -152,21 +343,10 @@ enum Source {
 }
 
 impl Source {
-    /// The script `hook` has on the default branch at `base`, or else `command`; `None` when
-    /// neither is there.
-    fn at(repo: &Path, base: &str, hook: &Hook, command: Option<&str>) -> Result<Option<Self>> {
-        let command = command.map(str::trim).filter(|command| !command.is_empty());
-        Ok(match (script_at(repo, base, hook.script)?, command) {
-            (Some(blob), _) => Some(Source::Script { blob }),
-            (None, Some(command)) => Some(Source::Command(command.to_string())),
-            (None, None) => None,
-        })
-    }
-
-    fn name(&self, hook: &Hook) -> &'static str {
+    fn name(&self, step: Step) -> &'static str {
         match self {
-            Source::Script { .. } => hook.script,
-            Source::Command(_) => hook.command,
+            Source::Script { .. } => step.script(),
+            Source::Command(_) => step.command(),
         }
     }
 
@@ -187,26 +367,73 @@ impl Source {
     }
 }
 
+fn source_of(
+    repo: &Path,
+    remote: &str,
+    step: Step,
+    command: Option<&str>,
+) -> Result<Option<Source>> {
+    let default_branch = remote_default_branch(repo, remote)?;
+    let base = fetch_branch_head(repo, remote, &default_branch)?;
+    source_at(repo, &base, step, command)
+}
+
+/// The script `step` has on the default branch at `base`, or else `command`; `None` when neither
+/// is there.
+fn source_at(repo: &Path, base: &str, step: Step, command: Option<&str>) -> Result<Option<Source>> {
+    let command = command.map(str::trim).filter(|command| !command.is_empty());
+    Ok(match (script_at(repo, base, step.script())?, command) {
+        (Some(blob), _) => Some(Source::Script { blob }),
+        (None, Some(command)) => Some(Source::Command(command.to_string())),
+        (None, None) => None,
+    })
+}
+
+fn run_source(
+    repo: &Path,
+    worktree: &Path,
+    step: Step,
+    source: &Source,
+    env: &[(&str, String)],
+    limit: Duration,
+) -> Result<()> {
+    let script = source.text(repo)?;
+    let (copy, mut file) = create_fresh(worktree, step.copy())?;
+    let written = file
+        .write_all(&script)
+        .with_context(|| format!("write {}", copy.display()));
+    drop(file);
+    let name = source.name(step);
+    let log = step.log();
+    let ran = written.and_then(|()| run_script(repo, worktree, &copy, log, name, env, limit));
+    let _ = std::fs::remove_file(&copy);
+    match ran? {
+        Ran::Exited(status) if status.success() => Ok(()),
+        Ran::Exited(status) => Err(failed(worktree, step, name, &exit_text(status))),
+        Ran::Stopped => {
+            Err(failed(worktree, step, name, &format!("was stopped after {}", duration(limit))))
+        }
+    }
+}
+
 fn run_setup_within(
     repo: &Path,
     worktree: &Path,
     remote: &str,
     command: Option<&str>,
-    pool: Option<PoolSetup<'_>>,
+    inputs: Option<&[String]>,
     limit: Duration,
 ) -> Result<()> {
-    let default_branch = remote_default_branch(repo, remote)?;
-    let base = fetch_branch_head(repo, remote, &default_branch)?;
-    let Some(setup) = Source::at(repo, &base, &SETUP, command)? else {
+    let Some(source) = source_of(repo, remote, Step::Setup, command)? else {
         return Ok(());
     };
     let git_dir = git_dir(worktree)?;
     let done = git_dir.join(SETUP_DONE);
-    let ran_for = match pool {
-        Some(pool) => setup.ran_for(&inputs_at_head(worktree, pool.inputs)),
+    let ran_for = match inputs {
+        Some(inputs) => source.ran_for(&inputs_at_head(worktree, inputs)),
         None => {
             let head = run_git(worktree, &["rev-parse", "HEAD"])?.stdout;
-            setup.ran_for(String::from_utf8_lossy(&head).trim())
+            source.ran_for(String::from_utf8_lossy(&head).trim())
         }
     };
     if std::fs::read_to_string(&done).is_ok_and(|ran| ran.trim() == ran_for) {
@@ -215,7 +442,7 @@ fn run_setup_within(
     // The teardown takes its script from this remote too, and runs again after this setup.
     let _ = std::fs::write(git_dir.join(SETUP_REMOTE), remote);
     let _ = std::fs::remove_file(git_dir.join(TORN_DOWN));
-    run_hook(repo, worktree, &setup, &SETUP, pool.map(|pool| pool.index), limit)?;
+    run_source(repo, worktree, Step::Setup, &source, &[], limit)?;
     let _ = std::fs::write(&done, &ran_for);
     Ok(())
 }
@@ -242,14 +469,14 @@ fn run_teardown_within(
         None => setup_remote(repo, &git_dir)?,
     };
     let base = default_branch_head(repo, &remote)?;
-    let Some(source) = Source::at(repo, &base, &TEARDOWN, teardown.command)? else {
+    let Some(source) = source_at(repo, &base, Step::Teardown, teardown.command)? else {
         return Ok(());
     };
     // A worktree set up by an older build excludes the setup's files but not these.
     exclude_handover_files(worktree)?;
     let _ = std::fs::remove_file(git_dir.join(SETUP_DONE));
     // Once, whatever it did: a removal that fails after it doesn't run it again on each retry.
-    let ran = run_hook(repo, worktree, &source, &TEARDOWN, teardown.pool_index, limit);
+    let ran = run_source(repo, worktree, Step::Teardown, &source, &[], limit);
     let _ = std::fs::write(&torn_down, "");
     ran
 }
@@ -291,35 +518,6 @@ fn default_branch_head(repo: &Path, remote: &str) -> Result<String> {
             Err(_) => Err(err),
         }
     })
-}
-
-/// Run `source` in `worktree` from a copy at `hook`'s copy path, with the output in its log.
-fn run_hook(
-    repo: &Path,
-    worktree: &Path,
-    source: &Source,
-    hook: &Hook,
-    pool_index: Option<u32>,
-    limit: Duration,
-) -> Result<()> {
-    let script = source.text(repo)?;
-    let (copy, mut file) = create_fresh(worktree, hook.copy)?;
-    let written = file
-        .write_all(&script)
-        .with_context(|| format!("write {}", copy.display()));
-    drop(file);
-    let name = source.name(hook);
-    let ran = written
-        .and_then(|()| run_script(repo, worktree, &copy, hook.log, name, pool_index, limit));
-    let _ = std::fs::remove_file(&copy);
-    match ran? {
-        Ran::Exited(status) if status.success() => Ok(()),
-        Ran::Exited(status) => Err(failed(worktree, hook, name, &exit_text(status))),
-        Ran::Stopped => {
-            let what = format!("was stopped after {}", duration(limit));
-            Err(failed(worktree, hook, name, &what))
-        }
-    }
 }
 
 fn inputs_at_head(worktree: &Path, inputs: &[String]) -> String {
@@ -408,15 +606,13 @@ fn run_script(
     script: &Path,
     log: &str,
     name: &str,
-    pool_index: Option<u32>,
+    env: &[(&str, String)],
     limit: Duration,
 ) -> Result<Ran> {
     let (_, output) = create_fresh(worktree, log)?;
     let mut child = spawn_script(script, name, |command| {
-        if let Some(index) = pool_index {
-            command.env("CODESCOPE_POOL_INDEX", index.to_string());
-        }
         command
+            .envs(env.iter().map(|(key, value)| (*key, value)))
             .current_dir(worktree)
             .env("CODESCOPE_PROJECT", repo)
             .env("CODESCOPE_WORKTREE", worktree)
@@ -538,12 +734,13 @@ fn sentence(name: &str) -> String {
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
-fn failed(worktree: &Path, hook: &Hook, name: &str, what: &str) -> anyhow::Error {
-    let log = match linked_part(worktree, hook.log) {
+fn failed(worktree: &Path, step: Step, name: &str, what: &str) -> anyhow::Error {
+    let log = step.log();
+    let text = match linked_part(worktree, log) {
         Some(_) => String::new(),
-        None => log_tail(&worktree.join(hook.log)),
+        None => log_tail(&worktree.join(log)),
     };
-    let lines: Vec<String> = log
+    let lines: Vec<String> = text
         .lines()
         .map(|line| plain(line).trim().to_string())
         .filter(|line| !line.is_empty())
@@ -552,7 +749,7 @@ fn failed(worktree: &Path, hook: &Hook, name: &str, what: &str) -> anyhow::Error
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join(" · ");
     let tail = if tail.is_empty() { String::new() } else { format!(": {tail}") };
     let name = sentence(name);
-    let see = if hook.log_stays { format!(" (see {})", hook.log) } else { String::new() };
+    let see = if step.log_stays() { format!(" (see {log})") } else { String::new() };
     anyhow!("{name} {what}{tail}{see}")
 }
 
@@ -603,6 +800,8 @@ mod tests {
     use super::*;
     use crate::board::dispatch::exclude_handover_files;
     use crate::process::no_window_command;
+
+    const LIMIT: Duration = Duration::from_secs(30 * 60);
 
     fn git(cwd: &Path, args: &[&str]) -> String {
         let output = no_window_command("git")
@@ -698,7 +897,7 @@ mod tests {
         let (powershell, shell) = writes("ran.txt");
         write_setup(&repos.upstream, &powershell, &shell);
         exclude_handover_files(&repos.worktree).unwrap();
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         let project = repos.repo.to_string_lossy();
         assert_eq!(ran(&repos, "ran.txt").as_deref(), Some(project.as_ref()));
         assert!(repos.worktree.join(SETUP_LOG).exists());
@@ -719,7 +918,7 @@ mod tests {
                           -Value x\n";
         let shell = "cd \"$(dirname \"$0\")/..\" && echo x > ran.txt\n";
         write_setup(&repos.upstream, powershell, shell);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert!(ran(&repos, "ran.txt").is_some());
     }
 
@@ -730,7 +929,7 @@ mod tests {
         };
         let (powershell, shell) = writes("ran.txt");
         write_setup(&repos.upstream, &powershell, &shell);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert!(ran(&repos, "ran.txt").is_some());
         assert!(ran(&repos, "hacked.txt").is_none());
     }
@@ -742,11 +941,11 @@ mod tests {
         write_setup(&repos.upstream, once.0, once.1);
         git(&repos.worktree, &["fetch", "-q", "origin"]);
         git(&repos.worktree, &["merge", "-q", "--ff-only", "origin/main"]);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         git(&repos.upstream, &["commit", "--allow-empty", "-m", "later", "-q"]);
         git(&repos.worktree, &["fetch", "-q", "origin"]);
         git(&repos.worktree, &["merge", "-q", "--ff-only", "origin/main"]);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert_eq!(lines_in(&repos, "count.txt"), 2);
     }
 
@@ -769,7 +968,7 @@ mod tests {
         let outside = repos.repo.with_file_name("outside");
         std::fs::create_dir_all(&outside).unwrap();
         link_folder(&outside, &repos.worktree.join(".codescope"));
-        let err = run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap_err();
+        let err = run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap_err();
         assert!(format!("{err:#}").contains("is a link"), "{err:#}");
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         assert!(ran(&repos, "ran.txt").is_none());
@@ -785,7 +984,7 @@ mod tests {
             git(&repos.upstream, &["update-index", "--add", "--cacheinfo", &entry]);
         }
         git(&repos.upstream, &["commit", "-q", "-m", "linked setup"]);
-        let err = run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap_err();
+        let err = run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap_err();
         assert!(format!("{err:#}").contains("is a link"), "{err:#}");
         assert!(!repos.worktree.join(SETUP_LOG).exists());
     }
@@ -796,7 +995,7 @@ mod tests {
         let powershell = "Get-Item no-such-file\nSet-Content -Path ran.txt -Value x\n";
         let shell = "ls no-such-file\necho x > ran.txt\n";
         write_setup(&repos.upstream, powershell, shell);
-        let err = run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap_err();
+        let err = run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap_err();
         assert!(ran(&repos, "ran.txt").is_none(), "it stops at the failing command");
         let message = format!("{err:#}");
         assert!(message.contains("no-such-file") && !message.contains('\u{1b}'), "{message:?}");
@@ -809,7 +1008,7 @@ mod tests {
         let powershell = format!("{fails}\nSet-Content -Path ran.txt -Value x\n");
         let shell = format!("{fails}\necho x > ran.txt\n");
         write_setup(&repos.upstream, &powershell, &shell);
-        assert!(run_setup(&repos.repo, &repos.worktree, "origin", None).is_err());
+        assert!(run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).is_err());
     }
 
     #[test]
@@ -817,28 +1016,21 @@ mod tests {
         let Some(repos) = repos() else { return };
         let once = ("Add-Content -Path count.txt -Value one\n", "echo one >> count.txt\n");
         write_setup(&repos.upstream, once.0, once.1);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert_eq!(lines_in(&repos, "count.txt"), 1);
         let changed = ("Add-Content -Path count.txt -Value two\n", "echo two >> count.txt\n");
         write_setup(&repos.upstream, changed.0, changed.1);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert_eq!(lines_in(&repos, "count.txt"), 2);
     }
 
     #[test]
     fn a_pool_worktree_runs_its_setup_again_only_for_a_changed_input_or_script() {
-        let Some(repos) = repos_in("pool-2") else { return };
-        let counts = (
-            "Add-Content -Path count.txt -Value $env:CODESCOPE_POOL_INDEX\n",
-            "echo \"$CODESCOPE_POOL_INDEX\" >> count.txt\n",
-        );
+        let Some(repos) = repos_in("tool-a") else { return };
+        let counts = ("Add-Content -Path count.txt -Value one\n", "echo one >> count.txt\n");
         write_setup(&repos.upstream, counts.0, counts.1);
         let inputs = ["Cargo.lock".to_string(), "schema/".to_string()];
-        let pool = PoolSetup {
-            index: 2,
-            inputs: &inputs,
-        };
         let commit = |file: &str, text: &str| {
             let path = repos.worktree.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -846,10 +1038,10 @@ mod tests {
             git(&repos.worktree, &["add", file]);
             git(&repos.worktree, &["commit", "-q", "-m", file]);
         };
-        let set_up = || run_pool_setup(&repos.repo, &repos.worktree, "origin", None, pool);
+        let set_up = || run_pool_setup(&repos.repo, &repos.worktree, "origin", None, &inputs, LIMIT);
 
         set_up().unwrap();
-        assert_eq!(ran(&repos, "count.txt").unwrap().trim(), "2");
+        assert_eq!(lines_in(&repos, "count.txt"), 1);
         commit("src/next-item.rs", "fn main() {}");
         set_up().unwrap();
         assert_eq!(lines_in(&repos, "count.txt"), 1, "a new commit alone runs nothing");
@@ -867,16 +1059,135 @@ mod tests {
         assert_eq!(lines_in(&repos, "count.txt"), 4, "the script changed");
     }
 
+    fn item(number: u32, branch: &str) -> WorktreeItem {
+        WorktreeItem {
+            number,
+            url: format!("https://github.com/maui1911/CodeScope/issues/{number}"),
+            branch: branch.into(),
+        }
+    }
+
+    fn take_leave(take: Option<String>, leave: Option<String>) -> TakeLeave {
+        TakeLeave {
+            take,
+            leave,
+            limit: LIMIT,
+        }
+    }
+
+    fn logs_to(file: &Path, step: &str) -> String {
+        let file = file.display();
+        if cfg!(windows) {
+            let line = format!(
+                "{step} $env:CODESCOPE_ITEM $env:CODESCOPE_BRANCH $on \
+                 last=$env:CODESCOPE_LAST_ITEM/$env:CODESCOPE_LAST_BRANCH \
+                 next=$env:CODESCOPE_NEXT_ITEM round=$env:CODESCOPE_ROUND \
+                 url=$env:CODESCOPE_ITEM_URL"
+            );
+            format!("$on = git branch --show-current; Add-Content -Path '{file}' -Value \"{line}\"")
+        } else {
+            let line = format!(
+                "{step} $CODESCOPE_ITEM $CODESCOPE_BRANCH $(git branch --show-current) \
+                 last=$CODESCOPE_LAST_ITEM/$CODESCOPE_LAST_BRANCH \
+                 next=$CODESCOPE_NEXT_ITEM round=$CODESCOPE_ROUND url=$CODESCOPE_ITEM_URL"
+            );
+            format!("echo \"{line}\" >> '{file}'")
+        }
+    }
+
+    fn lines_of(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
+
     #[test]
-    fn a_setup_outside_a_pool_gets_no_pool_index() {
+    fn the_take_and_the_leave_run_once_per_item_with_its_branch_checked_out() {
         let Some(repos) = repos() else { return };
-        let writes_index = (
-            "Set-Content -Path index.txt -Value \"[$env:CODESCOPE_POOL_INDEX]\"\n",
-            "echo \"[$CODESCOPE_POOL_INDEX]\" > index.txt\n",
-        );
-        write_setup(&repos.upstream, writes_index.0, writes_index.1);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
-        assert_eq!(ran(&repos, "index.txt").unwrap().trim(), "[]");
+        exclude_handover_files(&repos.worktree).unwrap();
+        let log = repos.repo.with_file_name("hooks.txt");
+        let hooks = take_leave(Some(logs_to(&log, "take")), Some(logs_to(&log, "leave")));
+        let (repo, worktree) = (&repos.repo, &repos.worktree);
+        let (first, second) = (item(1, "462-setup"), item(2, "2-second"));
+
+        run_leave(repo, worktree, "origin", &hooks, Some(&first)).unwrap();
+        run_take(repo, worktree, "origin", &hooks, &first, Round::Research).unwrap();
+        run_take(repo, worktree, "origin", &hooks, &first, Round::Implementation).unwrap();
+        run_leave(repo, worktree, "origin", &hooks, Some(&first)).unwrap();
+        run_leave(repo, worktree, "origin", &hooks, Some(&second)).unwrap();
+        git(worktree, &["switch", "-q", "-c", "2-second"]);
+        run_take(repo, worktree, "origin", &hooks, &second, Round::Implementation).unwrap();
+        run_leave(repo, worktree, "origin", &hooks, None).unwrap();
+        run_leave(repo, worktree, "origin", &hooks, None).unwrap();
+
+        let url = |number: u32| format!("url={}", item(number, "").url);
+        let expected = [
+            format!("take 1 462-setup 462-setup last=/ next= round=research {}", url(1)),
+            format!("leave 1 462-setup 462-setup last=/ next=2 round= {}", url(1)),
+            format!("take 2 2-second 2-second last=1/462-setup next= round=implementation {}", url(2)),
+            format!("leave 2 2-second 2-second last=/ next= round= {}", url(2)),
+        ];
+        assert_eq!(lines_of(&log), expected);
+        let status = git(worktree, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(status, "", "the logs stay out of git and the stamp is in the git dir");
+        let gone = repo.with_file_name("gone");
+        run_leave(repo, &gone, "origin", &hooks, None).unwrap();
+    }
+
+    #[test]
+    fn a_failed_take_or_leave_says_why_and_runs_again() {
+        let Some(repos) = repos() else { return };
+        let fails = this_os("Write-Output 'port in use'; exit 3", "echo 'port in use'; exit 3");
+        let log = repos.repo.with_file_name("hooks.txt");
+        let (repo, worktree, first) = (&repos.repo, &repos.worktree, item(1, "462-setup"));
+
+        let failing = take_leave(Some(fails.into()), None);
+        let err = run_take(repo, worktree, "origin", &failing, &first, Round::Research).unwrap_err();
+        let expected = "The take command exited with 3: port in use (see .codescope/take.log)";
+        assert_eq!(format!("{err:#}"), expected);
+        let fixed = take_leave(Some(logs_to(&log, "take")), Some(fails.into()));
+        run_take(repo, worktree, "origin", &fixed, &first, Round::Research).unwrap();
+        assert_eq!(lines_of(&log).len(), 1, "the failed take runs again");
+
+        let err = run_leave(repo, worktree, "origin", &fixed, None).unwrap_err();
+        let expected = "The leave command exited with 3: port in use (see .codescope/leave.log)";
+        assert_eq!(format!("{err:#}"), expected);
+        let fixed = take_leave(None, Some(logs_to(&log, "leave")));
+        run_leave(repo, worktree, "origin", &fixed, None).unwrap();
+        assert_eq!(lines_of(&log).len(), 2, "the failed leave runs again");
+    }
+
+    #[test]
+    fn a_take_that_hangs_is_stopped_after_the_project_s_limit() {
+        let Some(repos) = repos() else { return };
+        let hooks = TakeLeave {
+            take: Some(this_os("Start-Sleep -Seconds 60", "sleep 60").into()),
+            leave: None,
+            limit: Duration::from_secs(3),
+        };
+        let started = Instant::now();
+        let first = item(1, "462-setup");
+        let taken = run_take(&repos.repo, &repos.worktree, "origin", &hooks, &first, Round::Review);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let message = format!("{:#}", taken.unwrap_err());
+        assert!(message.contains("was stopped after 3 s"), "{message}");
+    }
+
+    #[test]
+    fn the_take_script_of_the_default_branch_runs_instead_of_the_command() {
+        let Some(repos) = repos() else { return };
+        let scripts = repos.upstream.join(".codescope");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let (powershell, shell) = writes("script.txt");
+        std::fs::write(scripts.join("take.ps1"), powershell).unwrap();
+        std::fs::write(scripts.join("take.sh"), shell).unwrap();
+        git(&repos.upstream, &["add", ".codescope"]);
+        git(&repos.upstream, &["commit", "-q", "-m", "take"]);
+        let (powershell, shell) = writes("command.txt");
+        let hooks = take_leave(Some(this_os(&powershell, &shell).into()), None);
+        let first = item(1, "462-setup");
+        run_take(&repos.repo, &repos.worktree, "origin", &hooks, &first, Round::Research).unwrap();
+        assert!(ran(&repos, "script.txt").is_some());
+        assert_eq!(ran(&repos, "command.txt"), None);
     }
 
     #[test]
@@ -885,7 +1196,7 @@ mod tests {
         let powershell = "Write-Output ('x' * 5000)\nexit 1\n";
         let shell = "awk 'BEGIN { while (n++ < 5000) printf \"x\"; print \"\" }'\nexit 1\n";
         write_setup(&repos.upstream, powershell, shell);
-        let err = run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap_err();
+        let err = run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.chars().count() < 400, "{} chars", message.chars().count());
         assert!(message.contains("x…"), "{message}");
@@ -898,7 +1209,7 @@ mod tests {
         write_setup(&repos.upstream, &powershell, &shell);
         let (powershell, shell) = writes("branch.txt");
         write_setup(&repos.worktree, &powershell, &shell);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert!(ran(&repos, "ran.txt").is_some());
         assert!(ran(&repos, "branch.txt").is_none());
     }
@@ -912,7 +1223,7 @@ mod tests {
         let Some(repos) = repos() else { return };
         let (powershell, shell) = writes("ran.txt");
         let command = this_os(&powershell, &shell);
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(command)).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(command), LIMIT).unwrap();
         let project = repos.repo.to_string_lossy();
         assert_eq!(ran(&repos, "ran.txt").as_deref(), Some(project.as_ref()));
         assert!(!repos.worktree.join(SETUP_COPY).exists(), "its copy is gone");
@@ -922,11 +1233,11 @@ mod tests {
     fn a_command_runs_again_only_once_it_changed() {
         let Some(repos) = repos() else { return };
         let one = this_os("Add-Content -Path count.txt -Value one", "echo one >> count.txt");
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(one)).unwrap();
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(one)).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(one), LIMIT).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(one), LIMIT).unwrap();
         assert_eq!(lines_in(&repos, "count.txt"), 1);
         let two = this_os("Add-Content -Path count.txt -Value two", "echo two >> count.txt");
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(two)).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(two), LIMIT).unwrap();
         assert_eq!(lines_in(&repos, "count.txt"), 2);
     }
 
@@ -937,7 +1248,7 @@ mod tests {
         write_setup(&repos.upstream, &powershell, &shell);
         let (powershell, shell) = writes("command.txt");
         let command = this_os(&powershell, &shell);
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(command)).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(command), LIMIT).unwrap();
         assert!(ran(&repos, "script.txt").is_some());
         assert_eq!(ran(&repos, "command.txt"), None);
     }
@@ -946,7 +1257,7 @@ mod tests {
     fn a_failed_command_says_it_was_the_command() {
         let Some(repos) = repos() else { return };
         let command = this_os("Write-Output 'no node here'; exit 4", "echo 'no node here'; exit 4");
-        let err = run_setup(&repos.repo, &repos.worktree, "origin", Some(command)).unwrap_err();
+        let err = run_setup(&repos.repo, &repos.worktree, "origin", Some(command), LIMIT).unwrap_err();
         let message = format!("{err:#}");
         let expected = "The setup command exited with 4: no node here";
         assert!(message.starts_with(expected), "{message}");
@@ -955,7 +1266,7 @@ mod tests {
     #[test]
     fn a_blank_command_runs_nothing() {
         let Some(repos) = repos() else { return };
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(" \n ")).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(" \n "), LIMIT).unwrap();
         assert!(!repos.worktree.join(SETUP_LOG).exists());
     }
 
@@ -970,7 +1281,7 @@ mod tests {
     #[test]
     fn without_a_setup_script_nothing_runs() {
         let Some(repos) = repos() else { return };
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert!(!repos.worktree.join(SETUP_LOG).exists());
     }
 
@@ -980,15 +1291,15 @@ mod tests {
         let powershell = "Write-Output 'installing'\nWrite-Output 'no node here'\nexit 3\n";
         let shell = "echo installing\necho 'no node here'\nexit 3\n";
         write_setup(&repos.upstream, powershell, shell);
-        let err = run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap_err();
+        let err = run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("exited with 3"), "{message}");
         assert!(message.contains("installing · no node here"), "{message}");
         assert!(message.contains(SETUP_LOG), "{message}");
-        assert!(run_setup(&repos.repo, &repos.worktree, "origin", None).is_err(), "it runs again");
+        assert!(run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).is_err(), "it runs again");
         let (powershell, shell) = writes("ran.txt");
         write_setup(&repos.upstream, &powershell, &shell);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         assert!(ran(&repos, "ran.txt").is_some(), "the fixed setup runs on the next try");
     }
 
@@ -1029,7 +1340,7 @@ mod tests {
             "printf '%s %s' \"$(cat .env)\" \"$CODESCOPE_WORKTREE\" > ../torn.txt\n",
         );
         exclude_handover_files(&repos.worktree).unwrap();
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
     }
 
     fn torn(repos: &Repos) -> Option<String> {
@@ -1066,12 +1377,12 @@ mod tests {
     fn without_a_teardown_script_the_project_s_command_runs() {
         let Some(repos) = repos() else { return };
         let (powershell, shell) = writes("ran.txt");
-        run_setup(&repos.repo, &repos.worktree, "origin", Some(this_os(&powershell, &shell)))
-            .unwrap();
-        let command =
+        let command = this_os(&powershell, &shell);
+        run_setup(&repos.repo, &repos.worktree, "origin", Some(command), LIMIT).unwrap();
+        let teardown_command =
             this_os("Set-Content -Path ../torn.txt -Value x", "echo x > ../torn.txt");
         let teardown = Teardown {
-            command: Some(command),
+            command: Some(teardown_command),
             ..Teardown::default()
         };
         run_teardown(&repos.repo, &repos.worktree, teardown).unwrap();
@@ -1108,34 +1419,15 @@ mod tests {
         write_teardown(&repos.upstream, "Write-Output 'compose down failed'\nexit 3\n", "echo 'compose down failed'\nexit 3\n");
         git(&repos.worktree, &["fetch", "-q", "origin"]);
         git(&repos.worktree, &["merge", "-q", "--ff-only", "origin/main"]);
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         let err = run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.starts_with(".codescope/teardown."), "{message}");
         assert!(message.contains("exited with 3: compose down failed"), "{message}");
         assert!(!message.contains("(see"), "its log goes with the worktree: {message}");
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         let count = std::fs::read_to_string(repos.worktree.with_file_name("count.txt")).unwrap();
         assert_eq!(count.lines().count(), 2, "a torn-down worktree isn't set up anymore");
-    }
-
-    #[test]
-    fn a_pool_worktree_s_teardown_gets_its_pool_index() {
-        let Some(repos) = repos() else { return };
-        write_setup(&repos.upstream, "Set-Content -Path ran.txt -Value x\n", "echo x > ran.txt\n");
-        write_teardown(
-            &repos.upstream,
-            "Set-Content -NoNewline -Path ../torn.txt -Value $env:CODESCOPE_POOL_INDEX\n",
-            "printf '%s' \"$CODESCOPE_POOL_INDEX\" > ../torn.txt\n",
-        );
-        let pool = PoolSetup { index: 2, inputs: &[] };
-        run_pool_setup(&repos.repo, &repos.worktree, "origin", None, pool).unwrap();
-        let teardown = Teardown {
-            pool_index: Some(2),
-            ..Teardown::default()
-        };
-        run_teardown(&repos.repo, &repos.worktree, teardown).unwrap();
-        assert_eq!(torn(&repos).as_deref(), Some("2"));
     }
 
     #[test]
@@ -1147,11 +1439,11 @@ mod tests {
             "Add-Content -Path ../torn.txt -Value down\n",
             "echo down >> ../torn.txt\n",
         );
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
         run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
         assert_eq!(torn(&repos).unwrap().lines().count(), 1, "a retried removal");
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
         assert_eq!(torn(&repos).unwrap().lines().count(), 2);
     }
@@ -1164,9 +1456,9 @@ mod tests {
             "Add-Content -Path ../count.txt -Value one\n",
             "echo one >> ../count.txt\n",
         );
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         run_teardown(&repos.repo, &repos.worktree, no_teardown()).unwrap();
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         let count = std::fs::read_to_string(repos.worktree.with_file_name("count.txt")).unwrap();
         assert_eq!(count.lines().count(), 1);
     }
@@ -1202,7 +1494,7 @@ mod tests {
         let Some(repos) = repos() else { return };
         write_setup(&repos.upstream, "Set-Content -Path ran.txt -Value x\n", "echo x > ran.txt\n");
         write_teardown(&repos.upstream, "Start-Sleep -Seconds 60\n", "sleep 60\n");
-        run_setup(&repos.repo, &repos.worktree, "origin", None).unwrap();
+        run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         let started = Instant::now();
         let limit = Duration::from_secs(3);
         let err = run_teardown_within(&repos.repo, &repos.worktree, no_teardown(), limit)

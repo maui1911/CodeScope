@@ -1,6 +1,6 @@
 //! Cleanup (ADR-0027): once the pull request of a dispatch is merged or its issue is closed,
-//! CodeScope removes its worktree and branch, as long as nothing there is its own. A pool
-//! worktree (ADR-0033) stays for the next item; only the branch goes.
+//! CodeScope runs the leave and removes its worktree and branch, as long as nothing there is its
+//! own. A pool worktree (ADR-0038) stays for the next item; only the branch goes.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use super::dispatch::{
     clear_handover_files, fetch_branch_head, fetch_pull_head, forget_findings_aside,
     remote_branch_tip, remote_default_branch,
 };
+use super::setup::{TakeLeave, run_leave};
 use crate::git::{list_worktrees, remove_worktree, run_git};
 use crate::projects::{PathOnDisk, worktree_is_listed};
 
@@ -77,6 +78,8 @@ pub struct Dispatched {
     pub remote: String,
     /// The commit CodeScope made the branch at on the remote; set when it did.
     pub linked_at: Option<String>,
+    /// The project's leave command, run before the worktree goes or lets go of the branch.
+    pub take_leave: TakeLeave,
 }
 
 /// What the worktree or its branch holds that `ended` doesn't keep elsewhere; `None` when
@@ -152,9 +155,10 @@ fn is_ancestor(repo: &Path, commit: &str, of: &str) -> bool {
     run_git(repo, &["merge-base", "--is-ancestor", commit, of]).is_ok()
 }
 
-/// Remove the worktree and its branch once [`kept`] finds nothing, calling `before_removal` first
-/// while the worktree is still there (for its teardown); otherwise remove nothing and say what it
-/// found. A folder git let go of but Windows still holds gets 10 s to come free.
+/// Run the leave, then `before_removal` while the worktree is still there (for its teardown), then
+/// remove the worktree and its branch, once [`kept`] finds nothing; otherwise remove nothing and
+/// say what it found. A failed leave removes nothing either. A folder git let go of but Windows
+/// still holds gets 10 s to come free.
 pub fn clean_up(
     d: &Dispatched,
     ended: &Ended,
@@ -163,6 +167,7 @@ pub fn clean_up(
     if let Some(found) = kept(d, ended)? {
         return Ok(Some(found));
     }
+    run_leave(&d.repo, &d.path, &d.remote, &d.take_leave, None)?;
     before_removal();
     if let Err(err) = remove_worktree(&d.repo, &d.path, false)
         && !git_let_go(d)?
@@ -180,14 +185,16 @@ pub fn clean_up(
 }
 
 /// Clean up after a dispatch in a pool once nothing is its own: its branch goes, with the findings
-/// put aside for it. When `holds`, the pool worktree at [`Dispatched::path`] lets go of the branch
-/// and stays for the next item; else that path isn't read. Otherwise remove nothing and say what
-/// is its own.
+/// put aside for it. When `holds`, the leave runs and the pool worktree at [`Dispatched::path`]
+/// lets go of the branch and stays for the next item; else that path isn't read, and the branch
+/// stays while a worktree given back has it checked out. Otherwise remove nothing and say what is
+/// its own.
 pub fn clean_up_in_pool(d: &Dispatched, ended: &Ended, holds: bool) -> Result<Option<Kept>> {
     if holds {
         if let Some(found) = kept(d, ended)? {
             return Ok(Some(found));
         }
+        run_leave(&d.repo, &d.path, &d.remote, &d.take_leave, None)?;
         run_git(&d.path, &["switch", "--detach", "--quiet"])?;
         clear_handover_files(&d.path)?;
     } else if let Some(tip) = branch_tip(d)?
@@ -195,11 +202,22 @@ pub fn clean_up_in_pool(d: &Dispatched, ended: &Ended, holds: bool) -> Result<Op
     {
         return Ok(Some(Kept::OwnCommits));
     }
-    if branch_tip(d)?.is_some() {
+    if branch_tip(d)?.is_some() && !checked_out(d)? {
         run_git(&d.repo, &["branch", "-D", &d.branch])?;
     }
     forget_findings_aside(&d.repo, &d.branch)?;
     Ok(None)
+}
+
+/// Whether the branch of `d` is still there, such as when [`clean_up_in_pool`] left it to a
+/// worktree that has it checked out.
+pub fn branch_left(d: &Dispatched) -> Result<bool> {
+    Ok(branch_tip(d)?.is_some())
+}
+
+fn checked_out(d: &Dispatched) -> Result<bool> {
+    let listed = list_worktrees(&d.repo)?;
+    Ok(listed.iter().any(|worktree| worktree.branch.as_deref() == Some(d.branch.as_str())))
 }
 
 /// Remove the branch CodeScope made on the remote while it is still at [`Dispatched::linked_at`];
@@ -246,7 +264,9 @@ fn remove_folder(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::dispatch::Round;
     use crate::board::pull_request::{Checks, Health};
+    use crate::board::setup::{WorktreeItem, run_take};
     use crate::process::no_window_command;
 
     fn pr(number: u32, state: PullRequestState, head: &str) -> PullRequest {
@@ -343,6 +363,11 @@ mod tests {
             branch: "456-clean-up".into(),
             remote: "origin".into(),
             linked_at: None,
+            take_leave: TakeLeave {
+                take: None,
+                leave: None,
+                limit: Duration::from_secs(60),
+            },
         };
         Some(Repos {
             dir,
@@ -367,6 +392,67 @@ mod tests {
         assert!(!d.path.join(".codescope").join("dispatch.md").exists());
     }
 
+    fn leaving_to(file: &Path) -> String {
+        let file = file.display();
+        if cfg!(windows) {
+            format!("Add-Content -Path '{file}' -Value \"leave $(git branch --show-current)\"")
+        } else {
+            format!("echo \"leave $(git branch --show-current)\" >> '{file}'")
+        }
+    }
+
+    fn taken(d: &Dispatched, leave: String) -> Dispatched {
+        let item = WorktreeItem {
+            number: 456,
+            url: "https://github.com/maui1911/CodeScope/issues/456".into(),
+            branch: d.branch.clone(),
+        };
+        let d = Dispatched {
+            take_leave: TakeLeave {
+                leave: Some(leave),
+                ..d.take_leave.clone()
+            },
+            ..d.clone()
+        };
+        run_take(&d.repo, &d.path, &d.remote, &d.take_leave, &item, Round::Research).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_leave_runs_with_the_branch_checked_out_before_the_worktree_goes() {
+        let Some(repos) = dispatched() else { return };
+        let left = repos.dir.path().join("left.txt");
+        let d = taken(&repos.dispatched, leaving_to(&left));
+        let mut left_before_teardown = false;
+        let cleaned = clean_up(&d, &Ended::Closed, || left_before_teardown = left.exists());
+        assert_eq!(cleaned.unwrap(), None);
+        assert!(left_before_teardown, "the leave runs before the teardown");
+        assert_eq!(std::fs::read_to_string(&left).unwrap().trim(), "leave 456-clean-up");
+        assert!(!d.path.exists());
+
+        let Some(repos) = dispatched() else { return };
+        let left = repos.dir.path().join("left.txt");
+        let d = taken(&repos.dispatched, leaving_to(&left));
+        assert_eq!(clean_up_in_pool(&d, &Ended::Closed, true).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&left).unwrap().trim(), "leave 456-clean-up");
+        assert!(git(&d.path, &["branch", "--show-current"]).is_empty(), "then it is detached");
+    }
+
+    #[test]
+    fn a_failed_leave_keeps_the_worktree_and_its_branch() {
+        let Some(repos) = dispatched() else { return };
+        let d = taken(&repos.dispatched, "exit 3".into());
+        let mut torn_down = false;
+        let err = clean_up(&d, &Ended::Closed, || torn_down = true).unwrap_err();
+        assert!(format!("{err:#}").contains("The leave command exited with 3"), "{err:#}");
+        assert!(!torn_down, "a failed leave tears nothing down");
+        assert!(d.path.exists());
+        assert!(has_branch(&d));
+        let err = clean_up_in_pool(&d, &Ended::Closed, true).unwrap_err();
+        assert!(format!("{err:#}").contains("exited with 3"), "{err:#}");
+        assert_eq!(git(&d.path, &["branch", "--show-current"]), "456-clean-up");
+    }
+
     #[test]
     fn a_parked_item_s_branch_goes_unless_it_has_commits_of_its_own() {
         let Some(repos) = dispatched() else { return };
@@ -378,6 +464,19 @@ mod tests {
         assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
         assert!(git(&d.repo, &["branch", "--list", "456-clean-up"]).is_empty());
         assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None, "nothing left");
+    }
+
+    #[test]
+    fn a_parked_item_s_branch_stays_while_a_worktree_given_back_has_it_checked_out() {
+        let Some(repos) = dispatched() else { return };
+        let d = &repos.dispatched;
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
+        assert_eq!(git(&d.path, &["branch", "--show-current"]), "456-clean-up");
+        assert!(branch_left(d).unwrap());
+        git(&d.path, &["switch", "--detach", "--quiet"]);
+        assert_eq!(clean_up_in_pool(d, &Ended::Closed, false).unwrap(), None);
+        assert!(!branch_left(d).unwrap(), "it goes once no worktree has it");
+
     }
 
     fn commit(path: &Path, message: &str) -> String {

@@ -106,8 +106,8 @@ pub struct Project {
         deserialize_with = "crate::board::dispatch_settings::or_default"
     )]
     pub dispatch: DispatchSettings,
-    /// The dispatches whose pool worktree went to another item (ADR-0033); one this build can't
-    /// read is left out.
+    /// The dispatches whose worktree went to another item or is gone (ADR-0038); one this build
+    /// can't read is left out.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -383,8 +383,8 @@ pub struct Worktree {
         deserialize_with = "dispatch_or_none"
     )]
     pub dispatch: Option<WorktreeDispatch>,
-    /// Its number in the project's pool of worktrees (ADR-0033); `None` for a worktree outside
-    /// the pool.
+    /// Set once a dispatch took it as a pool worktree (ADR-0038), so cleanup never removes it;
+    /// its place in the project's list then, a number so 0.9.1's cleanup keeps it too.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -430,6 +430,9 @@ pub struct Session {
     /// `display_name`, the user's own rename, which always wins.
     #[serde(default)]
     pub title: Option<String>,
+    /// The board item whose dispatch opened the tab; `None` for a tab a person opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 /// Root object persisted to `%APPDATA%\CodeScope\projects.json`.
@@ -508,6 +511,10 @@ impl ProjectsConfig {
     /// the empty-list case would leave those projects in the broken
     /// state. The `WorktreeStatusPoller` fills in the branch on its
     /// first tick.
+    ///
+    /// **Rule 2 — named pool worktrees.** A pool of N from 0.9.1
+    /// names no worktrees: it gets the project's numbered pool
+    /// worktrees in their order (ADR-0038), and goes when it made none.
     pub fn migrate(&mut self) {
         for p in &mut self.projects {
             if p.path.is_empty() {
@@ -527,6 +534,7 @@ impl ProjectsConfig {
                     },
                 );
             }
+            name_the_pool_worktrees(p);
         }
     }
 
@@ -620,7 +628,8 @@ impl ProjectsConfig {
     /// is gone: what `git worktree remove` or a prune outside the app
     /// leaves behind. Such a row can't open, and the in-app delete
     /// can't clear it either (git rejects a path it doesn't know). The
-    /// edit matches that delete: the row goes, its sessions stay.
+    /// edit matches that delete: the row goes, its sessions stay. A
+    /// dispatch on it is parked with its branch, so its item goes on.
     ///
     /// Unknown ids and remote-shell projects are left alone.
     pub fn sync_worktrees(
@@ -640,14 +649,28 @@ impl ProjectsConfig {
         if project.is_remote_shell() {
             return WorktreeSync::default();
         }
-        let before = project.worktrees.len();
-        project.worktrees.retain(|wt| {
-            let disk = on_disk.get(&wt.path);
-            wt.is_primary
-                || !disk.is_some_and(|d| d.missing)
-                || worktree_is_listed(listed, &wt.path, disk)
-        });
-        let dropped = before - project.worktrees.len();
+        let (kept, gone): (Vec<Worktree>, Vec<Worktree>) =
+            std::mem::take(&mut project.worktrees).into_iter().partition(|wt| {
+                let disk = on_disk.get(&wt.path);
+                wt.is_primary
+                    || !disk.is_some_and(|d| d.missing)
+                    || worktree_is_listed(listed, &wt.path, disk)
+            });
+        project.worktrees = kept;
+        let dropped = gone.len();
+        for row in gone {
+            if let (Some(dispatch), Some(branch)) = (row.dispatch, row.branch) {
+                project.parked.retain(|parked| {
+                    parked.dispatch.board_url != dispatch.board_url
+                        || parked.dispatch.item_id != dispatch.item_id
+                });
+                project.parked.push(ParkedDispatch {
+                    branch,
+                    worktree: Some(row.path),
+                    dispatch,
+                });
+            }
+        }
         let added = project.adopt_worktrees(listed, &mut tracked);
         WorktreeSync { added, dropped }
     }
@@ -688,6 +711,22 @@ impl ProjectsConfig {
                     || p.worktrees.iter().any(|w| normalise_project_path(&w.path) == needle)
             })
             .map(|p| p.name.as_str())
+    }
+}
+
+fn name_the_pool_worktrees(project: &mut Project) {
+    let Some(pool) = project.dispatch.pool.as_mut() else {
+        return;
+    };
+    if !pool.worktrees.is_empty() {
+        return;
+    }
+    let mut numbered: Vec<&Worktree> =
+        project.worktrees.iter().filter(|wt| wt.pool.is_some() && !wt.is_primary).collect();
+    numbered.sort_by_key(|wt| wt.pool);
+    pool.worktrees = numbered.into_iter().map(|wt| wt.path.clone()).collect();
+    if pool.worktrees.is_empty() {
+        project.dispatch.pool = None;
     }
 }
 
@@ -1107,6 +1146,52 @@ mod tests {
         assert_eq!(ids, ["primary", "unlisted-but-present", "prunable", "unprobed"]);
     }
 
+    fn dispatch_of(item_id: &str) -> WorktreeDispatch {
+        serde_json::from_value(serde_json::json!({
+            "boardUrl": "https://github.com/users/maui1911/projects/3",
+            "itemId": item_id,
+            "contentId": "I_589",
+            "repository": "maui1911/CodeScope",
+            "number": 589,
+            "title": "Named worktrees",
+            "url": "https://github.com/maui1911/CodeScope/issues/589",
+            "round": "research",
+            "triggerAt": "2026-11-30T09:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sync_worktrees_parks_the_dispatch_of_a_row_it_drops() {
+        let mut project = Project::new("/src/repo".into());
+        project.worktrees.push(Worktree {
+            branch: Some("589-named".into()),
+            dispatch: Some(dispatch_of("PVTI_1")),
+            pool: Some(1),
+            ..row("tool-a", "/src/tool-a")
+        });
+        project.worktrees.push(Worktree {
+            dispatch: Some(dispatch_of("PVTI_2")),
+            ..row("no-branch", "/src/no-branch")
+        });
+        let mut cfg = config_of(vec![project]);
+        let id = cfg.projects[0].id.clone();
+        let on_disk = HashMap::from([
+            ("/src/tool-a".to_string(), gone()),
+            ("/src/no-branch".to_string(), gone()),
+        ]);
+
+        let sync = cfg.sync_worktrees(&id, &[primary_listed("/src/repo")], &on_disk);
+        assert_eq!(sync, WorktreeSync { added: 0, dropped: 2 });
+        let project = &cfg.projects[0];
+        assert_eq!(project.worktrees.len(), 1);
+        assert_eq!(project.parked.len(), 1, "a row without a branch has nothing to check out");
+        let parked = &project.parked[0];
+        assert_eq!(parked.branch, "589-named");
+        assert_eq!(parked.worktree.as_deref(), Some("/src/tool-a"));
+        assert_eq!(parked.dispatch.item_id, "PVTI_1");
+    }
+
     #[test]
     fn sync_worktrees_ignores_unknown_ids_and_remote_shells() {
         let mut cfg = config_of(vec![Project::new_remote_shell(
@@ -1363,6 +1448,7 @@ mod tests {
                     agent_session_id: None,
                     closed_at: None,
                     title: None,
+                    item: None,
                 }],
                 worktrees: vec![Worktree {
                     id: "w-primary".into(),
@@ -1611,6 +1697,47 @@ mod tests {
         assert_eq!(p.worktrees[0].path, "C:\\repos\\repo");
         assert!(!p.worktrees[1].is_primary, "secondary preserved");
         assert_eq!(p.worktrees[1].id, "feat-x");
+    }
+
+    #[test]
+    fn migrate_names_the_worktrees_of_a_pool_of_n() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        std::fs::write(
+            &path,
+            r#"{
+              "version": 1,
+              "projects": [
+                {
+                  "id": "pooled", "name": "Pooled", "path": "/r", "defaultBranch": "main",
+                  "dispatch": { "pool": { "size": 3, "setupInputs": ["Cargo.lock"] } },
+                  "worktrees": [
+                    { "id": "two", "path": "/r.worktrees/pool-2", "pool": 2 },
+                    { "id": "mine", "path": "/r.worktrees/mine" },
+                    { "id": "one", "path": "/r.worktrees/pool-1", "pool": 1 }
+                  ]
+                },
+                {
+                  "id": "unmade", "name": "Unmade", "path": "/u", "defaultBranch": "main",
+                  "dispatch": { "pool": { "size": 2 } }
+                },
+                {
+                  "id": "named", "name": "Named", "path": "/n", "defaultBranch": "main",
+                  "dispatch": { "pool": { "worktrees": ["/n-tool"] } },
+                  "worktrees": [{ "id": "old", "path": "/n.worktrees/pool-1", "pool": 1 }]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = ProjectsConfig::load_from(&path).unwrap();
+        let pool = cfg.projects[0].dispatch.pool.as_ref().unwrap();
+        assert_eq!(pool.worktrees, ["/r.worktrees/pool-1", "/r.worktrees/pool-2"]);
+        assert_eq!(pool.setup_inputs, ["Cargo.lock"]);
+        assert_eq!(cfg.projects[1].dispatch.pool, None, "a pool that made no worktree yet");
+        let named = cfg.projects[2].dispatch.pool.as_ref().unwrap();
+        assert_eq!(named.worktrees, ["/n-tool"], "a pool that names its worktrees stays");
     }
 
     #[test]
@@ -1952,6 +2079,7 @@ mod tests {
                     agent_session_id: None,
                     closed_at: None,
                     title: None,
+                    item: None,
                 }],
                 worktrees: vec![Worktree {
                     id: "primary".into(),

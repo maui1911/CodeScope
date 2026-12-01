@@ -2754,7 +2754,6 @@ impl Sidebar {
             worktree_path: wt.path.clone(),
             display_label,
             teardown_command: project.dispatch.teardown_command.clone(),
-            pool_index: wt.pool,
         })
     }
 
@@ -6364,8 +6363,6 @@ struct WorktreeRemoveContext {
     display_label: String,
     /// The project's teardown command, for a default branch without a teardown script.
     teardown_command: Option<String>,
-    /// The pool worktree's number (ADR-0033), when it is one.
-    pool_index: Option<u32>,
 }
 
 /// Remove the empty folder git can leave behind when Windows still holds it, as it can right
@@ -6396,7 +6393,6 @@ async fn tear_down_before_removal(
     let repo = std::path::PathBuf::from(&ctx.project_path);
     let wt_path = std::path::PathBuf::from(&ctx.worktree_path);
     let command = ctx.teardown_command.clone();
-    let pool_index = ctx.pool_index;
     let torn_down = cx
         .background_spawn(async move {
             if unless_dirty && codescope_core::git::is_dirty(&wt_path).unwrap_or(true) {
@@ -6405,7 +6401,6 @@ async fn tear_down_before_removal(
             let teardown = Teardown {
                 remote: None,
                 command: command.as_deref(),
-                pool_index,
             };
             run_teardown(&repo, &wt_path, teardown)
         })

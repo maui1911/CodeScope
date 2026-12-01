@@ -45,13 +45,19 @@ const SKILL_FOLDERS: [&str; 6] = [
     ".opencode",
     ".github",
 ];
-const EXCLUDED_FILES: [&str; 9] = [
+const EXCLUDED_FILES: [&str; 15] = [
     "/.codescope/dispatch.md",
     "/.codescope/findings.md",
     "/.codescope/reply.md",
     "/.codescope/setup.log",
     "/.codescope/.setup.ps1",
     "/.codescope/.setup.sh",
+    "/.codescope/take.log",
+    "/.codescope/.take.ps1",
+    "/.codescope/.take.sh",
+    "/.codescope/leave.log",
+    "/.codescope/.leave.ps1",
+    "/.codescope/.leave.sh",
     "/.codescope/teardown.log",
     "/.codescope/.teardown.ps1",
     "/.codescope/.teardown.sh",
@@ -290,7 +296,7 @@ pub enum Hold {
     OtherProgram,
     /// The drive of the item's worktree has `free` bytes, less than a start needs.
     LowDiskSpace { free: u64, place: String },
-    /// Every worktree of the project's pool (ADR-0033) is busy, and the pool is full.
+    /// Every worktree the project names for its dispatches (ADR-0038) is busy.
     NoFreeWorktree,
 }
 
@@ -1317,9 +1323,13 @@ pub(crate) fn linked_part(worktree: &Path, relative: &str) -> Option<PathBuf> {
 pub enum Folder {
     /// One of its own: new, or already on its branch.
     Own,
-    /// A pool worktree (ADR-0033): new, or taken from the item it was on. That passes only
-    /// without changes or files git doesn't ignore; the local branch is checked out as it is.
+    /// A pool worktree (ADR-0038), which must be there: taken from the item it was on, which
+    /// passes only without changes or files git doesn't ignore. The local branch is checked
+    /// out as it is.
     Pool,
+    /// A parked item's own, new or taken like a pool worktree; the local branch is checked out
+    /// as it is.
+    Parked,
 }
 
 /// Create a dispatch's worktree at `path` on `branch`, from `remote`'s own default branch,
@@ -1546,8 +1556,8 @@ fn add_worktree_from(
     base_name: &str,
     folder: Folder,
 ) -> Result<()> {
-    if folder == Folder::Pool {
-        return take_pool_worktree(repo, path, branch, base, base_name);
+    if folder != Folder::Own {
+        return take_pool_worktree(repo, path, branch, base, base_name, folder);
     }
     let local = format!("refs/heads/{branch}");
     let held_here = path.exists() && is_worktree_on(repo, path, branch);
@@ -1592,10 +1602,14 @@ fn take_pool_worktree(
     branch: &str,
     base: &str,
     base_name: &str,
+    folder: Folder,
 ) -> Result<()> {
     let local = format!("refs/heads/{branch}");
     let has_local = ref_exists(repo, &local);
     if !path.exists() {
+        if folder == Folder::Pool {
+            bail!("{} is gone, so it can't take the item", path.display());
+        }
         let path_arg = path.to_string_lossy();
         if has_local {
             run_git(repo, &["worktree", "add", "--quiet", &path_arg, branch])?;
@@ -3668,20 +3682,30 @@ mod tests {
     fn excludes_the_handover_files_once() {
         let existing = "# git ls-files\n*.log";
         let added = handover_exclude_lines(existing).unwrap();
-        let all = "/.codescope/dispatch.md\n/.codescope/findings.md\n/.codescope/reply.md\n\
-                   /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
-                   /.codescope/teardown.log\n/.codescope/.teardown.ps1\n\
-                   /.codescope/.teardown.sh\n";
+        let all = ALL_EXCLUDED;
         assert_eq!(added, format!("\n{all}"));
         assert_eq!(handover_exclude_lines(&format!("{existing}{added}")), None);
+        let before_the_take = "/.codescope/dispatch.md\n/.codescope/findings.md\n\
+                               /.codescope/reply.md\n/.codescope/setup.log\n\
+                               /.codescope/.setup.ps1\n/.codescope/.setup.sh\n";
         assert_eq!(
-            handover_exclude_lines("/.codescope/dispatch.md\n/.codescope/findings.md\n").unwrap(),
-            "/.codescope/reply.md\n/.codescope/setup.log\n/.codescope/.setup.ps1\n\
-             /.codescope/.setup.sh\n/.codescope/teardown.log\n/.codescope/.teardown.ps1\n\
-             /.codescope/.teardown.sh\n"
+            handover_exclude_lines(before_the_take).unwrap(),
+            "/.codescope/take.log\n/.codescope/.take.ps1\n/.codescope/.take.sh\n\
+             /.codescope/leave.log\n/.codescope/.leave.ps1\n/.codescope/.leave.sh\n\
+             /.codescope/teardown.log\n/.codescope/.teardown.ps1\n/.codescope/.teardown.sh\n",
+            "a worktree set up before the take, leave and teardown gets only their lines"
         );
         assert_eq!(handover_exclude_lines("").unwrap(), all);
     }
+
+    const ALL_EXCLUDED: &str = "/.codescope/dispatch.md\n/.codescope/findings.md\n\
+                                /.codescope/reply.md\n/.codescope/setup.log\n\
+                                /.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
+                                /.codescope/take.log\n/.codescope/.take.ps1\n\
+                                /.codescope/.take.sh\n/.codescope/leave.log\n\
+                                /.codescope/.leave.ps1\n/.codescope/.leave.sh\n\
+                                /.codescope/teardown.log\n/.codescope/.teardown.ps1\n\
+                                /.codescope/.teardown.sh\n";
 
     #[test]
     fn excluding_the_handover_files_keeps_the_lines_already_there() {
@@ -3693,12 +3717,8 @@ mod tests {
         std::fs::write(&exclude, "*.log").unwrap();
         exclude_handover_files(repo).unwrap();
         exclude_handover_files(repo).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&exclude).unwrap(),
-            "*.log\n/.codescope/dispatch.md\n/.codescope/findings.md\n/.codescope/reply.md\n\
-             /.codescope/setup.log\n/.codescope/.setup.ps1\n/.codescope/.setup.sh\n\
-             /.codescope/teardown.log\n/.codescope/.teardown.ps1\n/.codescope/.teardown.sh\n"
-        );
+        let expected = format!("*.log\n{ALL_EXCLUDED}");
+        assert_eq!(std::fs::read_to_string(&exclude).unwrap(), expected);
     }
 
     fn git(cwd: &Path, args: &[&str]) {
@@ -4359,6 +4379,10 @@ mod tests {
         (upstream, repo)
     }
 
+    fn made_by_hand(repo: &Path, path: &Path) {
+        git(repo, &["worktree", "add", "--quiet", "--detach", &path.to_string_lossy()]);
+    }
+
     fn checked_out(worktree: &Path) -> String {
         let output = run_git(worktree, &["symbolic-ref", "--short", "HEAD"]).unwrap();
         String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -4371,7 +4395,8 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let (upstream, repo) = pool_repository(dir.path());
-        let pool = dir.path().join("repo.worktrees").join("pool-1");
+        let pool = dir.path().join("tool-a");
+        made_by_hand(&repo, &pool);
         add_dispatch_worktree(&repo, &pool, "1-first", "origin", Folder::Pool).unwrap();
         assert_eq!(checked_out(&pool), "1-first");
         exclude_handover_files(&pool).unwrap();
@@ -4405,7 +4430,8 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let (_, repo) = pool_repository(dir.path());
-        let pool = dir.path().join("repo.worktrees").join("pool-1");
+        let pool = dir.path().join("tool-a");
+        made_by_hand(&repo, &pool);
         add_dispatch_worktree(&repo, &pool, "1-first", "origin", Folder::Pool).unwrap();
         std::fs::create_dir_all(pool.join("src")).unwrap();
         std::fs::write(pool.join("src").join("new.rs"), "fn main() {}").unwrap();
@@ -4417,11 +4443,17 @@ mod tests {
         assert!(pool.join("src").join("new.rs").exists());
         assert!(!ref_exists(&repo, "refs/heads/2-second"));
 
-        let foreign = dir.path().join("repo.worktrees").join("pool-2");
+        let foreign = dir.path().join("tool-b");
         std::fs::create_dir_all(&foreign).unwrap();
         let err = add_dispatch_worktree(&repo, &foreign, "2-second", "origin", Folder::Pool)
             .unwrap_err();
         assert!(err.to_string().contains("isn't a worktree"), "{err:#}");
+
+        let gone = dir.path().join("tool-c");
+        let err = add_dispatch_worktree(&repo, &gone, "2-second", "origin", Folder::Pool)
+            .unwrap_err();
+        assert!(err.to_string().contains("is gone"), "{err:#}");
+        assert!(!gone.exists(), "a pool worktree is never made");
     }
 
     #[test]
@@ -4431,8 +4463,9 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let (upstream, repo) = pool_repository(dir.path());
-        let root = dir.path().join("repo.worktrees");
-        let (one, two) = (root.join("pool-1"), root.join("pool-2"));
+        let (one, two) = (dir.path().join("tool-a"), dir.path().join("tool-b"));
+        made_by_hand(&repo, &one);
+        made_by_hand(&repo, &two);
         add_dispatch_worktree(&repo, &one, "1-first", "origin", Folder::Pool).unwrap();
         git(&one, &["commit", "--allow-empty", "-m", "its own work", "-q"]);
         let own = head(&one, "HEAD");
@@ -4450,9 +4483,34 @@ mod tests {
         forget_findings_aside(&repo, "2-second").unwrap();
         git(&repo, &["worktree", "remove", "--force", &two.to_string_lossy()]);
         add_dispatch_worktree(&repo, &one, "1-first", "origin", Folder::Pool).unwrap();
-        assert!(!one.join(FINDINGS_FILE).exists(), "they went along to pool-2");
+        assert!(!one.join(FINDINGS_FILE).exists(), "they went along to tool-b");
         add_dispatch_worktree(&repo, &one, "2-second", "origin", Folder::Pool).unwrap();
         forget_findings_aside(&repo, "1-first").unwrap();
         assert!(!findings_aside(&repo, "1-first").unwrap().exists());
+    }
+
+    #[test]
+    fn a_parked_item_goes_on_in_a_new_worktree_of_its_own_with_its_commits() {
+        if no_window_command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, repo) = pool_repository(dir.path());
+        let tool = dir.path().join("tool-a");
+        made_by_hand(&repo, &tool);
+        add_dispatch_worktree(&repo, &tool, "1-first", "origin", Folder::Pool).unwrap();
+        git(&tool, &["commit", "--allow-empty", "-m", "its own work", "-q"]);
+        let own = head(&tool, "HEAD");
+        exclude_handover_files(&tool).unwrap();
+        write_task_file(&tool, "# Research\n").unwrap();
+        std::fs::write(tool.join(FINDINGS_FILE), "## Cause\n").unwrap();
+        git(&upstream, &["commit", "--allow-empty", "-m", "two", "-q"]);
+        add_dispatch_worktree(&repo, &tool, "2-second", "origin", Folder::Pool).unwrap();
+
+        let own_folder = dir.path().join("repo.worktrees").join("1-first");
+        add_dispatch_worktree(&repo, &own_folder, "1-first", "origin", Folder::Parked).unwrap();
+        assert_eq!(checked_out(&own_folder), "1-first");
+        assert_eq!(head(&own_folder, "HEAD"), own, "its commits stay as they are");
+        assert!(own_folder.join(FINDINGS_FILE).exists(), "its findings come along");
     }
 }

@@ -15,10 +15,11 @@ Work through the steps in order. Each one links to the page or section that cove
 3. [Add the board](add-a-board.md#add-the-board), [add its missing columns](add-a-board.md#add-the-missing-columns)
    and [check its workflows](add-a-board.md#check-the-boards-workflows).
 4. Add a [setup script](project-settings.md#add-a-setup-script-to-the-repository) that installs what
-   a fresh worktree needs, and make git ignore what it creates. For a
-   [pool of worktrees](project-settings.md#keep-a-pool-of-worktrees), make it safe to run again in
-   a set-up worktree, and give each pool worktree its own database name or ports, based on
-   `CODESCOPE_POOL_INDEX`.
+   a fresh worktree needs, and make git ignore what it creates. For
+   [worktrees you already have](project-settings.md#dispatch-into-worktrees-you-already-have), make
+   it safe to run again in a set-up worktree. Add
+   [take and leave scripts](project-settings.md#run-a-script-each-time-an-item-takes-a-worktree)
+   when an item needs more than its branch, such as a database with its migrations.
 5. [Write instructions for the agent](#write-instructions-for-the-agent).
 6. [Let the agent run and test the app](#let-the-agent-run-and-test-the-app).
 7. [Run checks on pull requests](#run-checks-on-pull-requests).
@@ -203,9 +204,9 @@ it and from the answers in the task. Write the test first. Commit in small steps
 
 | Where | Reaches | Such as |
 | --- | --- | --- |
-| The repository | Everyone who clones it, and every worktree a dispatch makes from it | `CLAUDE.md`, `AGENTS.md`, `.claude/skills/<name>/SKILL.md`, `.claude/settings.json`, `.codescope/setup.ps1`, `.codescope/setup.sh`, `.github/workflows/`, `.github/ISSUE_TEMPLATE/` |
+| The repository | Everyone who clones it, and every worktree a dispatch makes from it | `CLAUDE.md`, `AGENTS.md`, `.claude/skills/<name>/SKILL.md`, `.claude/settings.json`, `.codescope/setup.ps1`, `.codescope/setup.sh`, `.codescope/take.ps1`, `.codescope/leave.sh` and the like, `.github/workflows/`, `.github/ISSUE_TEMPLATE/` |
 | Your home folder | Only you, in every repository | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/SKILL.md`, `~/.claude/settings.json`, the plugins you installed |
-| CodeScope's settings | Only you, in that project | The setup command, the agent per phase, the skill names and the reviewers. See [Settings](../reference/settings.md). |
+| CodeScope's settings | Only you, in that project | The setup, take and leave commands, their minutes, the worktrees to take turns in, the agent per phase, the skill names and the reviewers. See [Settings](../reference/settings.md). |
 
 Put what the board needs in the repository. A teammate's CodeScope, or another tool on the same
 board, sees only what is there. Keep personal preferences in your home folder. When a skill exists
@@ -222,8 +223,8 @@ review rounds on this repository run CodeScope's own work.
 
 A dispatch's worktree starts from the remote's default branch, fetched when the round starts, and
 the agent reads the instructions file, the skills and `.claude/settings.json` from that worktree.
-CodeScope always takes the setup script from the default branch. So merge each of these files into
-the default branch before you start an item that needs them.
+CodeScope always takes the setup, take and leave scripts from the default branch. So merge each of
+these files into the default branch before you start an item that needs them.
 
 `.claude/settings.local.json` never reaches a worktree, because git ignores it.
 

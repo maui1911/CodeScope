@@ -3621,6 +3621,7 @@ impl AppShell {
                 agent_session_id: None,
                 closed_at: None,
                 title: None,
+                item: None,
             };
             match SessionManager::open(&mut self.projects, project_id, session, &now_iso8601()) {
                 Ok(_) => {
@@ -3677,6 +3678,7 @@ impl AppShell {
             agent_session_id: None,
             closed_at: None,
             title: None,
+            item: None,
         };
         match SessionManager::open(&mut self.projects, &project_id, session, &now_iso8601()) {
             Ok(_) => {

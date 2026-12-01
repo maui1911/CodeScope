@@ -237,16 +237,16 @@ The card shows the line of the round that started.
 
 `Waits for a free worktree`
 
-- **Means:** the project keeps a pool of worktrees, and every one of them is busy. A pool worktree
-  is busy while the round of the item that holds it runs, while something works in one of its tabs,
-  and while it has uncommitted changes. The pool already has as many worktrees as its size. Repairs
-  and replies to review comments for an item whose pool worktree went to another item wait the same
-  way.
-- **Next:** it starts at a board read once a pool worktree is free. It takes the worktree it held
+- **Means:** the project's dispatches take turns in worktrees you named, and every one of them is
+  busy. A named worktree is busy while the round of the item that holds it runs, while something
+  works in one of its tabs, while it has changes or files git doesn't ignore, while a tab you
+  opened or a Claude Code you started is on it, and while its folder is gone. Repairs and replies
+  to review comments for an item whose worktree went to another item wait the same way.
+- **Next:** it starts at a board read once a named worktree is free. It takes the worktree it held
   last when that one is free, so its session goes on.
-- **You can:** wait, commit or discard the changes in a pool worktree that holds some, or raise the
-  pool's size in *Project settings…*. See
-  [Keep a pool of worktrees](../how-to/project-settings.md#keep-a-pool-of-worktrees).
+- **You can:** wait, close your own tabs on a named worktree, commit or discard the changes in one
+  that holds some, or name another worktree in *Project settings…*. See
+  [Dispatch into worktrees you already have](../how-to/project-settings.md#dispatch-into-worktrees-you-already-have).
 
 ### Pull request open elsewhere
 
@@ -342,7 +342,8 @@ are open for it: add one to the board to work on it`
 
 - **Means:** CodeScope creates or reuses the worktree, checks on GitHub that the item is still in
   its trigger column, hands the task to the session, assigns the item to you if nobody is and moves
-  it to its progress column.
+  it to its progress column. In a worktree another item held, that item's leave runs first, with
+  its output in `.codescope/leave.log`.
 - **Next:** the round's own line, such as [Research runs](#research-runs).
 - **You can:** wait.
 
@@ -350,20 +351,22 @@ are open for it: add one to the board to work on it`
 
 `Setting up its worktree for research…` (or another round)
 
-- **Means:** the repository's setup script, or the project's setup command, runs in the new
-  worktree before the session gets its task. Its output goes to `.codescope/setup.log`.
-- **Next:** the round starts when the setup ends well, unless someone moved the item meanwhile:
-  see [Moved during setup](#moved-during-setup). A setup that fails, or runs longer than 30
-  minutes, stops the round.
-- **You can:** read `.codescope/setup.log` in the worktree. See
+- **Means:** CodeScope gets the worktree ready before the session gets its task. The repository's
+  setup script, or the project's setup command, runs in a new worktree, or where what it depends
+  on changed. Then the take runs for this item. Their output goes to `.codescope/setup.log` and
+  `.codescope/take.log`.
+- **Next:** the round starts when they end well, unless someone moved the item meanwhile: see
+  [Moved during setup](#moved-during-setup). One that fails, or runs longer than the project's
+  minutes (30 by default), stops the round.
+- **You can:** read the logs in the worktree. See
   [Set up a project for dispatch](../how-to/project-settings.md).
 
 ### Couldn't start
 
 `Couldn't start: <what went wrong>`, or `Couldn't start: <what went wrong> · tries again at 14:32`
 
-- **Means:** the round failed to start, for example because the setup failed, git couldn't create
-  the worktree or `gh` refused a step. Of a failed git command the card shows the command and the
+- **Means:** the round failed to start, for example because the setup, the take or the leave
+  failed, git couldn't create the worktree or `gh` refused a step. Of a failed git command the card shows the command and the
   line where git says what went wrong. The toast *Couldn't start #N* says the same. When the message
   is longer, the drawer shows all of it under *What went wrong*. The worktree stays.
 - **Next:** when CodeScope couldn't reach the remote, or the same worktree was still being created,
@@ -778,12 +781,12 @@ write access, goes into the session.
 
 - **Means:** someone moved a dispatched item to Todo, by hand or with *Move back to Todo* in the
   drawer. CodeScope sends nothing more into its session, posts nothing for it and rings nothing.
-  The tab and the worktree stay. In a pool, another item can take the worktree meanwhile; then
-  its tab closes and only its branch stays.
+  The tab and the worktree stay. In worktrees you named, another item can take the worktree
+  meanwhile; then its tab closes and only its branch stays.
 - **Next:** nothing.
-- **You can:** move it to Research or Ready to go on, in the same worktree. In a pool it goes on in
-  its last pool worktree when that one is free, else in another free one, and its session resumes
-  only in the worktree it ran in.
+- **You can:** move it to Research or Ready to go on, in the same worktree. In worktrees you named
+  it goes on in the one it held last when that one is free, else in another free one, and its
+  session resumes only in the worktree it ran in.
 
 ## Cleanup
 

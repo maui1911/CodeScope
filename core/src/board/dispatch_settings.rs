@@ -1,15 +1,21 @@
-//! What a project sets for the dispatches on it (ADR-0027): the skill each round runs, the setup
-//! and teardown commands for a repository whose default branch has no such script, the agent
-//! each phase runs, who reviews the pull requests and whether its dispatches share a pool of
-//! worktrees (ADR-0033). Kept on the project in `projects.json`, empty by default.
+//! What a project sets for the dispatches on it (ADR-0027): the skill each round runs, the setup,
+//! take, leave and teardown commands for a repository whose default branch has no such script,
+//! the agent each phase runs, who reviews the pull requests and whether its dispatches take turns
+//! in worktrees it already has (ADR-0038). Kept on the project in `projects.json`, empty by
+//! default.
+
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::dispatch::Round;
+use super::setup::TakeLeave;
 
 /// The skill a repair runs unless the project names another.
 pub const REPAIR_SKILL: &str = "repair";
+/// How many minutes the setup, take and leave may each run unless the project sets another.
+pub const DEFAULT_SETUP_MINUTES: u32 = 30;
 
 /// What a project sets for its dispatches; left empty, dispatches run as without it. A value of
 /// a shape this build can't read counts as not set.
@@ -38,29 +44,35 @@ pub struct DispatchSettings {
     /// review: GitHub logins, and teams as `org/team`.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
     pub reviewers: Vec<String>,
-    /// Set when the dispatches take turns in a pool of worktrees instead of a new worktree per
-    /// item (ADR-0033).
+    /// Set when the dispatches take turns in worktrees the project already has instead of a new
+    /// worktree per item (ADR-0038).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
     pub pool: Option<WorktreePool>,
+    /// Runs in a worktree each time an item takes it, after its branch is checked out, when the
+    /// default branch has no take script.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
+    pub take_command: Option<String>,
+    /// Runs in a worktree before another item takes it and at cleanup, when the default branch
+    /// has no leave script.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
+    pub leave_command: Option<String>,
+    /// Minutes the setup, take and leave may each run before they are stopped; unset or 0 is
+    /// [`DEFAULT_SETUP_MINUTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "or_default")]
+    pub setup_minutes: Option<u32>,
 }
 
-/// A project's pool of worktrees (ADR-0033).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A project's pool (ADR-0038): worktrees it already has, which its dispatches take turns in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreePool {
-    /// How many pool worktrees the project has at most; 0 counts as 1.
-    pub size: u32,
+    /// The pool worktrees' folders, in the order a round tries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
+    pub worktrees: Vec<String>,
     /// Files and folders, relative to the repository, whose change at a pool worktree's commit
     /// runs its setup again, such as `Cargo.lock`.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "or_default")]
     pub setup_inputs: Vec<String>,
-}
-
-impl WorktreePool {
-    /// How many pool worktrees the project has at most, at least 1.
-    pub fn size(&self) -> u32 {
-        self.size.max(1)
-    }
 }
 
 /// Agents a project sets per phase, by their id in the agent list; `None` or an empty id runs
@@ -152,6 +164,24 @@ impl DispatchSettings {
     /// The skill a repair runs on this project.
     pub fn repair_skill(&self) -> &str {
         chosen(&self.skills.repair, REPAIR_SKILL)
+    }
+
+    /// How long the setup, take and leave may each run on this project.
+    pub fn setup_limit(&self) -> Duration {
+        let minutes = self.setup_minutes.filter(|minutes| *minutes > 0);
+        Duration::from_secs(u64::from(minutes.unwrap_or(DEFAULT_SETUP_MINUTES)) * 60)
+    }
+
+    /// The take and leave commands this project sets, with how long each may run.
+    pub fn take_leave(&self) -> TakeLeave {
+        let command = |set: &Option<String>| {
+            set.as_deref().map(str::trim).filter(|command| !command.is_empty()).map(String::from)
+        };
+        TakeLeave {
+            take: command(&self.take_command),
+            leave: command(&self.leave_command),
+            limit: self.setup_limit(),
+        }
     }
 
     /// The id of the agent that runs `round` on this project, when the project names one; a
@@ -360,26 +390,54 @@ mod tests {
         assert_eq!(serde_json::from_str::<DispatchSettings>(&json).unwrap(), reviewers);
         let pool = DispatchSettings {
             pool: Some(WorktreePool {
-                size: 2,
+                worktrees: vec!["D:/tool/a".into(), "D:/tool/b".into()],
                 setup_inputs: vec!["Cargo.lock".into()],
             }),
+            take_command: Some("./tool.ps1 up".into()),
+            leave_command: Some("./tool.ps1 down".into()),
+            setup_minutes: Some(90),
             ..DispatchSettings::default()
         };
         let json = serde_json::to_string(&pool).unwrap();
-        assert_eq!(json, r#"{"pool":{"size":2,"setupInputs":["Cargo.lock"]}}"#);
+        let expected = concat!(
+            r#"{"pool":{"worktrees":["D:/tool/a","D:/tool/b"],"setupInputs":["Cargo.lock"]},"#,
+            r#""takeCommand":"./tool.ps1 up","leaveCommand":"./tool.ps1 down","setupMinutes":90}"#
+        );
+        assert_eq!(json, expected);
         assert_eq!(serde_json::from_str::<DispatchSettings>(&json).unwrap(), pool);
     }
 
     #[test]
     fn a_pool_this_build_can_t_read_counts_as_a_new_worktree_per_item() {
-        for json in [r#"{"pool":3}"#, r#"{"pool":{"setupInputs":[]}}"#, r#"{"pool":null}"#] {
+        for json in [r#"{"pool":3}"#, r#"{"pool":null}"#, r#"{"pool":"tool-a"}"#] {
             let settings = serde_json::from_str::<DispatchSettings>(json).unwrap();
             assert_eq!(settings.pool, None, "{json}");
         }
-        let bare = serde_json::from_str::<DispatchSettings>(r#"{"pool":{"size":0}}"#).unwrap();
-        let pool = bare.pool.unwrap();
-        assert!(pool.setup_inputs.is_empty());
-        assert_eq!(pool.size(), 1, "0 counts as 1");
+        let sized = r#"{"pool":{"size":3,"setupInputs":["Cargo.lock"]}}"#;
+        let pool = serde_json::from_str::<DispatchSettings>(sized).unwrap().pool.unwrap();
+        assert!(pool.worktrees.is_empty(), "a pool of N from before names no worktrees yet");
+        assert_eq!(pool.setup_inputs, ["Cargo.lock"]);
+    }
+
+    #[test]
+    fn the_setup_take_and_leave_stop_after_the_project_s_minutes() {
+        let thirty = Duration::from_secs(30 * 60);
+        assert_eq!(DispatchSettings::default().setup_limit(), thirty);
+        let zero = DispatchSettings {
+            setup_minutes: Some(0),
+            ..DispatchSettings::default()
+        };
+        assert_eq!(zero.setup_limit(), thirty, "0 counts as unset");
+        let long = DispatchSettings {
+            setup_minutes: Some(120),
+            take_command: Some("  ./tool.ps1 up ".into()),
+            leave_command: Some(" \n ".into()),
+            ..DispatchSettings::default()
+        };
+        let take_leave = long.take_leave();
+        assert_eq!(take_leave.limit, Duration::from_secs(120 * 60));
+        assert_eq!(take_leave.take.as_deref(), Some("./tool.ps1 up"));
+        assert_eq!(take_leave.leave, None, "a blank command is none");
     }
 
     #[test]

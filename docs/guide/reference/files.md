@@ -11,6 +11,10 @@ The files CodeScope and the agent use in a dispatch's worktree, and in CodeScope
 | `.codescope/reply.md` | the agent, in a review round or after a forwarded comment | CodeScope | A reply that CodeScope posts on the pull request, and then removes. |
 | `.codescope/setup.log` | the setup | you | The output of the setup script or the setup command. |
 | `.codescope/.setup.ps1`, `.codescope/.setup.sh` | CodeScope | PowerShell or `sh` | The copy of the setup script that runs. |
+| `.codescope/take.log` | the take | you | The output of the take script or the take command. |
+| `.codescope/.take.ps1`, `.codescope/.take.sh` | CodeScope | PowerShell or `sh` | The copy of the take script that runs. |
+| `.codescope/leave.log` | the leave | you | The output of the leave script or the leave command. |
+| `.codescope/.leave.ps1`, `.codescope/.leave.sh` | CodeScope | PowerShell or `sh` | The copy of the leave script that runs. |
 | `.codescope/teardown.log` | the teardown | nobody | The output of the teardown script or the teardown command. It goes with the worktree, so its last lines are in the bell or the toast when the teardown fails. |
 | `.codescope/.teardown.ps1`, `.codescope/.teardown.sh` | CodeScope | PowerShell or `sh` | The copy of the teardown script that runs. |
 
@@ -29,14 +33,17 @@ spells the shape out for the agent, and the [board protocol](../../board-protoco
 | --- | --- |
 | `.codescope/setup.ps1` | The setup script on Windows. Runs with PowerShell in each new worktree before the agent starts. |
 | `.codescope/setup.sh` | The setup script on macOS and Linux. Runs with `sh -e`, or with the interpreter its shebang names. |
+| `.codescope/take.ps1`, `.codescope/take.sh` | The take script. Runs each time an item takes a worktree, after the setup. |
+| `.codescope/leave.ps1`, `.codescope/leave.sh` | The leave script. Runs before the next item takes the worktree, and at the item's cleanup. |
 | `.codescope/teardown.ps1` | The teardown script on Windows. Runs with PowerShell right before a worktree where a setup ran is removed. |
 | `.codescope/teardown.sh` | The teardown script on macOS and Linux. Runs as the setup script does. |
 
-The setup script always comes from the remote's default branch, never from the item's branch, so a
-pull request can't change what runs on your computer. It runs with `CODESCOPE_PROJECT` and
-`CODESCOPE_WORKTREE` set. A worktree that already ran the same script at the same commit doesn't
-run it again. What the script makes should be ignored by git, or cleanup keeps the worktree for
-it. See [Set up a project for dispatch](../how-to/project-settings.md).
+These scripts always come from the remote's default branch, never from the item's branch, so a
+pull request can't change what runs on your computer. They run with `CODESCOPE_PROJECT` and
+`CODESCOPE_WORKTREE` set; the take and the leave also get the item. A worktree that already ran
+the same setup script at the same commit doesn't run it again. What the scripts make should be
+ignored by git, or cleanup keeps the worktree for it. See
+[Set up a project for dispatch](../how-to/project-settings.md).
 
 The teardown script comes from the default branch too, with the same variables set, and runs in
 the worktree while it is still there, so it can read the worktree's own files, such as a `.env`.

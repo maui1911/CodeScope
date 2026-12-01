@@ -564,6 +564,23 @@ impl SessionManager {
         Err(anyhow!("session '{session_id}' not found"))
     }
 
+    /// Note that the dispatch of board item `item_id` reached the tab of row `session_id`, so a
+    /// pool worktree knows the tab as the item's. `false` when nothing changed or the row is gone.
+    pub fn mark_item(cfg: &mut ProjectsConfig, session_id: &str, item_id: &str) -> bool {
+        let row = cfg
+            .projects
+            .iter_mut()
+            .flat_map(|p| p.sessions.iter_mut())
+            .find(|s| s.id == session_id);
+        match row {
+            Some(row) if row.item.as_deref() != Some(item_id) => {
+                row.item = Some(item_id.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Forget the agent session a row was linked to, together with the
     /// content title that came from it — for a tab that adopted a
     /// neighbour's transcript and has to let go. Without this the row
@@ -881,6 +898,7 @@ mod tests {
             agent_session_id: None,
             closed_at: None,
             title: None,
+            item: None,
         }
     }
 
@@ -1434,6 +1452,24 @@ mod tests {
         // The user's rename is a separate field and stays untouched.
         assert!(cfg.projects[0].sessions[0].display_name.is_none());
         assert!(SessionManager::set_title(&mut cfg, "nope", "x").is_err());
+    }
+
+    #[test]
+    fn a_tab_a_dispatch_reached_names_its_item() {
+        let mut cfg = ProjectsConfig::default();
+        let mut p = make_project("p1");
+        p.sessions.push(make_session("s1", None));
+        cfg.projects.push(p);
+
+        assert!(SessionManager::mark_item(&mut cfg, "s1", "PVTI_1"));
+        assert!(!SessionManager::mark_item(&mut cfg, "s1", "PVTI_1"));
+        assert_eq!(cfg.projects[0].sessions[0].item.as_deref(), Some("PVTI_1"));
+        assert!(SessionManager::mark_item(&mut cfg, "s1", "PVTI_2"), "the item it serves now");
+        assert!(!SessionManager::mark_item(&mut cfg, "nope", "PVTI_1"));
+        let json = serde_json::to_string(&cfg.projects[0].sessions[0]).unwrap();
+        assert!(json.contains(r#""item":"PVTI_2""#), "{json}");
+        let unmarked = serde_json::to_string(&make_session("s2", None)).unwrap();
+        assert!(!unmarked.contains("item"), "{unmarked}");
     }
 
     #[test]

@@ -230,8 +230,9 @@ pub fn record_dispatch(
     }
 }
 
-/// Mark project `project_id`'s row at `path` as pool worktree `index`, first adding the row for
-/// a worktree git just created on `branch`. `false` when the project has no row there.
+/// Mark project `project_id`'s row at `path` as a pool worktree, `index` its place in the
+/// project's list from 1, first adding the row when sync didn't yet. `false` when the project
+/// has no row there.
 pub fn record_pool_worktree(
     cfg: &mut ProjectsConfig,
     project_id: &str,
@@ -259,17 +260,35 @@ pub fn park_dispatch(cfg: &mut ProjectsConfig, project_id: &str, path: &str, bra
     let Some(row) = row_at(project, path) else {
         return false;
     };
-    let pool = row.pool;
+    let worktree = Some(row.path.clone());
     let Some(dispatch) = row.dispatch.take() else {
         return false;
     };
     project.parked.retain(|parked| !same_item(&parked.dispatch, &dispatch));
     project.parked.push(ParkedDispatch {
         branch: branch.to_string(),
-        pool,
+        worktree,
         dispatch,
     });
     true
+}
+
+/// Give project `project_id`'s pool worktree at `path` back once the project's list no longer
+/// names it: its dispatch is parked on the row's branch and the row loses its mark. A dispatch
+/// with no branch to park on keeps the row and its mark. `false` when nothing changed.
+pub fn give_back(cfg: &mut ProjectsConfig, project_id: &str, path: &str) -> bool {
+    let project = cfg.projects.iter_mut().find(|p| p.id == project_id);
+    let Some(row) = project.and_then(|p| row_at(p, path)) else {
+        return false;
+    };
+    let branch = row.branch.clone();
+    let parked = branch.is_some_and(|branch| park_dispatch(cfg, project_id, path, &branch));
+    let project = cfg.projects.iter_mut().find(|p| p.id == project_id);
+    let Some(row) = project.and_then(|p| row_at(p, path)) else {
+        return parked;
+    };
+    let unmarked = row.dispatch.is_none() && row.pool.take().is_some();
+    parked || unmarked
 }
 
 /// Keep `dispatch` among project `project_id`'s parked dispatches, in place of the item's own;
@@ -588,7 +607,7 @@ mod tests {
     #[test]
     fn a_pool_worktree_passes_from_one_item_to_the_next_and_back() {
         let (mut cfg, id) = config_with_project("/repo");
-        let pool = "/repo.worktrees/pool-1";
+        let pool = "/tool-a";
         let (first, second) = (dispatch_of("PVTI_1", 1), dispatch_of("PVTI_2", 2));
         assert!(record_pool_worktree(&mut cfg, &id, pool, "1-first", 1));
         assert!(record_dispatch(&mut cfg, &id, pool, "1-first", first.clone()));
@@ -603,7 +622,7 @@ mod tests {
         assert_eq!(project.worktrees[1].branch.as_deref(), Some("2-second"));
         assert_eq!(project.parked.len(), 1);
         assert_eq!(project.parked[0].branch, "1-first");
-        assert_eq!(project.parked[0].pool, Some(1));
+        assert_eq!(project.parked[0].worktree.as_deref(), Some(pool));
         assert_eq!(project.parked[0].dispatch, first);
 
         let kept = WorktreeDispatch {
@@ -624,7 +643,7 @@ mod tests {
     #[test]
     fn a_pool_dispatch_whose_work_ended_is_forgotten_but_its_worktree_stays() {
         let (mut cfg, id) = config_with_project("/repo");
-        let pool = "/repo.worktrees/pool-1";
+        let pool = "/tool-a";
         let (first, second) = (dispatch_of("PVTI_1", 1), dispatch_of("PVTI_2", 2));
         record_pool_worktree(&mut cfg, &id, pool, "1-first", 1);
         record_dispatch(&mut cfg, &id, pool, "1-first", first.clone());
@@ -637,6 +656,25 @@ mod tests {
         let row = &cfg.projects[0].worktrees[1];
         assert_eq!((row.dispatch.as_ref(), row.pool), (None, Some(1)));
         assert!(!forget_pool_dispatch(&mut cfg, &id, &second));
+    }
+
+    #[test]
+    fn a_worktree_taken_off_the_list_goes_back_with_its_holder_parked() {
+        let (mut cfg, id) = config_with_project("/repo");
+        let tool = "/tool-a";
+        let first = dispatch_of("PVTI_1", 1);
+        record_pool_worktree(&mut cfg, &id, tool, "1-first", 1);
+        record_dispatch(&mut cfg, &id, tool, "1-first", first.clone());
+
+        assert!(give_back(&mut cfg, &id, tool));
+        let project = &cfg.projects[0];
+        let row = &project.worktrees[1];
+        assert_eq!((row.dispatch.as_ref(), row.pool), (None, None));
+        assert_eq!(project.parked.len(), 1);
+        assert_eq!(project.parked[0].branch, "1-first");
+        assert_eq!(project.parked[0].dispatch, first);
+        assert!(!give_back(&mut cfg, &id, tool), "nothing left to give back");
+        assert!(!give_back(&mut cfg, &id, "/elsewhere"));
     }
 
     #[test]

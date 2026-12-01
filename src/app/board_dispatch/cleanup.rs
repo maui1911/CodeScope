@@ -1,21 +1,24 @@
-//! Cleanup (ADR-0027): once the work of a dispatch ended and its session is done, its tabs close
-//! and its worktree and branch go, unless something there is its own; then the row says why. A
-//! pool worktree (ADR-0033) stays for the next item; only the branch goes.
+//! Cleanup (ADR-0027): once the work of a dispatch ended and its session is done, its tabs close,
+//! its leave runs and its worktree and branch go, unless something there is its own; then the row
+//! says why. A pool worktree (ADR-0038) stays for the next item; only the branch goes, and only
+//! the tabs its dispatch opened close.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use codescope_core::board::ItemKind;
 use codescope_core::board::cleanup::{
-    Dispatched, Ended, Kept, clean_up, clean_up_in_pool, ended, kept, remove_linked_branch,
+    Dispatched, Ended, Kept, branch_left, clean_up, clean_up_in_pool, ended, kept,
+    remove_linked_branch,
 };
 use codescope_core::board::attention::Attention;
 use codescope_core::board::dispatch::{Hold, WorktreeDispatch, projects_for_repository};
-use codescope_core::board::setup::{Teardown, run_teardown};
+use codescope_core::board::setup::{Teardown, run_leave, run_teardown};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::projects::ProjectsConfig;
-use codescope_core::worktree_create::forget_pool_dispatch;
+use codescope_core::worktree_create::{forget_pool_dispatch, give_back};
 use gpui::{App, AppContext as _, AsyncApp, Context, Window};
 
 use crate::guide::CardState;
@@ -54,7 +57,7 @@ struct Target {
     teardown_command: Option<String>,
 }
 
-/// How a dispatch in a pool (ADR-0033) is cleaned up.
+/// How a dispatch in a pool (ADR-0038) is cleaned up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InPool {
     /// It holds the pool worktree at the target's path, which stays.
@@ -68,6 +71,7 @@ struct Swept {
     target: Target,
     found: anyhow::Result<Option<Kept>>,
     on_remote: anyhow::Result<()>,
+    branch_left: bool,
     torn_down: anyhow::Result<()>,
 }
 
@@ -85,6 +89,78 @@ impl AppShell {
             };
             self.clean_up_dispatch(target, &record, ended, window, cx);
         }
+        self.give_back_worktrees(window, cx);
+    }
+
+    /// Give back each worktree a dispatch took as a pool worktree that its project no longer
+    /// names, once no round of its holder runs and nothing works in that dispatch's tabs: those
+    /// tabs close, the leave runs, the holder is parked and the row loses its mark (ADR-0038). A
+    /// failed leave tries again after a minute.
+    fn give_back_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &self.board.dispatch;
+        let mut due = Vec::new();
+        for project in &self.current_projects(cx).projects {
+            let named = project.dispatch.pool.as_ref().map_or(&[][..], |pool| &pool.worktrees);
+            for wt in project.worktrees.iter().filter(|wt| wt.pool.is_some()) {
+                let listed = named.iter().any(|named| paths_match(named, &wt.path));
+                let waiting = state.giving_back.get(&wt.path).is_some_and(|failed| {
+                    failed.is_none_or(|at| at.elapsed() < CHECK_EVERY)
+                });
+                let busy = wt.dispatch.as_ref().is_some_and(|record| self.round_runs(record));
+                if listed || waiting || busy || !self.tabs_out_of_the_way(Path::new(&wt.path), cx)
+                {
+                    continue;
+                }
+                let remote = wt.dispatch.as_ref().and_then(|record| {
+                    projects_for_repository(&state.remotes, &record.repository)
+                        .into_iter()
+                        .find(|(remotes, _)| remotes.project_id == project.id)
+                        .map(|(_, remote)| remote.to_string())
+                });
+                let take_leave = project.dispatch.take_leave();
+                let repo = PathBuf::from(&project.path);
+                due.push((project.id.clone(), repo, wt.path.clone(), remote, take_leave));
+            }
+        }
+        for (project_id, repo, path, remote, take_leave) in due {
+            let told = self.board.dispatch.giving_back.insert(path.clone(), None).is_some();
+            let worktree = PathBuf::from(&path);
+            let processes = self.tab_processes(&worktree, cx);
+            self.close_tabs_on(&worktree, window, cx);
+            cx.spawn(async move |this, cx| {
+                wait_for_exit(processes, cx).await;
+                let left = match remote {
+                    Some(remote) => {
+                        cx.background_spawn(async move {
+                            run_leave(&repo, &worktree, &remote, &take_leave, None)
+                        })
+                        .await
+                    }
+                    None => Ok(()),
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if let Err(err) = left {
+                        this.board.dispatch.giving_back.insert(path.clone(), Some(Instant::now()));
+                        if !told {
+                            let title = format!("Couldn't give back {path}");
+                            let detail = Some(format!("{err:#}").into());
+                            this.push_toast(ToastKind::Err, title, detail, cx);
+                        }
+                        return;
+                    }
+                    this.board.dispatch.giving_back.remove(&path);
+                    let given = this.edit_projects(
+                        |config: &mut ProjectsConfig| Ok(give_back(config, &project_id, &path)),
+                        cx,
+                    );
+
+                    if let Err(err) = given {
+                        eprintln!("warning: couldn't give back {path}: {err}");
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn cleanup_target(
@@ -98,12 +174,7 @@ impl AppShell {
         let project = self.current_projects(cx).project(&project_id)?;
         let pool = match path {
             Some(path) if paths_match(&project.path, &path.to_string_lossy()) => return None,
-            Some(path) => project
-                .worktrees
-                .iter()
-                .find(|wt| paths_match(&wt.path, &path.to_string_lossy()))
-                .and_then(|wt| wt.pool)
-                .map(|_| InPool::Holds),
+            Some(path) => self.pool_holder_at(path, cx).map(|_| InPool::Holds),
             None => Some(InPool::Parked),
         };
         let path = path.map_or_else(|| PathBuf::from(&project.path), Path::to_path_buf);
@@ -117,6 +188,7 @@ impl AppShell {
             branch,
             remote,
             linked_at: record.linked_at.clone(),
+            take_leave: project.dispatch.take_leave(),
         };
         Some(Target {
             project_id,
@@ -160,7 +232,7 @@ impl AppShell {
     ) {
         let path = target.dispatched.path.clone();
         let parked = target.pool == Some(InPool::Parked);
-        let tabs_open = !parked && !self.tabs_on(&path).is_empty();
+        let tabs_open = !parked && !self.dispatch_tabs(&path, cx).is_empty();
         let in_the_way = if parked { InTheWay::Nothing } else { self.tabs_in_the_way(&path, cx) };
         let every = match record.kept {
             Some(Kept::OwnCommits) => CHECK_OWN_COMMITS_EVERY,
@@ -213,22 +285,18 @@ impl AppShell {
                             let teardown = Teardown {
                                 remote: Some(&d.remote),
                                 command: target.teardown_command.as_deref(),
-                                pool_index: None,
                             };
                             torn_down = run_teardown(&d.repo, &d.path, teardown);
                         }),
                         (false, _) => kept(d, &ended),
                     };
                     let on_remote = match found {
-                        Ok(None) if removable => remove_linked_branch(&target.dispatched),
+                        Ok(None) if removable => remove_linked_branch(d),
                         _ => Ok(()),
                     };
-                    Swept {
-                        target,
-                        found,
-                        on_remote,
-                        torn_down,
-                    }
+                    let cleaned = removable && matches!(found, Ok(None));
+                    let branch_left = cleaned && branch_left(d).unwrap_or(false);
+                    Swept { target, found, on_remote, branch_left, torn_down }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -238,13 +306,14 @@ impl AppShell {
         .detach();
     }
 
-    /// Whether every tab on `path` is free: a shell, or an agent whose turn ended.
+    /// Whether every tab a dispatch counts on `path` is free: a shell, or an agent whose turn
+    /// ended.
     pub(super) fn tabs_out_of_the_way(&self, path: &Path, cx: &App) -> bool {
         matches!(self.tabs_in_the_way(path, cx), InTheWay::Nothing)
     }
 
     fn tabs_in_the_way(&self, path: &Path, cx: &App) -> InTheWay {
-        let tabs = self.tabs_on(path);
+        let tabs = self.dispatch_tabs(path, cx);
         let states = self.tab_states(&tabs, path, cx);
         let probed: Vec<(TabAtHandover, Turn, bool)> = tabs
             .iter()
@@ -270,7 +339,7 @@ impl AppShell {
 
     pub(super) fn tab_processes(&self, path: &Path, cx: &App) -> Vec<u32> {
         let table = process_tree::process_table();
-        self.tabs_on(path)
+        self.dispatch_tabs(path, cx)
             .iter()
             .filter_map(|tab| tab.terminal.read(cx).child_pid())
             .flat_map(|shell| {
@@ -287,15 +356,12 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let wanted = path.to_string_lossy();
+        let closing: HashSet<u64> =
+            self.dispatch_tabs(path, cx).into_iter().map(|tab| tab.id).collect();
         let mut open = Vec::new();
         for (group_idx, group) in self.groups.iter().enumerate() {
             for (tab_idx, tab) in group.tabs.iter().enumerate() {
-                let here = tab
-                    .working_directory
-                    .as_deref()
-                    .is_some_and(|wd| paths_match(&wd.to_string_lossy(), &wanted));
-                if here && tab.remote_project_id.is_none() {
+                if closing.contains(&tab.id) {
                     open.push((group_idx, tab_idx));
                 }
             }
@@ -310,12 +376,7 @@ impl AppShell {
         item_id: &str,
         round: &RoundKey,
         removed: bool,
-        Swept {
-            target,
-            found: result,
-            on_remote,
-            torn_down,
-        }: Swept,
+        Swept { target, found: result, on_remote, branch_left, torn_down }: Swept,
         cx: &mut Context<Self>,
     ) {
         let current = self.dispatch_record(item_id, cx).map(|(_, _, _, record)| record);
@@ -364,7 +425,11 @@ impl AppShell {
                             InPool::Holds => {
                                 format!("Removed the branch {branch}; its pool worktree stays")
                             }
+                            InPool::Parked if branch_left => {
+                                format!("Its branch {branch} stays: a worktree has it checked out")
+                            }
                             InPool::Parked => format!("Removed the branch {branch}"),
+
                         }
                     }
                 };
