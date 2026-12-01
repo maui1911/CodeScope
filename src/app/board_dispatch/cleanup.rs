@@ -14,7 +14,8 @@ use codescope_core::board::cleanup::{
 };
 use codescope_core::board::attention::Attention;
 use codescope_core::board::dispatch::{Hold, WorktreeDispatch, projects_for_repository};
-use codescope_core::board::setup::{Teardown, run_leave, run_teardown};
+use codescope_core::board::error_log::BoardError;
+use codescope_core::board::setup::{ScriptFailed, Teardown, run_leave, run_teardown};
 use codescope_core::path_canon::paths_match;
 use codescope_core::process_tree;
 use codescope_core::projects::ProjectsConfig;
@@ -112,10 +113,10 @@ impl AppShell {
                     continue;
                 }
                 let remote = wt.dispatch.as_ref().and_then(|record| {
-                    projects_for_repository(&state.remotes, &record.repository)
+                    let (_, remote) = projects_for_repository(&state.remotes, &record.repository)
                         .into_iter()
-                        .find(|(remotes, _)| remotes.project_id == project.id)
-                        .map(|(_, remote)| remote.to_string())
+                        .find(|(remotes, _)| remotes.project_id == project.id)?;
+                    Some((remote.to_string(), (record.board_url.clone(), record.number)))
                 });
                 let take_leave = project.dispatch.take_leave();
                 let repo = PathBuf::from(&project.path);
@@ -127,6 +128,7 @@ impl AppShell {
             let worktree = PathBuf::from(&path);
             let processes = self.tab_processes(&worktree, cx);
             self.close_tabs_on(&worktree, window, cx);
+            let (remote, item) = remote.unzip();
             cx.spawn(async move |this, cx| {
                 wait_for_exit(processes, cx).await;
                 let left = match remote {
@@ -143,8 +145,19 @@ impl AppShell {
                         this.board.dispatch.giving_back.insert(path.clone(), Some(Instant::now()));
                         if !told {
                             let title = format!("Couldn't give back {path}");
-                            let detail = Some(format!("{err:#}").into());
-                            this.push_toast(ToastKind::Err, title, detail, cx);
+                            let message = format!("{err:#}");
+                            let (board, number) = match &item {
+                                Some((board_url, number)) => (board_url.as_str(), Some(*number)),
+                                None => (path.as_str(), None),
+                            };
+                            this.log_board_error(BoardError {
+                                board,
+                                number,
+                                what: &title,
+                                message: &message,
+                                log: ScriptFailed::log_of(&err),
+                            });
+                            this.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                         }
                         return;
                     }
@@ -401,6 +414,13 @@ impl AppShell {
                 }
                 state.told = Some(message.clone());
                 let title = format!("Couldn't clean up #{number}");
+                self.log_board_error(BoardError {
+                    board: &record.board_url,
+                    number: Some(number),
+                    what: &title,
+                    message: &message,
+                    log: ScriptFailed::log_of(&err),
+                });
                 self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                 return;
             }
@@ -448,6 +468,8 @@ impl AppShell {
                 self.push_toast(kind, title, Some(detail.into()), cx);
                 if let Err(err) = torn_down {
                     let (title, detail) = teardown_bell(number, &err);
+                    let message = format!("{err:#}");
+                    self.log_item_error((&record.board_url, number), &title, &message);
                     let card = NotificationTarget::BoardItem {
                         board_url: record.board_url.clone(),
                         item_id: record.item_id.clone(),

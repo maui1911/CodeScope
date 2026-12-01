@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use codescope_core::board::dispatch::{Hold, Round};
+use codescope_core::board::error_log::BoardError;
 use codescope_core::board::pull_request::{
     Checks, PullRequest, PullRequestState, moves_to_in_review,
 };
@@ -348,6 +349,13 @@ impl AppShell {
                 || "Couldn't move it back to Todo".to_string(),
                 |n| format!("Couldn't move #{n} back to Todo"),
             );
+            self.log_board_error(BoardError {
+                board: board_url,
+                number,
+                what: &title,
+                message: &message,
+                log: None,
+            });
             self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
             return;
         }

@@ -52,6 +52,8 @@ use codescope_core::board::pull_request::{
     moves_to_in_review, pull_request_comment, review_round_worked, round_pull_request,
 };
 use codescope_core::board::dispatch_settings::{DispatchSettings, ReviewRequest};
+use codescope_core::board::error_log::{self, BoardError, ReadChange, read_change};
+use codescope_core::board::setup::ScriptFailed;
 use codescope_core::board::start_failure::StartFailure;
 use codescope_core::board::turn::{OpenPullRequest, reads_pull_request};
 use codescope_core::board::reply::{read_reply, reply_problems_message};
@@ -194,6 +196,40 @@ impl FailedStart {
             Some((_, at)) => format!("{} · tries again at {at}", self.failure.line),
             None => self.failure.line.clone(),
         }
+    }
+
+    /// The whole message, and when it tries again, for `board.log`.
+    fn logged(&self) -> String {
+        match &self.retry {
+            Some((_, at)) => format!("{} · tries again at {at}", self.failure.full),
+            None => self.failure.full.clone(),
+        }
+    }
+}
+
+/// The start a failure is of: the item on its board, the round, and the move it was made for.
+struct StartOf {
+    board_url: String,
+    item_id: String,
+    number: u32,
+    round: Round,
+    trigger_at: String,
+}
+
+impl StartOf {
+    fn of(record: &WorktreeDispatch) -> Self {
+        Self {
+            board_url: record.board_url.clone(),
+            item_id: record.item_id.clone(),
+            number: record.number,
+            round: record.round,
+            trigger_at: record.trigger_at.clone(),
+        }
+    }
+
+    /// What failed, as `board.log` says it.
+    fn failed(&self) -> String {
+        format!("Couldn't start {} on #{}", self.round.label().to_lowercase(), self.number)
     }
 }
 
@@ -1618,6 +1654,24 @@ fn answers_for_task(job: &Job, from: &AnswersFrom) -> String {
     answers_section(answers, &from.findings_url, record.kind)
 }
 
+/// The host's address, for the lines in `board.log` that are no one board's.
+fn host_site(host: &Host) -> String {
+    match host {
+        Host::GitHub => "https://github.com".to_string(),
+        Host::Gitea(account) => account.url.clone(),
+    }
+}
+
+/// What `board.log` says of a change in reading who is signed in, and the message.
+fn viewer_line(change: ReadChange<'_>) -> (&'static str, String) {
+    match change {
+        ReadChange::Failing(message) => {
+            ("Nothing starts: couldn't ask who is signed in", message.to_string())
+        }
+        ReadChange::ReadsAgain => ("Knows who is signed in again", String::new()),
+    }
+}
+
 fn create_worktree(job: &Job) -> anyhow::Result<()> {
     let (repo, path, branch, remote) = (&job.repo, &job.path, &job.branch, &job.remote);
     if job.create {
@@ -1954,7 +2008,12 @@ impl AppShell {
     /// Take in what a board read found besides the boards themselves.
     pub(crate) fn accept_dispatch_read(&mut self, output: &mut ReadOutput) {
         let state = &mut self.board.dispatch;
+        let mut changes = Vec::new();
         for (host, read) in std::mem::take(&mut output.viewers) {
+            let now = read.as_ref().map(|_| ()).map_err(String::as_str);
+            if let Some(change) = read_change(state.viewer_errors.contains_key(&host), now) {
+                changes.push((host_site(&host), viewer_line(change)));
+            }
             match read {
                 Ok(viewer) => {
                     let switched = state.viewers.get(&host).is_some_and(|(before, _)| {
@@ -1983,10 +2042,57 @@ impl AppShell {
             state.remotes = remotes;
             state.remotes_read_at = Some(Instant::now());
         }
+        for (site, (what, message)) in changes {
+            self.log_board_error(BoardError {
+                board: &site,
+                number: None,
+                what,
+                message: &message,
+                log: None,
+            });
+        }
     }
 
     pub(crate) fn dispatch_error(&self) -> Option<&str> {
         self.board.dispatch.viewer_errors.values().next().map(String::as_str)
+    }
+
+    /// Append `error` to `board.log`; a write that fails is only printed.
+    pub(crate) fn log_board_error(&self, error: BoardError<'_>) {
+        let path = self.paths.board_log_file();
+        if let Err(err) = error_log::write(&path, &error) {
+            eprintln!("warning: couldn't write {}: {err}", path.display());
+        }
+    }
+
+    /// Append what failed for item `number` on `board_url`, and the whole message, to `board.log`.
+    pub(crate) fn log_item_error(
+        &self,
+        (board_url, number): (&str, u32),
+        what: &str,
+        message: &str,
+    ) {
+        let number = Some(number);
+        self.log_board_error(BoardError { board: board_url, number, what, message, log: None });
+    }
+
+    /// Append what failed for `item_id`, and the whole message, to `board.log`, under the board
+    /// and number of its dispatch or else of the board that shows it.
+    fn log_dispatch_error(&self, item_id: &str, what: &str, message: &str, cx: &App) {
+        let dispatched = self.dispatch_record(item_id, cx).map(|(.., r)| (r.board_url, r.number));
+        let shown = || {
+            self.board.reads_by_url.iter().find_map(|(url, read)| {
+                let item = read.last_good.as_ref()?.items.iter().find(|i| i.id == item_id)?;
+                Some((url.clone(), item.number?))
+            })
+        };
+        match dispatched.or_else(shown) {
+            Some((board_url, number)) => self.log_item_error((&board_url, number), what, message),
+            None => {
+                let board = item_id;
+                self.log_board_error(BoardError { board, number: None, what, message, log: None });
+            }
+        }
     }
 
     /// The host of the board at `board_url`; `None` when it is no board CodeScope knows.
@@ -2495,17 +2601,11 @@ impl AppShell {
             .min_by_key(|free| free.bytes)
     }
 
-    /// Keep why the start of `item_id` for the move at `trigger_at` failed. One that may pass
-    /// tries again by itself after [`START_RETRY`], at most [`START_RETRIES`] times a move; the
-    /// toast tells of the first failure and of the one nothing tries again after.
-    fn fail_dispatch(
-        &mut self,
-        item_id: &str,
-        number: u32,
-        trigger_at: &str,
-        failure: StartFailure,
-        cx: &mut Context<Self>,
-    ) {
+    /// Keep why `start` failed. One that may pass tries again by itself after [`START_RETRY`], at
+    /// most [`START_RETRIES`] times a move; the toast tells of the first failure and of the one
+    /// nothing tries again after, and `board.log` of each.
+    fn fail_dispatch(&mut self, start: &StartOf, failure: StartFailure, cx: &mut Context<Self>) {
+        let StartOf { item_id, number, trigger_at, .. } = start;
         let state = &mut self.board.dispatch;
         state.starting.remove(item_id);
         state.setting_up.remove(item_id);
@@ -2526,7 +2626,16 @@ impl AppShell {
         };
         let told = tries == 0 || failed.retry.is_none();
         let detail = failed.line();
+        let logged = failed.logged();
+        let log = failed.failure.log.clone();
         state.failed.insert(item_id.to_string(), failed);
+        self.log_board_error(BoardError {
+            board: &start.board_url,
+            number: Some(*number),
+            what: &start.failed(),
+            message: &logged,
+            log: log.as_deref(),
+        });
         if told {
             let title = format!("Couldn't start #{number}");
             self.push_toast(ToastKind::Err, title, Some(detail.into()), cx);
@@ -2565,6 +2674,13 @@ impl AppShell {
             item.url.clone(),
         ) else {
             return;
+        };
+        let start_of = StartOf {
+            board_url: board_url.clone(),
+            item_id: item.id.clone(),
+            number,
+            round,
+            trigger_at: trigger_at.clone(),
         };
         let dispatched = self
             .dispatch_records(cx)
@@ -2616,7 +2732,7 @@ impl AppShell {
                 "{agent} can't be handed a task yet. Claude Code, Codex, Gemini CLI, Copilot \
                  and Pi can."
             );
-            self.fail_dispatch(&item.id, number, &trigger_at, StartFailure::new(message), cx);
+            self.fail_dispatch(&start_of, StartFailure::new(message), cx);
             return;
         };
 
@@ -2646,7 +2762,7 @@ impl AppShell {
                 Ok(id) => Some(id),
                 Err(err) => {
                     let failure = StartFailure::transient(err.to_string());
-                    self.fail_dispatch(&item.id, number, &trigger_at, failure, cx);
+                    self.fail_dispatch(&start_of, failure, cx);
                     return;
                 }
             }
@@ -2751,7 +2867,6 @@ impl AppShell {
         self.board.dispatch.moved_in_setup.remove(&item.id);
         cx.notify();
 
-        let item_id = item.id.clone();
         cx.spawn_in(window, async move |this, cx| {
             cleanup::wait_for_exit(reclaimed, cx).await;
             let (job, created) = cx
@@ -2776,7 +2891,7 @@ impl AppShell {
             let Some((job, prepared)) = set_up else {
                 let _ = this.update(cx, |this, cx| {
                     let failure = StartFailure::new("its setup stopped unexpectedly");
-                    this.fail_dispatch(&item_id, number, &trigger_at, failure, cx);
+                    this.fail_dispatch(&start_of, failure, cx);
                 });
                 return;
             };
@@ -2813,14 +2928,14 @@ impl AppShell {
         }
         let record = &job.record;
         if let Err(failure) = created {
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
+            self.fail_dispatch(&StartOf::of(record), failure, cx);
             return None;
         }
         if let Some(pool) = &job.pool
             && let Err(err) = self.keep_pool_worktree(&job, pool, cx)
         {
             let failure = StartFailure::new(format!("couldn't keep its pool worktree: {err}"));
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
+            self.fail_dispatch(&StartOf::of(record), failure, cx);
             return None;
         }
         if let Some(why) = self.unwanted_start(record) {
@@ -2914,7 +3029,7 @@ impl AppShell {
         let column_now = match prepared {
             Ok(column_now) => column_now,
             Err(failure) => {
-                self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
+                self.fail_dispatch(&StartOf::of(record), failure, cx);
                 return None;
             }
         };
@@ -2945,7 +3060,7 @@ impl AppShell {
         let saved = self.save_record(&project_id, &job.path, &job.branch, record.clone(), cx);
         if let Err(message) = saved {
             let failure = StartFailure::new(message);
-            self.fail_dispatch(&record.item_id, record.number, &record.trigger_at, failure, cx);
+            self.fail_dispatch(&StartOf::of(record), failure, cx);
             return None;
         }
         self.board.dispatch.starting.remove(&record.item_id);
@@ -3007,6 +3122,10 @@ impl AppShell {
         if board_errors.is_empty() {
             self.push_toast(ToastKind::Ok, started, Some(record.title.clone().into()), cx);
         } else {
+            let what = format!("{started}, but the board isn't up to date");
+            for error in &board_errors {
+                self.log_item_error((&record.board_url, record.number), &what, error);
+            }
             let detail = format!("The board isn't up to date: {}", board_errors.join("; "));
             self.push_toast(ToastKind::Err, started, Some(detail.into()), cx);
         }
@@ -3388,6 +3507,8 @@ impl AppShell {
             title: format!("Findings on #{} can't be posted yet", record.number),
             detail: format!("{listed}. Fix {FINDINGS_FILE}, or have its session fix it."),
         };
+        let item = (record.board_url.as_str(), record.number);
+        self.log_item_error(item, &notice.title, &notice.detail);
         let at = (path, record.agent.as_deref());
         self.send_reminder(remind, problems_message(problems), notice, at, cx);
     }
@@ -3415,6 +3536,8 @@ impl AppShell {
             title: format!("The reply on #{} can't be posted yet", record.number),
             detail: format!("{listed}. Fix {REPLY_FILE}, or have its session fix it."),
         };
+        let item = (record.board_url.as_str(), record.number);
+        self.log_item_error(item, &notice.title, &notice.detail);
         let at = (path, record.agent.as_deref());
         self.send_reminder(remind, reply_problems_message(problems), notice, at, cx);
     }
@@ -3508,19 +3631,18 @@ impl AppShell {
         let Posted { url, move_error } = match result {
             Ok(posted) => posted,
             Err(message) => {
+                let text = format!("Couldn't post the findings: {message}");
                 let error = PostError {
                     state: CardState::CouldntPostFindings,
-                    text: format!("Couldn't post the findings: {message}"),
+                    text: text.clone(),
                 };
-                let errors = &mut self.board.dispatch.post_errors;
-                let first = errors.insert(key, (Instant::now(), error)).is_none();
-                if first {
-                    self.push_toast(
-                        ToastKind::Err,
-                        format!("Couldn't post the findings of #{}", record.number),
-                        Some(message.into()),
-                        cx,
-                    );
+                let before = self.board.dispatch.post_errors.insert(key, (Instant::now(), error));
+                let title = format!("Couldn't post the findings of #{}", record.number);
+                if before.as_ref().is_none_or(|(_, before)| before.text != text) {
+                    self.log_item_error((&record.board_url, record.number), &title, &message);
+                }
+                if before.is_none() {
+                    self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                 }
                 return;
             }
@@ -3555,12 +3677,18 @@ impl AppShell {
                 });
             }
             Err(err) => {
+                let what = format!("Findings on #{} posted, but not saved", record.number);
+                self.log_item_error((&record.board_url, record.number), &what, &err);
                 let error = PostError {
                     state: CardState::FindingsNotSaved,
                     text: format!("Findings posted, not saved: {err}"),
                 };
                 self.board.dispatch.post_errors.insert(key, (Instant::now(), error));
             }
+        }
+        if let Some(err) = &move_error {
+            let what = format!("Couldn't move #{} to Needs decision", record.number);
+            self.log_item_error((&record.board_url, record.number), &what, err);
         }
         if !first_news && move_error.is_none() {
             return;
@@ -4053,10 +4181,12 @@ impl AppShell {
                 None
             }
             Err(message) => {
-                let first = watch.review_end_error.is_none();
-                watch.review_end_error = Some((Instant::now(), message.clone()));
-                if first {
-                    let title = format!("Couldn't report the review of #{}", record.number);
+                let before = watch.review_end_error.replace((Instant::now(), message.clone()));
+                let title = format!("Couldn't report the review of #{}", record.number);
+                if before.as_ref().is_none_or(|(_, before)| *before != message) {
+                    self.log_item_error((&record.board_url, record.number), &title, &message);
+                }
+                if before.is_none() {
                     self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                 }
                 None
@@ -4180,6 +4310,7 @@ impl AppShell {
             Err(message) => {
                 watch.report_error = Some((Instant::now(), message.clone()));
                 let title = format!("Couldn't report PR #{} on the issue", pr.number);
+                self.log_dispatch_error(item_id, &title, &message, cx);
                 self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                 return;
             }
@@ -4304,6 +4435,7 @@ impl AppShell {
         if let Err(message) = result {
             watch.move_error = Some((Instant::now(), message.clone()));
             let title = format!("Couldn't move #{number} to In review");
+            self.log_dispatch_error(item_id, &title, &message, cx);
             self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
             return;
         }
@@ -4348,6 +4480,7 @@ impl AppShell {
         };
         let api = self.board_api(&record.board_url);
         let (repository, number) = (record.repository, pr.number);
+        let (board_url, item_number) = (record.board_url, record.number);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -4358,6 +4491,7 @@ impl AppShell {
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
                     let title = format!("Couldn't ask for a review of PR #{number}");
+                    this.log_item_error((&board_url, item_number), &title, &message);
                     this.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                 });
             }
@@ -4428,6 +4562,8 @@ impl AppShell {
         if !path.is_dir() {
             let folder = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             let detail = format!("Its worktree folder {folder} is gone.");
+            let item = (record.board_url.as_str(), record.number);
+            self.log_item_error(item, "Can't open its session", &detail);
             self.push_toast(ToastKind::Err, "Can't open its session", Some(detail.into()), cx);
             return;
         }
@@ -4558,12 +4694,12 @@ impl AppShell {
             });
             match saved {
                 Ok(settings) => self.apply_settings(settings, cx),
-                Err(err) => self.push_toast(
-                    ToastKind::Err,
-                    "Couldn't remember the project for this board",
-                    Some(format!("{err:#}").into()),
-                    cx,
-                ),
+                Err(err) => {
+                    let what = "Couldn't remember the project for this board";
+                    let message = format!("{err:#}");
+                    self.log_dispatch_error(&item_id, what, &message, cx);
+                    self.push_toast(ToastKind::Err, what, Some(message.into()), cx);
+                }
             }
         }
         self.board.dispatch.project_picked.insert(item_id, project_id);
@@ -4618,6 +4754,7 @@ impl AppShell {
         watch.marking_ready = false;
         if let Err(message) = result {
             let title = format!("Couldn't mark PR #{} ready for review", pr.number);
+            self.log_dispatch_error(item_id, &title, &message, cx);
             self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
             return;
         }
@@ -4793,11 +4930,20 @@ impl AppShell {
                 let Some((back, taken)) = taken else {
                     return;
                 };
+                let log = taken.as_ref().err().and_then(ScriptFailed::log_of).map(PathBuf::from);
                 let kept = taken.map_err(|err| format!("{err:#}")).and_then(|()| {
                     this.keep_taken_back(&back, cx)
                 });
                 if let Err(err) = kept {
-                    let title = format!("Couldn't take a worktree for #{}", back.record.number);
+                    let record = &back.record;
+                    let title = format!("Couldn't take a worktree for #{}", record.number);
+                    this.log_board_error(BoardError {
+                        board: &record.board_url,
+                        number: Some(record.number),
+                        what: &title,
+                        message: &err,
+                        log: log.as_deref(),
+                    });
                     this.push_toast(ToastKind::Err, title, Some(err.into()), cx);
                 }
             });
@@ -4992,6 +5138,7 @@ impl AppShell {
                 watch.forward_failed_at = Some(Instant::now());
             }
             let title = format!("Couldn't hand the comments on #{} to its session", record.number);
+            self.log_item_error((&record.board_url, record.number), &title, &message);
             self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
             return None;
         }
@@ -5063,10 +5210,12 @@ impl AppShell {
                 url
             }
             Err(message) => {
-                let first = watch.forward_post_error.is_none();
-                watch.forward_post_error = Some((Instant::now(), message.clone()));
-                if first {
-                    let title = format!("Couldn't post the reply on PR #{number}");
+                let before = watch.forward_post_error.replace((Instant::now(), message.clone()));
+                let title = format!("Couldn't post the reply on PR #{number}");
+                if before.as_ref().is_none_or(|(_, before)| *before != message) {
+                    self.log_dispatch_error(item_id, &title, &message, cx);
+                }
+                if before.is_none() {
                     self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
                 }
                 return;
@@ -5290,6 +5439,7 @@ impl AppShell {
                 watch.repair_failed_at = Some(Instant::now());
             }
             let title = format!("Couldn't start the repair of #{}", record.number);
+            self.log_item_error((&record.board_url, record.number), &title, &message);
             self.push_toast(ToastKind::Err, title, Some(message.into()), cx);
             return waits;
         }
@@ -5545,6 +5695,8 @@ impl AppShell {
         let (url, move_error) = match result {
             Ok(done) => done,
             Err(message) => {
+                let what = format!("Couldn't post the answer on #{}", post.number);
+                self.log_item_error((&post.board_url, post.number), &what, &message);
                 if let Some(dialog) = self.decide_dialog.as_mut() {
                     dialog.sending = false;
                     dialog.error = Some(format!("Couldn't post the answer: {message}"));
@@ -5570,6 +5722,10 @@ impl AppShell {
         let moved = post.move_to_ready && !stayed && move_error.is_none();
         if moved {
             state.readied.insert(post.item_id.clone());
+        }
+        if let Some(err) = &move_error {
+            let what = format!("Answer posted on #{}, but couldn't move it to Ready", post.number);
+            self.log_item_error((&post.board_url, post.number), &what, err);
         }
         let title = format!("Answer posted on #{}", post.number);
         let work = work_after_research(post.kind);
@@ -6201,6 +6357,31 @@ mod tests {
         };
         assert_eq!(failed_note(&retrying).text.as_ref(), format!("{line} · tries again at 14:32"));
         assert!(!retrying.retry_due(Instant::now()) && retrying.retry_due(at));
+    }
+
+    #[test]
+    fn board_log_gets_the_whole_message_of_a_start_that_failed() {
+        let full = "git worktree add --no-track -B x D:\\x base exited 128: Preparing worktree\n\
+                    fatal: cannot create directory at 'src': No space left on device";
+        let failed = FailedStart {
+            trigger_at: "t1".into(),
+            failure: StartFailure::new(full),
+            retry: None,
+        };
+        assert_eq!(failed.logged(), full);
+        let retrying = FailedStart {
+            retry: Some((Instant::now(), "14:32".into())),
+            ..failed
+        };
+        assert_eq!(retrying.logged(), format!("{full} · tries again at 14:32"));
+        let start = StartOf {
+            board_url: "https://github.com/users/me/projects/2".into(),
+            item_id: "PVTI_1".into(),
+            number: 605,
+            round: Round::Implementation,
+            trigger_at: "t1".into(),
+        };
+        assert_eq!(start.failed(), "Couldn't start implementation on #605");
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use codescope_core::board::error_log::{BoardError, ReadChange, read_change};
 use codescope_core::board::github::{LINKED_PULL_REQUEST_WORKFLOW, moves_back_from_review};
 use codescope_core::board::host::{Host, TriggerReads};
 use codescope_core::board::turn::OpenPullRequest;
@@ -114,6 +115,14 @@ pub(crate) struct BoardRead {
     pub turns: Option<HashMap<String, Option<OpenPullRequest>>>,
     pub workflows: Option<Vec<String>>,
     pub workflows_read_at: Option<Instant>,
+}
+
+/// What `board.log` says of a change in a board's read, and the message.
+fn read_line(change: ReadChange<'_>) -> (&'static str, String) {
+    match change {
+        ReadChange::Failing(message) => ("Couldn't read the board", message.to_string()),
+        ReadChange::ReadsAgain => ("Reads the board again", String::new()),
+    }
 }
 
 pub(crate) fn read_age(read_at: Option<Instant>) -> SharedString {
@@ -297,8 +306,13 @@ impl AppShell {
         self.accept_dispatch_read(&mut output);
         let state = &mut self.board;
         state.reading = false;
+        let mut changes = Vec::new();
         for fetch in output.boards {
-            let read = state.reads_by_url.entry(fetch.url).or_default();
+            let read = state.reads_by_url.entry(fetch.url.clone()).or_default();
+            let now = fetch.board.as_ref().map(|_| ()).map_err(String::as_str);
+            if let Some(change) = read_change(read.error.is_some(), now) {
+                changes.push((fetch.url, read_line(change)));
+            }
             match fetch.board {
                 Ok(mut board) => {
                     keep_moves_back(&mut board, &mut state.moved_back, Instant::now());
@@ -328,6 +342,15 @@ impl AppShell {
         self.board
             .reads_by_url
             .retain(|url, _| configured.contains(&url.as_str()));
+        for (board, (what, message)) in changes {
+            self.log_board_error(BoardError {
+                board: &board,
+                number: None,
+                what,
+                message: &message,
+                log: None,
+            });
+        }
         if self.show_board {
             cx.notify();
         }
@@ -406,12 +429,15 @@ impl AppShell {
                 let settings = match saved {
                     Ok(settings) => settings,
                     Err(err) => {
-                        this.push_toast(
-                            crate::app::ToastKind::Err,
-                            "Couldn't remove the board",
-                            Some(format!("{err:#}").into()),
-                            cx,
-                        );
+                        let (what, message) = ("Couldn't remove the board", format!("{err:#}"));
+                        this.log_board_error(BoardError {
+                            board: &url,
+                            number: None,
+                            what,
+                            message: &message,
+                            log: None,
+                        });
+                        this.push_toast(crate::app::ToastKind::Err, what, Some(message.into()), cx);
                         return;
                     }
                 };
