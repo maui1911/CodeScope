@@ -84,8 +84,9 @@ that git doesn't ignore, or a changed one, keeps the worktree.
 No teardown runs:
 
 - in a worktree where no setup ran, such as one you made yourself;
-- when a [worktree you named](#dispatch-into-worktrees-you-already-have) goes to the next item, so
-  its stack stays warm;
+- in a [worktree you named](#dispatch-into-worktrees-you-already-have), not when it goes to the
+  next item, not when you choose *Remove worktree…*, and not once you uncheck it: your own tooling
+  stops what runs there;
 - when you remove a project from CodeScope, which leaves its folders on disk.
 
 Without a script in the repository, *Teardown command* under *SETUP* in *Project settings…* runs
@@ -181,12 +182,12 @@ script, the setup command or one of the files and folders you listed changed. A 
 again next time. Because it runs again in a warm worktree, write it so it can.
 
 Once an item's work ended, its leave runs, its branch goes and the worktree stays for the next
-item. CodeScope never removes a worktree you named, not even one you uncheck later. An unchecked
-worktree goes back to you once the round of the item that holds it ended: the item's tabs close,
-its leave runs, and its next round, repair or reply takes another worktree. The worktree keeps
-the item's branch checked out, and cleanup leaves that branch for as long as it does. A worktree
-whose folder is gone does the same for its item; the next one made at the same path is taken like
-a new one.
+item. CodeScope never removes a worktree you named, not even one you uncheck later, and never
+runs a [teardown](#stop-what-the-setup-started) there. An unchecked worktree goes back to you once
+the round of the item that holds it ended: the item's tabs close, its leave runs, and its next
+round, repair or reply takes another worktree. The worktree keeps the item's branch checked out,
+and cleanup leaves that branch for as long as it does. A worktree whose folder is gone does the
+same for its item; the next one made at the same path is taken like a new one.
 
 ## Pick the agent CLI per phase
 

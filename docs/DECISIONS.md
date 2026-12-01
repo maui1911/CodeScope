@@ -1997,9 +1997,13 @@ turns in existing worktrees the person names in *Project settings…*
   setup, the take and the leave each.
 * **The teardown** of ADR-0037 runs after the leave when cleanup
   removes a worktree, so the item's leave still finds what the setup
-  started. It keeps its own 5 minutes and, like the setup, gets no
-  `CODESCOPE_POOL_INDEX`. CodeScope never removes a named worktree, so
-  only *Remove worktree…* tears one down.
+  started. It keeps its own 5 minutes and gets no
+  `CODESCOPE_POOL_INDEX`. A named worktree is never torn down, not even
+  by *Remove worktree…*: its own tooling stops what runs there, and the
+  leave already ran for its last item. Its setup leaves
+  `codescope-named` in its git folder, so that holds once it is taken
+  off the list too; *Remove worktree…* also skips a worktree the list
+  names whose setup an older build ran.
 * **The list changes:** a worktree taken off the list goes back to the
   person once its holder's round ended: the holder's tabs close, so no
   orphan tab keeps it busy when it is named again, the leave runs
