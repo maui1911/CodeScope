@@ -111,7 +111,18 @@ impl AppPaths {
         std::fs::create_dir_all(&self.state_dir)?;
         Ok(())
     }
+
+    /// Delete the debug logs that earlier builds left in the state folder; one that is missing
+    /// or can't be deleted stays.
+    pub fn remove_retired_logs(&self) {
+        for name in RETIRED_LOGS {
+            let _ = std::fs::remove_file(self.state_dir.join(name));
+        }
+    }
 }
+
+const RETIRED_LOGS: [&str; 3] =
+    ["terminal-resize.log", "terminal-resize.prev.log", "window-diag.log"];
 
 #[cfg(target_os = "windows")]
 fn config_root() -> PathBuf {
@@ -220,6 +231,37 @@ mod tests {
         let paths = rooted_for_tests(false, dir.path());
         assert_eq!(paths.layout_file(), paths.state_dir.join("layout.json"));
         assert_eq!(paths.window_file(), paths.state_dir.join("window.json"));
+    }
+
+    #[test]
+    fn retired_debug_logs_are_removed_and_the_kept_logs_stay() {
+        let dir = TempDir::new().unwrap();
+        let paths = rooted_for_tests(false, dir.path());
+        paths.ensure_dirs().unwrap();
+        let retired = ["terminal-resize.log", "terminal-resize.prev.log", "window-diag.log"];
+        let kept = ["boot.log", "boot.prev.log", "update.log", "crash.log", "layout.json"];
+        for name in retired.iter().chain(&kept) {
+            std::fs::write(paths.state_dir.join(name), b"x").unwrap();
+        }
+
+        paths.remove_retired_logs();
+
+        for name in retired {
+            assert!(!paths.state_dir.join(name).exists(), "{name} is still there");
+        }
+        for name in kept {
+            assert!(paths.state_dir.join(name).exists(), "{name} was removed");
+        }
+    }
+
+    #[test]
+    fn removing_retired_logs_that_are_not_there_is_quiet() {
+        let dir = TempDir::new().unwrap();
+        let paths = rooted_for_tests(false, dir.path());
+        paths.remove_retired_logs();
+        paths.ensure_dirs().unwrap();
+        paths.remove_retired_logs();
+        assert!(paths.state_dir.is_dir());
     }
 
     #[test]
