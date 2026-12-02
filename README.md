@@ -46,7 +46,7 @@ Not every project is a local git repository. *Add project* has three modes: an e
 
 ### Overview
 
-`Ctrl+Shift+O` (or the sidebar's *Overview* button) flips the work area into a grid of cards, one per open session across every project: project · branch, agent, state dot, model, tokens and last-turn duration. *Focus* jumps straight to that tab.
+`Ctrl+Shift+O` (or the sidebar's *Overview* button) flips the work area into a grid of cards, one per open session across every project: project · branch, agent, state dot, model, tokens and last-turn duration. A click on a card jumps straight to its tab.
 
 ![Overview grid](docs/screenshots/overview.png)
 
