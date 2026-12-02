@@ -4240,7 +4240,7 @@ impl AppShell {
     /// Iterate `(group_idx, tab_idx, session_id, adopted_session_id)`
     /// tuples across every group / tab. The Overview module joins
     /// these against `OverviewRow.session_id` to discover the live
-    /// tab a "Focus" click should activate, and against the
+    /// tab a click on a card should activate, and against the
     /// telemetry tails to pull live model / token / state data.
     /// Returning owned `String`s keeps the borrow short — the caller
     /// can stash the snapshot in a hashmap without holding `&self`
