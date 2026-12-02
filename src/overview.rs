@@ -53,14 +53,23 @@ fn agent_display(agent_id: Option<&str>) -> SharedString {
     }
 }
 
-/// Per-row "Focus" coordinates — where the matching live tab lives in
-/// the group/tab grid. `None` for closed rows (no live tab to focus)
-/// and for live `Session` rows that don't currently have a matching
+/// Where the live tab of a card's session lives in the group/tab grid.
+/// `None` for live `Session` rows that don't currently have a matching
 /// runtime tab (e.g. cold-start before session-restore lands).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FocusTarget {
     group_idx: usize,
     tab_idx: usize,
+}
+
+fn card_click_target(
+    lifecycle: OverviewLifecycle,
+    target: Option<FocusTarget>,
+) -> Option<FocusTarget> {
+    match lifecycle {
+        OverviewLifecycle::Live => target,
+        OverviewLifecycle::Closed => None,
+    }
 }
 
 impl AppShell {
@@ -167,7 +176,7 @@ impl AppShell {
 
         // ── Build focus-target map for live rows ─────────────────
         // Join each live `OverviewRow.session_id` against the
-        // runtime tab list so the "Focus" button knows where to
+        // runtime tab list so a click on its card knows where to
         // land. The lookup is by `Tab.session_id` (the persisted
         // CodeScope session id, same id `OverviewRow` carries).
         let focus_targets = self.focus_targets_for_overview();
@@ -407,44 +416,8 @@ impl AppShell {
             .gap(px(4.0))
             .children(body_lines);
 
-        // ── Footer: focus / reopen ──────────────────────────────
-        // Live rows: "Focus" button → activate_tab(group, tab).
-        // Closed rows: "Reopen" button → AppShell::reopen_session.
         let session_id = row.session_id.clone();
-        let action = if is_live {
-            let focus = target;
-            div()
-                .id(SharedString::from(format!(
-                    "overview-focus-{}",
-                    row.session_id
-                )))
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(divider)
-                .text_size(px(11.0))
-                .text_color(theme::ink(theme))
-                .when(focus.is_some(), |s| s.cursor_pointer())
-                .when(focus.is_none(), |s| s.text_color(theme::text_faint()))
-                .hover(move |s| {
-                    if focus.is_some() {
-                        s.border_color(accent).text_color(accent)
-                    } else {
-                        s
-                    }
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(target) = focus {
-                            this.set_show_overview(false, cx);
-                            this.activate_tab(target.group_idx, target.tab_idx, window, cx);
-                        }
-                    }),
-                )
-                .child(if focus.is_some() { "Focus" } else { "—" })
-        } else {
+        let reopen = (!is_live).then(|| {
             div()
                 .id(SharedString::from(format!(
                     "overview-reopen-{}",
@@ -467,7 +440,7 @@ impl AppShell {
                     }),
                 )
                 .child("Reopen")
-        };
+        });
 
         let footer = div()
             .h(px(40.0))
@@ -484,9 +457,10 @@ impl AppShell {
                     .truncate()
                     .child(SharedString::from(short_path(&row.working_directory))),
             )
-            .child(action);
+            .children(reopen);
 
         div()
+            .id(SharedString::from(format!("overview-card-{}", row.session_id)))
             .w(px(360.0))
             .h(px(220.0))
             .border_1()
@@ -495,6 +469,17 @@ impl AppShell {
             .bg(elev)
             .flex()
             .flex_col()
+            .when_some(card_click_target(row.lifecycle, target), |card, target| {
+                card.cursor_pointer()
+                    .hover(move |s| s.border_color(accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.set_show_overview(false, cx);
+                            this.activate_tab(target.group_idx, target.tab_idx, window, cx);
+                        }),
+                    )
+            })
             .child(head)
             .child(body)
             .child(footer)
@@ -540,8 +525,8 @@ impl AppShell {
     /// adopted agent session id (for live telemetry lookup).
     /// Tabs that haven't been opened in the current process (cold-
     /// start rehydrate hasn't happened, or the row was opened in
-    /// another window) won't appear and their Focus button renders
-    /// as a "—" placeholder.
+    /// another window) won't appear and a click on their card does
+    /// nothing.
     fn focus_targets_for_overview(
         &self,
     ) -> std::collections::HashMap<String, (FocusTarget, Option<String>)> {
@@ -661,6 +646,18 @@ mod tests {
         assert_eq!(agent_display(Some("gemini")), "Gemini CLI");
         // Unknown ids still round-trip verbatim.
         assert_eq!(agent_display(Some("bard")), "bard");
+    }
+
+    #[test]
+    fn only_a_live_card_with_a_tab_responds_to_a_click() {
+        let tab = FocusTarget {
+            group_idx: 1,
+            tab_idx: 2,
+        };
+        assert_eq!(card_click_target(OverviewLifecycle::Live, Some(tab)), Some(tab));
+        assert_eq!(card_click_target(OverviewLifecycle::Live, None), None);
+        assert_eq!(card_click_target(OverviewLifecycle::Closed, Some(tab)), None);
+        assert_eq!(card_click_target(OverviewLifecycle::Closed, None), None);
     }
 
     #[test]
