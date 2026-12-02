@@ -90,6 +90,9 @@ impl AppPaths {
     /// `%LOCALAPPDATA%\CodeScope\window.json` — last window pos/size.
     pub fn window_file(&self) -> PathBuf { self.state_dir.join("window.json") }
 
+    /// `%LOCALAPPDATA%\CodeScope\board.log` — a line for each error the board shows.
+    pub fn board_log_file(&self) -> PathBuf { self.state_dir.join("board.log") }
+
     /// Single-instance mutex name — `Local\CodeScope.SingleInstance`
     /// (and dev equivalent). Only meaningful on Windows.
     ///
@@ -231,6 +234,17 @@ mod tests {
         let paths = rooted_for_tests(false, dir.path());
         assert_eq!(paths.layout_file(), paths.state_dir.join("layout.json"));
         assert_eq!(paths.window_file(), paths.state_dir.join("window.json"));
+        assert_eq!(paths.board_log_file(), paths.state_dir.join("board.log"));
+    }
+
+    #[test]
+    fn each_dev_slot_has_a_board_log_of_its_own() {
+        let installed = slot(None).board_log_file();
+        let dev = slot(Some("1")).board_log_file();
+        let dogfood = slot(Some("dogfood")).board_log_file();
+        assert_eq!(installed, Path::new("state").join("CodeScope").join("board.log"));
+        assert_eq!(dev, Path::new("state").join("CodeScope.Dev").join("board.log"));
+        assert_eq!(dogfood, Path::new("state").join("CodeScope.Dev.dogfood").join("board.log"));
     }
 
     #[test]
@@ -239,7 +253,15 @@ mod tests {
         let paths = rooted_for_tests(false, dir.path());
         paths.ensure_dirs().unwrap();
         let retired = ["terminal-resize.log", "terminal-resize.prev.log", "window-diag.log"];
-        let kept = ["boot.log", "boot.prev.log", "update.log", "crash.log", "layout.json"];
+        let kept = [
+            "boot.log",
+            "boot.prev.log",
+            "update.log",
+            "crash.log",
+            "board.log",
+            "board.prev.log",
+            "layout.json",
+        ];
         for name in retired.iter().chain(&kept) {
             std::fs::write(paths.state_dir.join(name), b"x").unwrap();
         }

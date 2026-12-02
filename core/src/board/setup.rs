@@ -88,6 +88,30 @@ const TAIL_BYTES: u64 = 64 * 1024;
 
 static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// A setup, take, leave or teardown that ran and failed. Shows the message that says why.
+#[derive(Debug)]
+pub struct ScriptFailed {
+    /// What failed, with the last lines of its log.
+    pub message: String,
+    /// Its log, while that is there to read: a teardown's goes with its worktree.
+    pub log: Option<PathBuf>,
+}
+
+impl ScriptFailed {
+    /// The log of the script whose failure `err` tells of; `None` for any other error.
+    pub fn log_of(err: &anyhow::Error) -> Option<&Path> {
+        err.downcast_ref::<ScriptFailed>()?.log.as_deref()
+    }
+}
+
+impl std::fmt::Display for ScriptFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ScriptFailed {}
+
 /// Run the setup script of `remote`'s default branch in the new `worktree` of `repo`, or the
 /// project's `command` when that branch has none, with the output in [`SETUP_LOG`], for at most
 /// `limit`; nothing when neither is there or this worktree already ran that same one at its
@@ -750,7 +774,11 @@ fn failed(worktree: &Path, step: Step, name: &str, what: &str) -> anyhow::Error 
     let tail = if tail.is_empty() { String::new() } else { format!(": {tail}") };
     let name = sentence(name);
     let see = if step.log_stays() { format!(" (see {log})") } else { String::new() };
-    anyhow!("{name} {what}{tail}{see}")
+    let log_path = Path::new(log).components().collect::<PathBuf>();
+    anyhow::Error::new(ScriptFailed {
+        message: format!("{name} {what}{tail}{see}"),
+        log: step.log_stays().then(|| worktree.join(log_path)),
+    })
 }
 
 fn log_tail(path: &Path) -> String {
@@ -1144,6 +1172,8 @@ mod tests {
         let err = run_take(repo, worktree, "origin", &failing, &first, Round::Research).unwrap_err();
         let expected = "The take command exited with 3: port in use (see .codescope/take.log)";
         assert_eq!(format!("{err:#}"), expected);
+        let take_log = worktree.join(".codescope").join("take.log");
+        assert_eq!(ScriptFailed::log_of(&err), Some(take_log.as_path()));
         let fixed = take_leave(Some(logs_to(&log, "take")), Some(fails.into()));
         run_take(repo, worktree, "origin", &fixed, &first, Round::Research).unwrap();
         assert_eq!(lines_of(&log).len(), 1, "the failed take runs again");
@@ -1151,6 +1181,8 @@ mod tests {
         let err = run_leave(repo, worktree, "origin", &fixed, None).unwrap_err();
         let expected = "The leave command exited with 3: port in use (see .codescope/leave.log)";
         assert_eq!(format!("{err:#}"), expected);
+        let leave_log = worktree.join(".codescope").join("leave.log");
+        assert_eq!(ScriptFailed::log_of(&err), Some(leave_log.as_path()));
         let fixed = take_leave(None, Some(logs_to(&log, "leave")));
         run_leave(repo, worktree, "origin", &fixed, None).unwrap();
         assert_eq!(lines_of(&log).len(), 2, "the failed leave runs again");
@@ -1296,6 +1328,8 @@ mod tests {
         assert!(message.contains("exited with 3"), "{message}");
         assert!(message.contains("installing · no node here"), "{message}");
         assert!(message.contains(SETUP_LOG), "{message}");
+        let setup_log = repos.worktree.join(".codescope").join("setup.log");
+        assert_eq!(ScriptFailed::log_of(&err), Some(setup_log.as_path()));
         assert!(run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).is_err(), "it runs again");
         let (powershell, shell) = writes("ran.txt");
         write_setup(&repos.upstream, &powershell, &shell);
@@ -1425,6 +1459,7 @@ mod tests {
         assert!(message.starts_with(".codescope/teardown."), "{message}");
         assert!(message.contains("exited with 3: compose down failed"), "{message}");
         assert!(!message.contains("(see"), "its log goes with the worktree: {message}");
+        assert!(err.downcast_ref::<ScriptFailed>().is_some_and(|failed| failed.log.is_none()));
         run_setup(&repos.repo, &repos.worktree, "origin", None, LIMIT).unwrap();
         let count = std::fs::read_to_string(repos.worktree.with_file_name("count.txt")).unwrap();
         assert_eq!(count.lines().count(), 2, "a torn-down worktree isn't set up anymore");

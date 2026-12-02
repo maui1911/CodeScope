@@ -89,5 +89,17 @@ updates* in the command palette (`Ctrl+Shift+P`) looks at once. A newer release 
 
 The check and the download use github.com's release pages, not GitHub's API, so other people on
 your network who use up the API's limit don't stop them. Each check's route and outcome goes to
-`update.log`: in `%LOCALAPPDATA%\CodeScope\` on Windows, `~/.local/state/CodeScope/` on Linux and
-`~/Library/Application Support/CodeScope/` on macOS.
+`update.log`; see [Logs](#logs).
+
+## Logs
+
+Two logs in CodeScope's state folder tell afterwards what happened: `%LOCALAPPDATA%\CodeScope\` on
+Windows, `~/.local/state/CodeScope/` on Linux and `~/Library/Application Support/CodeScope/` on
+macOS.
+
+| File | What it holds |
+| --- | --- |
+| `update.log` | Each update check's route and outcome. |
+| `board.log` | A line for each error the board shows, with the whole message. A toast goes away after 8 seconds and a card shows only the end of the message, so read here what went wrong afterwards, also after a restart. At 1 MB it moves to `board.prev.log`. |
+
+What a line in `board.log` holds is in [Files](reference/files.md#in-codescopes-folders).

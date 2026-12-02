@@ -66,5 +66,17 @@ the round. The item and the handover rules stay. See
 | --- | --- |
 | `settings.json` | The boards, *Dispatches at the same time*, *Free space a start needs*, the bells and the agent profiles. See [Settings](settings.md). |
 | `projects.json` | The projects, each project's dispatch settings, and on each worktree the record of its dispatch: the item, the round, the findings and the pull request. |
+| `board.log` | A line for each error the board shows: the time in UTC, the board, the item's number, what failed and the whole message, not the excerpt on the card or in the toast. A setup, take or leave that failed adds the path of its own log. A board that can't be read gets a line when the reads start failing and one when it reads again. |
+| `board.prev.log` | The lines before those in `board.log`, which moves here once it holds 1 MB. |
+| `update.log` | Each update check's route and outcome. |
 
-Where the folders are, per OS, is in [Settings](settings.md).
+`settings.json` and `projects.json` are in the folder [Settings](settings.md) names. The logs are in
+CodeScope's state folder: `%LOCALAPPDATA%\CodeScope\` on Windows, `~/.local/state/CodeScope/` on
+Linux and `~/Library/Application Support/CodeScope/` on macOS. A dev build keeps its own, in a folder
+of its own; see [Run a dev build next to the installed one](../how-to/second-dev-build.md).
+
+A line in `board.log` looks like this:
+
+```text
+2026-12-01T15:11:46Z https://github.com/users/you/projects/2 #605 Couldn't start implementation on #605: The take command exited with 1: … (see .codescope/take.log) · log: D:\src\app.worktrees\605-fix\.codescope\take.log
+```
