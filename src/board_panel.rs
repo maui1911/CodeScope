@@ -19,8 +19,9 @@ use codescope_core::board::{
 use codescope_core::{Settings, Theme};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
 
 use crate::app::AppShell;
@@ -654,6 +655,7 @@ impl AppShell {
             .or_else(|| selected.and_then(|s| BoardRef::parse_url(&s.url)).map(|b| b.url()));
 
         div()
+            .flex_shrink_0()
             .min_h(px(56.0))
             .px(px(24.0))
             .py(px(10.0))
@@ -1317,33 +1319,29 @@ fn state_dot(color: Hsla) -> impl IntoElement {
     div().flex_shrink_0().size(px(6.0)).rounded_full().bg(color)
 }
 
-fn render_dispatch_error(theme: &Arc<Theme>, error: &str) -> impl IntoElement {
+fn notice_bar(theme: &Arc<Theme>, color: Hsla) -> Div {
     div()
+        .flex_shrink_0()
         .px(px(24.0))
         .py(px(8.0))
         .border_b_1()
         .border_color(theme::divider(theme))
         .text_size(px(12.0))
-        .text_color(theme::danger())
-        .child(format!(
-            "Nothing starts: CodeScope couldn't ask gh who is signed in ({error})."
-        ))
+        .text_color(color)
+}
+
+fn render_dispatch_error(theme: &Arc<Theme>, error: &str) -> impl IntoElement {
+    notice_bar(theme, theme::danger()).child(format!(
+        "Nothing starts: CodeScope couldn't ask gh who is signed in ({error})."
+    ))
 }
 
 fn render_workflow_warning(theme: &Arc<Theme>) -> impl IntoElement {
-    div()
-        .px(px(24.0))
-        .py(px(8.0))
-        .border_b_1()
-        .border_color(theme::divider(theme))
-        .text_size(px(12.0))
-        .text_color(theme::ink_muted(theme))
-        .child(format!(
-            "The board's \u{201c}{LINKED_PULL_REQUEST_WORKFLOW}\u{201d} workflow is on. When a \
-             pull request gets linked, it can move the item from In review back to In \
-             progress, and CodeScope leaves it there. Turn it off under the board's Workflows \
-             on GitHub."
-        ))
+    notice_bar(theme, theme::ink_muted(theme)).child(format!(
+        "The board's \u{201c}{LINKED_PULL_REQUEST_WORKFLOW}\u{201d} workflow is on. When a pull \
+         request gets linked, it can move the item from In review back to In progress, and \
+         CodeScope leaves it there. Turn it off under the board's Workflows on GitHub."
+    ))
 }
 
 fn render_missing_roles(
@@ -1356,17 +1354,10 @@ fn render_missing_roles(
         Some(Host::Gitea(_)) => "Add them as columns of the board on Gitea",
         _ => "Add them as options of the board's Status field on GitHub",
     };
-    div()
-        .px(px(24.0))
-        .py(px(8.0))
-        .border_b_1()
-        .border_color(theme::divider(theme))
-        .text_size(px(12.0))
-        .text_color(theme::ink_muted(theme))
-        .child(format!(
-            "Not on this board: {}. {add}; CodeScope finds them by name.",
-            names.join(", ")
-        ))
+    notice_bar(theme, theme::ink_muted(theme)).child(format!(
+        "Not on this board: {}. {add}; CodeScope finds them by name.",
+        names.join(", ")
+    ))
 }
 
 #[cfg(test)]
