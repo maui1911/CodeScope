@@ -654,6 +654,7 @@ impl AppShell {
             .or_else(|| selected.and_then(|s| BoardRef::parse_url(&s.url)).map(|b| b.url()));
 
         div()
+            .flex_shrink_0()
             .min_h(px(56.0))
             .px(px(24.0))
             .py(px(10.0))
