@@ -2022,3 +2022,70 @@ turns in existing worktrees the person names in *Project settings…*
   process ends.
 * Codex, an editor or a terminal outside CodeScope isn't seen, unless
   it left changes.
+
+## ADR-0039 — Bots run on a bot host; CodeScope is their cockpit
+
+**Date:** 2026-12-09
+**Status:** Proposed
+
+The `labs/agent-bots` prototype (ADR-0023) gave CodeScope coding bots
+driven by a bash runner. It hardened that runner through 52 findings and
+never got a way to wake a bot or talk to one; the coding half of the
+idea landed instead as the board (ADR-0027). The owner wants bots for a
+different job: running a small business's infrastructure and support,
+woken by alerts, mail, tickets and messages, reachable from CodeScope and
+later from a phone, on the agent subscription they already pay for. Orca
+ships bots of that shape on the desktop; reading its code settled what to
+borrow and what does not fit a business that has to stay up. The full
+design is in [docs/bots/](bots/README.md).
+
+**Decision:**
+
+* **A bot host runs the bots**, on a machine the owner controls and keeps
+  on. CodeScope pairs with it and is the cockpit: chat, cases, asks,
+  memory, the Control room. CodeScope keeps no bot state of its own.
+* **A bot is a folder in a git repository** — `SOUL.md`, `MEMORY.md`,
+  `skills/`, `bot.json`, `watches.json`. What bots *are* changes by
+  commit; what *happened* lives in the host's SQLite (`rusqlite`, as in
+  ADR-0025); a wake's work lives in a sandbox. The lab's three planes.
+* **Bots think; the host acts.** A bot reads through a read-only reach and
+  the host's MCP tools. Everything that changes the world is an action in
+  `actions.json`, run by the host under a policy (`auto`, `ask`, `never`),
+  with credentials the bot never sees, approved by the hash of its exact
+  input, recorded as intent and result, and verified afterwards.
+* **The host enforces; the prompt explains.** A `PreToolUse` hook vetoes
+  every tool call against the bot's policy; who may ask a bot is checked
+  by the host's router per channel identity; outside text is fenced and
+  labelled from IDs the host resolved.
+* **Connectors and agent backends are plugins** behind one protocol each:
+  Uptime Kuma, a generic webhook and the CodeScope channel first; mail,
+  tickets, Telegram, Signal and WhatsApp later; Claude Code first, Codex
+  second.
+* **Claude Code runs on the owner's subscription** through a
+  `setup-token`, unless the terms rule that out (below); an `api_key` mode
+  exists from the start. A usage governor keeps background wakes from
+  eating the plan the owner also codes on.
+* **Code work goes to the board.** A bot files an issue in *Research*; it
+  never writes code itself.
+* **The host is a new workspace member** (`bots`, binary
+  `codescope-bots`) with its own runtime (`tokio`, `axum`); a
+  `bots-proto` crate holds the types both sides share. The desktop app
+  depends on the proto crate only.
+
+**Consequences:**
+
+* The host is built and shipped for Linux on its own, with a container
+  image; the desktop installer is unchanged.
+* Anthropic's terms say subscription OAuth is for *ordinary use* and that
+  products and services should use an API key. Whether an owner's own
+  unattended bot host is ordinary use is not stated; the owner confirms
+  it before Phase 0 is used for real, or starts in `api_key` mode.
+* The bots repo becomes a CodeScope project like any other, so a skill or
+  a soul can be improved through the board.
+* When Phase 0 lands, this supersedes ADR-0023: the lab's Bots inbox
+  panel and `core/src/bots.rs` go, and the `labs/*` branches and their
+  pull requests (#346, #366) are closed.
+* The glossary gains *bot*, *bot host*, *soul*, *connector*, *channel*,
+  *watch*, *case*, *wake*, *ask*, *action*, *proposal* and *evidence*
+  when this is accepted, and the user guide gains the bots' bells when
+  they ship.
