@@ -1,0 +1,142 @@
+//! `codescope-bots serve`: the host. See `docs/bots/README.md` §4 and `host-api.md` §1.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::net::TcpListener;
+
+use crate::api::{self, AppState};
+use crate::cases;
+use crate::config::Repo;
+use crate::db::Db;
+use crate::paths::HostPaths;
+use crate::store;
+use crate::time;
+use crate::wakes;
+
+const EXPIRY_TICK: Duration = Duration::from_secs(15);
+const LOG_TICK: Duration = Duration::from_secs(1);
+const CLOSING: Duration = Duration::from_secs(2);
+
+/// Reads the bots repo, picks up the wakes a stop interrupted, and serves the API on loopback
+/// until Ctrl-C or SIGTERM.
+pub async fn serve(paths: &HostPaths) -> Result<()> {
+    paths.ensure_dirs().context("creating the host's folders")?;
+    let _lock = lock_instance(&paths.run_dir)?;
+    let repo_dir = paths.repo_dir();
+    let repo = Repo::load(&repo_dir).with_context(|| {
+        format!(
+            "reading the bots repo at {}; clone it there first",
+            repo_dir.display()
+        )
+    })?;
+    let name = repo.host.name.clone();
+    let db = Db::open(&paths.database_file())?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, paths.port));
+    let listener = TcpListener::bind(address)
+        .await
+        .with_context(|| format!("listening on {address}"))?;
+    let now = time::now();
+    let recovered = db.write(move |tx| wakes::recover(tx, now)).await?;
+    let state = AppState::new(db, repo, Arc::new(time::now));
+    tokio::spawn(expire_asks(state.clone()));
+    tokio::spawn(follow_log(state.clone()));
+    eprintln!(
+        "codescope-bots: {name} serves on http://{address}; {} interrupted wakes queued again",
+        recovered.len()
+    );
+    let stopper = state.clone();
+    axum::serve(listener, api::router(state.clone()))
+        .with_graceful_shutdown(async move {
+            stopped().await;
+            stopper.stop();
+        })
+        .await?;
+    let deadline = tokio::time::Instant::now() + CLOSING;
+    while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// Takes the lock that only one `serve` per set of folders can hold; it lasts while the file is
+/// open.
+pub fn lock_instance(run_dir: &Path) -> Result<File> {
+    let path = run_dir.join("serve.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            bail!("another codescope-bots serve runs on these folders already")
+        }
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
+async fn expire_asks(state: AppState) {
+    let mut tick = tokio::time::interval(EXPIRY_TICK);
+    loop {
+        tick.tick().await;
+        let now = state.now();
+        if let Err(error) = state.db.write(move |tx| cases::expire_asks(tx, now)).await {
+            eprintln!("codescope-bots: expiring asks: {error:#}");
+        }
+    }
+}
+
+pub(crate) async fn follow_log(state: AppState) {
+    let mut tick = tokio::time::interval(LOG_TICK);
+    loop {
+        tick.tick().await;
+        match state.db.read(store::last_seq).await {
+            Ok(last) => state.db.saw(last),
+            Err(error) => eprintln!("codescope-bots: reading the log: {error:#}"),
+        }
+    }
+}
+
+async fn stopped() {
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+    eprintln!("codescope-bots: stopping");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_host_on_the_same_folders_is_refused_until_the_first_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_instance(dir.path()).unwrap();
+        let error = lock_instance(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("already"), "{error}");
+        drop(first);
+        lock_instance(dir.path()).unwrap();
+    }
+}
