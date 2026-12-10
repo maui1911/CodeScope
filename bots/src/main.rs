@@ -10,7 +10,7 @@ fn main() -> Result<()> {
         .as_slice()
     {
         ["paths"] => {
-            let paths = HostPaths::detect();
+            let paths = HostPaths::detect()?;
             println!("config  {}", paths.config_dir.display());
             println!("state   {}", paths.state_dir.display());
             println!("run     {}", paths.run_dir.display());

@@ -66,11 +66,19 @@ impl Roots {
 }
 
 impl HostPaths {
-    /// Resolves against `CODESCOPE_BOTS_DEV` and the system roots.
-    pub fn detect() -> Self {
+    /// Resolves against `CODESCOPE_BOTS_DEV` and the system roots; `CODESCOPE_BOTS_PORT` sets
+    /// the port, for two named slots that would otherwise share one.
+    pub fn detect() -> anyhow::Result<Self> {
         let value = std::env::var_os("CODESCOPE_BOTS_DEV");
         let value = value.as_deref().map(|v| v.to_string_lossy());
-        Self::resolve(value.as_deref(), &Roots::system())
+        let mut paths = Self::resolve(value.as_deref(), &Roots::system());
+        if let Some(port) = std::env::var_os("CODESCOPE_BOTS_PORT") {
+            let port = port.to_string_lossy();
+            paths.port = parse_port(&port).ok_or_else(|| {
+                anyhow::anyhow!("CODESCOPE_BOTS_PORT takes a port from 1 to 65535, not {port:?}")
+            })?;
+        }
+        Ok(paths)
     }
 
     /// Resolves against a given dev value and roots.
@@ -141,11 +149,20 @@ fn slot_name(value: &str) -> String {
         .collect()
 }
 
+const NAMED_PORTS: u32 = 998;
+
 fn dev_port(name: &str) -> u16 {
-    let spread = name.bytes().fold(0u16, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(u16::from(b))
+    if name.is_empty() {
+        return DEFAULT_PORT + 1;
+    }
+    let hash = name.bytes().fold(0x811c_9dc5u32, |acc, b| {
+        (acc ^ u32::from(b)).wrapping_mul(0x0100_0193)
     });
-    DEFAULT_PORT + 1 + spread % 100
+    DEFAULT_PORT + 2 + (hash % NAMED_PORTS) as u16
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    text.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -188,6 +205,24 @@ mod tests {
         assert_eq!(one.state_dir, Path::new("/x/lib/codescope-bots.dev.alpha"));
         assert_ne!(one.state_dir, two.state_dir);
         assert_ne!(one.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn a_named_slot_never_takes_the_plain_slots_port() {
+        let plain = HostPaths::resolve(Some("1"), &roots()).port;
+        for name in ["d", "a", "dogfood", "x", "Z", "0x", "slot-1", "_"] {
+            let named = HostPaths::resolve(Some(name), &roots()).port;
+            assert!(named > plain, "{name}: {named}");
+            assert!(u32::from(named) < u32::from(DEFAULT_PORT) + 2 + NAMED_PORTS);
+        }
+    }
+
+    #[test]
+    fn a_port_override_takes_a_real_port() {
+        assert_eq!(parse_port("7400"), Some(7400));
+        for bad in ["0", "65536", "-1", "", "port"] {
+            assert_eq!(parse_port(bad), None, "{bad}");
+        }
     }
 
     #[test]

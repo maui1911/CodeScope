@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The host API's version: it rises with every change a client must know of, a new value of
+/// one of the enums below included.
+pub const API_VERSION: u32 = 1;
+
 /// How soon a wake should run; the scheduler starts the highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

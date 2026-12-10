@@ -240,7 +240,7 @@ pub struct Watch {
     pub on: Option<Trigger>,
     /// When it fires by itself; a watch has this or `on`.
     #[serde(default)]
-    pub schedule: Option<serde_json::Value>,
+    pub schedule: Option<Schedule>,
     /// What a matching event does when no case of its subject is open.
     #[serde(default)]
     pub case: CaseMode,
@@ -257,7 +257,57 @@ pub struct Watch {
     pub reopen_within: Option<String>,
     /// A probe that must say something is wrong before a schedule wakes the bot.
     #[serde(default)]
-    pub precheck: Option<serde_json::Value>,
+    pub precheck: Option<Precheck>,
+}
+
+/// When a scheduled watch fires.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    /// Five-field cron: minute, hour, day of month, month, day of week.
+    pub cron: String,
+    /// The IANA time zone the cron is read in, such as `Europe/Amsterdam`.
+    pub tz: String,
+    /// How long after a missed run it still runs once; `12h` by default.
+    #[serde(default)]
+    pub grace: Option<String>,
+}
+
+/// A probe that runs before a scheduled wake; the wake runs only when it gives `expect`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Precheck {
+    /// An HTTP GET; it fails without a 2xx answer.
+    Http {
+        /// The URL.
+        url: String,
+        /// The result that wakes the bot.
+        expect: Expect,
+    },
+    /// A TCP connect to `host:port`.
+    Tcp {
+        /// `host:port`.
+        address: String,
+        /// The result that wakes the bot.
+        expect: Expect,
+    },
+    /// A script from the bots repo; exit 0 is ok.
+    Command {
+        /// Its path inside the bots repo.
+        path: String,
+        /// The result that wakes the bot.
+        expect: Expect,
+    },
+}
+
+/// The probe result that wakes the bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Expect {
+    /// Wake when the probe succeeds.
+    Ok,
+    /// Wake when the probe fails.
+    Fail,
 }
 
 fn incident() -> CaseKind {
@@ -334,6 +384,7 @@ impl Repo {
         }
         let owner: OwnerConfig = read_json(&root.join("owner.json"))?;
         check_owner(&owner)?;
+        let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
         let mut bots = BTreeMap::new();
         let bots_dir = root.join("bots");
         if bots_dir.is_dir() {
@@ -346,7 +397,7 @@ impl Repo {
                     continue;
                 }
                 let id = entry.file_name().to_string_lossy().into_owned();
-                let bot = load_bot(&id, &entry.path())?;
+                let bot = load_bot(&id, &entry.path(), &backends)?;
                 bots.insert(id, bot);
             }
         }
@@ -359,7 +410,7 @@ impl Repo {
     }
 }
 
-fn load_bot(id: &str, dir: &Path) -> Result<Bot> {
+fn load_bot(id: &str, dir: &Path, backends: &[&str]) -> Result<Bot> {
     if !is_bot_id(id) {
         bail!(
             "bots/{id}: a bot's folder name takes lowercase letters, digits and '-', \
@@ -368,7 +419,13 @@ fn load_bot(id: &str, dir: &Path) -> Result<Bot> {
     }
     let config: BotConfig = read_json(&dir.join("bot.json"))?;
     if config.budgets.parallel_wakes == 0 {
-        bail!("bots/{id}/bot.json: parallel_wakes must be at least 1");
+        bail!("bots/{id}/bot.json: budgets.parallel_wakes must be at least 1");
+    }
+    let named = std::iter::once(&config.backend.agent).chain(config.backend.fallback.as_ref());
+    for backend in named {
+        if !backends.contains(&backend.as_str()) {
+            bail!("bots/{id}/bot.json: backend {backend:?} is not in host.json's backends");
+        }
     }
     let watches_file = dir.join("watches.json");
     let watches: Vec<Watch> = if watches_file.exists() {
@@ -393,6 +450,16 @@ fn load_bot(id: &str, dir: &Path) -> Result<Bot> {
         if watch.kind == CaseKind::Host {
             bail!("{at}: only the host opens a host case");
         }
+        if let Some(schedule) = &watch.schedule {
+            check_schedule(&at, schedule)?;
+        }
+        match &watch.precheck {
+            Some(_) if watch.schedule.is_none() => bail!("{at}: only a schedule has a precheck"),
+            Some(Precheck::Command { path, .. }) if !is_repo_path(path) => {
+                bail!("{at}: a precheck command is a relative path inside the bots repo")
+            }
+            _ => {}
+        }
     }
     Ok(Bot {
         id: id.to_string(),
@@ -401,7 +468,38 @@ fn load_bot(id: &str, dir: &Path) -> Result<Bot> {
     })
 }
 
+fn check_schedule(at: &str, schedule: &Schedule) -> Result<()> {
+    if schedule.cron.split_whitespace().count() != 5 {
+        bail!("{at}: cron {:?} needs five fields", schedule.cron);
+    }
+    if schedule.tz.trim().is_empty() {
+        bail!("{at}: a schedule names its time zone");
+    }
+    if let Some(grace) = &schedule.grace
+        && parse_duration(grace).is_none()
+    {
+        bail!("{at}: grace {grace:?} is not a duration like 12h");
+    }
+    Ok(())
+}
+
+fn is_repo_path(path: &str) -> bool {
+    let path = Path::new(path);
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 fn check_owner(owner: &OwnerConfig) -> Result<()> {
+    for kind in owner.ids.keys() {
+        if kind == "codescope" || !crate::origin::IDENTITY_KINDS.contains(&kind.as_str()) {
+            bail!(
+                "owner.json: ids.{kind} is not a channel with identities; \
+                 use email, matrix, signal, telegram or whatsapp"
+            );
+        }
+    }
     for (priority, text) in &owner.reach.escalate_after {
         if parse_duration(text).is_none() {
             bail!(
@@ -457,11 +555,19 @@ pub(crate) mod tests {
       { "id": "monitor-up", "on": { "connector": "kuma", "kind": "monitor.up" },
         "case": "attach", "prompt": "Check it holds." },
       { "id": "nightly-look", "schedule": { "cron": "30 2 * * *", "tz": "Europe/Amsterdam" },
+        "precheck": { "kind": "http", "url": "https://status.example.com/api/health",
+                      "expect": "fail" },
         "priority": "background", "prompt": "Look around." }
     ]"#;
 
     pub(crate) fn write_repo(root: &Path) {
-        fs::write(root.join("host.json"), r#"{ "name": "ops" }"#).unwrap();
+        fs::write(
+            root.join("host.json"),
+            r#"{ "name": "ops",
+                 "backends": { "claude": { "auth": "subscription" },
+                               "claude-api": { "auth": "api_key" } } }"#,
+        )
+        .unwrap();
         fs::write(
             root.join("owner.json"),
             r#"{ "ids": { "telegram": "123456789", "email": ["me@example.com"] },
@@ -515,7 +621,8 @@ pub(crate) mod tests {
         let neither = load_with_watches(r#"[{ "id": "x", "prompt": "p" }]"#).unwrap_err();
         assert!(neither.to_string().contains("exactly one"), "{neither}");
         let both = load_with_watches(
-            r#"[{ "id": "x", "prompt": "p", "on": { "connector": "kuma" }, "schedule": {} }]"#,
+            r#"[{ "id": "x", "prompt": "p", "on": { "connector": "kuma" },
+                  "schedule": { "cron": "0 * * * *", "tz": "UTC" } }]"#,
         )
         .unwrap_err();
         assert!(both.to_string().contains("exactly one"), "{both}");
@@ -559,6 +666,100 @@ pub(crate) mod tests {
         fs::write(dir.path().join("owner.json"), "{}").unwrap();
         fs::write(dir.path().join("host.json"), text).unwrap();
         assert!(Repo::load(dir.path()).is_err());
+    }
+
+    fn load_error(change: impl FnOnce(&Path)) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        change(dir.path());
+        format!("{:#}", Repo::load(dir.path()).unwrap_err())
+    }
+
+    #[test]
+    fn an_owner_id_on_an_unknown_channel_is_refused() {
+        for ids in [
+            r#"{ "Telegram": "1" }"#,
+            r#"{ "telegarm": "1" }"#,
+            r#"{ "codescope": "d" }"#,
+        ] {
+            let error = load_error(|root| {
+                fs::write(root.join("owner.json"), format!(r#"{{ "ids": {ids} }}"#)).unwrap();
+            });
+            assert!(error.contains("not a channel"), "{ids}: {error}");
+        }
+    }
+
+    #[test]
+    fn schedules_and_prechecks_are_read_strictly() {
+        let cases = [
+            (
+                r#"{ "cron": "30 2 * * *", "tz": "UTC", "corn": "x" }"#,
+                None,
+                "corn",
+            ),
+            (
+                r#"{ "cron": "30 2 * *", "tz": "UTC" }"#,
+                None,
+                "five fields",
+            ),
+            (
+                r#"{ "cron": "30 2 * * *", "tz": "UTC", "grace": "soon" }"#,
+                None,
+                "grace",
+            ),
+            (r#"{ "cron": "30 2 * * *" }"#, None, "tz"),
+            (
+                r#"{ "cron": "30 2 * * *", "tz": "UTC" }"#,
+                Some(r#"{ "kind": "ping", "url": "x", "expect": "fail" }"#),
+                "ping",
+            ),
+            (
+                r#"{ "cron": "30 2 * * *", "tz": "UTC" }"#,
+                Some(r#"{ "kind": "http", "url": "x", "expect": "fail", "timeout": 5 }"#),
+                "timeout",
+            ),
+            (
+                r#"{ "cron": "30 2 * * *", "tz": "UTC" }"#,
+                Some(r#"{ "kind": "command", "path": "../escape.sh", "expect": "fail" }"#),
+                "inside the bots repo",
+            ),
+        ];
+        for (schedule, precheck, expected) in cases {
+            let precheck = precheck
+                .map(|p| format!(r#", "precheck": {p}"#))
+                .unwrap_or_default();
+            let watches =
+                format!(r#"[{{ "id": "x", "prompt": "p", "schedule": {schedule}{precheck} }}]"#);
+            let error = load_error(|root| {
+                fs::write(root.join("bots/sentinel/watches.json"), &watches).unwrap();
+            });
+            assert!(error.contains(expected), "{watches}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_precheck_belongs_to_a_schedule() {
+        let error = load_error(|root| {
+            fs::write(
+                root.join("bots/sentinel/watches.json"),
+                r#"[{ "id": "x", "prompt": "p", "on": { "connector": "kuma" },
+                      "precheck": { "kind": "tcp", "address": "db:5432", "expect": "fail" } }]"#,
+            )
+            .unwrap();
+        });
+        assert!(error.contains("only a schedule"), "{error}");
+    }
+
+    #[test]
+    fn a_bot_names_only_backends_the_host_has() {
+        let error = load_error(|root| {
+            let bot = root.join("bots/sentinel/bot.json");
+            let text = fs::read_to_string(&bot)
+                .unwrap()
+                .replace("claude-api", "cluade-api");
+            fs::write(bot, text).unwrap();
+        });
+        assert!(error.contains("cluade-api"), "{error}");
     }
 
     #[test]

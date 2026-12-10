@@ -632,7 +632,16 @@ fn a_failed_wake_runs_once_more_then_the_host_asks() {
     tx.commit().unwrap();
     let again = host.start_next(1_006).unwrap();
     assert_eq!(again.bot, "sentinel");
-    assert_ne!(again.wake, first.wake);
+    assert_eq!(again.wake, first.wake, "the failed wake runs again");
+    assert!(
+        first.events.iter().all(|e| again.events.contains(e)),
+        "with the events it never handled"
+    );
+    assert_eq!(
+        again.events.len(),
+        first.events.len() + 1,
+        "and the owner's answer"
+    );
 }
 
 #[test]
@@ -715,4 +724,347 @@ fn every_change_reaches_the_log_in_order() {
     assert!(position("wake.queued") < position("wake.started"));
     assert!(position("wake.started") < position("wake.finished"));
     assert_eq!(entries[position("case.opened")].data["case"], "c_1");
+}
+
+#[test]
+fn a_wake_on_a_case_resolved_under_it_is_not_retried_and_never_sticks() {
+    let mut host = Host::new();
+    let routed = host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let case = single(&routed).case.unwrap();
+    let wake = host.start_next(1_001).unwrap();
+    let tx = host.store.begin().unwrap();
+    cases::resolve(&tx, case, "owner", 1_002).unwrap();
+    tx.commit().unwrap();
+    host.finish(wake.wake, Outcome::Failed("backend down".into()), 1_003);
+    assert_eq!(host.wake_status(wake.wake), "failed");
+    assert!(
+        cases::open_asks(host.store.conn(), case)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(host.start_next(1_004).is_none());
+    let other = host.route(&kuma("e2", "monitor.down", 13), None, 1_005);
+    let next = host.start_next(1_006).unwrap();
+    assert_eq!(
+        Some(next.case),
+        single(&other).case,
+        "the bot is free for other cases"
+    );
+}
+
+#[test]
+fn a_wake_left_running_on_a_resolved_case_is_dropped_at_start() {
+    let mut host = Host::new();
+    let routed = host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let case = single(&routed).case.unwrap();
+    let wake = host.start_next(1_001).unwrap();
+    let tx = host.store.begin().unwrap();
+    cases::resolve(&tx, case, "owner", 1_002).unwrap();
+    wakes::recover(&tx, 2_000).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(host.wake_status(wake.wake), "dropped");
+    assert!(host.start_next(2_001).is_none());
+}
+
+#[test]
+fn an_ask_opened_after_an_event_came_in_still_holds_it() {
+    let mut host = Host::with_concierge();
+    let routed = host.route(
+        &ticket("t1", 481, "customer@example.org"),
+        Some("email"),
+        1_000,
+    );
+    let case = single(&routed).case.unwrap();
+    let first = host.start_next(1_001).unwrap();
+    let mut reply = ticket("t2", 481, "customer@example.org");
+    reply.kind = "ticket.customer_reply".into();
+    host.route(&reply, Some("email"), 1_002);
+    let tx = host.store.begin().unwrap();
+    let ask = cases::open_ask(
+        &tx,
+        &NewAsk {
+            case,
+            asker: Asker::Bot("concierge"),
+            question: "Send this reply?",
+            options: vec![option("A"), option("B")],
+            expires_at: None,
+            on_expiry: None,
+        },
+        1_003,
+    )
+    .unwrap();
+    wakes::finish(&tx, first.wake, &Outcome::Done, 1_004).unwrap();
+    tx.commit().unwrap();
+    assert!(
+        host.start_next(1_005).is_none(),
+        "the reply waits for the answer"
+    );
+    let tx = host.store.begin().unwrap();
+    cases::answer_ask(&tx, ask, &Answer::Option("A".into()), "codescope", 1_006).unwrap();
+    tx.commit().unwrap();
+    let next = host.start_next(1_007).unwrap();
+    assert_eq!(next.events.len(), 2, "the held reply and the answer");
+}
+
+#[test]
+fn the_owner_still_reaches_a_bot_whose_ask_is_open() {
+    let mut host = Host::with_concierge();
+    let routed = host.route(
+        &ticket("t1", 481, "customer@example.org"),
+        Some("email"),
+        1_000,
+    );
+    let case = single(&routed).case.unwrap();
+    let first = host.start_next(1_001).unwrap();
+    let mut reply = ticket("t2", 481, "customer@example.org");
+    reply.kind = "ticket.customer_reply".into();
+    host.route(&reply, Some("email"), 1_002);
+    let tx = host.store.begin().unwrap();
+    cases::open_ask(
+        &tx,
+        &NewAsk {
+            case,
+            asker: Asker::Bot("concierge"),
+            question: "Send this reply?",
+            options: vec![option("A")],
+            expires_at: None,
+            on_expiry: None,
+        },
+        1_003,
+    )
+    .unwrap();
+    wakes::finish(&tx, first.wake, &Outcome::Done, 1_004).unwrap();
+    tx.commit().unwrap();
+    host.route(
+        &owner_message(
+            "m1",
+            None,
+            &codescope_subject(case),
+            "Wait, check the invoice first",
+        ),
+        Some("codescope"),
+        1_005,
+    );
+    let next = host.start_next(1_006).unwrap();
+    assert_eq!(next.case, case);
+    assert_eq!(
+        next.events.len(),
+        2,
+        "the owner's message and the reply it came with"
+    );
+}
+
+#[test]
+fn leaving_a_failed_case_wakes_the_bot_for_what_came_in_meanwhile_only() {
+    let mut host = Host::with_concierge();
+    let routed = host.route(
+        &ticket("t1", 481, "customer@example.org"),
+        Some("email"),
+        1_000,
+    );
+    let case = single(&routed).case.unwrap();
+    let first = host.start_next(1_001).unwrap();
+    host.finish(first.wake, Outcome::Failed("x".into()), 1_002);
+    let retry = host.start_next(1_003).unwrap();
+    host.finish(retry.wake, Outcome::Failed("x".into()), 1_004);
+    let mut reply = ticket("t2", 481, "customer@example.org");
+    reply.kind = "ticket.customer_reply".into();
+    let held = host.route(&reply, Some("email"), 1_005);
+    assert_eq!(single(&held).wake, None, "held by the host's ask");
+    let ask = cases::open_asks(host.store.conn(), case).unwrap()[0];
+    let tx = host.store.begin().unwrap();
+    cases::answer_ask(&tx, ask, &Answer::Option("B".into()), "codescope", 1_006).unwrap();
+    tx.commit().unwrap();
+    let next = host.start_next(1_007).unwrap();
+    assert_ne!(next.wake, first.wake, "the failed wake stays left");
+    assert_eq!(
+        next.events.len(),
+        1,
+        "only the reply that came in meanwhile"
+    );
+}
+
+#[test]
+fn a_host_restart_does_not_use_up_the_retry() {
+    let mut host = Host::new();
+    host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let first = host.start_next(1_001).unwrap();
+    let tx = host.store.begin().unwrap();
+    wakes::recover(&tx, 2_000).unwrap();
+    tx.commit().unwrap();
+    let resumed = host.start_next(2_001).unwrap();
+    host.finish(resumed.wake, Outcome::Failed("exit 1".into()), 2_002);
+    assert_eq!(
+        host.wake_status(first.wake),
+        "queued",
+        "one failure still retries"
+    );
+}
+
+#[test]
+fn an_owner_message_on_a_case_reaches_the_bot_that_holds_it() {
+    let mut host = Host::with_concierge();
+    let routed = host.route(
+        &ticket("t1", 481, "customer@example.org"),
+        Some("email"),
+        1_000,
+    );
+    let case = single(&routed).case.unwrap();
+    let on_case = host.route(
+        &owner_message("m1", None, &codescope_subject(case), "Offer a refund"),
+        Some("codescope"),
+        1_001,
+    );
+    let delivery = single(&on_case);
+    assert_eq!(delivery.bot, "concierge", "not the default bot");
+    assert_eq!(delivery.how, How::Joined);
+    assert_eq!(delivery.case, Some(case));
+}
+
+#[test]
+fn an_owner_message_to_an_unknown_bot_lands_on_the_host_case() {
+    let mut host = Host::new();
+    let routed = host.route(
+        &owner_message("m1", Some("sentnel"), "codescope:chat/1", "status?"),
+        Some("codescope"),
+        1_000,
+    );
+    let Routed::Unmatched { case, .. } = routed else {
+        panic!("{routed:?}")
+    };
+    assert_eq!(host.case(case).kind, CaseKind::Host);
+    let on_host_case = host.route(
+        &owner_message("m2", None, &codescope_subject(case), "hello?"),
+        Some("codescope"),
+        1_001,
+    );
+    assert!(matches!(on_host_case, Routed::Unmatched { case: c, .. } if c == case));
+}
+
+#[test]
+fn reopening_leaves_a_subject_a_newer_case_holds() {
+    let mut host = Host::with(|root| {
+        fs::write(
+            root.join("bots/sentinel/watches.json"),
+            r#"[{ "id": "down", "on": { "connector": "kuma", "kind": "monitor.down" },
+                  "reopen_within": "10m", "priority": "urgent", "prompt": "p" }]"#,
+        )
+        .unwrap();
+    });
+    let first = host.route(&kuma("e1", "monitor.down", 12), None, 0);
+    let old = single(&first).case.unwrap();
+    let tx = host.store.begin().unwrap();
+    cases::resolve(&tx, old, "owner", 1_000).unwrap();
+    tx.commit().unwrap();
+    let later = host.route(&kuma("e2", "monitor.down", 12), None, 1_000 + 30 * MINUTE);
+    let newer = single(&later).case.unwrap();
+    assert_ne!(newer, old);
+    let message = owner_message(
+        "m1",
+        Some("sentinel"),
+        &codescope_subject(old),
+        "why again?",
+    );
+    let reopened = host.route(&message, Some("codescope"), 1_000 + HOUR);
+    assert_eq!(single(&reopened).how, How::Reopened);
+    let next = host.route(&kuma("e3", "monitor.down", 12), None, 1_000 + 2 * HOUR);
+    assert_eq!(
+        single(&next).case,
+        Some(newer),
+        "the monitor stays with the newer case"
+    );
+    let holders: i64 = host
+        .store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM case_subjects
+             WHERE subject = 'kuma:monitor/12' AND until IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(holders, 1);
+}
+
+#[test]
+fn a_bot_cannot_ask_on_a_case_it_does_not_hold() {
+    let mut host = Host::with_concierge();
+    let routed = host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let sentinels = delivered(&routed)
+        .iter()
+        .find(|d| d.bot == "sentinel")
+        .unwrap();
+    let tx = host.store.begin().unwrap();
+    let error = cases::open_ask(
+        &tx,
+        &NewAsk {
+            case: sentinels.case.unwrap(),
+            asker: Asker::Bot("concierge"),
+            question: "Mine now?",
+            options: vec![option("A")],
+            expires_at: None,
+            on_expiry: None,
+        },
+        1_001,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot ask"), "{error}");
+}
+
+#[test]
+fn every_wake_that_ends_says_so_in_the_log() {
+    let mut host = Host::new();
+    let routed = host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let queued = single(&routed).wake.unwrap();
+    let tx = host.store.begin().unwrap();
+    cases::resolve(&tx, single(&routed).case.unwrap(), "owner", 1_001).unwrap();
+    tx.commit().unwrap();
+    let entries = log_after(host.store.conn(), 0, 1_000).unwrap();
+    let ended = entries
+        .iter()
+        .find(|e| e.kind == "wake.finished" && e.data["wake"] == format!("w_{queued}"))
+        .expect("a dropped wake is logged");
+    assert_eq!(ended.data["dropped"], true);
+}
+
+#[test]
+fn a_retry_is_logged_as_queued_again() {
+    let mut host = Host::new();
+    host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let first = host.start_next(1_001).unwrap();
+    host.finish(first.wake, Outcome::Failed("x".into()), 1_002);
+    let entries = log_after(host.store.conn(), 0, 1_000).unwrap();
+    let kinds: Vec<&str> = entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "wake.queued").count(), 2);
+    let finished = entries.iter().find(|e| e.kind == "wake.finished").unwrap();
+    assert_eq!(finished.data["retrying"], true);
+}
+
+#[test]
+fn pausing_twice_logs_once_and_resuming_a_running_bot_logs_nothing() {
+    let mut host = Host::new();
+    let tx = host.store.begin().unwrap();
+    wakes::set_paused(&tx, "sentinel", false, 1).unwrap();
+    wakes::set_paused(&tx, "sentinel", true, 2).unwrap();
+    wakes::set_paused(&tx, "sentinel", true, 3).unwrap();
+    tx.commit().unwrap();
+    let changes = host
+        .log_kinds()
+        .iter()
+        .filter(|k| *k == "bot.changed")
+        .count();
+    assert_eq!(changes, 1);
+}
+
+#[test]
+fn a_stored_value_this_host_does_not_know_is_an_error() {
+    let mut host = Host::new();
+    let routed = host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let case = single(&routed).case.unwrap();
+    host.store
+        .conn()
+        .execute("UPDATE cases SET kind = 'project' WHERE id = ?1", [case])
+        .unwrap();
+    let error = cases::get(host.store.conn(), case).unwrap_err();
+    assert!(error.to_string().contains("\"project\""), "{error}");
 }

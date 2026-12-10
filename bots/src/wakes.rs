@@ -2,7 +2,7 @@
 //! up after a crash. See `docs/bots/README.md` §5.1 step 4, §5.2 and §5.10.
 
 use anyhow::{Result, bail};
-use codescope_bots_proto::{AskOption, Priority};
+use codescope_bots_proto::{AskOption, CaseStatus, Priority};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
@@ -11,8 +11,9 @@ use crate::config::Repo;
 use crate::store::{self, case_ref, wake_ref};
 use crate::time::{HOUR, Millis};
 
-/// How many times a wake runs before its failure goes to the owner.
-pub const ATTEMPTS: u32 = 2;
+/// How many times a wake may fail before the host stops it and asks the owner; a host restart
+/// does not count.
+pub const TRIES: u32 = 2;
 
 /// Puts an event on a case for a bot. Unless `held`, a wake is queued for it, or the queued one
 /// takes it at the higher of both priorities; a held event waits for the next wake.
@@ -45,7 +46,28 @@ fn queued_wake(conn: &Connection, case: i64, bot: &str) -> Result<Option<(i64, P
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(row.map(|(id, p)| (id, Priority::parse(&p).unwrap_or(Priority::Normal))))
+    match row {
+        None => Ok(None),
+        Some((id, p)) => Ok(Some((id, store::decode(&p, Priority::parse, "priority")?))),
+    }
+}
+
+fn log_queued(
+    conn: &Connection,
+    wake: i64,
+    case: i64,
+    bot: &str,
+    priority: Priority,
+    now: Millis,
+) -> Result<()> {
+    store::log(
+        conn,
+        now,
+        "wake.queued",
+        json!({ "wake": wake_ref(wake), "case": case_ref(case), "bot": bot,
+                "priority": priority.as_str() }),
+    )?;
+    Ok(())
 }
 
 fn queue(conn: &Connection, case: i64, bot: &str, priority: Priority, now: Millis) -> Result<i64> {
@@ -55,6 +77,7 @@ fn queue(conn: &Connection, case: i64, bot: &str, priority: Priority, now: Milli
                 "UPDATE wakes SET priority = ?2 WHERE id = ?1",
                 params![id, priority.as_str()],
             )?;
+            log_queued(conn, id, case, bot, priority, now)?;
         }
         return Ok(id);
     }
@@ -64,13 +87,7 @@ fn queue(conn: &Connection, case: i64, bot: &str, priority: Priority, now: Milli
         params![case, bot, priority.as_str(), now],
     )?;
     let id = conn.last_insert_rowid();
-    store::log(
-        conn,
-        now,
-        "wake.queued",
-        json!({ "wake": wake_ref(id), "case": case_ref(case), "bot": bot,
-                "priority": priority.as_str() }),
-    )?;
+    log_queued(conn, id, case, bot, priority, now)?;
     Ok(id)
 }
 
@@ -98,8 +115,8 @@ struct Queued {
     priority: Priority,
 }
 
-/// Starts the most urgent queued wake that may run, oldest first; one waits while its case, its
-/// bot or the host is busy, its bot is paused or over its hour, or `allows` refuses its priority.
+/// Starts the most urgent queued wake that may run, oldest first: not while its case, bot or host
+/// is busy, an open ask holds it, its bot is paused or over its hour, or `allows` refuses it.
 pub fn start_next(
     conn: &Connection,
     repo: &Repo,
@@ -114,25 +131,35 @@ pub fn start_next(
     if running as usize >= repo.host.max_wakes {
         return Ok(None);
     }
-    let mut queued: Vec<(Queued, Millis)> = {
+    let rows: Vec<(i64, i64, String, String, Millis)> = {
         let mut stmt = conn.prepare(
             "SELECT id, case_id, bot, priority, queued_at FROM wakes WHERE status = 'queued'
              ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
-            let priority: String = row.get(3)?;
             Ok((
-                Queued {
-                    id: row.get(0)?,
-                    case: row.get(1)?,
-                    bot: row.get(2)?,
-                    priority: Priority::parse(&priority).unwrap_or(Priority::Normal),
-                },
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
                 row.get(4)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    let mut queued = Vec::with_capacity(rows.len());
+    for (id, case, bot, priority, at) in rows {
+        let priority = store::decode(&priority, Priority::parse, "priority")?;
+        queued.push((
+            Queued {
+                id,
+                case,
+                bot,
+                priority,
+            },
+            at,
+        ));
+    }
     queued.sort_by(|(a, at_a), (b, at_b)| {
         b.priority
             .cmp(&a.priority)
@@ -160,12 +187,19 @@ fn may_start(
     if is_paused(conn, &wake.bot)? || !allows(wake.priority) {
         return Ok(false);
     }
+    let resolved = cases::get(conn, wake.case)?.is_none_or(|c| c.status == CaseStatus::Resolved);
+    if resolved {
+        return Ok(false);
+    }
     let case_busy = store::optional_i64(
         conn,
         "SELECT 1 FROM wakes WHERE case_id = ?1 AND status = 'running' LIMIT 1",
         [wake.case],
     )?;
     if case_busy.is_some() {
+        return Ok(false);
+    }
+    if is_held(conn, wake)? {
         return Ok(false);
     }
     let bot_running: i64 = conn.query_row(
@@ -187,6 +221,21 @@ fn may_start(
         }
     }
     Ok(true)
+}
+
+fn is_held(conn: &Connection, wake: &Queued) -> Result<bool> {
+    if wake.priority == Priority::Urgent || cases::open_asks(conn, wake.case)?.is_empty() {
+        return Ok(false);
+    }
+    let passes = store::optional_i64(
+        conn,
+        "SELECT 1 FROM case_events ce JOIN events e ON e.id = ce.event_id
+         WHERE ce.case_id = ?1 AND ce.bot = ?2 AND (ce.wake_id IS NULL OR ce.wake_id = ?3)
+           AND (e.origin = 'owner' OR e.connector = 'host' OR ce.priority = 'urgent')
+         LIMIT 1",
+        params![wake.case, wake.bot, wake.id],
+    )?;
+    Ok(passes.is_none())
 }
 
 fn start(conn: &Connection, wake: &Queued, now: Millis) -> Result<Started> {
@@ -244,12 +293,18 @@ pub enum Outcome {
     Overran,
 }
 
-/// Ends a running wake. A failure runs once more; a second failure asks the owner. Events that
-/// came in meanwhile get a wake of their own, unless an open ask holds them.
-pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> Result<()> {
+struct WakeRow {
+    case: i64,
+    bot: String,
+    status: String,
+    failures: u32,
+    priority: Priority,
+}
+
+fn read_wake(conn: &Connection, wake: i64) -> Result<WakeRow> {
     let row: Option<(i64, String, String, u32, String)> = conn
         .query_row(
-            "SELECT case_id, bot, status, attempts, priority FROM wakes WHERE id = ?1",
+            "SELECT case_id, bot, status, failures, priority FROM wakes WHERE id = ?1",
             [wake],
             |row| {
                 Ok((
@@ -262,48 +317,70 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
             },
         )
         .optional()?;
-    let Some((case, bot, status, attempts, priority)) = row else {
+    let Some((case, bot, status, failures, priority)) = row else {
         bail!("no wake {}", wake_ref(wake))
     };
-    if status != "running" {
-        bail!("wake {} is {status}, not running", wake_ref(wake));
+    let priority = store::decode(&priority, Priority::parse, "priority")?;
+    Ok(WakeRow {
+        case,
+        bot,
+        status,
+        failures,
+        priority,
+    })
+}
+
+fn case_is_resolved(conn: &Connection, case: i64) -> Result<bool> {
+    Ok(cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved))
+}
+
+/// Ends a running wake. A failure runs again until it has failed `TRIES` times, then the host
+/// asks the owner; nothing reruns on a resolved case. Events that came in meanwhile get a wake.
+pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> Result<()> {
+    let row = read_wake(conn, wake)?;
+    if row.status != "running" {
+        bail!("wake {} is {}, not running", wake_ref(wake), row.status);
     }
+    let resolved = case_is_resolved(conn, row.case)?;
+    let failures = row.failures + u32::from(matches!(outcome, Outcome::Failed(_)));
     let (status, text) = match outcome {
         Outcome::Done => ("finished", "done".to_string()),
         Outcome::Overran => ("finished", "overran its budget".to_string()),
-        Outcome::Failed(reason) if attempts < ATTEMPTS => ("queued", format!("failed: {reason}")),
+        Outcome::Failed(reason) if resolved => ("failed", format!("failed: {reason}")),
+        Outcome::Failed(reason) if failures < TRIES => ("queued", format!("failed: {reason}")),
         Outcome::Failed(reason) => ("failed", format!("failed: {reason}")),
     };
-    if status == "queued" {
-        let priority = Priority::parse(&priority).unwrap_or(Priority::Normal);
-        requeue(conn, wake, case, &bot, priority, &text, now)?;
-    } else {
-        conn.execute(
-            "UPDATE wakes SET status = ?2, outcome = ?3, finished_at = ?4 WHERE id = ?1",
-            params![wake, status, text, now],
-        )?;
-    }
+    let retrying = status == "queued";
+    conn.execute(
+        "UPDATE wakes SET status = ?2, outcome = ?3, failures = ?4,
+                          finished_at = CASE WHEN ?2 = 'queued' THEN NULL ELSE ?5 END
+         WHERE id = ?1",
+        params![wake, status, text, failures, now],
+    )?;
     cases::timeline(
         conn,
-        case,
+        row.case,
         "wake",
-        json!({ "wake": wake_ref(wake), "bot": bot, "outcome": text,
-                "retrying": status == "queued" }),
+        json!({ "wake": wake_ref(wake), "bot": row.bot, "outcome": text, "retrying": retrying }),
         now,
     )?;
     store::log(
         conn,
         now,
         "wake.finished",
-        json!({ "wake": wake_ref(wake), "case": case_ref(case), "outcome": text }),
+        json!({ "wake": wake_ref(wake), "case": case_ref(row.case), "outcome": text,
+                "retrying": retrying }),
     )?;
-    if status == "failed" {
+    if retrying {
+        return requeue(conn, wake, row.case, &row.bot, row.priority, now);
+    }
+    if status == "failed" && !resolved {
         cases::open_ask(
             conn,
             &NewAsk {
-                case,
-                asker: Asker::Host(HostPurpose::RetryWake),
-                question: &format!("{bot} failed twice on this case: {text}"),
+                case: row.case,
+                asker: Asker::Host(HostPurpose::RetryWake { wake }),
+                question: &format!("{} failed {failures} times on this case: {text}", row.bot),
                 options: vec![
                     host_option("A", "Wake it again"),
                     host_option("B", "Leave it"),
@@ -314,10 +391,22 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
             now,
         )?;
     }
-    if status != "queued" {
-        queue_left_over(conn, case, &bot, now)?;
+    queue_left_over(conn, row.case, &row.bot, now)
+}
+
+/// Runs a failed wake again with its events, for the owner's *wake it again*.
+pub(crate) fn retry_failed(conn: &Connection, wake: i64, now: Millis) -> Result<()> {
+    let row = read_wake(conn, wake)?;
+    if row.status != "failed" || case_is_resolved(conn, row.case)? {
+        return Ok(());
     }
-    Ok(())
+    conn.execute(
+        "UPDATE wakes SET status = 'queued', failures = 0, finished_at = NULL,
+                          outcome = 'woken again by the owner'
+         WHERE id = ?1",
+        [wake],
+    )?;
+    requeue(conn, wake, row.case, &row.bot, row.priority, now)
 }
 
 fn host_option(key: &str, label: &str) -> AskOption {
@@ -329,7 +418,8 @@ fn host_option(key: &str, label: &str) -> AskOption {
     }
 }
 
-fn queue_left_over(conn: &Connection, case: i64, bot: &str, now: Millis) -> Result<()> {
+/// Queues a wake for events still waiting on a case, once no open ask holds them.
+pub(crate) fn queue_left_over(conn: &Connection, case: i64, bot: &str, now: Millis) -> Result<()> {
     let waiting: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT priority FROM case_events WHERE case_id = ?1 AND bot = ?2 AND wake_id IS NULL",
@@ -337,48 +427,78 @@ fn queue_left_over(conn: &Connection, case: i64, bot: &str, now: Millis) -> Resu
         let rows = stmt.query_map(params![case, bot], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let Some(priority) = waiting.iter().filter_map(|p| Priority::parse(p)).max() else {
+    let mut highest = None;
+    for text in &waiting {
+        highest = highest.max(Some(store::decode(text, Priority::parse, "priority")?));
+    }
+    let Some(priority) = highest else {
         return Ok(());
     };
-    let open = cases::get(conn, case)?;
-    let resolved = open.is_none_or(|c| c.status == codescope_bots_proto::CaseStatus::Resolved);
-    if resolved || !cases::open_asks(conn, case)?.is_empty() {
+    if case_is_resolved(conn, case)? || !cases::open_asks(conn, case)?.is_empty() {
         return Ok(());
     }
     queue(conn, case, bot, priority, now)?;
     Ok(())
 }
 
-/// Drops the queued wakes of a case, for a case that is resolved.
-pub fn drop_queued(conn: &Connection, case: i64, now: Millis) -> Result<()> {
+fn drop_wake(conn: &Connection, wake: i64, case: i64, outcome: &str, now: Millis) -> Result<()> {
     conn.execute(
-        "UPDATE wakes SET status = 'dropped', finished_at = ?2, outcome = 'case resolved'
-         WHERE case_id = ?1 AND status = 'queued'",
-        params![case, now],
+        "UPDATE wakes SET status = 'dropped', finished_at = ?2, outcome = ?3 WHERE id = ?1",
+        params![wake, now, outcome],
+    )?;
+    store::log(
+        conn,
+        now,
+        "wake.finished",
+        json!({ "wake": wake_ref(wake), "case": case_ref(case), "outcome": outcome,
+                "dropped": true }),
     )?;
     Ok(())
 }
 
-/// At start, queues every wake left running again, with its events and any wake queued behind it;
-/// returns their ids, so the caller can stop what they left behind.
-pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
-    let interrupted: Vec<(i64, i64, String, String)> = {
-        let mut stmt = conn.prepare(
-            "SELECT id, case_id, bot, priority FROM wakes WHERE status = 'running' ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
+/// Drops the queued wakes of a case, for a case that is resolved.
+pub fn drop_queued(conn: &Connection, case: i64, now: Millis) -> Result<()> {
+    let queued: Vec<i64> = {
+        let mut stmt =
+            conn.prepare("SELECT id FROM wakes WHERE case_id = ?1 AND status = 'queued'")?;
+        let rows = stmt.query_map([case], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for (id, case, bot, priority) in &interrupted {
-        let priority = Priority::parse(priority).unwrap_or(Priority::Normal);
-        requeue(conn, *id, *case, bot, priority, "interrupted", now)?;
+    for wake in queued {
+        drop_wake(conn, wake, case, "case resolved", now)?;
+    }
+    Ok(())
+}
+
+/// At start, queues every wake left running again, with its events and any wake queued behind it,
+/// or drops it when its case was resolved; returns their ids, so the caller can stop what remains.
+pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
+    let interrupted: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT id FROM wakes WHERE status = 'running' ORDER BY id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for &id in &interrupted {
+        let row = read_wake(conn, id)?;
+        if case_is_resolved(conn, row.case)? {
+            drop_wake(
+                conn,
+                id,
+                row.case,
+                "interrupted; the case was resolved",
+                now,
+            )?;
+            continue;
+        }
+        conn.execute(
+            "UPDATE wakes SET status = 'queued', outcome = 'interrupted' WHERE id = ?1",
+            [id],
+        )?;
         cases::timeline(
             conn,
-            *case,
+            row.case,
             "wake",
-            json!({ "wake": wake_ref(*id), "bot": bot, "outcome": "interrupted",
+            json!({ "wake": wake_ref(id), "bot": row.bot, "outcome": "interrupted",
                     "retrying": true }),
             now,
         )?;
@@ -386,10 +506,11 @@ pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
             conn,
             now,
             "wake.interrupted",
-            json!({ "wake": wake_ref(*id), "case": case_ref(*case) }),
+            json!({ "wake": wake_ref(id), "case": case_ref(row.case) }),
         )?;
+        requeue(conn, id, row.case, &row.bot, row.priority, now)?;
     }
-    Ok(interrupted.into_iter().map(|(id, ..)| id).collect())
+    Ok(interrupted)
 }
 
 fn requeue(
@@ -398,22 +519,34 @@ fn requeue(
     case: i64,
     bot: &str,
     priority: Priority,
-    outcome: &str,
     now: Millis,
 ) -> Result<()> {
     let mut priority = priority;
-    if let Some((other, queued)) = queued_wake(conn, case, bot)? {
-        priority = priority.max(queued);
-        conn.execute(
-            "UPDATE wakes SET status = 'dropped', finished_at = ?2, outcome = ?3 WHERE id = ?1",
-            params![other, now, format!("taken over by {}", wake_ref(wake))],
+    let behind: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, priority FROM wakes
+             WHERE case_id = ?1 AND bot = ?2 AND status = 'queued' AND id != ?3",
+        )?;
+        let rows = stmt.query_map(params![case, bot, wake], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (other, queued) in behind {
+        priority = priority.max(store::decode(&queued, Priority::parse, "priority")?);
+        drop_wake(
+            conn,
+            other,
+            case,
+            &format!("taken over by {}", wake_ref(wake)),
+            now,
         )?;
     }
     conn.execute(
-        "UPDATE wakes SET status = 'queued', priority = ?2, outcome = ?3 WHERE id = ?1",
-        params![wake, priority.as_str(), outcome],
+        "UPDATE wakes SET status = 'queued', priority = ?2 WHERE id = ?1",
+        params![wake, priority.as_str()],
     )?;
-    Ok(())
+    log_queued(conn, wake, case, bot, priority, now)
 }
 
 /// Whether a bot's wakes are paused.
@@ -422,11 +555,14 @@ pub fn is_paused(conn: &Connection, bot: &str) -> Result<bool> {
     Ok(paused == Some(1))
 }
 
-/// Pauses or resumes a bot's wakes; running wakes finish.
+/// Pauses or resumes a bot's wakes; running wakes finish. Logs only an actual change.
 pub fn set_paused(conn: &Connection, bot: &str, paused: bool, now: Millis) -> Result<()> {
+    if is_paused(conn, bot)? == paused {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO bot_state (bot, paused, since) VALUES (?1, ?2, ?3)
-         ON CONFLICT (bot) DO UPDATE SET paused = ?2, since = ?3 WHERE paused != ?2",
+         ON CONFLICT (bot) DO UPDATE SET paused = ?2, since = ?3",
         params![bot, paused, now],
     )?;
     store::log(

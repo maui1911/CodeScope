@@ -67,6 +67,7 @@ CREATE TABLE wakes (
     priority    TEXT NOT NULL,
     status      TEXT NOT NULL,
     attempts    INTEGER NOT NULL DEFAULT 0,
+    failures    INTEGER NOT NULL DEFAULT 0,
     queued_at   INTEGER NOT NULL,
     started_at  INTEGER,
     finished_at INTEGER,
@@ -94,6 +95,7 @@ CREATE TABLE asks (
     case_id    INTEGER NOT NULL REFERENCES cases (id),
     asker      TEXT NOT NULL,
     purpose    TEXT,
+    wake_id    INTEGER REFERENCES wakes (id),
     question   TEXT NOT NULL,
     options    TEXT NOT NULL,
     status     TEXT NOT NULL,
@@ -229,6 +231,14 @@ pub fn parse_ref(prefix: &str, text: &str) -> Option<i64> {
     digits.parse().ok()
 }
 
+/// Reads a name the host stored, such as a priority; refuses one this host does not know
+/// rather than guessing, since only a newer host can have written it.
+pub(crate) fn decode<T>(text: &str, parse: impl Fn(&str) -> Option<T>, what: &str) -> Result<T> {
+    parse(text).ok_or_else(|| {
+        anyhow::anyhow!("the database holds the {what} {text:?}, which this host does not know")
+    })
+}
+
 /// Runs `sql` with `params` and returns the first column of its first row, if any.
 pub(crate) fn optional_i64(
     conn: &Connection,
@@ -299,6 +309,14 @@ mod tests {
         );
         assert_eq!(after[0].data, json!({ "n": 2 }));
         assert_eq!(log_after(store.conn(), first, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_stored_name_is_an_error_not_a_default() {
+        let error = decode("later", codescope_bots_proto::Priority::parse, "priority").unwrap_err();
+        assert!(error.to_string().contains("\"later\""), "{error}");
+        let urgent = decode("urgent", codescope_bots_proto::Priority::parse, "priority").unwrap();
+        assert_eq!(urgent, codescope_bots_proto::Priority::Urgent);
     }
 
     #[test]

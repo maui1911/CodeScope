@@ -63,10 +63,10 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Case>> {
     Ok(Some(Case {
         id,
         bot,
-        kind: CaseKind::parse(&kind).unwrap_or(CaseKind::Incident),
+        kind: store::decode(&kind, CaseKind::parse, "case kind")?,
         title,
-        status: CaseStatus::parse(&status).unwrap_or(CaseStatus::Open),
-        priority: Priority::parse(&priority).unwrap_or(Priority::Normal),
+        status: store::decode(&status, CaseStatus::parse, "case status")?,
+        priority: store::decode(&priority, Priority::parse, "priority")?,
         tainted,
         follows,
         resolved_at,
@@ -105,9 +105,7 @@ pub fn open(conn: &Connection, case: &NewCase, now: Millis) -> Result<i64> {
     )?;
     let id = conn.last_insert_rowid();
     hold_subject(conn, id, case.subject, now)?;
-    if case.kind != CaseKind::Host {
-        hold_subject(conn, id, &crate::router::codescope_subject(id), now)?;
-    }
+    hold_subject(conn, id, &crate::router::codescope_subject(id), now)?;
     store::log(
         conn,
         now,
@@ -171,6 +169,21 @@ pub fn find_open(conn: &Connection, bot: &str, subject: &str) -> Result<Option<i
     )
 }
 
+/// The bot or host whose case holds `subject`: the open case's, else the last resolved one's.
+pub fn holder(conn: &Connection, subject: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT c.bot FROM cases c JOIN case_subjects s ON s.case_id = c.id
+             WHERE s.subject = ?1
+             ORDER BY (c.status != 'resolved' AND s.until IS NULL) DESC,
+                      c.resolved_at DESC, c.id DESC
+             LIMIT 1",
+            [subject],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// The case of `bot` that held `subject` and was resolved last, with when.
 pub fn last_resolved(conn: &Connection, bot: &str, subject: &str) -> Result<Option<(i64, Millis)>> {
     Ok(conn
@@ -184,7 +197,8 @@ pub fn last_resolved(conn: &Connection, bot: &str, subject: &str) -> Result<Opti
         .optional()?)
 }
 
-/// Reopens a resolved case; it holds again the subjects it held when it was resolved.
+/// Reopens a resolved case; it holds again the subjects it held when it was resolved, except
+/// those another open case of its bot took in the meantime.
 pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
     let Some(case) = get(conn, id)? else {
         bail!("no case {}", case_ref(id))
@@ -199,7 +213,9 @@ pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     for subject in &subjects {
-        hold_subject(conn, id, subject, now)?;
+        if find_open(conn, &case.bot, subject)?.is_none() {
+            hold_subject(conn, id, subject, now)?;
+        }
     }
     conn.execute(
         "UPDATE cases SET status = 'open', resolved_at = NULL, updated_at = ?2 WHERE id = ?1",
@@ -320,19 +336,31 @@ pub fn timeline(conn: &Connection, case: i64, kind: &str, data: Value, now: Mill
 /// What the host does with the answer to one of its own asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostPurpose {
-    /// A wake failed twice; option A wakes the bot again.
-    RetryWake,
+    /// The wake failed and stopped; option A runs it again with its events.
+    RetryWake {
+        /// The failed wake.
+        wake: i64,
+    },
 }
 
 impl HostPurpose {
     fn as_str(self) -> &'static str {
         match self {
-            HostPurpose::RetryWake => "retry_wake",
+            HostPurpose::RetryWake { .. } => "retry_wake",
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
-        (text == "retry_wake").then_some(HostPurpose::RetryWake)
+    fn wake(self) -> Option<i64> {
+        match self {
+            HostPurpose::RetryWake { wake } => Some(wake),
+        }
+    }
+
+    fn parse(text: &str, wake: Option<i64>) -> Option<Self> {
+        match (text, wake) {
+            ("retry_wake", Some(wake)) => Some(HostPurpose::RetryWake { wake }),
+            _ => None,
+        }
     }
 }
 
@@ -361,8 +389,8 @@ pub struct NewAsk<'a> {
     pub on_expiry: Option<&'a str>,
 }
 
-/// Opens an ask; the case then needs you. Refuses an ask with no options, repeated keys, or an
-/// expiry that names no option.
+/// Opens an ask; the case then needs you. Refuses an ask with no options, repeated keys, an
+/// expiry that names no option, or a bot asking on a case it does not hold.
 pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
     if ask.options.is_empty() {
         bail!("an ask needs at least one option");
@@ -388,14 +416,21 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
         bail!("case {} is resolved", case_ref(ask.case));
     }
     let (asker, purpose) = match ask.asker {
+        Asker::Bot(bot) if bot != case.bot => {
+            bail!(
+                "{bot} cannot ask on case {}, which {} holds",
+                case_ref(ask.case),
+                case.bot
+            )
+        }
         Asker::Bot(bot) => (bot, None),
-        Asker::Host(purpose) => (HOST, Some(purpose.as_str())),
+        Asker::Host(purpose) => (HOST, Some(purpose)),
     };
     let options = serde_json::to_string(&ask.options)?;
     conn.execute(
         "INSERT INTO asks (case_id, asker, question, options, status, opened_at, expires_at,
-                           on_expiry, purpose)
-         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8)",
+                           on_expiry, purpose, wake_id)
+         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9)",
         params![
             ask.case,
             asker,
@@ -404,7 +439,8 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
             now,
             ask.expires_at,
             ask.on_expiry,
-            purpose
+            purpose.map(HostPurpose::as_str),
+            purpose.and_then(HostPurpose::wake)
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -414,7 +450,8 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
         ask.case,
         "ask",
         json!({ "ask": ask_ref(id), "asker": asker, "question": ask.question,
-                "options": ask.options, "on_expiry": ask.on_expiry }),
+                "options": ask.options, "expires_at": ask.expires_at,
+                "on_expiry": ask.on_expiry }),
         now,
     )?;
     store::log(
@@ -455,7 +492,8 @@ struct OpenAsk {
 fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
     let row = conn
         .query_row(
-            "SELECT case_id, asker, purpose, options, on_expiry, status FROM asks WHERE id = ?1",
+            "SELECT case_id, asker, purpose, options, on_expiry, status, wake_id
+             FROM asks WHERE id = ?1",
             [id],
             |row| {
                 Ok((
@@ -465,20 +503,29 @@ fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((case, asker, purpose, options, on_expiry, status)) = row else {
+    let Some((case, asker, purpose, options, on_expiry, status, wake)) = row else {
         bail!("no ask {}", ask_ref(id));
     };
-    if AskStatus::parse(&status) != Some(AskStatus::Open) {
+    if store::decode(&status, AskStatus::parse, "ask status")? != AskStatus::Open {
         bail!("ask {} is {status}, not open", ask_ref(id));
     }
+    let purpose = match purpose {
+        None => None,
+        Some(text) => Some(store::decode(
+            &text,
+            |t| HostPurpose::parse(t, wake),
+            "ask purpose",
+        )?),
+    };
     Ok(OpenAsk {
         case,
         asker,
-        purpose: purpose.as_deref().and_then(HostPurpose::parse),
+        purpose,
         options: serde_json::from_str(&options)?,
         on_expiry,
     })
@@ -640,13 +687,21 @@ fn follow_answer(
     let Some(case) = get(conn, ask.case)? else {
         return Ok(());
     };
-    let bot = match ask.purpose {
-        None => ask.asker.clone(),
-        Some(HostPurpose::RetryWake) if answer["option"] == "A" => case.bot.clone(),
-        Some(HostPurpose::RetryWake) => return Ok(()),
-    };
-    if bot == HOST || case.status == CaseStatus::Resolved {
+    if case.bot == HOST || case.status == CaseStatus::Resolved {
         return Ok(());
+    }
+    let wakes_the_bot = match ask.purpose {
+        None => ask.asker == case.bot,
+        Some(HostPurpose::RetryWake { wake }) => {
+            let again = answer["option"] == "A";
+            if again {
+                wakes::retry_failed(conn, wake, now)?;
+            }
+            again
+        }
+    };
+    if !wakes_the_bot {
+        return wakes::queue_left_over(conn, case.id, &case.bot, now);
     }
     let event = crate::router::record_host_event(
         conn,
@@ -657,7 +712,7 @@ fn follow_answer(
         json!({ "ask": ask_ref(id), "answer": answer }),
         now,
     )?;
-    wakes::enqueue(conn, ask.case, &bot, event, priority, false, now)?;
+    wakes::enqueue(conn, ask.case, &case.bot, event, priority, false, now)?;
     Ok(())
 }
 

@@ -95,7 +95,7 @@ pub fn route(
     let Some(id) = insert_event(conn, event, origin, now)? else {
         return Ok(Routed::Duplicate);
     };
-    let targets = targets(repo, event, origin);
+    let targets = targets(conn, repo, event, origin)?;
     if targets.is_empty() {
         let case = cases::host_case(conn, now)?;
         cases::timeline(
@@ -117,14 +117,24 @@ pub fn route(
     })
 }
 
-fn targets<'a>(repo: &'a Repo, event: &Event, origin: Origin) -> Vec<Target<'a>> {
-    if origin == Origin::Owner
-        && let Some((bot, _)) = event
-            .to
-            .as_deref()
-            .and_then(|to| repo.bots.get_key_value(to))
-    {
-        return vec![Target { bot, watch: None }];
+fn targets<'a>(
+    conn: &Connection,
+    repo: &'a Repo,
+    event: &Event,
+    origin: Origin,
+) -> Result<Vec<Target<'a>>> {
+    let bot = |name: &str| {
+        repo.bots
+            .get_key_value(name)
+            .map(|(bot, _)| Target { bot, watch: None })
+    };
+    if origin == Origin::Owner {
+        if let Some(to) = event.to.as_deref() {
+            return Ok(bot(to).into_iter().collect());
+        }
+        if let Some(holder) = cases::holder(conn, &event.subject)? {
+            return Ok(bot(&holder).into_iter().collect());
+        }
     }
     let watched: Vec<Target> = repo
         .bots
@@ -142,15 +152,11 @@ fn targets<'a>(repo: &'a Repo, event: &Event, origin: Origin) -> Vec<Target<'a>>
         .collect();
     if watched.is_empty()
         && origin == Origin::Owner
-        && let Some((bot, _)) = repo
-            .owner
-            .default_bot
-            .as_deref()
-            .and_then(|b| repo.bots.get_key_value(b))
+        && let Some(default) = repo.owner.default_bot.as_deref()
     {
-        return vec![Target { bot, watch: None }];
+        return Ok(bot(default).into_iter().collect());
     }
-    watched
+    Ok(watched)
 }
 
 fn deliver(
