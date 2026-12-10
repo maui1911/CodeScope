@@ -139,6 +139,11 @@ A case:
 }
 ```
 
+`kind` is `incident`, `support` or `chat`, or `host` for the host's own
+case: events no bot took, changes of policy, sign-in trouble. That case
+is one per host and never closes. Every case also holds the subject
+`codescope:case/<id>`, so a message on it from CodeScope finds it.
+
 A timeline entry is one of:
 
 | `kind` | Carries |
