@@ -323,9 +323,12 @@ One binary, several entry points:
 one `paths` module, the way `codescope_core::paths` does for the
 desktop: configuration in `/etc/codescope-bots`, state in
 `/var/lib/codescope-bots`, sockets in `/run/codescope-bots`.
-`CODESCOPE_BOTS_DEV=<slot>` moves all three to folders of that slot and
-the API to another port, with the same name rules as `CODESCOPE_DEV`, so
-a dev host runs next to a real one on the same machine.
+`CODESCOPE_BOTS_DEV=<slot>` moves all three to folders of that slot
+(`codescope-bots.dev`, or `codescope-bots.dev.<slot>` for a named one)
+and the API from port 7341 to another, with the same name rules as
+`CODESCOPE_DEV`, so a dev host runs next to a real one on the same
+machine. Two named slots can land on the same port; `CODESCOPE_BOTS_PORT`
+sets it by hand. `codescope-bots paths` prints what it resolved.
 
 ### 4.3 Configuration files
 
@@ -355,9 +358,18 @@ Secrets are never in the repo. `connectors.json` names them
 from its secret store: a root-only file or systemd credentials, chosen
 at install.
 
-`host.json` names the backends a bot can choose: `claude` (Claude Code
+`host.json` names the host (`name`), the most wakes that run at once
+(`max_wakes`, default 2), how long the audit log keeps (`audit_days`,
+default 365), and the backends a bot can choose: `claude` (Claude Code
 on the owner's subscription), `claude-api` (the same CLI on an API key)
-and, once it qualifies, `codex`.
+and, once it qualifies, `codex`. A bot may name only backends listed
+here.
+
+```json
+{ "name": "ops", "max_wakes": 2,
+  "backends": { "claude": { "auth": "subscription" },
+                "claude-api": { "auth": "api_key" } } }
+```
 
 `bot.json` for Sentinel:
 
@@ -371,7 +383,7 @@ and, once it qualifies, `codex`.
              "reads": ["docker-ps", "docker-logs", "kernel-oom", "free", "df", "http-get", "search"] },
   "actions": [],
   "priority": "urgent",
-  "budgets": { "wake_minutes": 15, "wakes_per_hour": 12 }
+  "budgets": { "wake_minutes": 15, "wakes_per_hour": 12, "parallel_wakes": 1 }
 }
 ```
 
@@ -395,6 +407,21 @@ bot starts with none.
     "prompt": "Something on the status page is not green. Find out what." }
 ]
 ```
+
+A watch has `on` or `schedule`, never both. The case it opens is an
+`incident` unless it says `"kind": "support"` or `"chat"`; the kind
+decides what evidence closes the case (§5.9). Its `priority` falls back
+to the bot's. A schedule has `cron`, `tz` and optionally `grace`; a
+precheck, which only a schedule has, is one of
+`{ "kind": "http", "url": … }`, `{ "kind": "tcp", "address": "db-1:5432" }`
+or `{ "kind": "command", "path": "checks/backup-age.sh" }` (a path in the
+bots repo, exit 0 is ok), each with `"expect": "fail"` or `"ok"`: the
+result that wakes the bot.
+
+Every file is read strictly: a field the host does not know, such as a
+misspelt `priorty`, refuses the commit instead of being ignored, and so
+do an identity in `owner.json` on a channel that has none (`Telegarm`)
+and a backend that `host.json` does not list.
 
 ### 4.4 The bots repo on the host
 
@@ -441,11 +468,18 @@ a remote you choose (`main` by default).
 3. **It finds its case.** Every event has a *subject* from its
    connector — `kuma:monitor/12`, `mail:thread/<root Message-ID>`,
    `freescout:conversation/481`, `codescope:case/c_41`. An open case of that bot
-   with that subject takes it. A case of that subject resolved less than
-   a day ago (`reopen_within` on the watch) reopens; an older one is
-   linked from a new case (*follows case 41*). Otherwise a watch with
-   `"case": "open"` opens one, and a watch with `"case": "attach"` drops
-   it.
+   with that subject takes it. For a watch with `"case": "open"`, a case
+   of that subject resolved less than a day ago (`reopen_within` on the
+   watch) reopens, and otherwise a new case opens, linked to an older
+   one if there is one (*follows case 41*). A watch with `"case":
+   "attach"` only joins an open case and never reopens one, so a
+   `monitor.up` after you resolved the case stays quiet; without an open
+   case its event is dropped, in the log. A message from you goes to
+   the bot it names; without one, to whichever bot holds the case of
+   its subject, so writing on a case reaches that case's bot; and only
+   then through the watches and to `default_bot`. With no open or
+   recent case it opens a `chat` case. One that names a bot that does
+   not exist lands on the host case.
 4. **It is folded.** While a wake is running on a case, new events for
    the case queue up and arrive together in the next wake (*"3 more
    events since you started"*). A flapping monitor wakes its bot once,
@@ -464,7 +498,12 @@ from you), **normal** (support), **background** (briefings,
 look-arounds, tidy-ups). The scheduler starts the highest first, within
 these limits:
 
-- one wake per case at a time, and per bot as `bot.json` allows;
+- one wake per case at a time, and per bot `budgets.parallel_wakes`
+  from `bot.json` (default 1) on different cases;
+- while an ask is open on a case, a wake for it starts only for an
+  urgent event, a message from you or the answer, however early the
+  other events came in;
+- `wakes_per_hour` per bot, for every wake but an urgent one;
 - a global cap on concurrent wakes (default 2), so the server and the
   plan are never stampeded;
 - **the usage governor** (§5.6);
@@ -744,8 +783,8 @@ wake's state.
 
 | What happens | What the host does |
 |---|---|
-| host killed mid-wake | on start, it first stops any wake container that outlived it; the wake is *interrupted*, queues again and resumes the same session. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
-| agent process crashes | the wake fails with its stderr as evidence; one retry, then the case needs you |
+| host killed mid-wake | on start, it first stops any wake container that outlived it; the wake is *interrupted*, queues again and resumes the same session, unless its case was resolved meanwhile. A restart does not count as a failure. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
+| agent process crashes | the wake fails with its stderr as evidence; one retry with the same events, then the host asks: *wake it again* runs it once more with those events, *leave it* lets only what came in since get a wake. A wake on a case resolved under it is not retried |
 | usage limit | the case waits for the reset; an urgent case gets the host's ask (§5.5) |
 | backend signed out | every case of that backend waits; one ask on the *host* case: sign in again; urgent cases get the host's ask |
 | connector down | its health goes red in the Control room. A connector that pulls picks up from its cursor; one that is posted to reconciles from the service's state when it is back |

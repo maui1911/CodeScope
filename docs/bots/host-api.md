@@ -10,7 +10,10 @@ sides.
   pushes. JSON bodies, read and written with `serde_json`.
 - Paths are versioned: `/v1/…`. `GET /v1/host` returns the host's name,
   version, `api_version` and a `features` list; CodeScope hides what a
-  host does not offer instead of failing on it.
+  host does not offer instead of failing on it. A new value in one of
+  the shared enums (case kind, case or ask status, priority) raises
+  `api_version` (`codescope_bots_proto::API_VERSION`), so an older
+  CodeScope says it needs updating instead of failing to read a case.
 - TLS comes from the host itself (a certificate path in `host.json`) or
   from a reverse proxy in front of it. Plain HTTP is accepted only on
   loopback, for development.
@@ -101,7 +104,9 @@ The host sends every change as one message:
 |---|---|
 | `case.opened`, `case.updated`, `case.resolved` | a case starts, changes status, title or summary, or ends |
 | `timeline.appended` | anything new on a case: an event, a message, evidence, an action |
-| `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen |
+| `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen. `wake.queued` comes again when a queued wake's priority rises or a wake goes back in the queue; `wake.finished` says `retrying` when it does, and `dropped` for a wake that never ran |
+| `wake.interrupted` | the host started again and found the wake running; a `wake.queued` follows |
+| `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit, or pending facts |
 | `bot.changed` | soul, skills, watches, status |
@@ -139,6 +144,11 @@ A case:
 }
 ```
 
+`kind` is `incident`, `support` or `chat`, or `host` for the host's own
+case: events no bot took, changes of policy, sign-in trouble. That case
+is one per host and never closes. Every case also holds the subject
+`codescope:case/<id>`, so a message on it from CodeScope finds it.
+
 A timeline entry is one of:
 
 | `kind` | Carries |
@@ -146,7 +156,9 @@ A timeline entry is one of:
 | `event` | the connector event, with the host's heading (who, how verified) |
 | `message` | text from the bot or the owner, with the channel it came through |
 | `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured |
-| `ask` | question, options, advice, expiry, the proposal if any, and who asked: the bot or the host |
+| `ask` | question, options, advice, `expires_at` and `on_expiry`, the proposal if any, and who asked: the bot or the host |
+| `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
+| `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
 | `action` | intent, then result, with its idempotency key |
 | `verify` | the probe, its readings, and the verdict |
@@ -199,7 +211,8 @@ their own connections.
 | `case_subjects` | which subjects a case holds, from when until when | insert; closed, never deleted, when the case resolves |
 | `sessions` | a case's agent sessions, per bot and backend | insert |
 | `timeline` | the entries above | append only |
-| `wakes` | queued, running, finished, interrupted; session, cost, outcome | state transitions |
+| `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
+| `case_events` | which event is on which case for which bot, at what priority, and which wake carried it; none yet while it waits | insert; the wake set once |
 | `host_calls` | every host-tool call: intent, then result, keyed by wake and `tool_use_id` | intent insert, result update once |
 | `asks` | open, answered, expired, withdrawn; the answer | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
