@@ -8,6 +8,8 @@ pub mod db;
 pub mod devices;
 pub mod origin;
 pub mod paths;
+pub mod policy;
+pub mod reads;
 pub mod router;
 pub mod serve;
 pub mod store;
