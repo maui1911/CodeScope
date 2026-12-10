@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use crate::time::Millis;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE log (
     seq  INTEGER PRIMARY KEY AUTOINCREMENT,
     at   INTEGER NOT NULL,
@@ -111,7 +112,34 @@ CREATE TABLE bot_state (
     paused INTEGER NOT NULL,
     since  INTEGER NOT NULL
 );
-"#];
+"#,
+    r#"
+CREATE TABLE host_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE pairing_codes (
+    code_hash  TEXT PRIMARY KEY,
+    device     TEXT,
+    scopes     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at    INTEGER,
+    burned_at  INTEGER
+);
+CREATE TABLE devices (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    platform     TEXT NOT NULL,
+    app_version  TEXT NOT NULL,
+    scopes       TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    paired_at    INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+"#,
+];
 
 /// The host's open database.
 pub struct Store {
@@ -189,6 +217,15 @@ pub struct LogEntry {
     pub kind: String,
     /// The change's detail.
     pub data: Value,
+}
+
+/// The last `seq` written; 0 for an empty log.
+pub fn last_seq(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM log", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 /// The log after `seq`, oldest first, at most `limit` rows.

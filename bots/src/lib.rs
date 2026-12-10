@@ -1,13 +1,22 @@
 //! The bot host: keeps bots, their connectors, cases and wakes. See `docs/bots/README.md`.
 
+pub mod api;
 pub mod cases;
 pub mod config;
+pub mod ctl;
+pub mod db;
+pub mod devices;
 pub mod origin;
 pub mod paths;
 pub mod router;
+pub mod serve;
 pub mod store;
+pub mod stream;
 pub mod time;
+pub mod views;
 pub mod wakes;
 
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,380 @@
+//! The host API's requests and answers. See `docs/bots/host-api.md` §2 to §5.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{AskOption, AskStatus, CaseKind, CaseStatus, Priority};
+
+/// What a paired device may do; each adds to the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// See bots, cases, asks, wakes and the log.
+    Read,
+    /// Write on cases, start conversations, answer asks without a proposal, pause bots.
+    Chat,
+    /// Approve proposals and change bots and memory.
+    Approve,
+}
+
+impl Scope {
+    /// The name used in JSON, on `ctl pair --scopes` and in the host's database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Read => "read",
+            Scope::Chat => "chat",
+            Scope::Approve => "approve",
+        }
+    }
+
+    /// Reads the name `as_str` writes.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read" => Some(Scope::Read),
+            "chat" => Some(Scope::Chat),
+            "approve" => Some(Scope::Approve),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /v1/pair`: a device redeems the code `ctl pair` printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairRequest {
+    /// The code as typed; case, spaces and dashes do not matter.
+    pub code: String,
+    /// The device's own name; the host keeps the one given to `ctl pair` when there was one.
+    #[serde(default)]
+    pub device: String,
+    /// `windows`, `macos`, `linux`, `ios`, `android`.
+    #[serde(default)]
+    pub platform: String,
+    /// The app's version, for the device list.
+    #[serde(default)]
+    pub app_version: String,
+}
+
+/// The answer to a pairing: the token is shown this once and the host keeps only its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paired {
+    /// Stays the same for the host's database; tells a client it paired with this host before.
+    pub host_id: String,
+    /// `name` from `host.json`.
+    pub host_name: String,
+    /// `d_…`; what `ctl devices revoke` takes.
+    pub device_id: String,
+    /// Sent as `Authorization: Bearer csb_…`.
+    pub token: String,
+    /// What the device may do.
+    pub scopes: Vec<Scope>,
+}
+
+/// `GET /v1/host`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    /// `name` from `host.json`.
+    pub name: String,
+    /// The host binary's version.
+    pub version: String,
+    /// [`crate::API_VERSION`] of the host.
+    pub api_version: u32,
+    /// What this host offers; a client hides the rest instead of failing on it.
+    pub features: Vec<String>,
+    /// The backends `host.json` lists.
+    pub backends: Vec<String>,
+}
+
+/// A bot in the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotView {
+    /// The folder name.
+    pub id: String,
+    /// The display name from `bot.json`.
+    pub name: String,
+    /// One line from `bot.json`.
+    pub purpose: String,
+    /// Whether its wakes are paused; running wakes still finish.
+    pub paused: bool,
+    /// Cases that are open or need you.
+    pub open_cases: u32,
+    /// Of those, the cases with an open ask.
+    pub needs_you: u32,
+}
+
+/// `GET /v1/bots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotList {
+    /// In id order.
+    pub bots: Vec<BotView>,
+}
+
+/// `GET /v1/bots/{bot}`: one bot with its files as the host read them and its last wakes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotDetail {
+    /// The same as in the list.
+    #[serde(flatten)]
+    pub bot: BotView,
+    /// `bot.json`.
+    pub config: Value,
+    /// `watches.json`; an empty list when the bot has none.
+    pub watches: Value,
+    /// The last 20 wakes, newest first.
+    pub wakes: Vec<WakeView>,
+}
+
+/// A case, without its timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseView {
+    /// `c_41`.
+    pub id: String,
+    /// The bot that holds it, or `host`.
+    pub bot: String,
+    /// What evidence closes it.
+    pub kind: CaseKind,
+    /// One line.
+    pub title: String,
+    /// Open, needs you, or resolved.
+    pub status: CaseStatus,
+    /// The highest priority of what came in on it.
+    pub priority: Priority,
+    /// Whether outside text ever reached it.
+    pub tainted: bool,
+    /// The subjects it holds now.
+    pub subjects: Vec<String>,
+    /// The bot's summary; empty until a wake writes one.
+    pub summary: String,
+    /// The older case of the same subject this one follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
+    /// RFC 3339, UTC.
+    pub opened_at: String,
+    /// RFC 3339, UTC; the last change of any kind.
+    pub updated_at: String,
+    /// RFC 3339, UTC; absent while open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    /// The open asks on it, oldest first.
+    pub open_asks: Vec<String>,
+}
+
+/// `GET /v1/cases/{case}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseDetail {
+    /// The case.
+    #[serde(flatten)]
+    pub case: CaseView,
+    /// Everything that happened on it, oldest first.
+    pub timeline: Vec<TimelineEntry>,
+}
+
+/// `GET /v1/cases`: newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CasePage {
+    /// At most `limit` cases.
+    pub cases: Vec<CaseView>,
+    /// Pass as `before` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// One entry of a case's timeline. An `event` entry also carries the event's `body`, `actor`
+/// and `occurred_at`: an owner's message is an event from their channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    /// Increases along the timeline.
+    pub id: i64,
+    /// RFC 3339, UTC.
+    pub at: String,
+    /// `event`, `message`, `ask`, `answer`, `status`, `device`, …
+    pub kind: String,
+    /// The entry; its shape follows `kind`.
+    pub data: Value,
+}
+
+/// An ask, open or closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskView {
+    /// `a_77`.
+    pub id: String,
+    /// The case it is on.
+    pub case: String,
+    /// The bot that asked, or `host`.
+    pub asker: String,
+    /// The question.
+    pub question: String,
+    /// Lettered options.
+    pub options: Vec<AskOption>,
+    /// Where it stands.
+    pub status: AskStatus,
+    /// `{"option": "A"}` or `{"text": …}`; absent while open or after a withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Value>,
+    /// RFC 3339, UTC.
+    pub opened_at: String,
+    /// RFC 3339, UTC; when `on_expiry` counts as the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// The option that counts after `expires_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_expiry: Option<String>,
+}
+
+/// `GET /v1/asks`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskList {
+    /// Oldest first.
+    pub asks: Vec<AskView>,
+}
+
+/// A wake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeView {
+    /// `w_9`.
+    pub id: String,
+    /// The case it works on.
+    pub case: String,
+    /// The bot it wakes.
+    pub bot: String,
+    /// How soon it should run.
+    pub priority: Priority,
+    /// `queued`, `running`, `finished`, `failed` or `dropped`; a client shows others as they are.
+    pub status: String,
+    /// How often it started.
+    pub attempts: u32,
+    /// How often it failed since the last *wake it again*.
+    pub failures: u32,
+    /// RFC 3339, UTC.
+    pub queued_at: String,
+    /// RFC 3339, UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// RFC 3339, UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// `done`, `overran`, or `failed: …`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// The events it carries, or carried.
+    pub events: Vec<i64>,
+}
+
+/// One change, as the stream sends it and the log pages hold it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    /// The position in the host's log; pass the last one applied as `after`.
+    pub seq: i64,
+    /// RFC 3339, UTC.
+    pub at: String,
+    /// `case.opened`, `wake.queued`, `resync`, … A client skips types it does not know.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The change's detail; its shape follows `type`.
+    pub data: Value,
+}
+
+/// `GET /v1/log`: oldest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogPage {
+    /// At most `limit` changes.
+    pub entries: Vec<Change>,
+    /// Pass as `after` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+}
+
+/// `POST /v1/cases`: start a conversation with a bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewChat {
+    /// The bot's id.
+    pub bot: String,
+    /// The first message.
+    pub text: String,
+    /// The client's own ID for the message; sending it again with the same one changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+/// `POST /v1/cases/{case}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewMessage {
+    /// The message.
+    pub text: String,
+    /// The client's own ID for the message; sending it again with the same one changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+/// What a message did: the case that took it, which may be a new one when the old was resolved
+/// long ago, and the wake it queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Posted {
+    /// The case.
+    pub case: String,
+    /// Absent when an open ask holds it or the message landed on the host case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+}
+
+/// `POST /v1/asks/{ask}/answer`: exactly one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerRequest {
+    /// One of the ask's option keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    /// Free text instead of an option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Every error the API answers with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    /// The error.
+    pub error: ErrorBody,
+}
+
+/// What went wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Stable: `unauthorized`, `revoked`, `scope`, `not_found`, `bad_request`, `conflict`, …
+    pub code: String,
+    /// One sentence for the owner.
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_round_trip_and_order() {
+        for s in [Scope::Read, Scope::Chat, Scope::Approve] {
+            assert_eq!(Scope::parse(s.as_str()), Some(s));
+            assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
+        }
+        assert!(Scope::Read < Scope::Chat && Scope::Chat < Scope::Approve);
+    }
+
+    #[test]
+    fn a_change_names_its_type() {
+        let change = Change {
+            seq: 3,
+            at: "2026-12-09T03:12:41Z".into(),
+            kind: "case.opened".into(),
+            data: serde_json::json!({}),
+        };
+        let json = serde_json::to_value(&change).unwrap();
+        assert_eq!(json["type"], "case.opened");
+        assert_eq!(serde_json::from_value::<Change>(json).unwrap(), change);
+    }
+
+    #[test]
+    fn requests_refuse_fields_they_do_not_know() {
+        let error = serde_json::from_str::<NewMessage>(r#"{"text":"hi","txet":"x"}"#).unwrap_err();
+        assert!(error.to_string().contains("txet"), "{error}");
+    }
+}

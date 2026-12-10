@@ -11,10 +11,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 codescope-bots-proto = { path = "../bots-proto" }
+getrandom = "0.3"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"
+tokio-tungstenite = "0.28"
+tower = { version = "0.5", features = ["util"] }
