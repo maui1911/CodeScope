@@ -142,6 +142,7 @@ The host sends every change as one message:
 | `timeline.appended` | anything new on a case: an event, a message, evidence, an action |
 | `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen. `wake.queued` comes again when a queued wake's priority rises or a wake goes back in the queue; `wake.finished` says `retrying` when it does, and `dropped` for a wake that never ran |
 | `wake.interrupted` | the host started again and found the wake running; a `wake.queued` follows |
+| `wake.tool` | the hook asked about a tool call: the tool, the command or path, whether it ran, and why not |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit, or pending facts |

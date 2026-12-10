@@ -183,7 +183,12 @@ root filesystem — not in a file a wake gets:
 
 The hook gets `tool_name` and `tool_input` on stdin and asks the host
 over `/wake/host.sock`, the wake's own socket, so the host knows which
-wake asks by where the question arrives. It answers:
+wake asks by where the question arrives. The question is one line of
+JSON, `{"kind": "pre_tool_use", "tool_name", "tool_input",
+"tool_use_id"}`, and so is the host's verdict, `{"allow", "reason"}`.
+The host records every call it decides in its log as `wake.tool`, with
+the command or path and secrets replaced by `[secret]`; a call it cannot
+record is refused. The hook prints:
 
 ```json
 { "hookSpecificOutput": {

@@ -245,7 +245,7 @@ from `bot.json` and `reads.json`.
 | Tool | Allowed when |
 |---|---|
 | `Read` | the resolved path is inside the bot's home, `/work`, or a read-only reference mount |
-| `Write`, `Edit` | the resolved path is inside `/work`, and its name is not one an agent CLI loads (R1) |
+| `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | the resolved path is inside `/work`, and no part of it is a name an agent CLI loads (R1), in any case |
 | `Bash` | the command is one of the bot's read templates, with valid slot values (below) |
 | `WebFetch`, `WebSearch` | never; a bot that needs a page has an `http-get` template |
 | `mcp__host__*` | always; each host tool applies its own checks |
@@ -260,21 +260,32 @@ Bash commands are matched against whole argv templates, not checked
 against a list of dangerous flags:
 
 - The command is split into words as a POSIX shell would split it, and
-  refused if it holds anything a shell would act on: `|`, `;`, `&`, `$`,
-  a backtick, `<`, `>`, `(`, `)`, a newline, a glob character, a `~`, or
-  an unclosed quote.
+  refused if it holds anything a shell would act on. Outside quotes a
+  word takes letters, digits and `._/:=@%+,-` only, so `|`, `;`, `&`,
+  `$`, a backtick, `<`, `>`, `(`, `)`, `{`, `}`, `#`, `!`, `\`, a glob
+  character and `~` are all refused. Inside double quotes `$`, a
+  backtick, `\` and `!` are refused; inside single quotes anything goes
+  but a line break. An unclosed quote is refused.
 - The words must equal one template from `reads.json` that the bot's
   reach lists, word for word, with each slot filled by a value of its
-  type: a host from the bot's reach, a container name
-  (`[a-z0-9][a-z0-9_.-]*`), a line count up to 1000, an `https` URL on a
-  host in the bot's reach, a path inside the home or `/work`. A slot
-  value may not start with `-`, so it cannot become a flag.
+  type: `{host}`, a lower-case host name one of the bot's `reach.ssh`
+  patterns matches; `{container}`, a container name
+  (`[a-z0-9][a-z0-9_.-]*`); `{lines}`, a line count from 1 to 1000;
+  `{url}`, an `https` URL without a user, on a host one of the bot's
+  `reach.http` patterns matches, without the `[]{}` curl would expand;
+  `{path}`, a path that resolves inside the home or `/work` (a relative
+  one from `/work`); `{unit}`, a systemd unit name; `{pattern}`, any
+  text. A slot is a whole word, and its value may not start with `-`,
+  so it cannot become a flag. A template with a slot the host does not
+  know, or a bot that names a template `reads.json` lacks, refuses the
+  commit.
 - `ssh` takes no options from the bot: its options come from the
   host-written config (no `ProxyCommand`, no forwarding, pinned host
   keys), and its templates have no slot for one. `curl` starts with
   `-q`, so it reads no config file.
 - A command that matches no template is refused, with the list of
-  templates the bot does have.
+  templates the bot does have; one that fits a template but for one slot
+  is told which slot and why.
 
 ```json
 [
