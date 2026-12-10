@@ -1,10 +1,13 @@
+use std::path::Path;
+
 use anyhow::{Result, bail};
 use codescope_bots::paths::HostPaths;
-use codescope_bots::{ctl, serve};
+use codescope_bots::{ctl, hook, serve};
 
 const USAGE: &str = "usage: codescope-bots serve | paths | --version
        codescope-bots ctl pair [--device NAME] [--scopes read,chat,approve]
-       codescope-bots ctl devices [revoke <id>]";
+       codescope-bots ctl devices [revoke <id>]
+       codescope-bots hook pre-tool-use [--socket PATH]";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,6 +28,12 @@ fn main() -> Result<()> {
         ["ctl", "devices"] => println!("{}", ctl::list(&HostPaths::detect()?)?),
         ["ctl", "devices", "revoke", id] => {
             println!("{}", ctl::revoke(&HostPaths::detect()?, id)?)
+        }
+        ["hook", "pre-tool-use"] => {
+            println!("{}", hook::run(Path::new(hook::SOCKET), hook::DEADLINE))
+        }
+        ["hook", "pre-tool-use", "--socket", socket] => {
+            println!("{}", hook::run(Path::new(socket), hook::DEADLINE))
         }
         ["--version"] => println!("codescope-bots {}", env!("CARGO_PKG_VERSION")),
         _ => bail!("{USAGE}"),
