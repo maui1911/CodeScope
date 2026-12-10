@@ -39,14 +39,11 @@
   .avatar {
     width: 28px; height: 28px; border-radius: 7px;
     display: flex; align-items: center; justify-content: center;
-    font: 700 13px/1 'Inter', sans-serif; color: #000;
+    font: 600 11px/1 'Inter', sans-serif; color: #fff; letter-spacing: -0.02em;
+    background: var(--elev); box-shadow: inset 0 0 0 1px var(--border);
     flex: 0 0 auto;
   }
-  .avatar.sm { width: 18px; height: 18px; border-radius: 5px; font-size: 10px; }
-  .av-sentinel { background: linear-gradient(135deg, #0099FF, #5CC4FF); }
-  .av-concierge { background: linear-gradient(135deg, #E8A857, #FFD08A); }
-  .av-herald { background: linear-gradient(135deg, #4BD87B, #A6F0C0); }
-  .av-steward { background: linear-gradient(135deg, #8A8A8A, #C9C9C9); }
+  .avatar.sm { width: 18px; height: 18px; border-radius: 5px; font-size: 8.5px; }
 
   .bot-head {
     height: 64px; flex: 0 0 64px;
@@ -165,11 +162,11 @@
   .msg { display: grid; grid-template-columns: 52px 1fr; gap: 12px; }
   .msg .who { display: flex; justify-content: flex-end; padding-top: 1px; }
   .msg .text { font-size: 13px; line-height: 1.55; color: #fff; max-width: 760px; }
-  .msg .text .mono { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--code-type); }
+  .msg .text .mono { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #fff; }
 
   .ask {
     border: 1px solid rgba(255,90,90,0.45); border-radius: 10px;
-    background: linear-gradient(180deg, rgba(255,90,90,0.06), rgba(255,90,90,0.01));
+    background: rgba(255,90,90,0.04);
     padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
     box-shadow: 0 0 0 4px rgba(255,90,90,0.05);
   }
@@ -264,13 +261,14 @@
     </div>
 
     <div class="side-label">Bots<span class="host">· ops</span></div>
-    <div class="bot-row active"><span class="sdot wait"></span><span class="avatar sm av-sentinel">S</span>Sentinel<span class="badge">1</span></div>
-    <div class="bot-row"><span class="sdot active"></span><span class="avatar sm av-concierge">C</span>Concierge<span class="what">drafting</span></div>
-    <div class="bot-row"><span class="sdot idle"></span><span class="avatar sm av-herald">H</span>Herald<span class="what">07:00</span></div>
-    <div class="bot-row paused"><span class="sdot off"></span><span class="avatar sm av-steward">S</span>Steward<span class="what">paused</span></div>
+    <div class="bot-row active"><span class="sdot wait"></span><span class="avatar sm">Se</span>Sentinel<span class="badge">1</span></div>
+    <div class="bot-row"><span class="sdot idle"></span><span class="avatar sm">Co</span>Concierge<span class="what">quiet</span></div>
+    <div class="bot-row"><span class="sdot idle"></span><span class="avatar sm">He</span>Herald<span class="what">07:00</span></div>
+    <div class="bot-row paused"><span class="sdot off"></span><span class="avatar sm">St</span>Steward<span class="what">paused</span></div>
 
     <div class="sidebar-foot">
-      <button class="overview-btn">Control room<span class="needs">2</span></button>
+      <button class="overview-btn">Control room<span class="needs">1</span></button>
+      <button class="overview-btn">Board</button>
       <button class="overview-btn">Overview<span class="kbd">⌃⇧ O</span></button>
       <button class="new-project"><span style="color:var(--accent);font-family:'JetBrains Mono',monospace;font-size:13px">＋</span>New Project</button>
     </div>
@@ -279,15 +277,15 @@
   <div class="main">
 
     <div class="bot-head">
-      <div class="avatar av-sentinel">S</div>
+      <div class="avatar">Se</div>
       <div class="who">
         <div class="name">Sentinel <span class="eyebrow">Bot</span></div>
         <div class="purpose">Watches uptime, finds out why something broke, proposes the fix.</div>
       </div>
-      <span class="chip">claude → codex</span>
+      <span class="chip">claude → claude-api</span>
       <span class="chip">read-only reach</span>
       <div class="right">
-        <div class="gauge" title="Claude plan, 5-hour window: bots' share in white">5h
+        <div class="gauge" title="Claude plan, 5-hour window: the bots' estimated share in white">5h
           <div class="bar"><i style="width:34%"></i><b style="width:9%"></b></div>34%
         </div>
         <button class="btn ghost">Pause</button>
@@ -351,7 +349,7 @@ ping: 2 ms · retries: 3 · since 03:12:09</pre>
           </div>
 
           <div class="msg">
-            <div class="who"><span class="avatar av-sentinel">S</span></div>
+            <div class="who"><span class="avatar">Se</span></div>
             <div class="text">
               The api container on <span class="mono">web-2</span> is in a restart loop: the kernel kills it for memory about every 40 s since 02:58, against a limit of <span class="mono">512m</span>. Requests are 3× the usual since 02:50 — the Monday batch import. Disk and the database are fine. <span class="mono">web-2</span> has 5.1 GB free, so a 1 GB limit fits.
             </div>
@@ -397,6 +395,7 @@ ping: 2 ms · retries: 3 · since 03:12:09</pre>
             <span class="k">Priority</span><span class="v">urgent</span>
             <span class="k">Subject</span><span class="v">kuma:monitor/12</span>
             <span class="k">Session</span><span class="v">claude · 8d1e4a07…</span>
+            <span class="k">Outside text</span><span class="v">none · not tainted</span>
             <span class="k">Spent</span><span class="v">41k tokens · 1 wake</span>
           </div>
         </div>
@@ -427,7 +426,7 @@ ping: 2 ms · retries: 3 · since 03:12:09</pre>
 
         <div class="cp-actions">
           <button class="btn">Open in terminal<span class="k">attach</span></button>
-          <button class="btn">Hand to the board<span class="k">Research</span></button>
+          <button class="btn">File on the board<span class="k">Todo</span></button>
           <button class="btn ghost">Resolve myself</button>
         </div>
       </aside>
@@ -435,9 +434,9 @@ ping: 2 ms · retries: 3 · since 03:12:09</pre>
 
     <div class="statusbar">
       <span class="branch">ops</span>
-      <span class="muted">4 bots · 5 connectors · 1 needs attention</span>
+      <span class="muted">4 bots · 5 connectors · 1 needs you</span>
       <div class="right">
-        <span class="muted">plan 5h 34% · 7d 61% · bots 9%</span>
+        <span class="muted">plan 5h 34% · 7d 61% · bots ≈9%</span>
         <span class="sdot-g"></span>
       </div>
     </div>

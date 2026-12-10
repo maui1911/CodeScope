@@ -21,12 +21,8 @@
   .proj.closed .chev { transform: none; }
   .overview-btn .needs { margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--warn); color: #000; font: 600 10.5px/18px 'Inter', sans-serif; text-align: center; }
 
-  .avatar { width: 22px; height: 22px; border-radius: 6px; display: flex; align-items: center; justify-content: center; font: 700 11px/1 'Inter', sans-serif; color: #000; flex: 0 0 auto; }
-  .avatar.sm { width: 18px; height: 18px; border-radius: 5px; font-size: 10px; }
-  .av-sentinel { background: linear-gradient(135deg, #0099FF, #5CC4FF); }
-  .av-concierge { background: linear-gradient(135deg, #E8A857, #FFD08A); }
-  .av-herald { background: linear-gradient(135deg, #4BD87B, #A6F0C0); }
-  .av-steward { background: linear-gradient(135deg, #8A8A8A, #C9C9C9); }
+  .avatar { width: 22px; height: 22px; border-radius: 6px; display: flex; align-items: center; justify-content: center; font: 600 9.5px/1 'Inter', sans-serif; color: #fff; letter-spacing: -0.02em; background: var(--elev); box-shadow: inset 0 0 0 1px var(--border); flex: 0 0 auto; }
+  .avatar.sm { width: 18px; height: 18px; border-radius: 5px; font-size: 8.5px; }
 
   .cr-head { height: 56px; flex: 0 0 56px; border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 24px; gap: 16px; }
   .eyebrow { font-family: 'JetBrains Mono', monospace; font-size: 10px; color: var(--accent); letter-spacing: 0.14em; text-transform: uppercase; padding: 3px 7px; border: 1px solid rgba(0,153,255,0.25); border-radius: 3px; background: rgba(0,153,255,0.05); }
@@ -47,7 +43,7 @@
   .col-label .n.blue { color: var(--accent); }
 
   .ask { border: 1px solid var(--border); border-radius: 9px; background: var(--panel); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-  .ask.urgent { border-color: rgba(255,90,90,0.45); background: linear-gradient(180deg, rgba(255,90,90,0.06), rgba(255,90,90,0.01)); }
+  .ask.urgent { border-color: rgba(255,90,90,0.45); background: rgba(255,90,90,0.04); }
   .ask .top { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-2); }
   .ask .top b { color: #fff; font-weight: 500; }
   .ask .top .age { margin-left: auto; font: 400 10.5px/1 'JetBrains Mono', monospace; color: var(--text-3); }
@@ -59,7 +55,7 @@
   .draft b { color: #fff; font-weight: 500; }
   .facts { display: flex; flex-direction: column; gap: 5px; }
   .fact { font-size: 12px; color: var(--text-2); padding: 6px 9px; background: #050505; border: 1px dashed var(--border); border-radius: 5px; }
-  .fact .src { font: 400 10px/1 'JetBrains Mono', monospace; color: var(--code-type); margin-left: 6px; }
+  .fact .src { font: 400 10px/1 'JetBrains Mono', monospace; color: var(--text-3); margin-left: 6px; }
   .btns { display: flex; gap: 6px; flex-wrap: wrap; }
   .b { height: 28px; padding: 0 11px; border-radius: 6px; background: var(--elev); border: 1px solid var(--border); color: #fff; font: 500 12px/1 'Inter', sans-serif; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   .b:hover { background: var(--hover); }
@@ -77,13 +73,12 @@
   .tag.needs { background: var(--warn); color: #000; }
   .tag.work { color: var(--accent); border: 1px solid rgba(0,153,255,0.4); }
   .tag.wait { color: var(--text-2); border: 1px solid var(--border); }
-  .tag.board { color: var(--code-type); border: 1px solid rgba(232,168,87,0.4); }
 
   .conn { display: grid; grid-template-columns: 8px 1fr auto; gap: 10px; align-items: center; font-size: 12.5px; padding: 6px 0; }
   .conn .d { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
-  .conn .d.w { background: #E8A857; }
+  .conn .d.w { background: var(--warn); }
   .conn .s { font: 400 10.5px/1 'JetBrains Mono', monospace; color: var(--text-3); }
-  .conn .s.w { color: #E8A857; }
+  .conn .s.w { color: var(--warn); }
   .conn .sub { display: block; font: 400 10.5px/1.4 'JetBrains Mono', monospace; color: var(--text-3); }
 
   .gov { display: flex; flex-direction: column; gap: 12px; }
@@ -115,13 +110,14 @@
     <div class="proj closed"><svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 3 L8 6 L4.5 9"/></svg>bots<span class="count"></span></div>
 
     <div class="side-label">Bots<span class="host">· ops</span></div>
-    <div class="bot-row"><span class="sdot wait"></span><span class="avatar sm av-sentinel">S</span>Sentinel<span class="badge">1</span></div>
-    <div class="bot-row"><span class="sdot wait"></span><span class="avatar sm av-concierge">C</span>Concierge<span class="badge">1</span></div>
-    <div class="bot-row"><span class="sdot idle"></span><span class="avatar sm av-herald">H</span>Herald<span class="what">07:00</span></div>
-    <div class="bot-row paused"><span class="sdot off"></span><span class="avatar sm av-steward">S</span>Steward<span class="what">paused</span></div>
+    <div class="bot-row"><span class="sdot wait"></span><span class="avatar sm">Se</span>Sentinel<span class="badge">1</span></div>
+    <div class="bot-row"><span class="sdot wait"></span><span class="avatar sm">Co</span>Concierge<span class="badge">2</span></div>
+    <div class="bot-row"><span class="sdot idle"></span><span class="avatar sm">He</span>Herald<span class="what">07:00</span></div>
+    <div class="bot-row paused"><span class="sdot off"></span><span class="avatar sm">St</span>Steward<span class="what">paused</span></div>
 
     <div class="sidebar-foot">
       <button class="overview-btn active">Control room<span class="needs">3</span></button>
+      <button class="overview-btn">Board</button>
       <button class="overview-btn">Overview<span class="kbd">⌃⇧ O</span></button>
       <button class="new-project"><span style="color:var(--accent);font-family:'JetBrains Mono',monospace;font-size:13px">＋</span>New Project</button>
     </div>
@@ -130,7 +126,7 @@
   <div class="main">
     <div class="cr-head">
       <span class="eyebrow">Control room</span>
-      <span class="title"><b class="r">3 need you</b> · <b>5 open cases</b> · host ops</span>
+      <span class="title"><b class="r">3 need you</b> · <b>4 open cases</b> · host ops</span>
       <div class="right">
         <div class="seg"><div class="on">All</div><div>Urgent</div><div>Support</div><div>Infra</div></div>
         <span class="back-link">← Back to workspace</span>
@@ -143,9 +139,9 @@
         <div class="col-label">Needs you <span class="n">3</span></div>
 
         <div class="ask urgent">
-          <div class="top"><span class="avatar sm av-sentinel">S</span><b>Sentinel</b> asks<span class="age r">2 min · Telegram in 3</span></div>
+          <div class="top"><span class="avatar sm">Se</span><b>Sentinel</b> asks<span class="age r">2 min · Telegram in 3</span></div>
           <div class="q">Raise the api memory limit to 1 GB and redeploy?</div>
-          <div class="ref">case 41 · api.example.com — 503 · OOM loop on web-2</div>
+          <div class="ref">case 43 · api.example.com — 503 · OOM loop on web-2</div>
           <div class="btns">
             <button class="b rec"><span class="k">A</span>Apply · 1-line diff</button>
             <button class="b"><span class="k">B</span>Restart only</button>
@@ -154,11 +150,11 @@
         </div>
 
         <div class="ask">
-          <div class="top"><span class="avatar sm av-concierge">C</span><b>Concierge</b> asks<span class="age">18 min</span></div>
+          <div class="top"><span class="avatar sm">Co</span><b>Concierge</b> asks<span class="age">30 min</span></div>
           <div class="q">Send this reply about invoice 2026-118?</div>
           <div class="draft">
-            <div class="hdr">to j.devries@customer.example · re: Factuur 2026-118 · draft saved in Drafts · 1 attachment</div>
-            Dear Mr de Vries, you are right: invoice 2026-118 was made on 28 November with the old VAT rate. The corrected invoice is attached; the amount due is <b>€ 412,50</b> instead of € 405,00…
+            <div class="hdr">to j.devries@customer.example · re: Factuur 2026-118 · mirrored in Drafts</div>
+            Dear Mr de Vries, you are right: invoice 2026-118 was made on 28 November with the old VAT rate. You will receive a corrected invoice today; the amount due becomes <b>€ 412,50</b> instead of € 405,00…
           </div>
           <div class="btns">
             <button class="b rec"><span class="k">A</span>Send</button>
@@ -168,11 +164,11 @@
         </div>
 
         <div class="ask">
-          <div class="top"><span class="avatar sm av-concierge">C</span><b>Concierge</b> learned from a customer mail<span class="age">18 min</span></div>
+          <div class="top"><span class="avatar sm">Co</span><b>Concierge</b> learned in a case with a customer's mail<span class="age">30 min</span></div>
           <div class="q">2 facts wait before they enter its memory</div>
           <div class="facts">
-            <div class="fact">Invoices made before 1 Dec 2026 used the old VAT rate<span class="src">· from case 112 · outside</span></div>
-            <div class="fact">This customer wants invoices in Dutch<span class="src">· from case 112 · outside</span></div>
+            <div class="fact">Invoices made before 1 Dec 2026 used the old VAT rate<span class="src">· case 112 · tainted</span></div>
+            <div class="fact">This customer wants invoices in Dutch<span class="src">· case 112 · tainted</span></div>
           </div>
           <div class="btns">
             <button class="b rec">Accept both</button>
@@ -183,30 +179,25 @@
       </section>
 
       <section class="col">
-        <div class="col-label">Open cases <span class="n blue">5</span></div>
+        <div class="col-label">Open cases <span class="n blue">4</span></div>
 
         <div class="case">
-          <span class="avatar av-sentinel">S</span>
-          <div><div class="t">api.example.com — 503</div><div class="l">OOM restart loop on web-2 since 02:58. Waiting on your answer.</div></div>
-          <div class="r"><span class="tag needs">needs you</span><span class="age">03:12</span></div>
+          <span class="avatar">Se</span>
+          <div><div class="t">api.example.com — 503</div><div class="l">OOM restart loop on web-2 since 10:58. Waiting on your answer.</div></div>
+          <div class="r"><span class="tag needs">needs you</span><span class="age">11:00</span></div>
         </div>
         <div class="case">
-          <span class="avatar av-concierge">C</span>
-          <div><div class="t">Invoice 2026-118 wrong VAT</div><div class="l">Reply drafted. Bug filed on the board: invoices made before the rate change.</div></div>
+          <span class="avatar">Co</span>
+          <div><div class="t">Invoice 2026-118 wrong VAT</div><div class="l">Reply drafted; the corrected invoice is yours to make. Bug filed: #88 in Todo on the board, watching it.</div></div>
           <div class="r"><span class="tag needs">needs you</span><span class="age">10:31</span></div>
         </div>
         <div class="case">
-          <span class="avatar av-concierge">C</span>
-          <div><div class="t">Invoice script uses a cached VAT rate</div><div class="l">Handed to the board → <span style="color:var(--code-type)">#88 in Research</span>. Watching the issue.</div></div>
-          <div class="r"><span class="tag board">board</span><span class="age">10:34</span></div>
+          <span class="avatar">Se</span>
+          <div><div class="t">Portal login slow for two customers</div><div class="l">Handed over by Concierge. Reading web-1's access log around 09:40.</div></div>
+          <div class="r"><span class="tag work">working</span><span class="age">10:52</span></div>
         </div>
         <div class="case">
-          <span class="avatar av-concierge">C</span>
-          <div><div class="t">Portal login slow for two customers</div><div class="l">Reading the access log. Asked Sentinel whether web-1 was under load at 09:40.</div></div>
-          <div class="r"><span class="tag work">working</span><span class="age">11:02</span></div>
-        </div>
-        <div class="case">
-          <span class="avatar av-sentinel">S</span>
+          <span class="avatar">Se</span>
           <div><div class="t">Certificate mail.example.com expires in 12 days</div><div class="l">Renewal timer failed twice: port 80 closed by the new firewall rule. Wakes again at 18:00.</div></div>
           <div class="r"><span class="tag wait">waiting</span><span class="age">07:00</span></div>
         </div>
@@ -215,34 +206,34 @@
       <section class="col">
         <div class="col-label">Connectors</div>
         <div>
-          <div class="conn"><span class="d"></span><span>Uptime Kuma<span class="sub">webhook · 38 monitors via API</span></span><span class="s">14 s</span></div>
-          <div class="conn"><span class="d"></span><span>Mail · support@<span class="sub">IMAP IDLE · drafts in Drafts</span></span><span class="s">live</span></div>
+          <div class="conn"><span class="d"></span><span>Uptime Kuma<span class="sub">webhook · reconciled 2 min ago</span></span><span class="s">14 s</span></div>
+          <div class="conn"><span class="d"></span><span>Mail · support@<span class="sub">IMAP IDLE · drafts mirrored</span></span><span class="s">live</span></div>
           <div class="conn"><span class="d"></span><span>Tickets<span class="sub">webhook · notes and replies</span></span><span class="s">2 min</span></div>
           <div class="conn"><span class="d"></span><span>Telegram<span class="sub">owner chat · long polling</span></span><span class="s">live</span></div>
-          <div class="conn"><span class="d w"></span><span>Signal<span class="sub">linked device has to be linked again</span></span><span class="s w">3 h</span></div>
+          <div class="conn"><span class="d w"></span><span>Signal<span class="sub">signal-cli is 4 months old · update it</span></span><span class="s w">old</span></div>
         </div>
 
         <div class="col-label" style="margin-top:6px">Usage governor · Claude plan</div>
         <div class="gov">
           <div class="meter">
-            <div class="row"><span>5-hour window</span><b>34% · bots 9%</b></div>
+            <div class="row"><span>5-hour window</span><b>34% · bots ≈9%</b></div>
             <div class="track"><div class="fill" style="width:34%"></div><div class="mine" style="width:9%"></div><div class="mark" style="left:60%"><span>bg 60</span></div><div class="mark" style="left:85%"><span>normal 85</span></div></div>
           </div>
           <div class="meter" style="margin-top:10px">
-            <div class="row"><span>7-day window</span><b>61% · bots 14%</b></div>
-            <div class="track"><div class="fill" style="width:61%"></div><div class="mine" style="width:14%"></div></div>
+            <div class="row"><span>7-day window</span><b>61% · bots ≈14%</b></div>
+            <div class="track"><div class="fill" style="width:61%"></div><div class="mine" style="width:14%"></div><div class="mark" style="left:70%"><span>70</span></div><div class="mark" style="left:90%"><span>90</span></div></div>
           </div>
-          <div class="held">Background work starts below 60% of the 5-hour window. <b>Nothing held back</b> right now; resets at 14:20.</div>
+          <div class="held">Background work starts below 60% of the 5-hour window and 70% of the week. <b>Nothing held back</b> right now; the 5-hour window resets at 14:20. The bots' share is an estimate.</div>
         </div>
 
         <div class="col-label" style="margin-top:6px">Recent wakes</div>
         <div class="wakes">
-          <div class="wk"><span class="tt">11:02</span><span class="avatar sm av-concierge">C</span><span>case 118 · portal slow</span><span class="dur">running</span></div>
-          <div class="wk"><span class="tt">10:31</span><span class="avatar sm av-concierge">C</span><span>case 112 · drafted, filed #88</span><span class="dur ok">2m 40s</span></div>
-          <div class="wk"><span class="tt">07:00</span><span class="avatar sm av-herald">H</span><span>briefing · posted</span><span class="dur ok">48s</span></div>
-          <div class="wk"><span class="tt">07:00</span><span class="avatar sm av-sentinel">S</span><span>case 39 · cert renewal</span><span class="dur ok">1m 05s</span></div>
-          <div class="wk"><span class="tt">03:12</span><span class="avatar sm av-sentinel">S</span><span>case 41 · api 503</span><span class="dur ok">1m 21s</span></div>
-          <div class="wk"><span class="tt">02:31</span><span class="avatar sm av-sentinel">S</span><span>nightly look · precheck green</span><span class="dur">skipped</span></div>
+          <div class="wk"><span class="tt">11:00</span><span class="avatar sm">Se</span><span>case 43 · api 503</span><span class="dur ok">1m 21s</span></div>
+          <div class="wk"><span class="tt">10:52</span><span class="avatar sm">Se</span><span>case 118 · portal slow</span><span class="dur">running</span></div>
+          <div class="wk"><span class="tt">10:31</span><span class="avatar sm">Co</span><span>case 112 · drafted, filed #88</span><span class="dur ok">2m 40s</span></div>
+          <div class="wk"><span class="tt">07:00</span><span class="avatar sm">He</span><span>briefing · posted</span><span class="dur ok">48s</span></div>
+          <div class="wk"><span class="tt">07:00</span><span class="avatar sm">Se</span><span>case 39 · cert expiring</span><span class="dur ok">1m 05s</span></div>
+          <div class="wk"><span class="tt">02:30</span><span class="avatar sm">Se</span><span>nightly look · precheck green</span><span class="dur">skipped</span></div>
         </div>
       </section>
 
@@ -250,9 +241,9 @@
 
     <div class="statusbar">
       <span class="branch">ops</span>
-      <span class="muted">4 bots · 5 connectors · Signal needs a new link</span>
+      <span class="muted">4 bots · 5 connectors · signal-cli needs an update</span>
       <div class="right">
-        <span class="muted">plan 5h 34% · 7d 61% · bots 9%</span>
+        <span class="muted">plan 5h 34% · 7d 61% · bots ≈9%</span>
         <span class="sdot-g"></span>
       </div>
     </div>
