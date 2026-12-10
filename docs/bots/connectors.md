@@ -1,39 +1,53 @@
 # Bots — connectors
 
 A connector joins one outside service to the bot host. It brings events
-in and offers actions out, and when people talk to bots through it, it
-is also a channel. Everything the owner wants to plug in — a monitor, a
-mailbox, a ticket queue, a messenger — is a connector, and all of them
+in and offers actions out, and when the owner talks to bots through it,
+it is also a channel. Everything the owner wants to plug in — a monitor,
+a mailbox, a ticket queue, a messenger — is a connector, and all of them
 speak the same protocol.
 
 ## 1. What a connector declares
 
-When the host starts a connector, the connector says what it is:
+When the host starts a connector, the connector says what it is. A
+ticket connector:
 
 ```json
 {
-  "name": "kuma",
+  "name": "zammad",
   "version": "1.0.0",
   "protocol": 1,
-  "events": [ "monitor.down", "monitor.up", "monitor.cert_expiring" ],
+  "delivery": "push",
+  "events": [ "ticket.created", "ticket.customer_reply" ],
   "actions": [
-    { "id": "kuma.pause", "effect": "change",
-      "input": { "monitor": "integer", "minutes": "integer" } }
+    { "id": "ticket.note", "effect": "change", "auto_when_tainted": true,
+      "input": { "ticket": "integer", "body": "text" } },
+    { "id": "ticket.reply", "effect": "outward",
+      "input": { "ticket": "integer", "body": "text" } }
   ],
-  "probes": [ "monitor.status" ],
+  "probes": [ "ticket.state" ],
   "channel": null,
-  "config_schema": { "url": "string", "api_key": { "secret": true } }
+  "config_schema": { "url": "string", "token": { "secret": true } }
 }
 ```
 
+- **delivery**: `pull` (the connector asks the service, from a cursor)
+  or `push` (the service posts to the host). It decides how the host
+  recovers from downtime (§3).
 - **events**: the kinds it can report; watches match on them.
 - **actions**: what it can do, each with an effect class
-  ([security.md R3](security.md#r3--hands-are-the-hosts)); policies for
-  them live in `actions.json`, not in the connector.
+  ([README §5.4](README.md#54-actions-the-hosts-hands)).
+  `auto_when_tainted` says an `auto` policy may still run it in a
+  tainted case, because a person reads its result before it goes
+  anywhere; `idempotent` says a repeated call with the same key is safe,
+  so the host may retry it. Both default to false. Policies live in
+  `actions.json`, and which bots may use an action in each bot's
+  `bot.json`, never in the connector.
 - **probes**: read-only checks the host can run to verify an action held
-  (`monitor.status` answers *up* or *down* for a monitor).
-- **channel**: when people talk through it, how — `{"threads": true,
-  "buttons": true, "max_text": 4096, "trust": "change"}`.
+  (`ticket.state` answers whether a ticket is open, pending or closed).
+- **channel**: when the owner talks through it, how — `{"threads":
+  true, "buttons": true, "max_text": 4096}`. What an answer on it is
+  worth, its trust, is not the connector's to say: the host has it per
+  kind of connector ([security.md R4](security.md#r4--approval-is-of-the-bytes)).
 
 ## 2. The protocol
 
@@ -47,10 +61,11 @@ trait in the host's process; an external one is any executable named in
 |---|---|---|
 | host → | `initialize {protocol, config, secrets}` | → the declaration above |
 | host → | `start {cursor}` | begin delivering events after the last acknowledged position |
-| → host | `event {id, kind, subject, actor, occurred_at, title, body, data, cursor}` | a notification, one per event |
+| → host | `event {id, kind, subject, actor, occurred_at, title, body, data, cursor?, synthetic?}` | a notification, one per event |
 | host → | `ack {cursor}` | the host has stored everything up to here |
+| host → | `reconcile {since}` | a push connector compares the service's current state with what it last reported, and sends the difference as events marked `synthetic` |
 | host → | `act {action, input, idempotency_key}` | → `{ok, result, evidence}` |
-| host → | `send {conversation, text, buttons?, reply_to?}` | a channel message → `{message_ref}` |
+| host → | `send {conversation, text, buttons?, reply_to?, idempotency_key}` | a channel message → `{message_ref}` |
 | host → | `probe {probe, input}` | → `{measured: true, value}` or `{measured: false, why}` |
 | host → | `health` | → `{ok, detail, lag}` |
 | host → | `shutdown` | finish, flush, exit |
@@ -59,25 +74,40 @@ Secrets reach a connector only in `initialize`, never on its command
 line or in its environment. Its stderr is captured into the host's log
 with secret-shaped strings redacted.
 
-## 3. Delivery and subjects
+## 3. Delivery, identity and subjects
 
-- **At least once, never lost.** A connector keeps its own position in
-  the outside service — an IMAP UID, a Telegram `update_id`, a ticket's
-  last-seen timestamp — and advances it only when the host acks. A crash
+- **A pull connector delivers at least once.** IMAP, Telegram, Matrix
+  and Signal keep their own position in the service — an IMAP UID, a
+  Telegram `update_id` — and advance it only when the host acks. A crash
   on either side re-delivers; the host drops duplicates on
   `(connector, id)`.
-- **Idempotent outward.** Every `act` and `send` carries an idempotency
-  key the host recorded as intent first. A connector whose service
-  supports keys passes it on; one that does not records the keys it has
-  seen for a day.
+- **A push connector cannot ask again**, so it does three things. It
+  answers a webhook only after the host stored the event, so a sender
+  that retries loses nothing. It deduplicates on the sender's own event
+  ID, or without one on a hash of the body, for a day. And it
+  **reconciles**: when it starts and every five minutes, the host calls
+  `reconcile`, and the connector reports what changed in the service
+  since. A monitor that went down while the host was off arrives as a
+  synthetic `monitor.down`; a ticket that changed arrives from an
+  *updated since* query. A generic webhook has no state to read, so it is
+  only as reliable as its sender's retries.
+- **Outward calls carry a key.** Every `act` and `send` carries an
+  idempotency key the host recorded as intent first. A connector whose
+  service supports keys passes it on; one that does not records the keys
+  it has seen for a day. The host retries an `act` only when its action
+  is `idempotent`, and a `send` to the owner always, since a message
+  that arrives twice does no harm.
 - **Subjects** name what an event is about, so the host can find its
   case: `kuma:monitor/12`, `mail:thread/<root Message-ID>`,
   `zammad:ticket/481`, `telegram:chat/123456789`, `codescope:case/c_41`.
   A connector picks subjects that stay the same for the life of the
-  thing.
+  thing. Its subjects start with its own name; the host refuses others,
+  so one connector cannot put events on another connector's cases.
 - **Actors** carry the connector's identity for whoever caused the event
-  (`{"telegram": "123456789"}`, `{"email": "a@b.example", "dkim":
-  "pass"}`). The host turns that into a person or an outsider; the
+  (`{"telegram": "123456789"}`, `{"email": "a@b.example", "dmarc":
+  "pass"}`), and only its own kind of identity: a Telegram connector
+  reports Telegram user IDs, never an e-mail address or a CodeScope
+  device. The host turns that into the owner or an outsider; the
   connector never decides who is trusted.
 
 ---
@@ -93,9 +123,9 @@ buttons, proposals with their diffs, memory review, attach.
 - **In:** messages and answers through the host API
   ([host-api.md](host-api.md)); the device token is the identity.
 - **Out:** the event stream; nothing to deliver, CodeScope reads.
-- **Asks:** buttons; full trust.
-- **Catch:** only while CodeScope runs, which is why reach policies move
-  urgent asks on to a phone channel.
+- **Asks:** buttons. **Trust:** everything, within the device's scopes.
+- **Catch:** only while CodeScope runs, which is why the owner's reach
+  moves urgent asks on to a phone channel.
 
 ## 5. Generic webhook
 
@@ -103,10 +133,12 @@ Built in. For anything that can POST JSON: a deploy script, a backup
 job, a cron on another machine, a monitoring tool without a connector.
 
 - **In:** `POST /hooks/<name>` with the body as the event's data. The
-  hook's config in `connectors.json` maps fields to `kind`, `subject` and
-  `title` with JSON pointers.
+  hook's config in `connectors.json` maps fields to `kind`, `subject`,
+  `title` and, when the sender has one, the event's `id`, with JSON
+  pointers. Without an `id` the host deduplicates on a hash of the body.
 - **Auth:** an HMAC-SHA256 signature header, a static bearer token, or
   both; a hook without either is refused at start-up.
+- **Delivery:** push, with nothing to reconcile from (§3).
 - **Out:** none. Pair it with a channel.
 - **Catch:** whoever has the URL and secret can open cases. Keep hooks on
   the private network.
@@ -116,27 +148,39 @@ job, a cron on another machine, a monitoring tool without a connector.
 Built in. The first connector, because outages are the first job.
 
 - **In:** Kuma's *Webhook* notification, body type JSON, posting to the
-  host. Kuma sends on state changes — DOWN after UP, UP after DOWN, a
-  first beat that is DOWN, PENDING or MAINTENANCE to DOWN — and repeats
-  while a monitor stays down, every *resend interval* beats. The body is
-  `{heartbeat, monitor, msg}`:
-  - `heartbeat.status`: `0` down, `1` up, `2` pending, `3` maintenance;
-    also `monitorID`, `time`, `msg`, `ping`, `duration`, `retries`, and
-    on recovery `lastDownTime`.
+  host. Kuma notifies on important beats only — DOWN after UP, UP after
+  DOWN, a first beat that is DOWN — and repeats while a monitor stays
+  down, every *resend interval* beats. It never notifies PENDING or
+  MAINTENANCE. The body is `{heartbeat, monitor, msg}`:
+  - `heartbeat.status`: `0` down, `1` up; also `monitorID`, `time`,
+    `msg`, `ping`, `duration`, `retries`, and on recovery
+    `lastDownTime`.
   - `monitor`: `id`, `name`, `url`, `hostname`, `port`, `type`,
     `interval` — Kuma strips its secrets.
-  - Kuma's *Test* button sends `heartbeat` and `monitor` as `null`; the
-    connector answers it as a `connector.test` event, not a case.
-- **Events:** `monitor.down`, `monitor.up`, `monitor.pending`,
-  `monitor.maintenance`. Subject `kuma:monitor/<id>`. Repeats of a down
-  monitor fold into the open case.
+- **Messages without a monitor.** Kuma's certificate-expiry warnings,
+  and its *Test* button, send only `msg`, with `heartbeat` and `monitor`
+  as `null`. The connector reads a certificate warning from its text
+  (`[<monitor name>][<url>] … will be expired in <n> days`), finds the
+  monitor's ID through `/metrics` by its name, and reports
+  `monitor.cert_expiring`. Any other text becomes a `kuma.message`
+  event, which no watch matches by default and the host logs on its
+  host case. Nothing is dropped.
+- **Events:** `monitor.down`, `monitor.up`, `monitor.cert_expiring`,
+  `kuma.message`. Subject `kuma:monitor/<id>`. Repeats of a down monitor
+  fold into the open case.
 - **Auth:** Kuma cannot sign a webhook. Its *Additional Headers* option
   sends a static `Authorization: Bearer <secret>`, which the connector
   requires; the receiver listens on the private network only.
+- **Delivery:** push. `reconcile` reads `/metrics` and reports, as
+  synthetic events, every monitor whose status differs from what the
+  host last heard.
 - **Probes:** `monitor.status` reads Kuma's Prometheus endpoint
   (`GET /metrics`, an API key as basic auth with an empty user):
   `monitor_status{monitor_id="12"}` is `1` up, `0` down, `2` pending, `3`
-  maintenance. That is how the host verifies a fix held.
+  maintenance. That is how the host verifies a fix held, and actions
+  name it `kuma.monitor.status`. Kuma 3 can switch the endpoint off
+  (`prometheusApiEnabled`); the connector checks at start and goes red
+  if it is off, because without it neither verify nor reconcile works.
 - **Actions:** none in Kuma 2.x, which has no stable API for changing
   monitors. Kuma 3 (in beta) adds an API with keys and an MCP endpoint;
   pausing a monitor during maintenance becomes an action when that is
@@ -147,18 +191,30 @@ Built in. The first connector, because outages are the first job.
 Built in. One connector per mailbox (`support@`, `info@`).
 
 - **In:** IMAP IDLE on the inbox, re-issued every 29 minutes as RFC 2177
-  asks; new messages since the last acknowledged UID become events.
-  Subject `mail:thread/<root Message-ID>`, from `References` and
+  asks; new messages since the last acknowledged UID become events
+  (pull). Subject `mail:thread/<root Message-ID>`, from `References` and
   `In-Reply-To`, so a customer's reply joins its case.
-- **Identity:** the `Authentication-Results` header decides whether the
-  From address may map to a person (DKIM or SPF aligned). Everything
+- **Identity:** only the topmost `Authentication-Results` header with
+  your receiving server's authserv-id (`authserv_id` in
+  `connectors.json`) counts, and a From address is the owner's only with
+  `dmarc=pass` or a DKIM pass aligned with its domain
+  ([security.md §3](security.md#3-who-can-ask)). Every other header of
+  that name, which anyone can write into a mail, is ignored. Everyone
   else is an outsider.
 - **Actions:**
-  - `mail.draft` (`change`, `auto`): `APPEND`
-    to the mailbox with the `\Drafts` special-use attribute, flagged
-    `\Draft`, with `In-Reply-To` and `References` set so it threads.
-  - `mail.send` (`outward`, `ask`): SMTP, with the same headers; a sent
-    copy goes to `\Sent`. The approved bytes are the full message.
+  - `mail.draft` (`change`, `auto`, `auto_when_tainted`): `APPEND` to
+    the mailbox with the `\Drafts` special-use attribute, flagged
+    `\Draft`, with `In-Reply-To` and `References` set so it threads. The
+    copy in Drafts is a mirror, for reading the draft in a mail client;
+    the proposal in CodeScope is the draft. When the proposal changes,
+    the host replaces the copy. Edits made to the copy are not read
+    back.
+  - `mail.send` (`outward`, `ask`): SMTP, with the same headers and a
+    `Message-ID` the host derives from the idempotency key; a sent copy
+    goes to `\Sent`. The approved bytes are the full message. It is not
+    idempotent: SMTP cannot tell whether it saw a message before, so an
+    unknown outcome goes to the owner, who can look for that Message-ID
+    in Sent.
 - **Auth, as of December 2026:**
   - Own mail server: username and password, or a client certificate.
   - Gmail and Google Workspace: OAuth with SASL `XOAUTH2`, or an app
@@ -168,14 +224,15 @@ Built in. One connector per mailbox (`support@`, `info@`).
     host in once; basic auth for SMTP is off by default for existing
     tenants from the end of December 2026.
 - **Catch:** mail is the one channel where the sender is easy to forge,
-  hence the DKIM rule and no approvals by mail.
+  hence the authserv-id rule and no approvals by mail.
 
 ## 8. Tickets
 
 One connector per system. The host treats them alike: an event per new
-ticket and per customer reply, `ticket.note` (`change`, `auto`) for
-internal notes, `ticket.reply` (`outward`, `ask`) for anything the
-customer sees.
+ticket and per customer reply, `ticket.note` (`change`, `auto`,
+`auto_when_tainted`) for internal notes, `ticket.reply` (`outward`,
+`ask`) for anything the customer sees. All three deliver by push, and
+`reconcile` asks the system for the tickets updated since the last one.
 
 | | Zammad | FreeScout | Gitea / Forgejo issues |
 |---|---|---|---|
@@ -198,7 +255,7 @@ public endpoint needed.
   NAT and the bot host stays private. Updates wait on Telegram's side
   for up to 24 hours; the connector's cursor is the next `offset`.
 - **Who:** anyone can message a bot, so the connector passes `from.id`
-  and the host's router drops everyone not in `people.json`. A bot
+  and the host's router drops everyone who is not the owner. A bot
   cannot start a chat: the owner sends it `/start` once.
 - **Out:** `sendMessage`, 4096 characters at most; longer text links to
   the case in CodeScope instead.
@@ -206,8 +263,11 @@ public endpoint needed.
   holds at most 64 bytes, so it carries the ask's short ID and the
   option, never the proposal. The message itself shows the proposal
   and its short hash, and the host records which hash it rendered in
-  which message, so a tap approves what was on that screen. A tap
-  arrives as a `callback_query`; the connector answers it at once
+  which message, and whether all of it fit. A tap approves what was on
+  that screen, and only if it was all there: a proposal too long for one
+  message is shown as a summary with *approve in CodeScope*, and its
+  buttons answer only the options without a proposal. A tap arrives as a
+  `callback_query`; the connector answers it at once
   (`answerCallbackQuery`) and edits the message to show the choice and
   remove the buttons.
 - **Trust:** up to `outward` (security.md R4).
@@ -224,8 +284,10 @@ they run themselves.
 
 - **In:** `/sync` long polling against the owner's homeserver; outbound
   only.
-- **Out:** room messages; **asks** as a numbered message the owner
-  answers with a reaction or a reply (`1`, `2`, `A`). No buttons.
+- **Out:** room messages; **asks** as a lettered message. No buttons. An
+  approval is a reply to that message with the option (`A`); a reaction
+  or a bare letter answers only an ask without a proposal, and only when
+  it is the one open ask (security.md R4).
 - **Catch:** in encrypted rooms the bot needs a persistent crypto store
   and a cross-signed device, or other clients may stop sharing keys with
   it. On a private homeserver an unencrypted room between owner and bot
@@ -238,14 +300,18 @@ External connector over `signal-cli`, which describes itself as an
 unofficial interface; Signal has no bot API.
 
 - **In:** `signal-cli daemon --http` serves JSON-RPC at `/api/v1/rpc` and
-  Server-Sent Events at `/api/v1/events`, keeping the last 1000 events
-  and replaying from `Last-Event-ID` — that ID is the cursor. Bound to
-  localhost; the daemon has no authentication of its own.
+  Server-Sent Events at `/api/v1/events`, replaying from `Last-Event-ID`
+  — that ID is the cursor. It keeps the last 1000 events in memory, so a
+  restart of the daemon empties the buffer: the connector runs
+  `signal-cli` itself, and reports a restart as a possible gap on the
+  host case. Bound to localhost; the daemon has no authentication of its
+  own.
 - **Account:** a number of the bot's own (registered by SMS or voice).
   Linking as a device of the owner's account would make the bot speak as
   the owner, and a linked device is dropped after 45 days without use.
-- **Asks:** no buttons. A numbered message, answered by replying with the
-  option or reacting to it.
+- **Asks:** no buttons. A lettered message; an approval is a reply that
+  quotes it, with the option, and a bare letter or a reaction answers
+  only an ask without a proposal when it is the one open ask.
 - **Catch:** Signal's terms forbid automated account creation and
   auto-messaging; a bot that writes only to its owner is a grey area the
   owner accepts knowingly. `signal-cli` releases older than three months
@@ -264,7 +330,7 @@ for reasons that are all outside the design:
   days — the only connector that makes the bot host reachable from the
   internet.
 - **Asks:** interactive reply buttons, at most three, titles of 20
-  characters; enough for A, B, C.
+  characters; enough for A, B, C, each carrying the ask's ID.
 - The 24-hour service window: the bot can only message freely within 24
   hours of the owner's last message; an urgent ask outside it needs a
   pre-approved template (*"Sentinel has an urgent question — open
@@ -279,37 +345,52 @@ for reasons that are all outside the design:
 
 ## 13. The board
 
-Built in, as the `handoff` target for code work. It reuses CodeScope's
-board knowledge — GitHub through `gh`, Gitea through `gt` (ADR-0036) —
-and follows the [board protocol](../board-protocol.md):
+Built in, as the `handoff` target for code work. It speaks the [board
+protocol](../board-protocol.md) through `gh` and `gt` (ADR-0036) itself
+and does not link CodeScope's `core`. A server has no keyring, so the
+tokens come from the host's secret store: `GH_TOKEN` for `gh`; for `gt`,
+**verify** how 2.x takes a token without one. They belong to a Git-host
+account of the host's own, never the owner's.
 
-- `board.file` (`change`, `auto`): open an issue with the case's evidence
-  in the right repository and add it to the board in *Research*.
-- `board.ready` (`change`, `ask`): move it to *Ready*. A dispatch is an
-  agent that can push as the owner; it starts only with a person's yes.
+- `board.file` (`change`, `auto`, `auto_when_tainted`): open an issue
+  with the case's evidence in a repository the action allows and add it
+  to the board in *Todo*. The repository must be private — the host
+  checks before it files — because a customer's words must not end up in
+  a public issue.
+- No action moves an item into *Research* or *Ready*. Those are trigger
+  columns, and the board dispatches only on the owner's own move
+  (`counts_as_own`, [ADR-0027](../DECISIONS.md)); a move by the host's
+  account would be held as someone else's anyway. The case links to the
+  issue on the board, and the move is the owner's.
 - Events: the issue's comments, its pull request, its close — subject
-  `board:<host>/<owner>/<repo>#<n>`, attached to the case that filed it.
+  `board:<git-host>/<owner>/<repo>#<n>`, attached to the case that filed
+  it.
 
 ## 14. Writing a connector
 
 An external connector is a program that reads JSON-RPC from stdin and
-writes it to stdout ([§2](#2-the-protocol)). It runs with the host's
-user, so it is part of the host: its executable path is in
-`connectors.json` in the bots repo, and adding one is a reviewed commit.
-A conformance kit replays the protocol against it — initialize, a burst
-of events with a crash before the ack, an `act` with a repeated
+writes it to stdout ([§2](#2-the-protocol)). It runs as a user of its
+own (`codescope-bots-conn-<name>`), with no access to the host's state
+directory or secret store; it gets its secrets in `initialize` and
+nothing else. Its executable path is in `connectors.json` in the bots
+repo, so adding one is a reviewed commit. The host checks what it sends
+against its declaration and the rules of §3: its own subject prefix, its
+own kind of actor, no trust of its own. A conformance kit replays the
+protocol against it — initialize, a burst of events with a crash before
+the ack, a `reconcile` after downtime, an `act` with a repeated
 idempotency key — and reports what it got wrong.
 
 ## Sources
 
 Uptime Kuma: `louislam/uptime-kuma` (`server/notification-providers/webhook.js`,
-`server/prometheus.js`, `src/util.ts`, PR #8072). Telegram:
-`core.telegram.org/bots/api`, `/bots/faq`, `telegram.org/tos/bot-developers`.
-Signal: `AsamK/signal-cli` (man pages), `signal.org/legal`. WhatsApp:
-`developers.facebook.com` WhatsApp Business Platform pages (webhooks,
-interactive reply buttons, pricing, messaging limits). Matrix:
-`spec.matrix.org` client-server API, MSC4153. Mail: RFC 2177, RFC 9051,
-RFC 5322 §3.6.4, Google's transition from less secure apps, Microsoft's
-Exchange Online basic-auth deprecation and SMTP AUTH timeline. Tickets:
-Zammad admin and API docs, `api-docs.freescout.net`, Gitea and Forgejo
-webhook docs. All read 2026-12-09.
+`server/model/monitor.js`, `server/prometheus.js`, `src/util.ts`, PR
+#8072). Telegram: `core.telegram.org/bots/api`, `/bots/faq`,
+`telegram.org/tos/bot-developers`. Signal: `AsamK/signal-cli` (man
+pages), `signal.org/legal`. WhatsApp: `developers.facebook.com` WhatsApp
+Business Platform pages (webhooks, interactive reply buttons, pricing,
+messaging limits). Matrix: `spec.matrix.org` client-server API, MSC4153.
+Mail: RFC 2177, RFC 9051, RFC 5322 §3.6.4, RFC 8601, RFC 7489 (DMARC),
+Google's transition from less secure apps, Microsoft's Exchange Online
+basic-auth deprecation and SMTP AUTH timeline. Tickets: Zammad admin and
+API docs, `api-docs.freescout.net`, Gitea and Forgejo webhook docs. All
+read 2026-12-09.

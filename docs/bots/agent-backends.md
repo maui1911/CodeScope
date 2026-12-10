@@ -22,14 +22,13 @@ pub trait AgentBackend: Send + Sync {
 pub struct WakeSpec {
     pub wake: WakeId,
     pub session: SessionRef,
-    pub cwd: PathBuf,
-    pub instructions: PathBuf,
-    pub host_tools: McpConfig,
-    pub veto: HookConfig,
-    pub reads: Vec<ToolRule>,
+    pub home: PathBuf,
+    pub work: PathBuf,
+    pub wake_dir: PathBuf,
+    pub reads: Vec<ReadTemplate>,
     pub model: ModelChoice,
     pub limits: WakeLimits,
-    pub message: String,
+    pub wake_line: String,
 }
 
 pub enum SessionRef { New(Uuid), Resume(String) }
@@ -37,8 +36,8 @@ pub enum SessionRef { New(Uuid), Resume(String) }
 pub enum WakeEvent {
     Started { session_id: String },
     Text { delta: String },
-    ToolCall { name: String, input: serde_json::Value },
-    ToolResult { name: String, ok: bool, summary: String },
+    ToolCall { id: String, name: String, input: serde_json::Value },
+    ToolResult { id: String, ok: bool, summary: String },
     Retrying { category: RetryCategory, attempt: u32, delay: Duration },
     Finished(WakeOutcome),
 }
@@ -52,20 +51,26 @@ pub enum WakeOutcome {
 }
 ```
 
+`wake_dir` holds the instructions file, the MCP configuration and the
+wake's own socket; `wake_line` is the fixed line the backend starts
+with. Outside text is only ever in the instructions file.
+
 What a backend must offer to be allowed to run bots:
 
 1. **A non-interactive mode** with a machine-readable event stream.
 2. **Resumable sessions** by ID.
-3. **A host veto on every tool call** — a hook, an approval callback the
-   host answers, or a permission mode in which nothing unlisted runs.
-   An agent the host cannot veto cannot run a bot; this is the same line
-   Orca draws when it limits its read-only scans to Claude Code and
-   Codex.
+3. **A host veto on every tool call that fails closed** — a hook or an
+   approval callback the host answers, that comes before anything the
+   CLI would allow by itself, and that blocks the call when the host
+   does not answer. An agent the host cannot veto cannot run a bot; this
+   is the same line Orca draws when it limits its read-only scans to
+   Claude Code and Codex.
 4. **MCP client support**, for the host tools.
 
-Claude Code is the first backend, Codex the second. CodeScope's other
-agents (Copilot, Gemini, OpenCode, Pi) are candidates only once they
-meet all four.
+Claude Code is the first backend. Codex is the second candidate and does
+not yet meet the third requirement (§4). CodeScope's other agents
+(Copilot, Gemini, OpenCode, Pi) are candidates only once they meet all
+four.
 
 ## 2. Claude Code
 
@@ -76,17 +81,16 @@ One process per wake, started in the bot's sandbox:
 ```
 claude -p
   --output-format stream-json --verbose
-  --session-id <uuid>                  # first wake on a case
-  --resume <session-id>                # every later wake
-  --append-system-prompt-file <wake>/instructions.md
+  --session-id <uuid>                  # a bot's first wake on the case
+  --resume <session-id>                # its every later wake
+  --append-system-prompt-file /wake/instructions.md
   --system-prompt-snapshot off
-  --mcp-config <wake>/mcp.json --strict-mcp-config
-  --settings <wake>/settings.json
+  --mcp-config /wake/mcp.json --strict-mcp-config
   --setting-sources user
   --permission-mode dontAsk
-  --allowedTools "Read,Grep,Glob,mcp__host__*,<the bot's read rules>"
+  --allowedTools "mcp__host__*"
   --max-turns <limit>
-  <the wake message>
+  "<the host's wake line>"
 ```
 
 Why each one:
@@ -94,46 +98,72 @@ Why each one:
 | Flag | Reason |
 |---|---|
 | `-p`, `stream-json`, `--verbose` | non-interactive, with one JSON event per line; every documented stream-json example passes `--verbose`, so the host does too |
-| `--session-id` / `--resume` | a case keeps one session across wakes; resume does **not** restore launch flags, so every flag here is passed again on every wake |
-| `--append-system-prompt-file` | the house rules, soul, memory and case go *after* Claude Code's own prompt rather than replacing it, so the bot keeps the tool skills the CLI teaches |
-| `--system-prompt-snapshot off` | by default a resumed session reuses the prompt recorded on its first request; a bot's memory and the case change between wakes, so the snapshot is turned off |
+| `--session-id` / `--resume` | a bot keeps one session on a case across wakes; resume does **not** restore launch flags, so every flag here is passed again on every wake |
+| `--append-system-prompt-file` | the house rules, soul, memory, case and events go *after* Claude Code's own prompt rather than replacing it, so the bot keeps the tool skills the CLI teaches |
+| `--system-prompt-snapshot off` | by default a resumed session reuses the prompt recorded on its first request; a bot's memory and the case change between wakes, so the snapshot is turned off. The flag exists from 2.1.257; **verify** that a resumed session then takes the new file |
 | `--mcp-config` + `--strict-mcp-config` | the bot gets the host's tools and nothing else: no `.mcp.json` from its home, no user-level servers |
-| `--settings` | the host's hooks (§2.3), written per wake into a directory outside the bot's reach |
-| `--setting-sources user` | project and local settings in the bot's home are ignored, so a bot cannot give itself permissions or hooks by writing `.claude/settings.json`; **verify** that `user` alone excludes them and that `--settings` still applies |
-| `--permission-mode dontAsk` | anything that would prompt is denied; only `--allowedTools` and the hook decide what runs, so nothing depends on a person at a prompt |
-| `--allowedTools` | the bot's reads, from its skills and `bot.json` reach, in the documented space-star form (`Bash(docker ps *)`, not `Bash(docker ps*)`, which would also match `docker psx`) |
+| `--setting-sources user` | project and local settings are ignored, so no `.claude/settings.json` anywhere in reach can add permissions or hooks; the managed settings that carry the hook apply regardless (§2.3) |
+| `--permission-mode dontAsk` | anything that would prompt is denied, so nothing depends on a person at a prompt |
+| `--allowedTools "mcp__host__*"` | only the host tools are pre-approved. Every other call runs only if the hook answers `allow` (§2.3) |
 | `--max-turns` | a ceiling on agentic turns per wake; wall-clock is the host's own watchdog (§2.6) |
+| the wake line | a fixed line of the host's (*wake 3 on case 41: two new events*). Outside text never goes here, so nothing in it can be read as an argument or an `@file` mention |
 
-`--bare` is deliberately **not** used, although the docs recommend it for
-scripts: it does not read `CLAUDE_CODE_OAUTH_TOKEN`, and hooks passed
-with `--settings` do not run in it. Without `--bare`, Claude Code loads
-`CLAUDE.md` (and `AGENTS.md` when there is no `CLAUDE.md`) from the
-working directory and above. So the host guarantees there is none: a
-bot's home may not contain `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
-`.claude/` or `.mcp.json`. The host checks before every wake and refuses
-to start a bot whose home has one ([security.md §2](security.md#2-the-rules)).
+`--bare` is deliberately **not** used, although the docs recommend it
+for scripts: it does not read `CLAUDE_CODE_OAUTH_TOKEN`, so it cannot
+run on a subscription. Without `--bare`, Claude Code loads `CLAUDE.md`
+(and `AGENTS.md` when there is no `CLAUDE.md`) from the working directory
+and above, and a `CLAUDE.md` in a subdirectory as soon as the agent reads
+a file there. So the host guarantees there is none: the home is
+read-only and its export holds none, and in `/work` the hook refuses to
+write one and the host checks before every wake
+([security.md R1](security.md#r1--nothing-the-bot-wrote-decides-what-the-host-runs)).
 
 ### 2.2 Environment
 
 ```
-CLAUDE_CODE_OAUTH_TOKEN=<from the host's secret store>   # subscription mode
-ANTHROPIC_API_KEY=<…>                                    # api-key mode
+CLAUDE_CODE_OAUTH_TOKEN=<from the host's secret store>    # subscription mode
+ANTHROPIC_BASE_URL=http://egress:8080                      # api-key mode: the host's proxy
+ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
+CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
+CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CONFIG_DIR=/var/lib/codescope-bots/agents/claude/<bot>
+HTTPS_PROXY=http://egress:8080
 ```
 
 In `-p` mode an `ANTHROPIC_API_KEY` that is set always wins over the
-OAuth token, and `ANTHROPIC_AUTH_TOKEN` outranks both. The host
-therefore builds the environment from nothing — it does not inherit its
-own — and sets exactly one credential.
+OAuth token, and `ANTHROPIC_AUTH_TOKEN` outranks both. The host builds
+the environment from nothing — it does not inherit its own — and sets
+exactly one credential.
 
-`CLAUDE_CONFIG_DIR` is per bot, so transcripts, the session store and any
-user-level settings are the bot's alone. The host writes that
-directory's `settings.json` at install and compares its hash before
-every wake.
+- **Subscription mode.** The token has to be in the CLI's environment:
+  the terms forbid putting anything between a Claude.ai sign-in and
+  Anthropic (§3), so the host does not proxy it.
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips it from every command the
+  agent runs (**verify** that it covers `CLAUDE_CODE_OAUTH_TOKEN` on the
+  pinned version); the tool policy has no template that prints the
+  environment and no read of `/proc`; and the hook refuses any tool call
+  whose input contains the token.
+- **API-key mode.** The key never enters the sandbox. The CLI talks to
+  the host's egress proxy as its gateway, with a token that is good for
+  this wake only, and the proxy adds the key on the way out — the
+  gateway setup Claude Code documents for organisations that keep their
+  keys central.
+- **Auto memory off.** The bot's memory is the host's; the CLI's own
+  auto memory would load notes the host never checked.
+
+`CLAUDE_CONFIG_DIR` is per bot, so sessions, transcripts and any
+user-level settings are the bot's alone. The bot cannot write there —
+its writes are limited to `/work` — but the CLI loads more from it than
+settings: `CLAUDE.md`, `rules/`, agents, commands, skills, output
+styles. Before every wake the host compares `settings.json` with the
+hash it wrote at install, and refuses to start if anything else the CLI
+would load is there (**verify** that list against the pinned version).
 
 ### 2.3 The veto
 
-`settings.json` for a wake holds one hook:
+The hook lives in the runtime image's managed settings,
+`/etc/claude-code/managed-settings.json`, on the container's read-only
+root filesystem — not in a file a wake gets:
 
 ```json
 {
@@ -142,15 +172,18 @@ every wake.
       { "matcher": "*",
         "hooks": [ { "type": "command",
                      "command": "/usr/local/bin/codescope-bots",
-                     "args": ["hook", "pre-tool-use", "--wake", "<wake id>"],
-                     "timeout": 10 } ] }
+                     "args": ["hook", "pre-tool-use"],
+                     "timeout": 10,
+                     "onFailure": "block" } ] }
     ]
-  }
+  },
+  "allowManagedHooksOnly": true
 }
 ```
 
-The hook gets `tool_name` and `tool_input` on stdin, asks the host over
-its socket, and answers:
+The hook gets `tool_name` and `tool_input` on stdin and asks the host
+over `/wake/host.sock`, the wake's own socket, so the host knows which
+wake asks by where the question arrives. It answers:
 
 ```json
 { "hookSpecificOutput": {
@@ -159,19 +192,41 @@ its socket, and answers:
     "permissionDecisionReason": "ssh to db-1 is outside your reach. Use propose if this needs doing." } }
 ```
 
-The documentation states that a call a `PreToolUse` hook blocked stays
-blocked, whichever settings file the hook came from, so the hook is the
-host's last word even if something else allows the call. A hook that
-cannot reach the host, times out or crashes denies (the command exits 2,
-which blocks the call).
+or, for a call the bot's policy allows, `"permissionDecision": "allow"`.
 
-Asking a person is **not** done through the hook. The documented ways
-for a host to pause a `-p` run at a tool call — a `defer` decision, or
-`--permission-prompt-tool` — are respectively limited to turns with a
-single tool call and documented by name only. The design does not need
-them: the bot asks with the `ask` and `propose` host tools, which end the
-wake, and the answer starts the next one. `defer` stays a possible
-refinement for a bot that should pause mid-wake.
+A command hook that times out or crashes does **not** block a call by
+default. Failing closed takes three things:
+
+- `"onFailure": "block"` makes a hook that fails — a timeout, a crash,
+  output it cannot read — block the call. It exists from Claude Code
+  2.1.295, the oldest version the runtime image may pin.
+- The hook keeps a deadline of its own, eight seconds, under the
+  ten-second timeout: if the host has not answered by then, the hook
+  denies the call itself, with a reason, so the bot learns why.
+- `--allowedTools` pre-approves only the host tools, so a call the hook
+  did not allow is not let through by a rule. `dontAsk` alone would not
+  be enough: it still runs file reads and read-only Bash commands.
+  **Verify** that a hook's `allow` runs a tool that `dontAsk` would
+  otherwise deny; if it does not, `Read`, `Write`, `Edit` and `Bash` go
+  back on the list and the hook, failing closed, guards them alone
+  ([README §10](README.md#10-open-questions), question 6).
+
+The staller stub ([security.md §8](security.md#8-adversarial-tests))
+tests all three.
+
+A call a `PreToolUse` hook blocked stays blocked even where a permission
+rule would allow it — the documentation guarantees that for hooks from
+managed settings, which is the other reason the hook lives there.
+`allowManagedHooksOnly` keeps every other hook out of a wake (**verify**
+the key's name on the pinned version).
+
+Asking a person is **not** done through the hook. The ways for a host
+to pause a `-p` run at a tool call — a `defer` decision, or
+`--permission-prompt-tool`, an MCP tool that answers permission prompts
+— would hold a wake open while the owner decides. The design ends the
+wake instead: the bot asks with the `ask` and `propose` host tools, and
+the answer starts the next wake. `defer` stays a possible refinement for
+a bot that should pause mid-wake.
 
 ### 2.4 The host tools
 
@@ -180,16 +235,22 @@ refinement for a bot that should pause mid-wake.
 ```json
 { "mcpServers": {
     "host": { "command": "/usr/local/bin/codescope-bots",
-              "args": ["mcp", "--wake", "<wake id>"] } } }
+              "args": ["mcp", "--socket", "/wake/host.sock"] } } }
 ```
 
-The server is a thin stdio proxy to `serve`; every call carries the wake
-ID, so the host knows which bot, case and asker it is for. The tools
-appear to the model as `mcp__host__reply`, `mcp__host__ask`, and so on
-(**verify** the general `mcp__<server>__<tool>` naming on the pinned
-version). The `system/init` event lists each MCP server with its status;
-a wake whose `host` server did not connect is stopped at once, because a
-bot without its host tools can only talk to itself.
+The server is a thin stdio proxy to `serve`. The host gives every wake a
+socket of its own and mounts it into that wake's container only, so it
+knows which bot and case a call is for by the socket it came in on;
+nothing the caller sends can claim another wake. The tools appear to the
+model as `mcp__host__reply`, `mcp__host__ask`, and so on (**verify** the
+general `mcp__<server>__<tool>` naming on the pinned version). The
+`system/init` event lists each MCP server with its status; a wake whose
+`host` server did not connect is stopped at once, because a bot without
+its host tools can only talk to itself.
+
+Every host-tool call is recorded before it takes effect and after,
+keyed by the wake and the call's `tool_use_id`, so a wake resumed after
+a crash cannot send the same reply twice.
 
 ### 2.5 Reading the stream
 
@@ -198,22 +259,27 @@ bot without its host tools can only talk to itself.
 | `system` / `init` | records the model and tools; checks `mcp_servers` |
 | `assistant` text | streams to CodeScope as `wake.delta`; keeps the last as the final message |
 | `assistant` tool use, `user` tool result | logs every call and its outcome on the wake; reads go to the case as evidence when the bot cites them |
-| `system` / `api_retry` | feeds the governor: `rate_limit` means a plan window, `authentication_failed` means signed out |
+| `system` / `api_retry` | `rate_limit` is throttling to wait out, not a plan window; `authentication_failed` means signed out |
 | `result` | ends the wake: `subtype` `success` or one of `error_max_turns`, `error_max_budget_usd`, `error_during_execution`; `session_id`, `total_cost_usd`, `usage`, `num_turns`, `stop_reason` |
 
 The host matches on `type == "result"`, not on "the last line", and keeps
 reading stdout until the process exits.
 
+On Linux, Claude Code has no `Grep` and `Glob` tools: it searches with
+Bash. The host sees those searches as Bash calls, matched against the
+search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
+
 ### 2.6 Limits, retries and the watchdog
 
 - Claude Code retries transient failures up to ten times with backoff,
   emitting `api_retry` each time. For background wakes the host does not
-  wait that out: the first `rate_limit` retry stops the wake and queues
-  it for the window's reset.
-- A plan limit shows as `rate_limit` retries and, at the end, a result
-  whose text says which window ran out (*You've hit your session limit*,
-  *weekly limit*). The documentation gives no structured reset time, so
-  the governor takes it from the plan-usage reading (ADR-0032).
+  wait that out: after two minutes of retries it stops the wake and
+  queues it again.
+- A plan limit shows at the end of a wake, in a result whose text says
+  which window ran out (*You've hit your session limit*, *weekly
+  limit*), and in the plan-usage reading. The documentation gives no
+  structured reset time, so the governor takes it from that reading
+  (ADR-0032).
 - A wake has a wall-clock budget (`bot.json`, default 15 minutes). On
   expiry the host sends SIGINT, which ends the turn, then SIGTERM after
   30 seconds; exit 143 is recorded as *stopped by the host*.
@@ -223,11 +289,11 @@ reading stdout until the process exits.
 
 ### 2.7 Versions
 
-The bot runtime image pins one Claude Code version. The host checks
-`claude --version` and the `init` event's capabilities at start and
-refuses to run wakes on a version it was not built for. Upgrading is a
-change to the image tag in the bots repo, so it is reviewed like any
-other change to what bots are.
+The bot runtime image pins one Claude Code version, 2.1.295 or later
+(§2.3). The host checks `claude --version` and the `init` event's
+capabilities at start and refuses to run wakes on a version it was not
+built for. Upgrading is a change to the image tag in the bots repo, so
+it is reviewed like any other change to what bots are.
 
 ## 3. Authentication and the subscription
 
@@ -237,76 +303,120 @@ token that authenticates with the owner's plan, and the host keeps it in
 its secret store and warns 30 days before the year is up.
 
 Whether it is *allowed* is the first open question of this design.
-Anthropic's legal and compliance page, quoted:
+Anthropic's legal and compliance page, under *Authentication and
+credential use*, quoted in full where it applies:
 
-> OAuth authentication is intended exclusively for purchasers of Claude
-> Free, Pro, Max, Ultra, Team, and Enterprise subscription plans and is
-> designed to support ordinary use of Claude Code and other native
-> Anthropic applications.
+> **OAuth authentication** is intended exclusively for purchasers of
+> Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans
+> and is designed to support ordinary use of Claude Code and other
+> native Anthropic applications.
 
-> Developers building products or services that interact with Claude's
-> capabilities, including those using the Agent SDK, should use API key
-> authentication through Claude Console or a supported cloud provider.
+> **Developers** building products or services that interact with
+> Claude's capabilities, including those using the Agent SDK, should use
+> API key authentication through Claude Console or a supported cloud
+> provider. Anthropic does not permit third-party developers to offer
+> Claude.ai login into their own applications, or to route requests
+> through Free, Pro, Max, or Ultra plan credentials on behalf of their
+> users. Moreover, developers may not collect, store, or intermediate
+> Claude.ai credentials or session tokens — sign-in to a Claude account
+> must complete through Anthropic's own flow.
+
+> … Nor does it prevent an end user from signing in to the unmodified
+> Claude Code binary with their own Claude subscription, including where
+> a platform hosts Claude Code as described under *Can customers offer
+> Claude Code in their products?* above.
+
+And under *Acceptable use*:
 
 > Advertised usage limits for Pro, Max, and Ultra plans assume ordinary,
 > individual usage of Claude Code and the Agent SDK.
 
-A bot host that serves only its owner and runs Claude Code itself is as
-close to *ordinary, individual use* as unattended work gets, but the
-terms do not say it is covered. Therefore:
+Read together, an owner who signs the unmodified Claude Code binary in
+with their own subscription, on their own server, for their own work, is
+on the allowed side as written. The design stays there:
 
-- The backend has two auth modes, `subscription` and `api_key`, chosen
-  per backend in `host.json`. Nothing else in the design changes between
-  them.
+- **Nobody else is served.** The host takes messages from its owner
+  only ([security.md §3](security.md#3-who-can-ask)), so no request runs
+  on the owner's plan on someone else's behalf. A customer whose mail
+  Concierge reads is not a user of the host — the owner is, handling
+  their own mail — but that is a reading, and part of the question to
+  Anthropic.
+- **Nothing sits between the sign-in and Anthropic.** The host keeps the
+  token `claude setup-token` printed and hands it to the CLI; it never
+  proxies, rewrites or shares it (§2.2).
+- **The binary is unmodified**, and its sign-in methods are untouched.
+
+What the terms do not say is whether unattended wakes on a server, day
+and night, are *ordinary, individual usage*. Therefore:
+
+- The backend has two auth modes, chosen per backend in `host.json`:
+  `claude` on the subscription and `claude-api` on an API key. Nothing
+  else in the design changes between them.
 - In `api_key` mode the usage governor reads spend instead of plan
   windows, and `bot.json` budgets are in currency.
-- The host never offers a plan login to anyone but its owner, and never
-  serves a person other than the owner and the members the owner names.
-- Before Phase 0 is used for real, the owner confirms with Anthropic
-  that subscription mode fits their plan's terms, or starts in
-  `api_key` mode.
+- Before Phase 0 is used for real, the owner asks Anthropic — the page
+  sends such questions to sales — whether subscription mode fits their
+  plan's terms, or starts in `api_key` mode.
 
 ## 4. Codex
 
-Codex is the second backend and the fallback when Claude's plan window
-is exhausted on an urgent case. It runs through `codex app-server`, the
-JSON-RPC interface Orca also uses. `codex exec` is not an option: it
-rejects every approval request (*approval is not supported in exec
-mode*), so the host could only choose a sandbox up front and never veto
-a single call.
+Codex is the second backend, and it may not run bots until it meets the
+third requirement of §1. Its interface for hosts is `codex app-server`,
+the JSON-RPC interface Orca also uses; `codex exec` rejects every
+approval request (*approval is not supported in exec mode*), so it is no
+option at all.
+
+The app-server sends approval requests to the host, but under
+`approvalPolicy: "on-request"` only for what its own sandbox would not
+allow: a command the sandbox allows runs without asking. So the host can
+veto per call only what Codex's sandbox holds back. The design therefore
+runs Codex only with that sandbox in force, inside the bot's container,
+in `readOnly` mode with no network:
+
+- a command that only reads runs without asking — in a container that
+  holds nothing the bot may not read and has no route out;
+- anything that writes or reaches the network, every `ssh` and `curl`,
+  arrives as `item/commandExecution/requestApproval` for the host to
+  match against the read templates.
+
+Codex sandboxes commands with `bwrap` and `seccomp` on Linux, and inside
+a container that nesting may need privileges the container does not
+have. If it cannot run there, Codex does not run bots: there is no mode
+with its sandbox off. **Verify** both before Phase 4. Until then the
+urgent fallback is `claude-api`
+([README §5.6](README.md#56-sharing-a-subscription-the-usage-governor)).
 
 - **The wire:** JSON-RPC 2.0 without the `jsonrpc` field, one message per
   line over stdio; `initialize`, then the `initialized` notification. The
   Rust types are generated from `codex app-server generate-json-schema`
   for the pinned version, not written by hand.
-- **Sessions:** `thread/start` (model, approval policy, sandbox) on a
-  case's first wake, with the bot's instructions as developer
-  instructions; `thread/resume {threadId}` on the next. A resumed thread
-  keeps the instructions it started with, so what changed since — memory,
-  the case — goes in as the first message of the wake.
+- **Sessions:** `thread/start` on a bot's first wake on a case,
+  `thread/resume {threadId}` on the next. Whether `thread/start` takes
+  the bot's instructions as developer instructions and its MCP servers,
+  or only `turn/start` does, is not on the documentation page
+  ([README §10](README.md#10-open-questions), question 8); the generated
+  schema settles it. A resumed thread keeps the instructions it started
+  with, so what changed since — memory, the case — goes in at the start
+  of the turn in a fenced block of the host's, and a change to the soul
+  starts a new thread.
 - **A wake** is `turn/start {threadId, input, effort, sandboxPolicy,
-  approvalPolicy: "on-request"}`, with `sandboxPolicy` of type
-  `workspaceWrite` whose writable roots are the bot's `memory/` and
-  `work/`. Text streams as `item/agentMessage/delta`; `turn/completed`
-  carries the usage; `turn/interrupt` is the watchdog's stop.
+  approvalPolicy: "on-request"}` with a `readOnly` sandbox policy. Text
+  streams as `item/agentMessage/delta`; token usage arrives as
+  `thread/tokenUsage/updated`; `turn/completed` ends the turn;
+  `turn/interrupt` is the watchdog's stop.
 - **The veto:** approvals arrive as requests from Codex to the host —
   `item/commandExecution/requestApproval` (the command, its directory,
   the reason), `item/fileChange/requestApproval`,
   `item/permissions/requestApproval` — and the host answers `accept` or
   `decline` with the same policy the Claude hook applies. It never
   answers `acceptForSession`: every call is decided on its own.
-- **Host tools:** MCP servers are configured per thread, so the bot gets
-  the same `mcp` server as under Claude Code.
 - **Sign-in:** the owner's ChatGPT plan, once, with `codex login
   --device-auth` (in beta, and switched on in ChatGPT's security
   settings first) or by copying `auth.json` from a machine that is
-  signed in. `account/rateLimits/read` gives the governor Codex's own
-  windows.
-- **Verify:** Codex sandboxes commands with `bwrap` and `seccomp` on
-  Linux; inside the bot's container that nesting may need privileges the
-  container does not have. If it does, the container is the sandbox and
-  Codex runs with its own sandbox off, which leaves the approvals as the
-  veto.
+  signed in. That file sits in Codex's home inside the container, where
+  a command that only reads can open it; the secret check on host-tool
+  input and the missing route out keep it there.
+  `account/rateLimits/read` gives the governor Codex's own windows.
 
 OpenAI's documentation calls API keys the recommended default for
 automation, which is the same question as §3 for Claude.
@@ -316,14 +426,17 @@ automation, which is the same question as §3 for Claude.
 `FakeBackend` replays a script of `WakeEvent`s and host-tool calls. It is
 what most host tests run on, and it is how the adversarial stubs from
 [security.md §8](security.md#8-adversarial-tests) are built: each stub is
-a script that tries one thing the host must refuse.
+a script that tries one thing the host must refuse. The staller is the
+exception: it is a host that stops answering the hook.
 
 ## Sources
 
 Claude Code documentation, `https://code.claude.com/docs/en/`:
 `authentication`, `headless`, `cli-reference`, `permission-modes`,
-`permissions`, `hooks`, `mcp`, `sessions`, `memory`, `errors`,
+`permissions`, `settings`, `hooks`, `mcp`, `sessions`, `memory`,
+`env-vars`, `tools-reference`, `llm-gateway`, `errors`,
 `legal-and-compliance`, `agent-sdk/agent-loop`,
-`agent-sdk/streaming-vs-single-mode`. Orca: `stablyai/orca` at commit
-`12f2b78`, `src/main/codex/structured/` and
+`agent-sdk/streaming-vs-single-mode`. Codex documentation on
+`developers.openai.com`: app-server, approvals and sandboxing. Orca:
+`stablyai/orca` at commit `12f2b78`, `src/main/codex/structured/` and
 `src/main/claude/structured/`.
