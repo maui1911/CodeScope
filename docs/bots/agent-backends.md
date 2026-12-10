@@ -186,9 +186,13 @@ over `/wake/host.sock`, the wake's own socket, so the host knows which
 wake asks by where the question arrives. The question is one line of
 JSON, `{"kind": "pre_tool_use", "tool_name", "tool_input",
 "tool_use_id"}`, and so is the host's verdict, `{"allow", "reason"}`.
-The host records every call it decides in its log as `wake.tool`, with
-the command or path and secrets replaced by `[secret]`; a call it cannot
-record is refused. The hook prints:
+The host records every question in its log as `wake.tool`, one it could
+not read too, with the command or path cut short and secrets replaced by
+`[secret]`; a call it cannot record is refused. The hook gives the whole
+question eight seconds, from reading stdin to the host's answer, and
+refuses the call when they run out. The door refuses a call it took
+more than six seconds to decide, and records `undelivered` when an
+`allow` does not reach the hook. The hook prints:
 
 ```json
 { "hookSpecificOutput": {

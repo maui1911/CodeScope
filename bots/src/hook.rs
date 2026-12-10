@@ -20,7 +20,11 @@ pub const DEADLINE: Duration = Duration::from_secs(8);
 pub const MAX_QUESTION: u64 = 16 << 20;
 
 #[cfg(unix)]
-const MAX_VERDICT: u64 = 64 << 10;
+const MAX_VERDICT: usize = 64 << 10;
+
+/// What the hook answers when the wake started it with arguments it does not know.
+pub const MISCONFIGURED: &str = "The wake's hook is set up wrongly, so every call is refused. \
+                                 End the wake with a reply that says so.";
 
 /// What the hook asks the host, as one line of JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,13 +68,15 @@ impl Verdict {
 pub fn pre_tool_use(stdin: &str, ask: impl FnOnce(&Question) -> Result<Verdict>) -> String {
     let verdict = question(stdin)
         .and_then(|q| ask(&q))
-        .unwrap_or_else(|error| {
-            Verdict::deny(format!(
-                "The host did not decide this call ({error:#}), so it is refused. \
-             Try again; if it keeps failing, end the wake with a reply that says so."
-            ))
-        });
+        .unwrap_or_else(|error| undecided(&format!("{error:#}")));
     output(&verdict)
+}
+
+fn undecided(why: &str) -> Verdict {
+    Verdict::deny(format!(
+        "The host did not decide this call ({why}), so it is refused. \
+         Try again; if it keeps failing, end the wake with a reply that says so."
+    ))
 }
 
 fn question(stdin: &str) -> Result<Question> {
@@ -98,28 +104,38 @@ pub fn output(verdict: &Verdict) -> String {
     json!({ "hookSpecificOutput": answer }).to_string()
 }
 
-/// The hook as the binary runs it: reads stdin, asks the host at `socket` within `deadline`.
+/// The hook as the binary runs it: reads stdin and asks the host at `socket`, all of it within
+/// `deadline`; whatever is still waiting then is left behind, and the call refused.
 pub fn run(socket: &Path, deadline: Duration) -> String {
     let started = std::time::Instant::now();
-    let mut stdin = String::new();
-    let read = std::io::stdin()
-        .take(MAX_QUESTION + 1)
-        .read_to_string(&mut stdin);
-    if read.is_err() || stdin.len() as u64 > MAX_QUESTION {
-        return output(&Verdict::deny(
-            "The hook could not read this call, so it is refused.",
-        ));
-    }
-    pre_tool_use(&stdin, |question| {
-        let left = deadline.saturating_sub(started.elapsed());
-        ask_socket(socket, question, left)
-    })
+    let socket = socket.to_path_buf();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdin = String::new();
+        let read = std::io::stdin()
+            .take(MAX_QUESTION + 1)
+            .read_to_string(&mut stdin);
+        let printed = if read.is_err() || stdin.len() as u64 > MAX_QUESTION {
+            output(&Verdict::deny(
+                "The hook could not read this call, so it is refused.",
+            ))
+        } else {
+            pre_tool_use(&stdin, |question| {
+                let left = deadline.saturating_sub(started.elapsed());
+                ask_socket(&socket, question, left)
+            })
+        };
+        let _ = send.send(printed);
+    });
+    receive
+        .recv_timeout(deadline)
+        .unwrap_or_else(|_| output(&undecided("it did not answer in time")))
 }
 
 /// Asks the host at `socket` and waits at most `deadline` for the answer.
 #[cfg(unix)]
 pub fn ask_socket(socket: &Path, question: &Question, deadline: Duration) -> Result<Verdict> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
 
     let started = std::time::Instant::now();
@@ -136,15 +152,24 @@ pub fn ask_socket(socket: &Path, question: &Question, deadline: Duration) -> Res
     if left.is_zero() {
         bail!("the host did not answer in time");
     }
-    stream.set_read_timeout(Some(left))?;
-    let mut answer = String::new();
-    BufReader::new((&stream).take(MAX_VERDICT))
-        .read_line(&mut answer)
-        .context("waiting for the host")?;
-    if answer.is_empty() {
-        bail!("the host closed the socket without an answer");
+    let mut answer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    while !answer.ends_with(b"\n") {
+        let left = deadline.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            bail!("the host did not answer in time");
+        }
+        stream.set_read_timeout(Some(left))?;
+        let read = (&stream).read(&mut chunk).context("waiting for the host")?;
+        if read == 0 {
+            bail!("the host closed the socket without an answer");
+        }
+        answer.extend_from_slice(&chunk[..read]);
+        if answer.len() > MAX_VERDICT {
+            bail!("the host's answer is too long");
+        }
     }
-    serde_json::from_str(answer.trim_end()).context("reading the host's answer")
+    serde_json::from_slice(answer.trim_ascii_end()).context("reading the host's answer")
 }
 
 /// Asks the host at `socket`; the hook runs only inside a Linux wake, so here it always fails.

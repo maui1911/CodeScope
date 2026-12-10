@@ -35,6 +35,13 @@ fn main() -> Result<()> {
         ["hook", "pre-tool-use", "--socket", socket] => {
             println!("{}", hook::run(Path::new(socket), hook::DEADLINE))
         }
+        ["hook", ..] => {
+            eprintln!("{USAGE}");
+            println!(
+                "{}",
+                hook::output(&hook::Verdict::deny(hook::MISCONFIGURED))
+            )
+        }
         ["--version"] => println!("codescope-bots {}", env!("CARGO_PKG_VERSION")),
         _ => bail!("{USAGE}"),
     }
