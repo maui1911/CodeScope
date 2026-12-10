@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::time::Millis;
@@ -149,9 +149,21 @@ pub struct Store {
 impl Store {
     /// Opens or creates the database at `path`, in WAL mode, and brings its schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        Self::ready(open_file(path)?)
+    }
+
+    /// Opens the database beside a running host, as `ctl` does: it may create a new one, but
+    /// refuses one at another schema, which only the host migrates.
+    pub fn open_beside_host(path: &Path) -> Result<Self> {
+        let conn = open_file(path)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let known = MIGRATIONS.len() as i64;
+        if version != 0 && version != known {
+            anyhow::bail!(
+                "the database is at schema {version} and this ctl knows schema {known}; \
+                 start the host of this version first, so it brings the database up to date"
+            );
+        }
         Self::ready(conn)
     }
 
@@ -167,15 +179,42 @@ impl Store {
         Ok(Store { conn })
     }
 
-    /// Starts a transaction; everything one change does is written in one.
+    /// Starts a transaction that holds the write lock from the start, so a second writer such
+    /// as `ctl` makes it wait instead of failing it halfway.
     pub fn begin(&mut self) -> Result<Transaction<'_>> {
-        Ok(self.conn.transaction()?)
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 
     /// The connection, for reads.
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
+}
+
+fn open_file(path: &Path) -> Result<Connection> {
+    owner_only(path).with_context(|| format!("creating {}", path.display()))?;
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    Ok(conn)
+}
+
+#[cfg(unix)]
+fn owner_only(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn owner_only(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -364,5 +403,49 @@ mod tests {
         for bad in ["c41", "c_", "c_4x", "a_41", "c_-1"] {
             assert_eq!(parse_ref("c", bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_change_holds_the_write_lock_from_its_first_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.db");
+        let mut host = Store::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let _change = host.begin().unwrap();
+        let error = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+        assert!(error.to_string().contains("locked"), "{error}");
+    }
+
+    #[test]
+    fn ctl_leaves_migrating_to_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.db");
+        Store::open_beside_host(&fresh).unwrap();
+        Store::open_beside_host(&fresh).unwrap();
+        let old = dir.path().join("old.db");
+        Connection::open(&old)
+            .unwrap()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        let error = Store::open_beside_host(&old).err().unwrap();
+        assert!(error.to_string().contains("schema 1"), "{error}");
+        let version: i64 = Connection::open(&old)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1, "the database is left as it was");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_its_owner_can_open_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.db");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Store::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

@@ -13,6 +13,12 @@ use crate::time::{MINUTE, Millis, rfc3339};
 /// How long a pairing code can be redeemed, once.
 pub const CODE_LIFETIME: Millis = 10 * MINUTE;
 
+/// Wrong codes in a row after which every open code is withdrawn; a new code starts the count.
+pub const WRONG_CODES: i64 = 5;
+
+/// The most characters the host keeps of a device's name, platform or app version.
+pub const LABEL_LENGTH: usize = 64;
+
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH: usize = 9;
 const TOKEN_PREFIX: &str = "csb_";
@@ -53,6 +59,8 @@ pub fn create_code(
     now: Millis,
 ) -> Result<String> {
     let scopes = parse_scopes(scopes)?;
+    let device = device.map(label).filter(|d| !d.is_empty());
+    set_wrong_codes(conn, 0)?;
     let symbols: String = random_bytes(CODE_LENGTH)?
         .iter()
         .map(|b| char::from(ALPHABET[usize::from(b & 31)]))
@@ -98,7 +106,7 @@ fn normalize(code: &str) -> Option<String> {
 }
 
 /// Redeems a pairing code: the device is paired and its token returned, this once. `None` for a
-/// code that is wrong, used, burned or expired; the caller counts those.
+/// code that is wrong, used, burned or expired; the [`WRONG_CODES`]th in a row burns the rest.
 pub fn redeem(
     conn: &Connection,
     request: &PairRequest,
@@ -106,7 +114,7 @@ pub fn redeem(
     now: Millis,
 ) -> Result<Option<Paired>> {
     let Some(code) = normalize(&request.code) else {
-        return Ok(None);
+        return refuse(conn, now);
     };
     let hash = sha256(&code);
     let row = conn
@@ -118,17 +126,20 @@ pub fn redeem(
         )
         .optional()?;
     let Some((named, scopes)) = row else {
-        return Ok(None);
+        return refuse(conn, now);
     };
+    set_wrong_codes(conn, 0)?;
     conn.execute(
         "UPDATE pairing_codes SET used_at = ?2 WHERE code_hash = ?1",
         params![hash, now],
     )?;
     let scopes = decode_scopes(&scopes)?;
     let name = named
-        .filter(|n| !n.trim().is_empty())
-        .or_else(|| Some(request.device.trim().to_string()).filter(|n| !n.is_empty()))
+        .map(|n| label(&n))
+        .filter(|n| !n.is_empty())
+        .or_else(|| Some(label(&request.device)).filter(|n| !n.is_empty()))
         .unwrap_or_else(|| "A device".to_string());
+    let (platform, app_version) = (label(&request.platform), label(&request.app_version));
     let device_id = format!("d_{}", hex(&random_bytes(6)?));
     let token = format!("{TOKEN_PREFIX}{}", hex(&random_bytes(32)?));
     conn.execute(
@@ -137,8 +148,8 @@ pub fn redeem(
         params![
             device_id,
             name,
-            request.platform,
-            request.app_version,
+            platform,
+            app_version,
             join_scopes(&scopes),
             sha256(&token),
             now
@@ -150,7 +161,7 @@ pub fn redeem(
         host_case,
         "device",
         json!({ "device": device_id, "name": name, "paired": true, "scopes": scopes,
-                "platform": request.platform }),
+                "platform": platform }),
         now,
     )?;
     store::log(
@@ -166,6 +177,38 @@ pub fn redeem(
         token,
         scopes,
     }))
+}
+
+fn refuse(conn: &Connection, now: Millis) -> Result<Option<Paired>> {
+    let wrong = store::optional_i64(
+        conn,
+        "SELECT CAST(value AS INTEGER) FROM host_meta WHERE key = 'wrong_codes'",
+        [],
+    )?
+    .unwrap_or(0)
+        + 1;
+    if wrong >= WRONG_CODES {
+        burn_codes(conn, now)?;
+        set_wrong_codes(conn, 0)?;
+    } else {
+        set_wrong_codes(conn, wrong)?;
+    }
+    Ok(None)
+}
+
+fn set_wrong_codes(conn: &Connection, count: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES ('wrong_codes', ?1)
+         ON CONFLICT (key) DO UPDATE SET value = ?1",
+        [count.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Text from a device, as the host keeps it: no control characters, at most [`LABEL_LENGTH`].
+pub fn label(text: &str) -> String {
+    let visible: String = text.chars().filter(|c| !c.is_control()).collect();
+    visible.trim().chars().take(LABEL_LENGTH).collect()
 }
 
 /// Withdraws every code not yet redeemed; returns how many there were.
@@ -403,6 +446,42 @@ mod tests {
             device.name, "laptop",
             "the device's own name without one from ctl"
         );
+    }
+
+    #[test]
+    fn the_fifth_wrong_code_in_a_row_burns_the_open_one_and_a_new_code_starts_over() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let code = create_code(&tx, None, "read", 0).unwrap();
+        for _ in 0..WRONG_CODES {
+            assert!(
+                redeem(&tx, &request("000-000-000"), "ops", 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(redeem(&tx, &request(&code), "ops", 2).unwrap().is_none());
+        for _ in 0..WRONG_CODES - 1 {
+            redeem(&tx, &request("nonsense"), "ops", 3).unwrap();
+        }
+        let fresh = create_code(&tx, None, "read", 4).unwrap();
+        redeem(&tx, &request("000-000-000"), "ops", 5).unwrap();
+        assert!(redeem(&tx, &request(&fresh), "ops", 6).unwrap().is_some());
+    }
+
+    #[test]
+    fn what_a_device_says_about_itself_is_kept_short_and_printable() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let code = create_code(&tx, Some(" \u{1b}[2KDesk\n"), "read", 0).unwrap();
+        let mut sent = request(&code);
+        sent.platform = "\u{1b}[2K\rwin\ndows".into();
+        sent.app_version = "9".repeat(500);
+        redeem(&tx, &sent, "ops", 1).unwrap().unwrap();
+        let device = &list(&tx).unwrap()[0];
+        assert_eq!(device.name, "[2KDesk");
+        assert_eq!(device.platform, "[2Kwindows");
+        assert_eq!(label(&sent.app_version).chars().count(), LABEL_LENGTH);
     }
 
     #[test]

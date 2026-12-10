@@ -40,12 +40,7 @@ impl Api {
         let db = Db::open(&dir.path().join("host.db")).unwrap();
         let clock = Arc::new(AtomicI64::new(10 * DAY));
         let reading = clock.clone();
-        let state = AppState::new(
-            db,
-            repo,
-            repo_dir,
-            Arc::new(move || reading.load(Ordering::SeqCst)),
-        );
+        let state = AppState::new(db, repo, Arc::new(move || reading.load(Ordering::SeqCst)));
         Api { dir, state, clock }
     }
 
@@ -207,7 +202,7 @@ async fn a_pairing_code_gives_one_device_a_token_that_reads_the_host() {
 async fn wrong_codes_in_a_row_withdraw_the_open_one() {
     let api = Api::new();
     let code = api.code("read").await;
-    for _ in 0..api::WRONG_CODES {
+    for _ in 0..devices::WRONG_CODES {
         let (status, _) = api
             .call(
                 Method::POST,
@@ -717,4 +712,184 @@ async fn the_stream_needs_a_token_and_a_websocket() {
     let token = served.api.token("read").await;
     let (status, error) = served.api.get("/v1/stream", &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+}
+
+async fn wake_of(api: &Api, token: &str, case: &str) -> Option<Value> {
+    let (_, bot) = api.get("/v1/bots/sentinel", token).await;
+    bot["wakes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["case"] == case && w["status"] == "queued")
+        .cloned()
+}
+
+#[tokio::test]
+async fn reopening_a_case_wakes_the_bot_for_what_resolving_left_waiting() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    let (case, _) = api.chat(&token, "Is the api all right?").await;
+    let post = |path: String| {
+        let token = token.clone();
+        let api = &api;
+        async move { api.call(Method::POST, &path, Some(&token), None).await }
+    };
+    post(format!("/v1/cases/{case}/resolve")).await;
+    assert!(
+        wake_of(&api, &token, &case).await.is_none(),
+        "resolving dropped the wake"
+    );
+    let (status, _) = post(format!("/v1/cases/{case}/reopen")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let wake = wake_of(&api, &token, &case)
+        .await
+        .expect("a wake for the waiting message");
+    assert_eq!(wake["events"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_reopened_case_takes_its_own_messages_back_from_its_follow_up() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    let (old, _) = api.chat(&token, "Hello").await;
+    api.call(
+        Method::POST,
+        &format!("/v1/cases/{old}/resolve"),
+        Some(&token),
+        None,
+    )
+    .await;
+    api.advance(2 * DAY);
+    let (_, posted) = api
+        .post(
+            &format!("/v1/cases/{old}/messages"),
+            &token,
+            json!({ "text": "Again?" }),
+        )
+        .await;
+    let follow_up = posted["case"].as_str().unwrap().to_string();
+    assert_ne!(follow_up, old);
+    api.call(
+        Method::POST,
+        &format!("/v1/cases/{old}/reopen"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let (_, on_old) = api
+        .post(
+            &format!("/v1/cases/{old}/messages"),
+            &token,
+            json!({ "text": "Here" }),
+        )
+        .await;
+    assert_eq!(on_old["case"], old);
+    let (_, on_follow_up) = api
+        .post(
+            &format!("/v1/cases/{follow_up}/messages"),
+            &token,
+            json!({ "text": "And here" }),
+        )
+        .await;
+    assert_eq!(on_follow_up["case"], follow_up);
+}
+
+#[tokio::test]
+async fn a_wrong_method_or_a_broken_path_still_answers_in_the_error_shape() {
+    let api = Api::new();
+    let token = api.token("read").await;
+    let (status, error) = api
+        .call(Method::DELETE, "/v1/cases/c_1", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(code_of(&error), "method_not_allowed");
+    let (status, error) = api.get("/v1/cases/%FF", &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(code_of(&error), "bad_request");
+}
+
+#[tokio::test]
+async fn asks_page_newest_first() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    let (case, _) = api.chat(&token, "Hello").await;
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        opened.push(api.ask(&case).await);
+    }
+    let (_, first) = api.get("/v1/asks?limit=2", &token).await;
+    assert_eq!(first["asks"][0]["id"], opened[2]);
+    assert_eq!(first["asks"][1]["id"], opened[1]);
+    let next = first["next"].as_str().unwrap();
+    let (_, second) = api
+        .get(&format!("/v1/asks?limit=2&before={next}"), &token)
+        .await;
+    assert_eq!(second["asks"][0]["id"], opened[0]);
+    assert!(second.get("next").is_none());
+}
+
+#[tokio::test]
+async fn a_bot_shows_the_config_the_host_runs_not_the_file_on_disk() {
+    let api = Api::new();
+    let token = api.token("read").await;
+    let bot_file = api.dir.path().join("repo/bots/sentinel/bot.json");
+    std::fs::write(&bot_file, "{ half written").unwrap();
+    let (status, bot) = api.get("/v1/bots/sentinel", &token).await;
+    assert_eq!(status, StatusCode::OK, "{bot}");
+    assert_eq!(bot["config"]["name"], "Sentinel");
+    assert_eq!(
+        bot["config"]["budgets"]["parallel_wakes"], 1,
+        "with the defaults filled in"
+    );
+    assert_eq!(bot["watches"][0]["id"], "monitor-down");
+}
+
+#[tokio::test]
+async fn an_asks_expiry_reads_as_a_time_on_the_timeline_too() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    let (case, _) = api.chat(&token, "Hello").await;
+    let (id, now) = (parse_ref("c", &case).unwrap(), api.state.now());
+    api.state
+        .db
+        .write(move |tx| {
+            cases::open_ask(
+                tx,
+                &NewAsk {
+                    case: id,
+                    asker: Asker::Bot("sentinel"),
+                    question: "Restart?",
+                    options: vec![option("A"), option("B")],
+                    expires_at: Some(now + MINUTE),
+                    on_expiry: Some("B"),
+                },
+                now,
+            )
+        })
+        .await
+        .unwrap();
+    let (_, detail) = api.get(&format!("/v1/cases/{case}"), &token).await;
+    let entry = detail["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "ask")
+        .unwrap();
+    let (_, asks) = api.get("/v1/asks", &token).await;
+    assert_eq!(entry["data"]["expires_at"], asks["asks"][0]["expires_at"]);
+    assert!(entry["data"]["expires_at"].as_str().unwrap().ends_with('Z'));
+}
+
+#[tokio::test]
+async fn a_stopping_host_closes_its_streams_with_going_away() {
+    let served = serve().await;
+    let token = served.api.token("read").await;
+    let mut socket = connect(&served, &token, "").await;
+    assert_eq!(change(&mut socket).await.kind, "resync");
+    assert_eq!(served.api.state.open_streams(), 1);
+    served.api.state.stop();
+    match next(&mut socket).await {
+        tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1001),
+        other => panic!("expected the close, got {other:?}"),
+    }
 }

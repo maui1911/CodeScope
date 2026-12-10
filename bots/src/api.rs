@@ -1,9 +1,8 @@
 //! The host API over HTTP: requests, the devices that make them, and one error shape. See
 //! `docs/bots/host-api.md` §1 to §3.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Json;
 use axum::Router;
@@ -21,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::cases::{self, Answer};
 use crate::config::Repo;
@@ -29,11 +29,8 @@ use crate::devices::{self, Device};
 use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
 use crate::time::{MINUTE, Millis, rfc3339};
-use crate::views::{self, CaseFilter};
+use crate::views::{self, AskFilter, CaseFilter};
 use crate::{stream, wakes};
-
-/// Wrong pairing codes in a row after which every open code is withdrawn.
-pub const WRONG_CODES: u32 = 5;
 
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = 20_000;
@@ -53,28 +50,55 @@ pub struct Shared {
     pub db: Db,
     /// The bots repo as the host read it.
     pub repo: Arc<Repo>,
-    /// Where the bots repo is, for the files `GET /v1/bots/{bot}` shows.
-    pub repo_dir: PathBuf,
     /// The time.
     pub clock: Clock,
-    wrong_codes: AtomicU32,
+    stopping: watch::Sender<bool>,
+    streams: AtomicUsize,
 }
 
 impl AppState {
     /// The state of a server on `db`, serving `repo`.
-    pub fn new(db: Db, repo: Repo, repo_dir: PathBuf, clock: Clock) -> Self {
+    pub fn new(db: Db, repo: Repo, clock: Clock) -> Self {
         AppState(Arc::new(Shared {
             db,
             repo: Arc::new(repo),
-            repo_dir,
             clock,
-            wrong_codes: AtomicU32::new(0),
+            stopping: watch::Sender::new(false),
+            streams: AtomicUsize::new(0),
         }))
     }
 
     /// The time now, by the state's clock.
     pub fn now(&self) -> Millis {
         (self.0.clock)()
+    }
+
+    /// Tells every open stream that the host is stopping; each closes with 1001.
+    pub fn stop(&self) {
+        self.0.stopping.send_replace(true);
+    }
+
+    /// How many streams are open now.
+    pub fn open_streams(&self) -> usize {
+        self.0.streams.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
+        self.0.stopping.subscribe()
+    }
+
+    pub(crate) fn stream_opened(&self) -> OpenStream {
+        self.0.streams.fetch_add(1, Ordering::SeqCst);
+        OpenStream(self.clone())
+    }
+}
+
+/// Counts a stream as open until it is dropped.
+pub(crate) struct OpenStream(AppState);
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.0.streams.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -105,6 +129,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/wakes/{wake}", get(wake))
         .route("/v1/log", get(log))
         .route("/v1/stream", get(stream::upgrade))
+        .method_not_allowed_fallback(|| async {
+            Failure::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "That path does not take this method.",
+            )
+        })
         .fallback(|| async { Failure::not_found("that path") })
         .with_state(state)
 }
@@ -190,6 +221,20 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     }
 }
 
+/// One segment of the path, such as `c_41`; one that does not decode is a `bad_request`.
+pub struct Segment(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for Segment {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Answered<Self> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Segment(value)),
+            Err(rejection) => Err(Failure::bad(rejection.body_text())),
+        }
+    }
+}
+
 /// A query string; one that does not parse is a `bad_request` in the API's error shape.
 pub struct Params<T>(pub T);
 
@@ -264,22 +309,13 @@ async fn pair(
         .db
         .write(move |tx| devices::redeem(tx, &request, &host_name, now))
         .await?;
-    if let Some(paired) = paired {
-        state.wrong_codes.store(0, Ordering::SeqCst);
-        return Ok(Json(paired));
-    }
-    if state.wrong_codes.fetch_add(1, Ordering::SeqCst) + 1 >= WRONG_CODES {
-        state.wrong_codes.store(0, Ordering::SeqCst);
-        state
-            .db
-            .write(move |tx| devices::burn_codes(tx, now))
-            .await?;
-    }
-    Err(Failure::new(
-        StatusCode::FORBIDDEN,
-        "pair_refused",
-        "That code is wrong, used or expired. Make a new one with ctl pair on the host.",
-    ))
+    paired.map(Json).ok_or_else(|| {
+        Failure::new(
+            StatusCode::FORBIDDEN,
+            "pair_refused",
+            "That code is wrong, used or expired. Make a new one with ctl pair on the host.",
+        )
+    })
 }
 
 async fn host(device: Device, State(state): State<AppState>) -> Answered<Json<HostInfo>> {
@@ -303,31 +339,31 @@ async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<Bo
 async fn bot(
     device: Device,
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Segment(id): Segment,
 ) -> Answered<Json<BotDetail>> {
     allow(&device, Scope::Read)?;
-    let (repo, repo_dir) = (state.repo.clone(), state.repo_dir.clone());
+    let repo = state.repo.clone();
     let lookup = id.clone();
     state
         .db
-        .read(move |conn| views::bot_detail(conn, &repo, &repo_dir, &lookup))
+        .read(move |conn| views::bot_detail(conn, &repo, &lookup))
         .await?
         .map(Json)
         .ok_or_else(|| Failure::not_found(&format!("bot {id}")))
 }
 
-async fn pause(device: Device, state: State<AppState>, id: Path<String>) -> Answered<StatusCode> {
+async fn pause(device: Device, state: State<AppState>, id: Segment) -> Answered<StatusCode> {
     set_paused(device, state, id, true).await
 }
 
-async fn resume(device: Device, state: State<AppState>, id: Path<String>) -> Answered<StatusCode> {
+async fn resume(device: Device, state: State<AppState>, id: Segment) -> Answered<StatusCode> {
     set_paused(device, state, id, false).await
 }
 
 async fn set_paused(
     device: Device,
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Segment(id): Segment,
     paused: bool,
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
@@ -389,7 +425,7 @@ fn case_id(text: &str) -> Answered<i64> {
 async fn case(
     device: Device,
     State(state): State<AppState>,
-    Path(text): Path<String>,
+    Segment(text): Segment,
 ) -> Answered<Json<CaseDetail>> {
     allow(&device, Scope::Read)?;
     let id = case_id(&text)?;
@@ -524,7 +560,7 @@ async fn new_chat(
 async fn message(
     device: Device,
     State(state): State<AppState>,
-    Path(text): Path<String>,
+    Segment(text): Segment,
     Body(message): Body<NewMessage>,
 ) -> Answered<(StatusCode, Json<Posted>)> {
     allow(&device, Scope::Chat)?;
@@ -556,7 +592,7 @@ fn by(device: &Device) -> String {
 async fn resolve(
     device: Device,
     State(state): State<AppState>,
-    Path(text): Path<String>,
+    Segment(text): Segment,
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
     let id = case_id(&text)?;
@@ -586,7 +622,7 @@ async fn resolve(
 async fn reopen(
     device: Device,
     State(state): State<AppState>,
-    Path(text): Path<String>,
+    Segment(text): Segment,
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
     let id = case_id(&text)?;
@@ -613,6 +649,8 @@ async fn reopen(
 struct AskQuery {
     status: Option<String>,
     case: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
 }
 
 async fn asks(
@@ -633,11 +671,23 @@ async fn asks(
         None => None,
         Some(text) => Some(case_id(text)?),
     };
-    let asks = state
+    let before = match query.before.as_deref() {
+        None => None,
+        Some(text) => Some(
+            parse_ref("a", text).ok_or_else(|| Failure::bad(format!("{text:?} is not an ask")))?,
+        ),
+    };
+    let filter = AskFilter {
+        status,
+        case,
+        before,
+        limit: query.limit.unwrap_or(100).clamp(1, 500),
+    };
+    let asks: AskList = state
         .db
-        .read(move |conn| views::asks(conn, status, case))
+        .read(move |conn| views::asks(conn, &filter))
         .await?;
-    Ok(Json(AskList { asks }))
+    Ok(Json(asks))
 }
 
 enum Answering {
@@ -650,7 +700,7 @@ enum Answering {
 async fn answer(
     device: Device,
     State(state): State<AppState>,
-    Path(text): Path<String>,
+    Segment(text): Segment,
     Body(request): Body<AnswerRequest>,
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
@@ -703,7 +753,7 @@ async fn answer(
 async fn wake(
     device: Device,
     State(state): State<AppState>,
-    Path(text): Path<String>,
+    Segment(text): Segment,
 ) -> Answered<Json<WakeView>> {
     allow(&device, Scope::Read)?;
     let missing = || Failure::not_found(&format!("wake {text}"));

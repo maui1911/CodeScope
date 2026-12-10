@@ -1,10 +1,9 @@
 //! What the API shows: the database read into the shapes of `codescope_bots_proto::api`.
 
-use std::path::Path;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 use codescope_bots_proto::api::{
-    AskView, BotDetail, BotView, CasePage, CaseView, Change, LogPage, TimelineEntry, WakeView,
+    AskList, AskView, BotDetail, BotView, CasePage, CaseView, Change, LogPage, TimelineEntry,
+    WakeView,
 };
 use codescope_bots_proto::{AskStatus, CaseKind, CaseStatus, Priority};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -37,22 +36,11 @@ fn bot_view(conn: &Connection, bot: &Bot) -> Result<BotView> {
     })
 }
 
-/// One bot with the files the host read and its last 20 wakes; `None` for a bot not in the repo.
-pub fn bot_detail(
-    conn: &Connection,
-    repo: &Repo,
-    repo_dir: &Path,
-    id: &str,
-) -> Result<Option<BotDetail>> {
+/// One bot as the host loaded it, defaults filled in, with its last 20 wakes; `None` for a bot
+/// not in the repo.
+pub fn bot_detail(conn: &Connection, repo: &Repo, id: &str) -> Result<Option<BotDetail>> {
     let Some(bot) = repo.bots.get(id) else {
         return Ok(None);
-    };
-    let folder = repo_dir.join("bots").join(id);
-    let watches_file = folder.join("watches.json");
-    let watches = if watches_file.exists() {
-        read_json(&watches_file)?
-    } else {
-        Value::Array(Vec::new())
     };
     let ids: Vec<i64> = {
         let mut stmt =
@@ -66,16 +54,10 @@ pub fn bot_detail(
     }
     Ok(Some(BotDetail {
         bot: bot_view(conn, bot)?,
-        config: read_json(&folder.join("bot.json"))?,
-        watches,
+        config: serde_json::to_value(&bot.config)?,
+        watches: serde_json::to_value(&bot.watches)?,
         wakes,
     }))
-}
-
-fn read_json(path: &Path) -> Result<Value> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Which cases `GET /v1/cases` lists.
@@ -229,24 +211,45 @@ pub fn timeline(conn: &Connection, case: i64) -> Result<Vec<TimelineEntry>> {
     Ok(entries)
 }
 
-/// Asks, oldest first: those with `status` if given, on `case` if given.
-pub fn asks(
-    conn: &Connection,
-    status: Option<AskStatus>,
-    case: Option<i64>,
-) -> Result<Vec<AskView>> {
+/// Which asks `GET /v1/asks` lists.
+#[derive(Debug, Clone, Default)]
+pub struct AskFilter {
+    /// Only asks in this state; all when `None`.
+    pub status: Option<AskStatus>,
+    /// Only asks on this case.
+    pub case: Option<i64>,
+    /// Only asks older than this one, for the next page.
+    pub before: Option<i64>,
+    /// At most this many.
+    pub limit: usize,
+}
+
+/// Asks, newest first.
+pub fn asks(conn: &Connection, filter: &AskFilter) -> Result<AskList> {
     let mut stmt = conn.prepare(
         "SELECT id, case_id, asker, question, options, status, answer, opened_at, expires_at,
                 on_expiry
          FROM asks WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR case_id = ?2)
-         ORDER BY id LIMIT 500",
+                     AND (?3 IS NULL OR id < ?3)
+         ORDER BY id DESC LIMIT ?4",
     )?;
-    let rows = stmt.query_map(params![status.map(AskStatus::as_str), case], ask_row)?;
+    let rows = stmt.query_map(
+        params![
+            filter.status.map(AskStatus::as_str),
+            filter.case,
+            filter.before,
+            filter.limit as i64
+        ],
+        ask_row,
+    )?;
     let mut asks = Vec::new();
     for row in rows {
         asks.push(ask_view(row?)?);
     }
-    Ok(asks)
+    let next = (asks.len() == filter.limit)
+        .then(|| asks.last().map(|a: &AskView| a.id.clone()))
+        .flatten();
+    Ok(AskList { asks, next })
 }
 
 type AskRow = (

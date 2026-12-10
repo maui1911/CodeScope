@@ -10,7 +10,7 @@ use crate::time::{self, MINUTE, rfc3339};
 
 fn open(paths: &HostPaths) -> Result<Store> {
     paths.ensure_dirs()?;
-    Store::open(&paths.database_file())
+    Store::open_beside_host(&paths.database_file())
 }
 
 /// `ctl pair [--device NAME] [--scopes read,chat,approve]`: prints a pairing code.
@@ -18,14 +18,17 @@ pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
     let mut device = None;
     let mut scopes = "read,chat";
     let mut rest = args.iter();
-    while let Some(flag) = rest.next() {
-        let Some(value) = rest.next() else {
+    while let Some(&flag) = rest.next() {
+        if !matches!(flag, "--device" | "--scopes") {
+            bail!("ctl pair takes --device and --scopes, not {flag}");
+        }
+        let Some(&value) = rest.next() else {
             bail!("{flag} needs a value");
         };
-        match *flag {
-            "--device" => device = Some(*value),
-            "--scopes" => scopes = value,
-            other => bail!("ctl pair takes --device and --scopes, not {other}"),
+        if flag == "--device" {
+            device = Some(value);
+        } else {
+            scopes = value;
         }
     }
     let mut store = open(paths)?;
@@ -81,4 +84,28 @@ pub fn revoke(paths: &HostPaths, id: &str) -> Result<String> {
         bail!("no paired device {id}; ctl devices lists them");
     }
     Ok(format!("Revoked {id}; its token no longer works."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Roots;
+
+    #[test]
+    fn pair_names_the_flag_it_does_not_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HostPaths::resolve(None, &Roots::under(dir.path()));
+        let error = pair(&paths, &["--pin"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ctl pair takes --device and --scopes, not --pin"
+        );
+        let error = pair(&paths, &["--device"]).unwrap_err();
+        assert_eq!(error.to_string(), "--device needs a value");
+        assert!(
+            pair(&paths, &["--device", "Desk"])
+                .unwrap()
+                .starts_with("Pairing code: ")
+        );
+    }
 }

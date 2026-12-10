@@ -109,15 +109,15 @@ pub struct BotList {
     pub bots: Vec<BotView>,
 }
 
-/// `GET /v1/bots/{bot}`: one bot with its files as the host read them and its last wakes.
+/// `GET /v1/bots/{bot}`: one bot as the host loaded it, defaults filled in, and its last wakes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotDetail {
     /// The same as in the list.
     #[serde(flatten)]
     pub bot: BotView,
-    /// `bot.json`.
+    /// `bot.json`, with the defaults the host applied.
     pub config: Value,
-    /// `watches.json`; an empty list when the bot has none.
+    /// `watches.json`, in file order; an empty list when the bot has none.
     pub watches: Value,
     /// The last 20 wakes, newest first.
     pub wakes: Vec<WakeView>,
@@ -220,11 +220,14 @@ pub struct AskView {
     pub on_expiry: Option<String>,
 }
 
-/// `GET /v1/asks`.
+/// `GET /v1/asks`: newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AskList {
-    /// Oldest first.
+    /// At most `limit` asks.
     pub asks: Vec<AskView>,
+    /// Pass as `before` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// A wake.
@@ -252,7 +255,7 @@ pub struct WakeView {
     /// RFC 3339, UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
-    /// `done`, `overran`, or `failed: …`.
+    /// `done`, or what ended it in the host's words: `failed: …`, `overran its budget`, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     /// The events it carries, or carried.
@@ -313,7 +316,8 @@ pub struct NewMessage {
 pub struct Posted {
     /// The case.
     pub case: String,
-    /// Absent when an open ask holds it or the message landed on the host case.
+    /// Absent when the message landed on the host case, or came again with the same
+    /// `client_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
 }
