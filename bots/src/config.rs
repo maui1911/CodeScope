@@ -634,6 +634,29 @@ pub(crate) mod tests {
         assert!(repo.owner.ids["email"].contains("ME@example.com", true));
     }
 
+    fn documented_json(doc: &str, after: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../docs/bots")
+            .join(doc);
+        let text = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let from = text.find(after).unwrap();
+        let start = text[..from].rfind("```json\n").unwrap() + "```json\n".len();
+        let end = start + text[start..].find("```").unwrap();
+        text[start..end].to_string()
+    }
+
+    #[test]
+    fn the_documented_reads_fit_the_documented_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        let reads = documented_json("security.md", r#"{ "id": "docker-ps""#);
+        fs::write(dir.path().join("reads.json"), reads).unwrap();
+        let bot = documented_json("README.md", r#""name": "Sentinel","#);
+        fs::write(dir.path().join("bots/sentinel/bot.json"), bot).unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        assert_eq!(repo.bots["sentinel"].config.reach.reads.len(), 7);
+    }
+
     fn load_with_watches(watches: &str) -> Result<Repo> {
         let dir = tempfile::tempdir().unwrap();
         write_repo(dir.path());

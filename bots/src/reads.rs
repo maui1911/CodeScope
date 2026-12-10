@@ -20,6 +20,11 @@ pub const MAX_LINES: u32 = 1000;
 
 const MAX_SLOT: usize = 2048;
 
+const ECHOED: usize = 80;
+
+const AFTER_SSH: &str = "after ssh a word takes letters, digits and ._/:=@%+,- only, because \
+                         ssh joins the words and the server's shell splits them again";
+
 /// What a slot in a template takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -165,6 +170,11 @@ pub enum Mismatch {
 }
 
 impl ReadTemplate {
+    /// Whether the command runs on a server, through `ssh`, whose shell splits its words again.
+    pub fn remote(&self) -> bool {
+        matches!(self.words.first(), Some(Word::Literal(program)) if program == "ssh")
+    }
+
     /// Checks `argv` word for word against the template and the bot's reach.
     pub fn check(&self, argv: &[String], reach: &BotReach) -> std::result::Result<(), Mismatch> {
         if argv.len() != self.words.len() {
@@ -179,9 +189,14 @@ impl ReadTemplate {
         }
         for (word, value) in self.words.iter().zip(argv) {
             if let Word::Slot(slot) = word {
-                slot.check(value, reach).map_err(|why| Mismatch::Slot {
+                let fits = if self.remote() && !value.chars().all(is_plain) {
+                    Err(format!("holds more than that; {AFTER_SSH}"))
+                } else {
+                    slot.check(value, reach)
+                };
+                fits.map_err(|why| Mismatch::Slot {
                     slot: *slot,
-                    value: value.clone(),
+                    value: clip(value, ECHOED),
                     why,
                 })?;
             }
@@ -195,7 +210,7 @@ impl ReadTemplate {
             .words
             .iter()
             .map(|word| match word {
-                Word::Literal(text) => text.clone(),
+                Word::Literal(text) => quote(text),
                 Word::Slot(slot) => format!("{{{}}}", slot.name()),
             })
             .collect();
@@ -203,8 +218,8 @@ impl ReadTemplate {
     }
 }
 
-/// Reads `reads.json`; no file is no templates. A template with a slot the host does not know,
-/// a slot inside a word, or a slot for the program fails the file.
+/// Reads `reads.json`; no file is no templates. An unknown slot, a slot inside a word or as the
+/// program, a word no command can type, or a word after `ssh` that is not plain fails the file.
 pub fn load(path: &Path) -> Result<BTreeMap<String, ReadTemplate>> {
     if !path.exists() {
         return Ok(BTreeMap::new());
@@ -230,6 +245,15 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, ReadTemplate>> {
             id: template.id.clone(),
             words,
         };
+        for word in &parsed.words {
+            let Word::Literal(text) = word else { continue };
+            if !typeable(text) {
+                bail!("{at}: {text:?} is a word no command can type as one shell word");
+            }
+            if parsed.remote() && !text.chars().all(is_plain) {
+                bail!("{at}: {text:?} follows ssh; {AFTER_SSH}");
+            }
+        }
         if templates.insert(template.id, parsed).is_some() {
             bail!("{at} appears twice");
         }
@@ -238,20 +262,60 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, ReadTemplate>> {
 }
 
 fn parse_word(text: &str) -> std::result::Result<Word, String> {
-    if let Some(name) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+    let slot_name = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    if let Some(name) =
+        slot_name.filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase()))
+    {
         return Slot::parse(name)
             .map(Word::Slot)
             .ok_or_else(|| format!("{{{name}}} is not a slot the host knows"));
     }
-    if text.contains('{') || text.contains('}') {
-        return Err(format!(
-            "{text:?} holds a slot inside a word; a slot is a whole word"
-        ));
+    let mut literal = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' if chars.peek() == Some(&c) => {
+                chars.next();
+                literal.push(c);
+            }
+            '{' | '}' => {
+                return Err(format!(
+                    "{text:?} holds a slot inside a word; a slot is a whole word, and a brace in \
+                     a literal is written twice"
+                ));
+            }
+            other => literal.push(other),
+        }
     }
-    if text.is_empty() {
+    if literal.is_empty() {
         return Err("an empty word".into());
     }
-    Ok(Word::Literal(text.to_string()))
+    Ok(Word::Literal(literal))
+}
+
+fn typeable(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains(['\n', '\0'])
+        && (!text.contains('\'') || !text.contains(['"', '$', '`', '\\', '!']))
+}
+
+fn quote(text: &str) -> String {
+    if text.chars().all(is_plain) {
+        text.to_string()
+    } else if !text.contains('\'') {
+        format!("'{text}'")
+    } else {
+        format!("\"{text}\"")
+    }
+}
+
+/// `text` cut to `max` characters, with `…` when it was longer.
+pub fn clip(text: &str, max: usize) -> String {
+    let mut short: String = text.chars().take(max).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
 }
 
 /// Splits a command into words as a POSIX shell would, refusing everything a shell would act on
@@ -315,7 +379,8 @@ fn refused(what: &str) -> String {
     )
 }
 
-fn is_plain(c: char) -> bool {
+/// Whether a shell passes `c` along as it is, outside quotes.
+pub fn is_plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || "._/:=@%+,-".contains(c)
 }
 
@@ -404,12 +469,12 @@ pub fn glob(pattern: &str, text: &str) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == '*' {
             star = Some((pi, ti));
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some((star_p, star_t)) = star {
             pi = star_p + 1;
             ti = star_t + 1;
@@ -498,7 +563,8 @@ mod tests {
         let write = |text: &str| std::fs::write(file.path(), text).unwrap();
         write(
             r#"[ { "id": "logs",
-                   "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}", "{container}"] } ]"#,
+                   "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}",
+                            "{container}"] } ]"#,
         );
         let loaded = load(file.path()).unwrap();
         assert_eq!(
@@ -650,5 +716,93 @@ mod tests {
         assert!(!glob("web-*", "xweb-1"));
         assert!(!glob("*.example.com", "example.com"));
         assert!(!glob("db-?", "db-10"));
+        assert!(glob("*", "*a"));
+        assert!(glob("a*", "a*b"));
+        assert!(glob("*b", "?b"));
+    }
+
+    fn load_one(argv: &str) -> std::result::Result<ReadTemplate, String> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!(r#"[ {{ "id": "t", "argv": {argv} }} ]"#),
+        )
+        .unwrap();
+        load(file.path())
+            .map(|mut t| t.remove("t").unwrap())
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn a_word_after_ssh_is_plain_so_the_server_splits_it_the_same() {
+        for (argv, says) in [
+            (
+                r#"["ssh", "{host}", "uptime", "--since", "1 hour ago"]"#,
+                "follows ssh",
+            ),
+            (
+                r#"["ssh", "{host}", "docker", "inspect", "--format", "{{.State}}"]"#,
+                "follows ssh",
+            ),
+        ] {
+            let error = load_one(argv).unwrap_err();
+            assert!(error.contains(says), "{argv}: {error}");
+        }
+        let grep = load_one(r#"["ssh", "{host}", "journalctl", "--grep", "{pattern}"]"#).unwrap();
+        assert!(grep.remote());
+        let fits = |command: &str| grep.check(&split(command).unwrap(), &reach());
+        assert_eq!(fits("ssh web-1 journalctl --grep oom"), Ok(()));
+        for command in [
+            "ssh web-1 journalctl --grep 'oom; reboot'",
+            "ssh web-1 journalctl --grep 'out of memory'",
+            "ssh web-1 journalctl --grep '--output=json'",
+            "ssh web-1 journalctl --grep 'a|b'",
+        ] {
+            assert!(
+                matches!(fits(command), Err(Mismatch::Slot { .. })),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_literal_takes_doubled_braces_and_shows_its_quotes() {
+        let inspect = load_one(
+            r#"["docker", "inspect", "--format", "{{.State.Health.Status}}", "{container}"]"#,
+        )
+        .unwrap();
+        let shown = inspect.display();
+        assert_eq!(
+            shown,
+            "docker inspect --format '{.State.Health.Status}' {container}"
+        );
+        let typed = shown.replace("{container}", "api-1");
+        assert_eq!(inspect.check(&split(&typed).unwrap(), &reach()), Ok(()));
+        let since = load_one(r#"["journalctl", "--since", "1 hour ago"]"#).unwrap();
+        assert_eq!(since.display(), "journalctl --since '1 hour ago'");
+        assert_eq!(
+            since.check(&split(&since.display()).unwrap(), &reach()),
+            Ok(())
+        );
+        let apostrophe = load_one(r#"["echo", "it's"]"#).unwrap();
+        assert_eq!(apostrophe.display(), "echo \"it's\"");
+        for (argv, says) in [
+            (r#"["echo", "a}b"]"#, "written twice"),
+            (r#"["echo", "it's \"$x\""]"#, "no command can type"),
+            (r#"["echo", "a\nb"]"#, "no command can type"),
+        ] {
+            let error = load_one(argv).unwrap_err();
+            assert!(error.contains(says), "{argv}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_mismatch_carries_the_value_only_in_part() {
+        let logs = template(&["rg", "{path}"]);
+        let long = format!("/etc/{}", "a".repeat(10_000));
+        match logs.check(&["rg".to_string(), long], &reach()) {
+            Err(Mismatch::Slot { value, .. }) => assert!(value.chars().count() <= 81),
+            other => panic!("{other:?}"),
+        }
     }
 }
