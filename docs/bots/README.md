@@ -97,7 +97,7 @@ give them to the host:
 3. **Everything is pluggable.** Connectors (Uptime Kuma, mail, tickets,
    Telegram, Signal, …) and agent backends (Claude Code, Codex) are
    plugins behind one protocol each.
-4. **It runs on your subscription**, as far as the terms allow
+4. **It runs on your subscription**
    ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)).
    The host drives the agent CLI you already pay for, and shares that
    plan with your own coding without eating it.
@@ -440,7 +440,7 @@ a remote you choose (`main` by default).
    wake several bots.
 3. **It finds its case.** Every event has a *subject* from its
    connector — `kuma:monitor/12`, `mail:thread/<root Message-ID>`,
-   `zammad:ticket/481`, `codescope:case/c_41`. An open case of that bot
+   `freescout:conversation/481`, `codescope:case/c_41`. An open case of that bot
    with that subject takes it. A case of that subject resolved less than
    a day ago (`reopen_within` on the watch) reopens; an older one is
    linked from a new case (*follows case 41*). Otherwise a watch with
@@ -883,13 +883,13 @@ outcome*, never a silent retry; Phase 1's stubs fail at the host.
 
 - Mail connector: IMAP IDLE intake, drafts mirrored to Drafts and edited
   in CodeScope, sending as an action.
-- One ticket connector (Zammad, FreeScout or Gitea issues, whichever runs
-  the support queue), with internal notes and public replies as separate
-  actions.
+- The FreeScout connector, with internal notes and public replies as
+  separate actions ([connectors.md §8.1](connectors.md#81-freescout)).
+  It needs FreeScout's paid *API & Webhooks* module.
 - `owner.json` identities, with a mail counted as yours only on
   `dmarc=pass` or aligned DKIM in your own server's
   `Authentication-Results`.
-- Concierge; handoff to the board.
+- Concierge; handoff to the board, on GitHub and on Gitea.
 
 Done when: a customer mail becomes a draft you only have to approve or
 touch up, a bug in it becomes a board issue in *Todo* without you typing
@@ -938,15 +938,11 @@ trust.
 
 ## 10. Open questions
 
-1. **Unattended use of a subscription.** The terms
-   ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription))
-   allow an end user to sign the unmodified Claude Code binary in with
-   their own subscription, and forbid routing plan credentials on behalf
-   of other users. A host that runs Claude Code for its owner alone is on
-   the allowed side as written, but unattended wakes on a server are not
-   named. Confirm with Anthropic before Phase 0 is used for real; until
-   then, or if not, the backend runs in `api_key` mode and the governor
-   becomes a budget. The host serves its owner alone, by design.
+1. **Unattended use of a subscription — settled.** The owner reads
+   unattended wakes for their own business as ordinary use of their plan
+   ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)),
+   so the host runs in subscription mode. `api_key` mode stays available
+   per backend.
 2. **The plan-usage endpoint with a long-lived token.** ADR-0032 reads
    the windows with the CLI's own OAuth token. Whether the same call
    works with a setup token needs a test on the server; without it, the
@@ -955,7 +951,9 @@ trust.
    §5](security.md#5-the-sandbox)) prefers a container per wake. If the
    start-up cost hurts urgent wakes, a warm container per bot is the
    next step.
-4. **Which ticket system.** Phase 2 picks one connector to build first.
+4. **Which ticket system — settled:** FreeScout
+   ([connectors.md §8.1](connectors.md#81-freescout)). Issues live on
+   both GitHub and Gitea, so the board handoff serves both.
 5. **WhatsApp** needs a business account, a public webhook, and is
    billed per message; its terms on AI assistants are unsettled. It may
    stay out ([connectors.md §12](connectors.md#12-whatsapp)).

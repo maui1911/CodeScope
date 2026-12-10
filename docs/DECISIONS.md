@@ -2076,9 +2076,8 @@ design is in [docs/bots/](bots/README.md).
   tickets, Telegram, Signal and WhatsApp later; Claude Code first, Codex
   once it can be vetoed per call.
 * **Claude Code runs on the owner's subscription** through a
-  `setup-token`, for the owner alone, unless the terms rule that out
-  (below); an `api_key` mode, with the key held by the host's proxy, exists
-  from the start. A usage governor keeps background wakes from eating the
+  `setup-token`, for the owner alone; an `api_key` mode, with the key
+  held by the host's proxy, exists from the start. A usage governor keeps background wakes from eating the
   plan the owner also codes on.
 * **Code work goes to the board.** A bot files an issue in *Todo* with a
   Git-host account of its own and never writes code itself. Only the
@@ -2102,9 +2101,10 @@ design is in [docs/bots/](bots/README.md).
   products and services should use an API key, that plan credentials may
   not be routed on behalf of other users, and that an end user may sign
   the unmodified Claude Code binary in with their own subscription. An
-  owner-only host stays on that last side; whether unattended wakes are
-  ordinary use is not stated, so the owner confirms it before Phase 0 is
-  used for real, or starts in `api_key` mode.
+  owner-only host stays on that last side. The terms do not name
+  unattended wakes; the owner reads them, for their own business, as
+  ordinary use, so the host runs in subscription mode, and switching a
+  backend to `api_key` is a line in `host.json`.
 * The bots repo becomes a CodeScope project like any other, so a skill or
   a soul can be improved through the board. Push access to the branch the
   host follows is power over the bots, and the host shows every policy

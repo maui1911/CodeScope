@@ -8,16 +8,17 @@ speak the same protocol.
 
 ## 1. What a connector declares
 
-When the host starts a connector, the connector says what it is. A
-ticket connector:
+When the host starts a connector, the connector says what it is. The
+ticket connector for FreeScout:
 
 ```json
 {
-  "name": "zammad",
+  "name": "freescout",
   "version": "1.0.0",
   "protocol": 1,
   "delivery": "push",
-  "events": [ "ticket.created", "ticket.customer_reply" ],
+  "events": [ "ticket.created", "ticket.customer_reply", "ticket.agent_reply",
+              "ticket.note_added", "ticket.status_changed" ],
   "actions": [
     { "id": "ticket.note", "effect": "change", "auto_when_tainted": true,
       "input": { "ticket": "integer", "body": "text" } },
@@ -26,7 +27,8 @@ ticket connector:
   ],
   "probes": [ "ticket.state" ],
   "channel": null,
-  "config_schema": { "url": "string", "token": { "secret": true } }
+  "config_schema": { "url": "string", "user": "integer",
+                     "api_key": { "secret": true }, "webhook_secret": { "secret": true } }
 }
 ```
 
@@ -99,7 +101,8 @@ with secret-shaped strings redacted.
   that arrives twice does no harm.
 - **Subjects** name what an event is about, so the host can find its
   case: `kuma:monitor/12`, `mail:thread/<root Message-ID>`,
-  `zammad:ticket/481`, `telegram:chat/123456789`, `codescope:case/c_41`.
+  `freescout:conversation/481`, `telegram:chat/123456789`,
+  `codescope:case/c_41`.
   A connector picks subjects that stay the same for the life of the
   thing. Its subjects start with its own name; the host refuses others,
   so one connector cannot put events on another connector's cases.
@@ -231,20 +234,53 @@ Built in. One connector per mailbox (`support@`, `info@`).
 One connector per system. The host treats them alike: an event per new
 ticket and per customer reply, `ticket.note` (`change`, `auto`,
 `auto_when_tainted`) for internal notes, `ticket.reply` (`outward`,
-`ask`) for anything the customer sees. All three deliver by push, and
+`ask`) for anything the customer sees. All of them deliver by push, and
 `reconcile` asks the system for the tickets updated since the last one.
 
-| | Zammad | FreeScout | Gitea / Forgejo issues |
-|---|---|---|---|
-| **In** | webhook from a trigger; HMAC in `X-Hub-Signature-256` | webhook (`convo.created`, `convo.customer.reply.created`, …); HMAC in `X-FreeScout-Signature` | webhook (`issues`, `issue_comment`); HMAC-SHA256 in `X-Gitea-Signature` / `X-Forgejo-Signature` |
-| **Read** | `GET /api/v1/tickets/{id}`, `/ticket_articles/by_ticket/{id}` | `GET api/conversations/{id}?embed=threads` | `GET /repos/{o}/{r}/issues/{n}` and its comments |
-| **Note** | article `type: note`, `internal: true` | thread `type: note` | none: every comment is public to readers; use a private repository |
-| **Reply** | article `type: email`, `internal: false` | thread `type: message` | a comment |
-| **Auth** | `Authorization: Token token=…` | `X-FreeScout-API-Key` | `Authorization: token …` with `write:issue` |
-| **Catch** | an `email` article marked internal is still sent; the connector only ever writes `note` as internal | the API and webhooks are a paid module | no internal notes at all |
+### 8.1 FreeScout
 
-Subjects: `zammad:ticket/<id>`, `freescout:conversation/<id>`,
-`gitea:<owner>/<repo>#<n>`.
+The owner's support queue runs on FreeScout, so this is the connector
+Phase 2 builds.
+
+- **Needs** FreeScout's *API & Webhooks* module, a paid module with a
+  lifetime licence per instance. Without it the API answers 404.
+- **In:** a webhook for `convo.created` and
+  `convo.customer.reply.created`, which become `ticket.created` and
+  `ticket.customer_reply`. `convo.agent.reply.created`,
+  `convo.note.created` and `convo.status` come in too, as
+  `ticket.agent_reply`, `ticket.note_added` and `ticket.status_changed`,
+  so the case sees what happened in FreeScout itself; they are information on the case,
+  never a message to the bot. FreeScout signs the raw body with
+  HMAC-SHA1, base64-encoded, in `X-FreeScout-Signature`, names the event
+  in `X-FreeScout-Event`, and retries a failed delivery up to ten times
+  over two hours, so a short outage of the host loses nothing even
+  before it reconciles.
+- **Reconcile:** `GET api/conversations?updatedSince=<last>&sortField=updatedAt&sortOrder=asc`,
+  paged.
+- **Read:** `GET api/conversations/{id}?embed=threads`.
+- **Note and reply:** `POST api/conversations/{id}/threads` with `type:
+  note` for an internal note or `type: message` for a reply to the
+  customer, the `text`, and the `user` it is posted as: a FreeScout user
+  of the host's own, so a note or a reply shows it came from the bot
+  host. **Verify** the thread call against the API page: the review read
+  it from a summary of that page.
+- **Auth:** the `X-FreeScout-API-Key` header, with a key of that user.
+- **Subject:** `freescout:conversation/<id>`.
+- **Catch:** FreeScout mails a `message` thread to the customer, so
+  `ticket.reply` is `outward` and asks; a `note` never leaves FreeScout.
+
+### 8.2 Other ticket systems
+
+| | Zammad | Gitea / Forgejo issues |
+|---|---|---|
+| **In** | webhook from a trigger; HMAC in `X-Hub-Signature-256` | webhook (`issues`, `issue_comment`); HMAC-SHA256 in `X-Gitea-Signature` / `X-Forgejo-Signature` |
+| **Read** | `GET /api/v1/tickets/{id}`, `/ticket_articles/by_ticket/{id}` | `GET /repos/{o}/{r}/issues/{n}` and its comments |
+| **Note** | article `type: note`, `internal: true` | none: every comment is public to readers; use a private repository |
+| **Reply** | article `type: email`, `internal: false` | a comment |
+| **Auth** | `Authorization: Token token=…` | `Authorization: token …` with `write:issue` |
+| **Catch** | an `email` article marked internal is still sent; the connector only ever writes `note` as internal | no internal notes at all |
+
+Subjects: `zammad:ticket/<id>`, `gitea:<owner>/<repo>#<n>`.
 
 ## 9. Telegram
 
@@ -347,10 +383,12 @@ for reasons that are all outside the design:
 
 Built in, as the `handoff` target for code work. It speaks the [board
 protocol](../board-protocol.md) through `gh` and `gt` (ADR-0036) itself
-and does not link CodeScope's `core`. A server has no keyring, so the
-tokens come from the host's secret store: `GH_TOKEN` for `gh`; for `gt`,
-**verify** how 2.x takes a token without one. They belong to a Git-host
-account of the host's own, never the owner's.
+and does not link CodeScope's `core`. The owner keeps issues on both
+GitHub and Gitea, so the host has an account of its own on each, never
+the owner's, and each repository the action allows names its Git host.
+A server has no keyring, so the tokens come from the host's secret
+store: `GH_TOKEN` for `gh`; for `gt`, **verify** how 2.x takes a token
+without one.
 
 - `board.file` (`change`, `auto`, `auto_when_tainted`): open an issue
   with the case's evidence in a repository the action allows and add it
@@ -392,5 +430,6 @@ messaging limits). Matrix: `spec.matrix.org` client-server API, MSC4153.
 Mail: RFC 2177, RFC 9051, RFC 5322 §3.6.4, RFC 8601, RFC 7489 (DMARC),
 Google's transition from less secure apps, Microsoft's Exchange Online
 basic-auth deprecation and SMTP AUTH timeline. Tickets: Zammad admin and
-API docs, `api-docs.freescout.net`, Gitea and Forgejo webhook docs. All
-read 2026-12-09.
+API docs, `api-docs.freescout.net` and `freescout.net/module/api-webhooks`
+(read 2026-12-10), Gitea and Forgejo webhook docs. All others read
+2026-12-09.

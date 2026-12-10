@@ -302,9 +302,9 @@ Technically that works: `claude setup-token` prints a one-year OAuth
 token that authenticates with the owner's plan, and the host keeps it in
 its secret store and warns 30 days before the year is up.
 
-Whether it is *allowed* is the first open question of this design.
-Anthropic's legal and compliance page, under *Authentication and
-credential use*, quoted in full where it applies:
+Whether it is *allowed* is a reading of the terms. Anthropic's legal and
+compliance page, under *Authentication and credential use*, quoted in
+full where it applies:
 
 > **OAuth authentication** is intended exclusively for purchasers of
 > Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans
@@ -346,17 +346,18 @@ on the allowed side as written. The design stays there:
   proxies, rewrites or shares it (§2.2).
 - **The binary is unmodified**, and its sign-in methods are untouched.
 
-What the terms do not say is whether unattended wakes on a server, day
-and night, are *ordinary, individual usage*. Therefore:
+The terms do not name unattended wakes on a server, day and night. The
+owner reads them as *ordinary, individual usage*: one person's own
+business, on their own plan, through the unmodified binary, with the
+governor keeping the bots inside the plan's windows. So:
 
+- Subscription mode is the default.
 - The backend has two auth modes, chosen per backend in `host.json`:
   `claude` on the subscription and `claude-api` on an API key. Nothing
-  else in the design changes between them.
+  else in the design changes between them, so a change of mind, or of
+  the terms, is a line in `host.json`.
 - In `api_key` mode the usage governor reads spend instead of plan
   windows, and `bot.json` budgets are in currency.
-- Before Phase 0 is used for real, the owner asks Anthropic — the page
-  sends such questions to sales — whether subscription mode fits their
-  plan's terms, or starts in `api_key` mode.
 
 ## 4. Codex
 
