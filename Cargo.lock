@@ -947,6 +947,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "codescope-bots"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "codescope-bots-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "codescope-bots-proto"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "codescope-core"
 version = "0.0.1"
 dependencies = [

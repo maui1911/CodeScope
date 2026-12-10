@@ -1,0 +1,842 @@
+//! Cases, their subjects and timeline, and the asks on them. See `docs/bots/README.md` §5.1,
+//! §5.5 and §5.9.
+
+use anyhow::{Result, bail};
+use codescope_bots_proto::{AskOption, AskStatus, CaseKind, CaseStatus, Priority};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::config::HOST;
+use crate::origin::Origin;
+use crate::store::{self, ask_ref, case_ref};
+use crate::time::Millis;
+use crate::wakes;
+
+/// One case as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    /// Row id; `c_<id>` outside.
+    pub id: i64,
+    /// The bot that holds it, or `host`.
+    pub bot: String,
+    /// What evidence closes it.
+    pub kind: CaseKind,
+    /// One line.
+    pub title: String,
+    /// Open, needs you, or resolved.
+    pub status: CaseStatus,
+    /// The highest priority of what came in on it.
+    pub priority: Priority,
+    /// Whether outside text ever reached it.
+    pub tainted: bool,
+    /// The older case of the same subject this one follows, if any.
+    pub follows: Option<i64>,
+    /// When it was resolved last; `None` while open.
+    pub resolved_at: Option<Millis>,
+}
+
+/// Reads one case.
+pub fn get(conn: &Connection, id: i64) -> Result<Option<Case>> {
+    let row = conn
+        .query_row(
+            "SELECT id, bot, kind, title, status, priority, tainted, follows, resolved_at
+             FROM cases WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<Millis>>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, bot, kind, title, status, priority, tainted, follows, resolved_at)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Case {
+        id,
+        bot,
+        kind: CaseKind::parse(&kind).unwrap_or(CaseKind::Incident),
+        title,
+        status: CaseStatus::parse(&status).unwrap_or(CaseStatus::Open),
+        priority: Priority::parse(&priority).unwrap_or(Priority::Normal),
+        tainted,
+        follows,
+        resolved_at,
+    }))
+}
+
+/// What a new case starts with.
+pub struct NewCase<'a> {
+    /// The bot that holds it.
+    pub bot: &'a str,
+    /// What evidence closes it.
+    pub kind: CaseKind,
+    /// One line.
+    pub title: &'a str,
+    /// Its first priority.
+    pub priority: Priority,
+    /// The subject it holds from the start.
+    pub subject: &'a str,
+    /// The older case of the same subject it follows.
+    pub follows: Option<i64>,
+}
+
+/// Opens a case holding `subject`; returns its id.
+pub fn open(conn: &Connection, case: &NewCase, now: Millis) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO cases (bot, kind, title, status, priority, follows, opened_at, updated_at)
+         VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?6)",
+        params![
+            case.bot,
+            case.kind.as_str(),
+            case.title,
+            case.priority.as_str(),
+            case.follows,
+            now
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    hold_subject(conn, id, case.subject, now)?;
+    if case.kind != CaseKind::Host {
+        hold_subject(conn, id, &crate::router::codescope_subject(id), now)?;
+    }
+    store::log(
+        conn,
+        now,
+        "case.opened",
+        json!({
+            "case": case_ref(id), "bot": case.bot, "kind": case.kind.as_str(),
+            "title": case.title, "priority": case.priority.as_str(),
+            "follows": case.follows.map(case_ref),
+        }),
+    )?;
+    Ok(id)
+}
+
+/// The host's own case, opened the first time it is needed.
+pub fn host_case(conn: &Connection, now: Millis) -> Result<i64> {
+    let existing = store::optional_i64(
+        conn,
+        "SELECT id FROM cases WHERE bot = ?1 AND kind = 'host' ORDER BY id LIMIT 1",
+        [HOST],
+    )?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    open(
+        conn,
+        &NewCase {
+            bot: HOST,
+            kind: CaseKind::Host,
+            title: "The host",
+            priority: Priority::Normal,
+            subject: "host:case",
+            follows: None,
+        },
+        now,
+    )
+}
+
+fn hold_subject(conn: &Connection, case: i64, subject: &str, now: Millis) -> Result<()> {
+    let held = store::optional_i64(
+        conn,
+        "SELECT 1 FROM case_subjects WHERE case_id = ?1 AND subject = ?2 AND until IS NULL",
+        params![case, subject],
+    )?;
+    if held.is_none() {
+        conn.execute(
+            "INSERT INTO case_subjects (case_id, subject, since) VALUES (?1, ?2, ?3)",
+            params![case, subject, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// The open case of `bot` that holds `subject`.
+pub fn find_open(conn: &Connection, bot: &str, subject: &str) -> Result<Option<i64>> {
+    store::optional_i64(
+        conn,
+        "SELECT c.id FROM cases c JOIN case_subjects s ON s.case_id = c.id
+         WHERE c.bot = ?1 AND s.subject = ?2 AND s.until IS NULL AND c.status != 'resolved'
+         ORDER BY c.id DESC LIMIT 1",
+        params![bot, subject],
+    )
+}
+
+/// The case of `bot` that held `subject` and was resolved last, with when.
+pub fn last_resolved(conn: &Connection, bot: &str, subject: &str) -> Result<Option<(i64, Millis)>> {
+    Ok(conn
+        .query_row(
+            "SELECT c.id, c.resolved_at FROM cases c JOIN case_subjects s ON s.case_id = c.id
+             WHERE c.bot = ?1 AND s.subject = ?2 AND c.status = 'resolved'
+             ORDER BY c.resolved_at DESC, c.id DESC LIMIT 1",
+            params![bot, subject],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Reopens a resolved case; it holds again the subjects it held when it was resolved.
+pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
+    let Some(case) = get(conn, id)? else {
+        bail!("no case {}", case_ref(id))
+    };
+    if case.status != CaseStatus::Resolved {
+        return Ok(());
+    }
+    let subjects: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT subject FROM case_subjects WHERE case_id = ?1 AND until = ?2")?;
+        let rows = stmt.query_map(params![id, case.resolved_at], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for subject in &subjects {
+        hold_subject(conn, id, subject, now)?;
+    }
+    conn.execute(
+        "UPDATE cases SET status = 'open', resolved_at = NULL, updated_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    timeline(
+        conn,
+        id,
+        "status",
+        json!({ "status": "open", "by": by }),
+        now,
+    )?;
+    store::log(
+        conn,
+        now,
+        "case.updated",
+        json!({ "case": case_ref(id), "status": "open" }),
+    )?;
+    Ok(())
+}
+
+/// Resolves a case: its subjects are released, its open asks withdrawn, its queued wakes dropped.
+pub fn resolve(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
+    let Some(case) = get(conn, id)? else {
+        bail!("no case {}", case_ref(id))
+    };
+    if case.kind == CaseKind::Host {
+        bail!("the host case never closes");
+    }
+    if case.status == CaseStatus::Resolved {
+        return Ok(());
+    }
+    for ask in open_asks(conn, id)? {
+        withdraw_ask(conn, ask, by, now)?;
+    }
+    wakes::drop_queued(conn, id, now)?;
+    conn.execute(
+        "UPDATE case_subjects SET until = ?2 WHERE case_id = ?1 AND until IS NULL",
+        params![id, now],
+    )?;
+    conn.execute(
+        "UPDATE cases SET status = 'resolved', resolved_at = ?2, updated_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    timeline(
+        conn,
+        id,
+        "status",
+        json!({ "status": "resolved", "by": by }),
+        now,
+    )?;
+    store::log(
+        conn,
+        now,
+        "case.resolved",
+        json!({ "case": case_ref(id), "by": by }),
+    )?;
+    Ok(())
+}
+
+/// Marks a case tainted, for good; returns whether it was not already.
+pub fn taint(conn: &Connection, id: i64, now: Millis) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE cases SET tainted = 1, updated_at = ?2 WHERE id = ?1 AND tainted = 0",
+        params![id, now],
+    )? > 0;
+    if changed {
+        store::log(
+            conn,
+            now,
+            "case.updated",
+            json!({ "case": case_ref(id), "tainted": true }),
+        )?;
+    }
+    Ok(changed)
+}
+
+/// Raises a case's priority to at least `priority`.
+pub fn raise_priority(conn: &Connection, id: i64, priority: Priority, now: Millis) -> Result<()> {
+    let Some(case) = get(conn, id)? else {
+        bail!("no case {}", case_ref(id))
+    };
+    if priority > case.priority {
+        conn.execute(
+            "UPDATE cases SET priority = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, priority.as_str(), now],
+        )?;
+        store::log(
+            conn,
+            now,
+            "case.updated",
+            json!({ "case": case_ref(id), "priority": priority.as_str() }),
+        )?;
+    }
+    Ok(())
+}
+
+/// Appends an entry to a case's timeline; returns its id.
+pub fn timeline(conn: &Connection, case: i64, kind: &str, data: Value, now: Millis) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO timeline (case_id, at, kind, data) VALUES (?1, ?2, ?3, ?4)",
+        params![case, now, kind, data.to_string()],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "UPDATE cases SET updated_at = ?2 WHERE id = ?1",
+        params![case, now],
+    )?;
+    store::log(
+        conn,
+        now,
+        "timeline.appended",
+        json!({ "case": case_ref(case), "entry": id, "kind": kind }),
+    )?;
+    Ok(id)
+}
+
+/// What the host does with the answer to one of its own asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPurpose {
+    /// A wake failed twice; option A wakes the bot again.
+    RetryWake,
+}
+
+impl HostPurpose {
+    fn as_str(self) -> &'static str {
+        match self {
+            HostPurpose::RetryWake => "retry_wake",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        (text == "retry_wake").then_some(HostPurpose::RetryWake)
+    }
+}
+
+/// Who asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker<'a> {
+    /// The case's bot, in a wake.
+    Bot(&'a str),
+    /// The host, for a reason it acts on itself.
+    Host(HostPurpose),
+}
+
+/// What a new ask holds.
+pub struct NewAsk<'a> {
+    /// The case it is on.
+    pub case: i64,
+    /// Who asks.
+    pub asker: Asker<'a>,
+    /// The question.
+    pub question: &'a str,
+    /// Lettered options; at least one, keys unique.
+    pub options: Vec<AskOption>,
+    /// When nobody answering counts as `on_expiry`.
+    pub expires_at: Option<Millis>,
+    /// The option that counts as the answer after `expires_at`.
+    pub on_expiry: Option<&'a str>,
+}
+
+/// Opens an ask; the case then needs you. Refuses an ask with no options, repeated keys, or an
+/// expiry that names no option.
+pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
+    if ask.options.is_empty() {
+        bail!("an ask needs at least one option");
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for option in &ask.options {
+        if option.key.is_empty() || !keys.insert(option.key.as_str()) {
+            bail!("option keys must be unique and not empty");
+        }
+    }
+    if ask.expires_at.is_some() != ask.on_expiry.is_some() {
+        bail!("an ask that expires says which option counts then, and only then");
+    }
+    if let Some(key) = ask.on_expiry
+        && !keys.contains(key)
+    {
+        bail!("on_expiry {key:?} is not one of the ask's options");
+    }
+    let Some(case) = get(conn, ask.case)? else {
+        bail!("no case {}", case_ref(ask.case))
+    };
+    if case.status == CaseStatus::Resolved {
+        bail!("case {} is resolved", case_ref(ask.case));
+    }
+    let (asker, purpose) = match ask.asker {
+        Asker::Bot(bot) => (bot, None),
+        Asker::Host(purpose) => (HOST, Some(purpose.as_str())),
+    };
+    let options = serde_json::to_string(&ask.options)?;
+    conn.execute(
+        "INSERT INTO asks (case_id, asker, question, options, status, opened_at, expires_at,
+                           on_expiry, purpose)
+         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8)",
+        params![
+            ask.case,
+            asker,
+            ask.question,
+            options,
+            now,
+            ask.expires_at,
+            ask.on_expiry,
+            purpose
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    set_needs_you(conn, ask.case, now)?;
+    timeline(
+        conn,
+        ask.case,
+        "ask",
+        json!({ "ask": ask_ref(id), "asker": asker, "question": ask.question,
+                "options": ask.options, "on_expiry": ask.on_expiry }),
+        now,
+    )?;
+    store::log(
+        conn,
+        now,
+        "ask.opened",
+        json!({ "ask": ask_ref(id), "case": case_ref(ask.case), "asker": asker,
+                "question": ask.question }),
+    )?;
+    Ok(id)
+}
+
+/// The open asks on a case, oldest first.
+pub fn open_asks(conn: &Connection, case: i64) -> Result<Vec<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT id FROM asks WHERE case_id = ?1 AND status = 'open' ORDER BY id")?;
+    let rows = stmt.query_map([case], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// An answer to an ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// One of the ask's option keys.
+    Option(String),
+    /// Free text instead of an option.
+    Text(String),
+}
+
+struct OpenAsk {
+    case: i64,
+    asker: String,
+    purpose: Option<HostPurpose>,
+    options: Vec<AskOption>,
+    on_expiry: Option<String>,
+}
+
+fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
+    let row = conn
+        .query_row(
+            "SELECT case_id, asker, purpose, options, on_expiry, status FROM asks WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((case, asker, purpose, options, on_expiry, status)) = row else {
+        bail!("no ask {}", ask_ref(id));
+    };
+    if AskStatus::parse(&status) != Some(AskStatus::Open) {
+        bail!("ask {} is {status}, not open", ask_ref(id));
+    }
+    Ok(OpenAsk {
+        case,
+        asker,
+        purpose: purpose.as_deref().and_then(HostPurpose::parse),
+        options: serde_json::from_str(&options)?,
+        on_expiry,
+    })
+}
+
+/// Records the owner's answer. The answer is an event on the case: it wakes the bot that asked,
+/// with everything the open ask held back; the host acts on an answer to its own ask.
+pub fn answer_ask(
+    conn: &Connection,
+    id: i64,
+    answer: &Answer,
+    via: &str,
+    now: Millis,
+) -> Result<()> {
+    let ask = read_open_ask(conn, id)?;
+    if let Answer::Option(key) = answer
+        && !ask.options.iter().any(|o| &o.key == key)
+    {
+        bail!("{key:?} is not an option of ask {}", ask_ref(id));
+    }
+    let answer_json = match answer {
+        Answer::Option(key) => json!({ "option": key }),
+        Answer::Text(text) => json!({ "text": text }),
+    };
+    close_ask(conn, id, AskStatus::Answered, Some(&answer_json), now)?;
+    timeline(
+        conn,
+        ask.case,
+        "answer",
+        json!({ "ask": ask_ref(id), "answer": answer_json, "via": via }),
+        now,
+    )?;
+    store::log(
+        conn,
+        now,
+        "ask.answered",
+        json!({ "ask": ask_ref(id), "case": case_ref(ask.case), "via": via }),
+    )?;
+    follow_answer(
+        conn,
+        id,
+        &ask,
+        answer_json,
+        Origin::Owner,
+        Priority::Urgent,
+        now,
+    )
+}
+
+/// Closes every open ask whose time is up with its `on_expiry` option; returns their ids.
+pub fn expire_asks(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
+    let due: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM asks WHERE status = 'open' AND expires_at IS NOT NULL
+             AND expires_at <= ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([now], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for &id in &due {
+        let ask = read_open_ask(conn, id)?;
+        let answer_json = json!({ "option": ask.on_expiry });
+        close_ask(conn, id, AskStatus::Expired, Some(&answer_json), now)?;
+        timeline(
+            conn,
+            ask.case,
+            "answer",
+            json!({ "ask": ask_ref(id), "expired": answer_json }),
+            now,
+        )?;
+        store::log(
+            conn,
+            now,
+            "ask.expired",
+            json!({ "ask": ask_ref(id), "case": case_ref(ask.case) }),
+        )?;
+        let priority = get(conn, ask.case)?.map_or(Priority::Normal, |c| c.priority);
+        follow_answer(conn, id, &ask, answer_json, Origin::Machine, priority, now)?;
+    }
+    Ok(due)
+}
+
+/// Withdraws an open ask; nothing is woken by it.
+pub fn withdraw_ask(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
+    let ask = read_open_ask(conn, id)?;
+    close_ask(conn, id, AskStatus::Withdrawn, None, now)?;
+    timeline(
+        conn,
+        ask.case,
+        "answer",
+        json!({ "ask": ask_ref(id), "withdrawn_by": by }),
+        now,
+    )?;
+    store::log(
+        conn,
+        now,
+        "ask.withdrawn",
+        json!({ "ask": ask_ref(id), "case": case_ref(ask.case) }),
+    )?;
+    Ok(())
+}
+
+fn close_ask(
+    conn: &Connection,
+    id: i64,
+    status: AskStatus,
+    answer: Option<&Value>,
+    now: Millis,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE asks SET status = ?2, answer = ?3, closed_at = ?4 WHERE id = ?1",
+        params![id, status.as_str(), answer.map(Value::to_string), now],
+    )?;
+    let case = store::optional_i64(conn, "SELECT case_id FROM asks WHERE id = ?1", [id])?
+        .unwrap_or_default();
+    if open_asks(conn, case)?.is_empty() {
+        let changed = conn.execute(
+            "UPDATE cases SET status = 'open', updated_at = ?2
+             WHERE id = ?1 AND status = 'needs_you'",
+            params![case, now],
+        )?;
+        if changed > 0 {
+            store::log(
+                conn,
+                now,
+                "case.updated",
+                json!({ "case": case_ref(case), "status": "open" }),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn set_needs_you(conn: &Connection, case: i64, now: Millis) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE cases SET status = 'needs_you', updated_at = ?2 WHERE id = ?1 AND status = 'open'",
+        params![case, now],
+    )?;
+    if changed > 0 {
+        store::log(
+            conn,
+            now,
+            "case.updated",
+            json!({ "case": case_ref(case), "status": "needs_you" }),
+        )?;
+    }
+    Ok(())
+}
+
+fn follow_answer(
+    conn: &Connection,
+    id: i64,
+    ask: &OpenAsk,
+    answer: Value,
+    origin: Origin,
+    priority: Priority,
+    now: Millis,
+) -> Result<()> {
+    let Some(case) = get(conn, ask.case)? else {
+        return Ok(());
+    };
+    let bot = match ask.purpose {
+        None => ask.asker.clone(),
+        Some(HostPurpose::RetryWake) if answer["option"] == "A" => case.bot.clone(),
+        Some(HostPurpose::RetryWake) => return Ok(()),
+    };
+    if bot == HOST || case.status == CaseStatus::Resolved {
+        return Ok(());
+    }
+    let event = crate::router::record_host_event(
+        conn,
+        &format!("ask/{}", ask_ref(id)),
+        "ask.closed",
+        &crate::router::codescope_subject(ask.case),
+        origin,
+        json!({ "ask": ask_ref(id), "answer": answer }),
+        now,
+    )?;
+    wakes::enqueue(conn, ask.case, &bot, event, priority, false, now)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn option(key: &str) -> AskOption {
+        AskOption {
+            key: key.into(),
+            label: key.into(),
+            detail: String::new(),
+            recommended: false,
+        }
+    }
+
+    fn new_case(conn: &Connection) -> i64 {
+        open(
+            conn,
+            &NewCase {
+                bot: "sentinel",
+                kind: CaseKind::Incident,
+                title: "api down",
+                priority: Priority::Urgent,
+                subject: "kuma:monitor/12",
+                follows: None,
+            },
+            1_000,
+        )
+        .unwrap()
+    }
+
+    fn ask(case: i64) -> NewAsk<'static> {
+        NewAsk {
+            case,
+            asker: Asker::Bot("sentinel"),
+            question: "Restart?",
+            options: vec![option("A"), option("B")],
+            expires_at: None,
+            on_expiry: None,
+        }
+    }
+
+    #[test]
+    fn a_case_holds_its_subject_until_resolved() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        assert_eq!(
+            find_open(&tx, "sentinel", "kuma:monitor/12").unwrap(),
+            Some(id)
+        );
+        assert_eq!(
+            find_open(&tx, "concierge", "kuma:monitor/12").unwrap(),
+            None
+        );
+        resolve(&tx, id, "owner", 2_000).unwrap();
+        assert_eq!(find_open(&tx, "sentinel", "kuma:monitor/12").unwrap(), None);
+        assert_eq!(
+            last_resolved(&tx, "sentinel", "kuma:monitor/12").unwrap(),
+            Some((id, 2_000))
+        );
+        reopen(&tx, id, "router", 3_000).unwrap();
+        assert_eq!(
+            find_open(&tx, "sentinel", "kuma:monitor/12").unwrap(),
+            Some(id)
+        );
+        let rows: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM case_subjects
+                 WHERE case_id = ?1 AND subject = 'kuma:monitor/12'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2, "the first holding stays, closed");
+    }
+
+    #[test]
+    fn taint_is_for_good_and_logged_once() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        assert!(taint(&tx, id, 1).unwrap());
+        assert!(!taint(&tx, id, 2).unwrap());
+        assert!(get(&tx, id).unwrap().unwrap().tainted);
+    }
+
+    #[test]
+    fn an_open_ask_makes_the_case_need_you_until_it_closes() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let first = open_ask(&tx, &ask(id), 2).unwrap();
+        let second = open_ask(&tx, &ask(id), 3).unwrap();
+        assert_eq!(get(&tx, id).unwrap().unwrap().status, CaseStatus::NeedsYou);
+        answer_ask(&tx, first, &Answer::Option("A".into()), "codescope", 4).unwrap();
+        assert_eq!(get(&tx, id).unwrap().unwrap().status, CaseStatus::NeedsYou);
+        withdraw_ask(&tx, second, "sentinel", 5).unwrap();
+        assert_eq!(get(&tx, id).unwrap().unwrap().status, CaseStatus::Open);
+    }
+
+    #[test]
+    fn an_answer_names_one_of_the_options_and_counts_once() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let a = open_ask(&tx, &ask(id), 2).unwrap();
+        assert!(answer_ask(&tx, a, &Answer::Option("Z".into()), "codescope", 3).is_err());
+        answer_ask(&tx, a, &Answer::Text("wait an hour".into()), "codescope", 3).unwrap();
+        let again = answer_ask(&tx, a, &Answer::Option("A".into()), "codescope", 4).unwrap_err();
+        assert!(again.to_string().contains("not open"), "{again}");
+    }
+
+    #[test]
+    fn a_malformed_ask_is_refused() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let mut none = ask(id);
+        none.options.clear();
+        assert!(open_ask(&tx, &none, 2).is_err());
+        let mut twice = ask(id);
+        twice.options.push(option("A"));
+        assert!(open_ask(&tx, &twice, 2).is_err());
+        let mut stray = ask(id);
+        stray.expires_at = Some(10);
+        stray.on_expiry = Some("Q");
+        assert!(open_ask(&tx, &stray, 2).is_err());
+        let mut silent = ask(id);
+        silent.expires_at = Some(10);
+        assert!(open_ask(&tx, &silent, 2).is_err());
+    }
+
+    #[test]
+    fn an_expired_ask_counts_as_its_fallback_option() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let mut expiring = ask(id);
+        expiring.expires_at = Some(100);
+        expiring.on_expiry = Some("B");
+        let a = open_ask(&tx, &expiring, 2).unwrap();
+        assert!(expire_asks(&tx, 99).unwrap().is_empty());
+        assert_eq!(expire_asks(&tx, 100).unwrap(), vec![a]);
+        let (status, answer): (String, String) = tx
+            .query_row("SELECT status, answer FROM asks WHERE id = ?1", [a], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(status, "expired");
+        assert_eq!(answer, r#"{"option":"B"}"#);
+    }
+
+    #[test]
+    fn resolving_withdraws_open_asks() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let a = open_ask(&tx, &ask(id), 2).unwrap();
+        resolve(&tx, id, "owner", 3).unwrap();
+        assert!(open_asks(&tx, id).unwrap().is_empty());
+        let status: String = tx
+            .query_row("SELECT status FROM asks WHERE id = ?1", [a], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "withdrawn");
+        assert!(
+            open_ask(&tx, &ask(id), 4).is_err(),
+            "no ask on a resolved case"
+        );
+    }
+
+    #[test]
+    fn the_host_case_is_one_and_never_closes() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let first = host_case(&tx, 1).unwrap();
+        assert_eq!(host_case(&tx, 2).unwrap(), first);
+        assert!(resolve(&tx, first, "owner", 3).is_err());
+    }
+}

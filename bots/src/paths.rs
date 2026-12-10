@@ -1,0 +1,206 @@
+//! Where the bot host keeps things. `CODESCOPE_BOTS_DEV` moves everything to a slot of its own,
+//! with the same name rules as the desktop's `CODESCOPE_DEV`.
+
+use std::path::{Path, PathBuf};
+
+/// The port the host's API listens on outside a dev slot.
+pub const DEFAULT_PORT: u16 = 7341;
+
+/// One resolved set of the host's folders, decided once at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPaths {
+    /// `None` for the real host, `Some("")` for `CODESCOPE_BOTS_DEV=1`, else the slot's name,
+    /// cleaned the way the desktop cleans a `CODESCOPE_DEV` name.
+    pub dev_slot: Option<String>,
+    /// `/etc/codescope-bots`, or its dev sibling: the secret store and the host's own settings.
+    pub config_dir: PathBuf,
+    /// `/var/lib/codescope-bots`, or its dev sibling: the database and the bots repo clone.
+    pub state_dir: PathBuf,
+    /// `/run/codescope-bots`, or its dev sibling: the per-wake sockets.
+    pub run_dir: PathBuf,
+    /// The API's port; a dev slot moves it.
+    pub port: u16,
+}
+
+/// The roots the three folders live under.
+#[derive(Debug, Clone)]
+pub struct Roots {
+    /// Holds `codescope-bots` for configuration.
+    pub config: PathBuf,
+    /// Holds `codescope-bots` for state.
+    pub state: PathBuf,
+    /// Holds `codescope-bots` for sockets.
+    pub run: PathBuf,
+}
+
+impl Roots {
+    /// `/etc`, `/var/lib` and `/run` on Linux; under the home folder elsewhere, where the host
+    /// only runs for development and tests.
+    pub fn system() -> Self {
+        if cfg!(target_os = "linux") {
+            Roots {
+                config: PathBuf::from("/etc"),
+                state: PathBuf::from("/var/lib"),
+                run: PathBuf::from("/run"),
+            }
+        } else {
+            let base = home_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".codescope-bots-host");
+            Roots {
+                config: base.join("etc"),
+                state: base.join("lib"),
+                run: base.join("run"),
+            }
+        }
+    }
+
+    /// The three roots under one folder, for tests.
+    pub fn under(root: &Path) -> Self {
+        Roots {
+            config: root.join("etc"),
+            state: root.join("lib"),
+            run: root.join("run"),
+        }
+    }
+}
+
+impl HostPaths {
+    /// Resolves against `CODESCOPE_BOTS_DEV` and the system roots.
+    pub fn detect() -> Self {
+        let value = std::env::var_os("CODESCOPE_BOTS_DEV");
+        let value = value.as_deref().map(|v| v.to_string_lossy());
+        Self::resolve(value.as_deref(), &Roots::system())
+    }
+
+    /// Resolves against a given dev value and roots.
+    pub fn resolve(dev_value: Option<&str>, roots: &Roots) -> Self {
+        let dev_slot = match dev_value {
+            None | Some("") | Some("0") => None,
+            Some("1") => Some(String::new()),
+            Some(name) => Some(slot_name(name)),
+        };
+        let folder = match &dev_slot {
+            None => "codescope-bots".to_string(),
+            Some(name) if name.is_empty() => "codescope-bots.dev".to_string(),
+            Some(name) => format!("codescope-bots.dev.{name}"),
+        };
+        let port = match &dev_slot {
+            None => DEFAULT_PORT,
+            Some(name) => dev_port(name),
+        };
+        HostPaths {
+            config_dir: roots.config.join(&folder),
+            state_dir: roots.state.join(&folder),
+            run_dir: roots.run.join(&folder),
+            dev_slot,
+            port,
+        }
+    }
+
+    /// The host's database.
+    pub fn database_file(&self) -> PathBuf {
+        self.state_dir.join("host.db")
+    }
+
+    /// The host's clone of the bots repo.
+    pub fn repo_dir(&self) -> PathBuf {
+        self.state_dir.join("repo")
+    }
+
+    /// The root-only folder of named secrets, one file each.
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.config_dir.join("secrets")
+    }
+
+    /// The folder of one wake: its socket, its exported bot folder, its scratch space.
+    pub fn wake_dir(&self, wake: &str) -> PathBuf {
+        self.run_dir.join("wakes").join(wake)
+    }
+
+    /// Creates the folders the host writes to.
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.config_dir)?;
+        std::fs::create_dir_all(&self.state_dir)?;
+        std::fs::create_dir_all(&self.run_dir)?;
+        Ok(())
+    }
+}
+
+fn slot_name(value: &str) -> String {
+    value
+        .chars()
+        .take(32)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn dev_port(name: &str) -> u16 {
+    let spread = name.bytes().fold(0u16, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u16::from(b))
+    });
+    DEFAULT_PORT + 1 + spread % 100
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roots() -> Roots {
+        Roots::under(Path::new("/x"))
+    }
+
+    #[test]
+    fn the_real_host_uses_plain_folders_and_the_default_port() {
+        for value in [None, Some(""), Some("0")] {
+            let paths = HostPaths::resolve(value, &roots());
+            assert_eq!(paths.dev_slot, None);
+            assert_eq!(paths.state_dir, Path::new("/x/lib/codescope-bots"));
+            assert_eq!(paths.port, DEFAULT_PORT);
+        }
+    }
+
+    #[test]
+    fn a_dev_slot_moves_every_folder_and_the_port() {
+        let paths = HostPaths::resolve(Some("1"), &roots());
+        assert_eq!(paths.config_dir, Path::new("/x/etc/codescope-bots.dev"));
+        assert_eq!(paths.state_dir, Path::new("/x/lib/codescope-bots.dev"));
+        assert_eq!(paths.run_dir, Path::new("/x/run/codescope-bots.dev"));
+        assert_ne!(paths.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn a_named_slot_gets_folders_of_its_own() {
+        let one = HostPaths::resolve(Some("alpha"), &roots());
+        let two = HostPaths::resolve(Some("beta"), &roots());
+        assert_eq!(one.state_dir, Path::new("/x/lib/codescope-bots.dev.alpha"));
+        assert_ne!(one.state_dir, two.state_dir);
+        assert_ne!(one.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn slot_names_keep_only_safe_characters() {
+        let paths = HostPaths::resolve(Some("a b/../c"), &roots());
+        assert_eq!(paths.dev_slot.as_deref(), Some("a-b----c"));
+        let long = "x".repeat(40);
+        assert_eq!(
+            HostPaths::resolve(Some(&long), &roots())
+                .dev_slot
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+}
