@@ -90,8 +90,13 @@ Every event that reaches a bot is fenced and headed by the host:
   quoted text cannot close it early (Orca's `fenceQuotedText`).
 - The heading is built from what the host resolved — the connector, the
   owner's identities, the mail's authentication result — never from a
-  name the text gives itself. `[`, `]` and line breaks are stripped from
-  any display name it does include.
+  name the text gives itself. An outsider's identity is shown only when
+  the actor names one kind and the ID has that kind's fixed shape (an
+  e-mail address without quotes or spaces, a phone number or numeric
+  ID, a Matrix ID, a device ID); otherwise the heading says the host
+  does not show it. The connector's time is shown only when it reads as
+  a time. No word an outsider chose reaches the line that carries the
+  wake's word.
 - Outside text reaches a bot only in its instructions file, fenced. The
   message a backend starts with is a fixed line of the host's.
 - An outsider's message is an event on a case, never a message to the
