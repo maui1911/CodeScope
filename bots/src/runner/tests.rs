@@ -363,7 +363,7 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
     let settings = f
         .host
         .paths
-        .agent_dir(BACKEND, "sentinel")
+        .agent_dir(BACKEND, "sentinel", &case_ref(case))
         .join("settings.json");
     assert_eq!(std::fs::read_to_string(settings).unwrap(), claude::SETTINGS);
 

@@ -344,7 +344,7 @@ matters.
 |---|---|
 | the bot's folder, exported from the commit the host follows (`/bot`) | read-only |
 | the case's scratch directory (`/work`) | read-write; one per case, so two wakes of a bot share nothing the bot writes |
-| the bot's agent config directory | read-write for the CLI (sessions, transcripts); checked before every wake |
+| the agent CLI's config directory for this bot and case (`/agent`) | read-write for the CLI (the case's session and transcript); checked before every wake; one per case, so a wake never sees another case's transcript |
 | the wake's directory (`/wake`): instructions, MCP config, the wake's two sockets, and, if the bot's reach names servers, a copy of the read-only SSH key and of the servers' host keys | read-only; the sockets take connections |
 
 - Root filesystem read-only, no capabilities, no new privileges, at

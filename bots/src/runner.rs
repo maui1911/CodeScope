@@ -77,13 +77,13 @@ pub struct Prepared {
     pub case: i64,
     /// The bot.
     pub bot: String,
-    /// `/wake`: the instructions, the MCP configuration and the socket.
+    /// `/wake`: the instructions, the MCP configuration, the sockets and the SSH files.
     pub dir: PathBuf,
     /// `/bot`: the bot's folder, exported from the commit the host follows.
     pub home: PathBuf,
     /// `/work`: the case's scratch folder.
     pub work: PathBuf,
-    /// `/agent`: the agent CLI's own folder for the bot.
+    /// `/agent`: the agent CLI's own folder for the bot on this case.
     pub agent: PathBuf,
 }
 
@@ -523,7 +523,7 @@ fn prepare(
     let work = paths.work_dir(&case_ref(facts.case.id));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     check_work(&work)?;
-    let agent = paths.agent_dir(BACKEND, &bot.id);
+    let agent = paths.agent_dir(BACKEND, &bot.id, &case_ref(facts.case.id));
     std::fs::create_dir_all(&agent).with_context(|| format!("creating {}", agent.display()))?;
     check_agent(&agent)?;
     Ok(Prepared {

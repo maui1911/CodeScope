@@ -137,7 +137,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080                  # api-key mode: the ho
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>, mounted
+CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>/<case>
 HOME=/tmp                         # the sandbox's tmpfs
 HTTPS_PROXY=http://127.0.0.1:8080 # the relay to the wake's egress socket
 https_proxy=http://127.0.0.1:8080
@@ -174,8 +174,10 @@ such as `PATH`, and its host name ([security.md §5](security.md#5-the-sandbox))
 - **Nonessential traffic off.** No telemetry, error reports or update
   checks, so the egress proxy has only the API to allow.
 
-`CLAUDE_CONFIG_DIR` is per bot, so sessions, transcripts and any
-user-level settings are the bot's alone. The bot cannot write there —
+`CLAUDE_CONFIG_DIR` is per bot and case, so a session, its transcript
+and any user-level settings are that case's alone: a wake on one case
+cannot read or rewrite what another case's session will load, even
+past the hook. The bot cannot write there —
 its writes are limited to `/work` — but the CLI loads more from it than
 settings: `CLAUDE.md`, `rules/`, agents, commands, skills, output
 styles, plugins, `settings.local.json`. Before every wake the host

@@ -319,7 +319,7 @@ mod tests {
             dir: PathBuf::from("/run/codescope-bots/wakes/w_7"),
             home: PathBuf::from("/run/codescope-bots/wakes/w_7/bot"),
             work: PathBuf::from("/var/lib/codescope-bots/work/c_3"),
-            agent: PathBuf::from("/var/lib/codescope-bots/agents/claude/sentinel"),
+            agent: PathBuf::from("/var/lib/codescope-bots/agents/claude/sentinel/c_3"),
         }
     }
 
