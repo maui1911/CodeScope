@@ -10,6 +10,7 @@ pub mod door;
 pub mod git;
 pub mod hook;
 pub mod mcp;
+pub mod instructions;
 pub mod memory;
 pub mod origin;
 pub mod paths;
