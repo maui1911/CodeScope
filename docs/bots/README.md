@@ -359,10 +359,11 @@ bots/                         the bots repo
 Secrets are never in the repo. `connectors.json` names them
 (`"password": {"secret": "mailbox-support"}`) and the host reads them
 from its secret store: a root-only file or systemd credentials, chosen
-at install. A secret's name is a plain file name there, and no
-connector may name one of the host's own (`claude-oauth-token`,
-`bots-repo-key`, `bot-reader-key`), so a commit cannot have the host
-send its Claude token to an address of the commit's choosing.
+at install. A secret's name is a file name there, in lowercase letters,
+digits, `.`, `_` and `-`, and no connector may name one of the host's
+own (`claude-oauth-token`, `bots-repo-key`, `bot-reader-key`), so a
+commit cannot have the host send its Claude token to an address of the
+commit's choosing.
 
 `connectors.json` keys each connector by its name, which starts the
 subjects of its events and the path its service posts to

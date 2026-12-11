@@ -245,8 +245,8 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
         for secret in connector.secrets() {
             if !is_secret_name(secret) {
                 bail!(
-                    "{at}: secret {secret:?} is no file name in the secret store: letters, \
-                     digits, '.', '_' and '-', not starting with '.'"
+                    "{at}: secret {secret:?} is no file name in the secret store: lowercase \
+                     letters, digits, '.', '_' and '-', not starting or ending with '.'"
                 );
             }
             if HOST_SECRETS.contains(&secret) {
@@ -347,9 +347,10 @@ fn is_secret_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
+        && !name.ends_with('.')
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
 fn is_header_name(name: &str) -> bool {
@@ -453,7 +454,7 @@ pub(crate) mod tests {
             let error = refusal(&hook(name, "t"));
             assert!(error.contains("a connector's name takes"), "{name}: {error}");
         }
-        for secret in ["../etc/shadow", ".hidden", "a/b", "", "a b"] {
+        for secret in ["../etc/shadow", ".hidden", "a/b", "", "a b", "Claude-OAuth-Token", "x."] {
             let error = refusal(&hook("repo", secret));
             assert!(error.contains("no file name in the secret store"), "{secret}: {error}");
         }
@@ -461,7 +462,7 @@ pub(crate) mod tests {
             let error = refusal(&hook("repo", secret));
             assert!(error.contains("the host's own secret"), "{secret}: {error}");
         }
-        assert!(load_text(&hook("ops-2", "Hook_1.key")).is_ok());
+        assert!(load_text(&hook("ops-2", "hook_1.key")).is_ok());
     }
 
     #[test]
