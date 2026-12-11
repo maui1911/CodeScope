@@ -12,8 +12,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use codescope_bots_proto::api::{
-    AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ErrorBody,
-    HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted, Scope, WakeView,
+    AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
+    ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted,
+    Scope, WakeView,
 };
 use codescope_bots_proto::{API_VERSION, AskStatus, CaseKind, CaseStatus, Event};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,7 +37,16 @@ use crate::{stream, wakes};
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = 20_000;
 
-const FEATURES: [&str; 7] = ["bots", "cases", "asks", "wakes", "log", "stream", "pause"];
+const FEATURES: [&str; 8] = [
+    "bots",
+    "cases",
+    "asks",
+    "wakes",
+    "log",
+    "stream",
+    "pause",
+    "connectors",
+];
 
 /// The wall clock, or a test's.
 pub type Clock = Arc<dyn Fn() -> Millis + Send + Sync>;
@@ -151,6 +161,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/asks", get(asks))
         .route("/v1/asks/{ask}/answer", post(answer))
         .route("/v1/wakes/{wake}", get(wake))
+        .route("/v1/connectors", get(connectors))
         .route("/v1/log", get(log))
         .route("/v1/stream", get(stream::upgrade))
         .method_not_allowed_fallback(|| async {
@@ -358,6 +369,35 @@ async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<Bo
     let repo = state.repo();
     let bots = state.db.read(move |conn| views::bots(conn, &repo)).await?;
     Ok(Json(BotList { bots }))
+}
+
+async fn connectors(
+    device: Device,
+    State(state): State<AppState>,
+) -> Answered<Json<ConnectorList>> {
+    allow(&device, Scope::Read)?;
+    let repo = state.repo();
+    let last = state.db.read(views::last_events).await?;
+    let connectors = repo
+        .connectors
+        .iter()
+        .map(|(name, connector)| {
+            let status = state.connectors.of(name);
+            ConnectorView {
+                name: name.clone(),
+                kind: connector.kind().to_string(),
+                ok: status.problems.is_empty(),
+                problems: status
+                    .problems
+                    .iter()
+                    .map(|(part, why)| (part.as_str().to_string(), why.clone()))
+                    .collect(),
+                last_event_at: last.get(name).map(|at| rfc3339(*at)),
+                reconciled_at: status.reconciled_at.map(rfc3339),
+            }
+        })
+        .collect();
+    Ok(Json(ConnectorList { connectors }))
 }
 
 async fn bot(

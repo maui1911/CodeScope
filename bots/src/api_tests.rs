@@ -18,6 +18,7 @@ use crate::api::{self, AppState};
 use crate::cases::{self, Asker, NewAsk};
 use crate::config::Repo;
 use crate::config::tests::write_repo;
+use crate::connectors::Part;
 use crate::db::Db;
 use crate::devices;
 use crate::store::{self, parse_ref};
@@ -892,4 +893,63 @@ async fn a_stopping_host_closes_its_streams_with_going_away() {
         tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1001),
         other => panic!("expected the close, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn the_connectors_show_their_health_and_their_last_event() {
+    let api = Api::new();
+    let repo_dir = api.dir.path().join("repo");
+    std::fs::write(
+        repo_dir.join("connectors.json"),
+        r#"{ "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
+                       "token": { "secret": "h" }, "metrics_key": { "secret": "m" } },
+             "bots-repo": { "type": "repo-push", "token": { "secret": "r" } } }"#,
+    )
+    .unwrap();
+    api.state.accept(Repo::load(&repo_dir).unwrap());
+    let token = api.token("read").await;
+    let (status, list) = api.get("/v1/connectors", &token).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(
+        list,
+        json!({ "connectors": [
+            { "name": "bots-repo", "type": "repo-push", "ok": true, "problems": {},
+              "last_event_at": null, "reconciled_at": null },
+            { "name": "kuma", "type": "kuma", "ok": true, "problems": {},
+              "last_event_at": null, "reconciled_at": null },
+        ] })
+    );
+    let now = api.state.now();
+    api.state.connectors.fail("kuma", Part::Reconcile, "Kuma's /metrics answers 404");
+    api.state.connectors.reconciled("kuma", now);
+    let repo = api.state.repo();
+    api.state
+        .db
+        .write(move |tx| {
+            let event = codescope_bots_proto::Event {
+                id: "monitor/12/0/t".into(),
+                connector: "kuma".into(),
+                kind: "monitor.down".into(),
+                subject: "kuma:monitor/12".into(),
+                actor: None,
+                to: None,
+                occurred_at: String::new(),
+                title: "web-1 is down".into(),
+                body: String::new(),
+                data: Value::Null,
+            };
+            crate::router::route(tx, &repo, &event, None, now)
+        })
+        .await
+        .unwrap();
+    let (_, list) = api.get("/v1/connectors", &token).await;
+    let kuma = &list["connectors"][1];
+    assert_eq!(kuma["ok"], false);
+    assert_eq!(kuma["problems"], json!({ "reconcile": "Kuma's /metrics answers 404" }));
+    assert_eq!(kuma["last_event_at"], crate::time::rfc3339(now));
+    assert_eq!(kuma["reconciled_at"], crate::time::rfc3339(now));
+    let (status, _) = api.call(Method::GET, "/v1/connectors", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, host) = api.get("/v1/host", &token).await;
+    assert!(host["features"].as_array().unwrap().contains(&json!("connectors")), "{host}");
 }
