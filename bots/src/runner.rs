@@ -25,6 +25,7 @@ use crate::paths::HostPaths;
 use crate::policy::Policy;
 use crate::reads::clip;
 use crate::store::{self, case_ref, wake_ref};
+use crate::sync;
 use crate::time::Millis;
 use crate::wakes::{self, Outcome, Started};
 use crate::written;
@@ -397,10 +398,12 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     };
     let line = instructions::wake_line(wake, &facts);
     let nonce = instructions::nonce()?;
-    let (paths, root, of_bot) = (host.paths.clone(), repo.root.clone(), bot.clone());
-    let prepared =
-        tokio::task::spawn_blocking(move || prepare(&paths, &root, &facts, &of_bot, wake, &nonce))
-            .await??;
+    let (paths, of_bot) = (host.paths.clone(), bot.clone());
+    let (root, served) = (repo.root.clone(), repo.commit.clone());
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare(&paths, &root, served.as_deref(), &facts, &of_bot, wake, &nonce)
+    })
+    .await??;
     let values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
     let policy = Policy::new(&bot, &repo, &values);
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
@@ -486,6 +489,7 @@ fn session_of(conn: &Connection, case: i64, bot: &str) -> Result<Option<String>>
 fn prepare(
     paths: &HostPaths,
     repo_root: &Path,
+    served: Option<&str>,
     facts: &Facts,
     bot: &Bot,
     wake: i64,
@@ -502,7 +506,7 @@ fn prepare(
     let git = Git::new(repo_root);
     let head = git.head()?;
     let home = dir.join("bot");
-    git.export(&head, &format!("bots/{}", bot.id), &home)?;
+    export_bot(&git, served.unwrap_or(&head), &head, &bot.id, &home)?;
     check_tree(
         &home,
         "/bot",
@@ -541,6 +545,36 @@ fn prepare(
         work,
         agent,
     })
+}
+
+fn export_bot(git: &Git, served: &str, head: &str, bot: &str, home: &Path) -> Result<()> {
+    let folder = format!("bots/{bot}/");
+    git.export(served, folder.trim_end_matches('/'), home)?;
+    if served == head {
+        return Ok(());
+    }
+    for path in git.differ(served, head)? {
+        let Some(inside) = path.strip_prefix(&folder).filter(|_| sync::is_memory(&path)) else {
+            continue;
+        };
+        let file = home.join(inside);
+        match git.read(head, &path)? {
+            Some(text) => {
+                if let Some(parent) = file.parent() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+                std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+            }
+            None => match std::fs::remove_file(&file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| format!("removing {}", file.display()));
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(())
 }
 
 fn copy_ssh_files(paths: &HostPaths, into: &Path) -> Result<()> {

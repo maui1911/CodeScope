@@ -47,7 +47,8 @@ pub fn is_policy(path: &str) -> bool {
             .is_some_and(|bot| !bot.is_empty() && !bot.contains('/'))
 }
 
-fn is_memory(path: &str) -> bool {
+/// Whether `path` is a bot's memory: its `MEMORY.md`, or a topic file right in its `memory/`.
+pub fn is_memory(path: &str) -> bool {
     let Some((bot, file)) = path.strip_prefix("bots/").and_then(|p| p.split_once('/')) else {
         return false;
     };
