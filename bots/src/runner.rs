@@ -1,0 +1,760 @@
+//! Runs wakes: starts what the scheduler lets run, prepares each wake's folder, opens its door,
+//! starts its agent through a launcher, reads what the agent says, stops it when it asks or runs
+//! out of time, and ends the wake. See `docs/bots/README.md` §5.3 and §5.10 and
+//! `agent-backends.md` §2.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, params};
+use serde_json::json;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::api::AppState;
+use crate::cases;
+use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
+use crate::config::Bot;
+use crate::door;
+use crate::git::Git;
+use crate::instructions::{self, Facts};
+use crate::paths::HostPaths;
+use crate::policy::Policy;
+use crate::reads::clip;
+use crate::store::{self, case_ref, wake_ref};
+use crate::time::Millis;
+use crate::wakes::{self, Outcome, Started};
+use crate::written;
+
+/// The longest stream-json line the host reads; a longer one, a tool's whole output, is skipped.
+pub const MAX_LINE: usize = 8 << 20;
+
+/// What `/work` may not hold at any depth: what an agent CLI loads by itself, and a git folder,
+/// whose config can run commands.
+pub const NOT_IN_WORK: [&str; 7] = [
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    ".claude",
+    ".mcp.json",
+    ".codex",
+    ".git",
+];
+
+const STDERR_KEPT: usize = 4_096;
+const REASON_MAX: usize = 600;
+const MESSAGE_MAX: usize = 20_000;
+const TICK: Duration = Duration::from_secs(1);
+
+/// Starts a wake's agent inside its sandbox.
+pub trait Launcher: Send + Sync {
+    /// Starts the agent of `wake` with `invocation`; the sandbox mounts the wake's folders.
+    fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent>;
+
+    /// Stops every sandbox a host that stopped left running.
+    fn stop_leftovers(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A wake's folders on the host, as its sandbox mounts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// Row id; `w_<id>` outside.
+    pub wake: i64,
+    /// The case.
+    pub case: i64,
+    /// The bot.
+    pub bot: String,
+    /// `/wake`: the instructions, the MCP configuration and the socket.
+    pub dir: PathBuf,
+    /// `/bot`: the bot's folder, exported from the commit the host follows.
+    pub home: PathBuf,
+    /// `/work`: the case's scratch folder.
+    pub work: PathBuf,
+    /// `/agent`: the agent CLI's own folder for the bot.
+    pub agent: PathBuf,
+}
+
+/// How the host stops an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// SIGINT: the agent ends its turn.
+    Interrupt,
+    /// SIGTERM: the agent ends now.
+    Terminate,
+}
+
+/// How an agent's process ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exit {
+    /// Its exit code; none when a signal ended it.
+    pub code: Option<i32>,
+    /// The last of what it wrote to stderr.
+    pub stderr: String,
+}
+
+/// A running agent: its stdout by line, its end, and how to stop it.
+pub struct Agent {
+    lines: mpsc::Receiver<String>,
+    exit: oneshot::Receiver<Exit>,
+    stop: Box<dyn Fn(Stop) + Send + Sync>,
+}
+
+impl Agent {
+    /// An agent that is not a process of the host's: lines and the end come from its owner.
+    pub fn new(
+        lines: mpsc::Receiver<String>,
+        exit: oneshot::Receiver<Exit>,
+        stop: impl Fn(Stop) + Send + Sync + 'static,
+    ) -> Self {
+        Agent {
+            lines,
+            exit,
+            stop: Box::new(stop),
+        }
+    }
+
+    /// Starts `command` with its output read by the host; `stop` signals the process by its id.
+    pub fn spawn(
+        mut command: tokio::process::Command,
+        stop: impl Fn(u32, Stop) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().context("starting the agent")?;
+        let pid = child.id().context("the agent has no process id")?;
+        let stdout = child.stdout.take().context("the agent's stdout")?;
+        let stderr = child.stderr.take().context("the agent's stderr")?;
+        let (lines_to, lines) = mpsc::channel(64);
+        let (exit_to, exit) = oneshot::channel();
+        tokio::spawn(read_lines(stdout, lines_to));
+        tokio::spawn(async move {
+            let tail = tokio::spawn(read_tail(stderr));
+            let status = child.wait().await;
+            let stderr = tail.await.unwrap_or_default();
+            let code = status.ok().and_then(|s| s.code());
+            let _ = exit_to.send(Exit { code, stderr });
+        });
+        Ok(Agent::new(lines, exit, move |how| stop(pid, how)))
+    }
+}
+
+/// Sends the process `pid` the signal for `how`, with `kill`.
+#[cfg(unix)]
+pub fn signal(pid: u32, how: Stop) {
+    let name = match how {
+        Stop::Interrupt => "INT",
+        Stop::Terminate => "TERM",
+    };
+    let sent = std::process::Command::new("kill")
+        .args(["-s", name, &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !sent.is_ok_and(|s| s.success()) {
+        eprintln!("codescope-bots: could not send SIG{name} to the agent, process {pid}");
+    }
+}
+
+async fn read_lines(reader: impl AsyncRead + Unpin, to: mpsc::Sender<String>) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let limit = MAX_LINE as u64 + 1;
+        match (&mut reader).take(limit).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if !line.ends_with(b"\n") && line.len() > MAX_LINE {
+            if !skip_line(&mut reader).await {
+                return;
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+        if to.send(text).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn skip_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> bool {
+    let mut rest = Vec::new();
+    loop {
+        rest.clear();
+        match (&mut *reader)
+            .take(MAX_LINE as u64)
+            .read_until(b'\n', &mut rest)
+            .await
+        {
+            Ok(0) | Err(_) => return false,
+            Ok(_) if rest.ends_with(b"\n") => return true,
+            Ok(_) => {}
+        }
+    }
+}
+
+async fn read_tail(mut reader: impl AsyncRead + Unpin) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4_096];
+    while let Ok(read) = reader.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..read]);
+        if kept.len() > STDERR_KEPT {
+            kept.drain(..kept.len() - STDERR_KEPT);
+        }
+    }
+    String::from_utf8_lossy(&kept).trim().to_string()
+}
+
+/// What the runner needs of the host.
+#[derive(Clone)]
+pub struct Host {
+    /// The server's state: the database, the bots repo, the clock.
+    pub state: AppState,
+    /// The host's folders.
+    pub paths: HostPaths,
+    /// What starts a wake's agent.
+    pub launcher: Arc<dyn Launcher>,
+    /// How long a minute of a bot's `wake_minutes` lasts; one minute, shorter in tests.
+    pub minute: Duration,
+}
+
+impl Host {
+    fn grace(&self) -> Duration {
+        self.minute / 2
+    }
+
+    fn retrying_for(&self) -> Duration {
+        self.minute * 2
+    }
+}
+
+/// Starts the wakes the scheduler lets run, each in a task of its own, until the task is
+/// dropped.
+pub async fn serve_wakes(host: Host) {
+    let mut tick = tokio::time::interval(TICK);
+    loop {
+        tick.tick().await;
+        loop {
+            let repo = host.state.repo.clone();
+            let now = host.state.now();
+            let next = host
+                .state
+                .db
+                .write(move |tx| wakes::start_next(tx, &repo, &|_| true, now))
+                .await;
+            match next {
+                Ok(Some(started)) => {
+                    let host = host.clone();
+                    tokio::spawn(async move {
+                        let wake = started.wake;
+                        if let Err(error) = run(&host, started).await {
+                            eprintln!("codescope-bots: {}: {error:#}", wake_ref(wake));
+                        }
+                    });
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("codescope-bots: starting a wake: {error:#}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Runs one started wake to its end and records how it ended.
+pub async fn run(host: &Host, started: Started) -> Result<()> {
+    let ended = match drive(host, &started).await {
+        Ok(ended) => ended,
+        Err(error) => Ended::failed(format!("{error:#}")),
+    };
+    let now = host.state.now();
+    let (wake, case, bot) = (started.wake, started.case, started.bot.clone());
+    host.state
+        .db
+        .write(move |tx| record_end(tx, wake, case, &bot, &ended, now))
+        .await?;
+    let dir = host.paths.wake_dir(&wake_ref(started.wake));
+    match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("codescope-bots: removing {}: {error}", dir.display());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Ended {
+    outcome: Outcome,
+    message: Option<String>,
+    forget_session: bool,
+}
+
+impl Ended {
+    fn failed(why: String) -> Self {
+        Ended {
+            outcome: Outcome::Failed(clip(&why, REASON_MAX)),
+            message: None,
+            forget_session: false,
+        }
+    }
+}
+
+async fn drive(host: &Host, started: &Started) -> Result<Ended> {
+    let repo = host.state.repo.clone();
+    let Some(bot) = repo.bots.get(&started.bot).cloned() else {
+        bail!("{} is no longer in the bots repo", started.bot);
+    };
+    if bot.config.backend.agent != BACKEND {
+        bail!(
+            "the {:?} backend cannot run wakes yet; only {BACKEND:?} can",
+            bot.config.backend.agent
+        );
+    }
+    let secrets = read_secrets(&host.paths.secrets_dir())?;
+    let Some(token) = secrets
+        .iter()
+        .find(|(name, _)| name == claude::TOKEN_SECRET)
+        .map(|(_, value)| value.clone())
+    else {
+        bail!(
+            "the host has no Claude token: put the one `claude setup-token` prints in {}",
+            host.paths
+                .secrets_dir()
+                .join(claude::TOKEN_SECRET)
+                .display()
+        );
+    };
+    let (wake, case) = (started.wake, started.case);
+    let events = started.events.clone();
+    let bot_id = bot.id.clone();
+    let (facts, known) = host
+        .state
+        .db
+        .read(move |conn| {
+            let facts = instructions::facts(conn, wake, case, &events)?;
+            Ok((facts, session_of(conn, case, &bot_id)?))
+        })
+        .await?;
+    let session = match known {
+        Some(id) => Session::Resume(id),
+        None => Session::New(claude::new_session()?),
+    };
+    let line = instructions::wake_line(wake, &facts);
+    let nonce = instructions::nonce()?;
+    let (paths, root, of_bot) = (host.paths.clone(), repo.root.clone(), bot.clone());
+    let prepared =
+        tokio::task::spawn_blocking(move || prepare(&paths, &root, &facts, &of_bot, wake, &nonce))
+            .await??;
+    let values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
+    let policy = Policy::new(&bot, &repo, &values);
+    let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
+    let _door = open_door(host, &prepared, door_wake.clone())?;
+    let invocation = claude::invocation(&session, bot.config.budgets.turns, &line, &token);
+    let agent = host.launcher.launch(&prepared, &invocation)?;
+    let budget = host.minute * bot.config.budgets.wake_minutes;
+    Ok(watch(host, agent, &door_wake, budget, &session, &prepared).await)
+}
+
+#[cfg(unix)]
+fn open_door(host: &Host, prepared: &Prepared, wake: Arc<door::Wake>) -> Result<door::Door> {
+    door::open(&prepared.dir.join("host.sock"), host.state.clone(), wake)
+}
+
+#[cfg(not(unix))]
+struct NoDoor;
+
+#[cfg(not(unix))]
+fn open_door(_host: &Host, _prepared: &Prepared, _wake: Arc<door::Wake>) -> Result<NoDoor> {
+    bail!("a wake's door is a Unix socket, so wakes run on Linux only")
+}
+
+fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut secrets = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let value = std::fs::read_to_string(entry.path())
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        let value = value.trim();
+        if !value.is_empty() {
+            secrets.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                value.to_string(),
+            ));
+        }
+    }
+    secrets.sort();
+    Ok(secrets)
+}
+
+fn session_of(conn: &Connection, case: i64, bot: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT session_id FROM sessions WHERE case_id = ?1 AND bot = ?2 AND backend = ?3",
+            params![case, bot, BACKEND],
+            |row| row.get(0),
+        )
+        .ok())
+}
+
+fn prepare(
+    paths: &HostPaths,
+    repo_root: &Path,
+    facts: &Facts,
+    bot: &Bot,
+    wake: i64,
+    nonce: &str,
+) -> Result<Prepared> {
+    let dir = paths.wake_dir(&wake_ref(wake));
+    match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("clearing {}", dir.display()));
+        }
+        _ => {}
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let git = Git::new(repo_root);
+    let head = git.head()?;
+    let home = dir.join("bot");
+    git.export(&head, &format!("bots/{}", bot.id), &home)?;
+    let soul = read_if_there(&home.join("SOUL.md"))?;
+    let memory = read_if_there(&home.join("MEMORY.md"))?;
+    let text = instructions::compose(
+        &instructions::Wake {
+            wake,
+            name: &bot.config.name,
+            nonce,
+            soul: &soul,
+            memory: &memory,
+        },
+        facts,
+    );
+    std::fs::write(dir.join("instructions.md"), text)?;
+    std::fs::write(dir.join("mcp.json"), claude::mcp_config())?;
+    let work = paths.work_dir(&case_ref(facts.case.id));
+    std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+    check_work(&work)?;
+    let agent = paths.agent_dir(BACKEND, &bot.id);
+    std::fs::create_dir_all(&agent).with_context(|| format!("creating {}", agent.display()))?;
+    check_agent(&agent)?;
+    Ok(Prepared {
+        wake,
+        case: facts.case.id,
+        bot: bot.id.clone(),
+        dir,
+        home,
+        work,
+        agent,
+    })
+}
+
+fn read_if_there(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Refuses a `/work` that holds, at any depth, a name of [`NOT_IN_WORK`], in any case.
+pub fn check_work(work: &Path) -> Result<()> {
+    let mut folders = vec![work.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in
+            std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if NOT_IN_WORK.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                let inside = entry.path();
+                let shown = inside.strip_prefix(work).unwrap_or(&inside);
+                bail!(
+                    "/work/{} is there, which an agent would load or git would run; the host \
+                     starts no wake on this case until it is gone",
+                    shown.display()
+                );
+            }
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the bot's agent `settings.json` when it is missing, and refuses a folder whose
+/// settings changed or that holds what Claude Code would load by itself.
+pub fn check_agent(agent: &Path) -> Result<()> {
+    let settings = agent.join("settings.json");
+    match std::fs::read_to_string(&settings) {
+        Ok(text) if text == claude::SETTINGS => {}
+        Ok(_) => bail!(
+            "{} is not what the host wrote; the host starts no wake of this bot until it is",
+            settings.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::write(&settings, claude::SETTINGS)?;
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", settings.display())),
+    }
+    for name in claude::LOADED {
+        if agent.join(name).exists() {
+            bail!(
+                "{} is there, which Claude Code would load by itself; the host starts no wake of \
+                 this bot until it is gone",
+                agent.join(name).display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Asked,
+    Overran,
+    SignedOut,
+    NoHostTools,
+    KeptRetrying,
+}
+
+struct Stopping {
+    why: Option<Why>,
+    armed: bool,
+}
+
+impl Stopping {
+    fn begin(
+        &mut self,
+        reason: Why,
+        stop: &(dyn Fn(Stop) + Send + Sync),
+        grace: std::pin::Pin<&mut tokio::time::Sleep>,
+        after: Duration,
+    ) {
+        if self.why.is_none() {
+            self.why = Some(reason);
+            stop(Stop::Interrupt);
+            grace.reset(tokio::time::Instant::now() + after);
+            self.armed = true;
+        }
+    }
+}
+
+async fn watch(
+    host: &Host,
+    mut agent: Agent,
+    wake: &door::Wake,
+    budget: Duration,
+    session: &Session,
+    prepared: &Prepared,
+) -> Ended {
+    let deadline = tokio::time::sleep(budget);
+    let grace = tokio::time::sleep(budget);
+    tokio::pin!(deadline, grace);
+    let mut stopping = Stopping {
+        why: None,
+        armed: false,
+    };
+    let mut ending: Option<Ending> = None;
+    let mut retrying_since: Option<tokio::time::Instant> = None;
+    loop {
+        let calm = stopping.why.is_none();
+        let armed = stopping.armed;
+        let why = tokio::select! {
+            line = agent.lines.recv() => {
+                let Some(line) = line else { break };
+                let mut why = None;
+                for said in claude::parse(&line) {
+                    match said {
+                        Said::Started { session: id, host: connected } => {
+                            if !connected {
+                                why = Some(Why::NoHostTools);
+                            } else if matches!(session, Session::New(_)) {
+                                keep_session(host, prepared, &id).await;
+                            }
+                        }
+                        Said::Text(_) | Said::Call { .. } => retrying_since = None,
+                        Said::Retrying { category } if category == "authentication_failed" => {
+                            why = Some(Why::SignedOut);
+                        }
+                        Said::Retrying { .. } => {
+                            let since =
+                                *retrying_since.get_or_insert_with(tokio::time::Instant::now);
+                            if since.elapsed() >= host.retrying_for() {
+                                why = Some(Why::KeptRetrying);
+                            }
+                        }
+                        Said::Result(result) => ending = Some(result),
+                    }
+                }
+                why
+            }
+            () = &mut deadline, if calm => Some(Why::Overran),
+            () = wake.asked.notified(), if calm => Some(Why::Asked),
+            () = &mut grace, if armed => {
+                (agent.stop)(Stop::Terminate);
+                stopping.armed = false;
+                None
+            }
+        };
+        if let Some(why) = why {
+            stopping.begin(why, &*agent.stop, grace.as_mut(), host.grace());
+        }
+    }
+    let exit = match tokio::time::timeout(host.grace(), &mut agent.exit).await {
+        Ok(exit) => exit.unwrap_or_default(),
+        Err(_) => {
+            (agent.stop)(Stop::Terminate);
+            agent.exit.await.unwrap_or_default()
+        }
+    };
+    decide(stopping.why, ending, &exit)
+}
+
+async fn keep_session(host: &Host, prepared: &Prepared, id: &str) {
+    let (case, bot, id) = (prepared.case, prepared.bot.clone(), id.to_string());
+    let now = host.state.now();
+    let kept = host
+        .state
+        .db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO sessions (case_id, bot, backend, session_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![case, bot, BACKEND, id, now],
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(error) = kept {
+        eprintln!(
+            "codescope-bots: keeping the session of {}: {error:#}",
+            wake_ref(prepared.wake)
+        );
+    }
+}
+
+fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
+    let failed = Ended::failed;
+    match why {
+        Some(Why::Asked) => {
+            return Ended {
+                outcome: Outcome::Done,
+                message: None,
+                forget_session: false,
+            };
+        }
+        Some(Why::Overran) => {
+            return Ended {
+                outcome: Outcome::Overran,
+                message: None,
+                forget_session: false,
+            };
+        }
+        Some(Why::SignedOut) => {
+            return failed(format!(
+                "Claude Code is signed out; put a new token from `claude setup-token` in the \
+                 host's secret {}",
+                claude::TOKEN_SECRET
+            ));
+        }
+        Some(Why::NoHostTools) => return failed("the host's tools did not connect".into()),
+        Some(Why::KeptRetrying) => return failed("the API kept failing; the host stopped".into()),
+        None => {}
+    }
+    let lost = |text: &str| text.contains("No conversation found");
+    let Some(ending) = ending else {
+        let code = exit.code.map_or("a signal".to_string(), |c| c.to_string());
+        let mut ended = failed(format!(
+            "the agent ended without a result, with {code}: {}",
+            clip(&exit.stderr, 400)
+        ));
+        ended.forget_session = lost(&exit.stderr);
+        return ended;
+    };
+    if ending.hit_a_limit() {
+        return failed(format!("a plan limit: {}", clip(&ending.text, 300)));
+    }
+    if ending.subtype == "error_max_turns" {
+        return Ended {
+            outcome: Outcome::Overran,
+            message: None,
+            forget_session: false,
+        };
+    }
+    if ending.is_error || ending.subtype != "success" {
+        let mut ended = failed(format!("{}: {}", ending.subtype, clip(&ending.text, 300)));
+        ended.forget_session = lost(&ending.text) || lost(&exit.stderr);
+        return ended;
+    }
+    let text = ending.text.trim();
+    let quiet = text.is_empty() || text.lines().last().is_some_and(|l| l.trim() == "NO_REPLY");
+    Ended {
+        outcome: Outcome::Done,
+        message: (!quiet).then(|| text.to_string()),
+        forget_session: false,
+    }
+}
+
+fn record_end(
+    conn: &Connection,
+    wake: i64,
+    case: i64,
+    bot: &str,
+    ended: &Ended,
+    now: Millis,
+) -> Result<()> {
+    if ended.forget_session {
+        conn.execute(
+            "DELETE FROM sessions WHERE case_id = ?1 AND bot = ?2 AND backend = ?3",
+            params![case, bot, BACKEND],
+        )?;
+    }
+    if let Some(text) = &ended.message {
+        match written::message(text, "The last message", MESSAGE_MAX) {
+            Ok(()) => {
+                cases::timeline(
+                    conn,
+                    case,
+                    "message",
+                    json!({ "from": bot, "channel": "codescope", "text": text,
+                            "wake": wake_ref(wake), "last": true }),
+                    now,
+                )?;
+            }
+            Err(why) => {
+                store::log(
+                    conn,
+                    now,
+                    "wake.message_refused",
+                    json!({ "wake": wake_ref(wake), "case": case_ref(case), "bot": bot,
+                            "reason": clip(&why, REASON_MAX) }),
+                )?;
+            }
+        }
+    }
+    wakes::finish(conn, wake, &ended.outcome, now)
+}
+
+#[cfg(all(test, unix))]
+mod tests;

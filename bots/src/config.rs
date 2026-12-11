@@ -206,6 +206,9 @@ pub struct Budgets {
     /// Wakes of this bot that run at once, on different cases; default 1.
     #[serde(default = "default_parallel_wakes")]
     pub parallel_wakes: usize,
+    /// The agent's turns in one wake; default 40.
+    #[serde(default = "default_turns")]
+    pub turns: u32,
 }
 
 impl Default for Budgets {
@@ -214,6 +217,7 @@ impl Default for Budgets {
             wake_minutes: default_wake_minutes(),
             wakes_per_hour: default_wakes_per_hour(),
             parallel_wakes: default_parallel_wakes(),
+            turns: default_turns(),
         }
     }
 }
@@ -228,6 +232,10 @@ fn default_wakes_per_hour() -> u32 {
 
 fn default_parallel_wakes() -> usize {
     1
+}
+
+fn default_turns() -> u32 {
+    40
 }
 
 /// One entry of a bot's `watches.json`.
@@ -443,6 +451,9 @@ fn load_bot(id: &str, dir: &Path, backends: &[&str]) -> Result<Bot> {
     let config: BotConfig = read_json(&dir.join("bot.json"))?;
     if config.budgets.parallel_wakes == 0 {
         bail!("bots/{id}/bot.json: budgets.parallel_wakes must be at least 1");
+    }
+    if config.budgets.turns == 0 || config.budgets.wake_minutes == 0 {
+        bail!("bots/{id}/bot.json: budgets.turns and budgets.wake_minutes must be at least 1");
     }
     let named = std::iter::once(&config.backend.agent).chain(config.backend.fallback.as_ref());
     for backend in named {
