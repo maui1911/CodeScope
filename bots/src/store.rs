@@ -152,6 +152,20 @@ CREATE TABLE host_calls (
     UNIQUE (wake_id, call_id)
 );
 "#,
+    r#"
+CREATE TABLE memory_pending (
+    id      INTEGER PRIMARY KEY,
+    bot     TEXT NOT NULL,
+    case_id INTEGER NOT NULL REFERENCES cases (id),
+    wake_id INTEGER NOT NULL REFERENCES wakes (id),
+    change  TEXT NOT NULL,
+    file    TEXT NOT NULL,
+    fact    TEXT NOT NULL,
+    status  TEXT NOT NULL,
+    at      INTEGER NOT NULL
+);
+CREATE INDEX memory_pending_by_bot ON memory_pending (bot, status);
+"#,
 ];
 
 /// The host's open database.
