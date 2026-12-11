@@ -359,10 +359,30 @@ bots/                         the bots repo
 Secrets are never in the repo. `connectors.json` names them
 (`"password": {"secret": "mailbox-support"}`) and the host reads them
 from its secret store: a root-only file or systemd credentials, chosen
-at install.
+at install. A secret's name is a plain file name there, and no
+connector may name one of the host's own (`claude-oauth-token`,
+`bots-repo-key`, `bot-reader-key`), so a commit cannot have the host
+send its Claude token to an address of the commit's choosing.
 
-`host.json` names the host (`name`), the most wakes that run at once
-(`max_wakes`, default 2), how long the audit log keeps (`audit_days`,
+`connectors.json` keys each connector by its name, which starts the
+subjects of its events and the path its service posts to
+(`/hooks/<name>`), with its `type`: `kuma`, `webhook` or `repo-push`
+([connectors.md §5](connectors.md#5-generic-webhook) and
+[§6](connectors.md#6-uptime-kuma)). A name takes lowercase letters,
+digits and `-`, and is not `host` or `codescope`.
+
+```json
+{ "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
+            "token": { "secret": "kuma-hook" },
+            "metrics_key": { "secret": "kuma-metrics" } },
+  "bots-repo": { "type": "repo-push",
+                 "signature": { "secret": "bots-repo-hook" } } }
+```
+
+`host.json` names the host (`name`), where hooks are heard besides the
+API's port (`hooks.listen`, a private address, read at start;
+[host-api.md §1](host-api.md#1-transport)), the most wakes that run at
+once (`max_wakes`, default 2), how long the audit log keeps (`audit_days`,
 default 365), and the backends a bot can choose: `claude` (Claude Code
 on the owner's subscription), `claude-api` (the same CLI on an API key)
 and, once it qualifies, `codex`. A bot may name only backends listed
@@ -437,7 +457,8 @@ the clone's own config names for it (`origin` by default), so
 `git clone -b <branch>` chooses it (`main` by default).
 
 - It fetches every minute, right after a commit of its own or an answer
-  to an ask, or when the remote's push webhook says so, and
+  to an ask, or when the remote's push webhook says so (a `repo-push`
+  hook, [connectors.md §5](connectors.md#5-generic-webhook)), and
   fast-forwards. A wake gets the bot's folder at the commit whose
   configuration the host serves, with the bot's memory files as they
   are at `HEAD`: the host exports them into the wake's directory. A file
@@ -981,7 +1002,7 @@ Phase 0 is built as a stack of pull requests, each on the one before:
       Code's command line and stream, and the watchdog (#623);
    5. the container per wake: the launcher, the egress proxy and its
       relay, and the runtime image (#624).
-4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host)):
+4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host), #625):
    fetching and fast-forwarding, pushing the host's commits, rebasing
    them when the remote moved on, keeping both sides' lines when a
    memory file was appended to on both, an ask on the host case for any
@@ -989,7 +1010,8 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    host case. The host reads its configuration again from each new
    commit, and keeps the last one it accepted when a file is refused.
 5. The connectors: the generic webhook, and Uptime Kuma with reconcile;
-   the bots repo's push webhook as a reason to fetch at once.
+   the bots repo's push webhook as a reason to fetch at once; the hooks'
+   own listener on a private address, and each connector's health.
 6. CodeScope: pairing, the Bots sidebar, a bot's Chat and Cases, and
    the Control room.
 7. Sentinel.

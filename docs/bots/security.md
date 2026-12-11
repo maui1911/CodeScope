@@ -21,7 +21,9 @@ below names the part of the host that enforces it.
   account taken over.
 - **A connector turned against you.** A leaked webhook URL, a ticket
   system user who should not have access, a connector program that
-  misbehaves.
+  misbehaves. A hook takes nothing without its token or signature,
+  compared in constant time; its listener binds a private address only,
+  and serves nothing but the hooks.
 
 Not defended: someone with root on the bot host's server. That game is
 over before the host starts.
@@ -435,7 +437,11 @@ independent locks on the same door.
 
 - Stored by the host: a root-only file or systemd credentials, decided
   at install. Referenced by name from `connectors.json` and
-  `actions.json`.
+  `actions.json`. A name there is a plain file name in the store, and
+  never one of the host's own secrets (the Claude token, the bots repo's
+  deploy key, the reader key): a connector sends its secrets to the
+  address its config names, so a commit naming the Claude token as
+  Kuma's metrics key would hand it to whoever that address is.
 - Given only to what needs them: a connector gets its secrets in
   `initialize` ([connectors.md §2](connectors.md#2-the-protocol)), a
   runner as an environment variable or a file descriptor; never on a
@@ -505,6 +511,13 @@ ships the stubs that attack what it builds.
   host shows every such change on the host case
   ([README §4.4](README.md#44-the-bots-repo-on-the-host)); protecting
   the branch is the Git host's job.
+- **A hook's token crosses the private network in the clear.** The hooks'
+  own listener speaks plain HTTP, because a monitor on the same network
+  should not need a proxy to post. Its address must be private, but
+  anyone on that network who can read the traffic can replay a bearer
+  token; a signature cannot be reused for another body. Put a proxy
+  with TLS in front, and post to the API's port through it, where the
+  network is not yours alone.
 - **A stolen device reads.** Scopes and the PIN protect approvals; a
   stolen device token still reads every case until it is revoked.
 - **Signal and WhatsApp bridges** run outside their vendors' official

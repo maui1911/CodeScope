@@ -16,13 +16,30 @@ sides.
   CodeScope says it needs updating instead of failing to read a case.
 - TLS comes from the host itself (a certificate path in `host.json`) or
   from a reverse proxy in front of it. Plain HTTP is accepted only on
-  loopback, for development. Until the host serves TLS itself it listens
-  on `127.0.0.1` only, so a proxy, a tunnel or an SSH forward on the
-  same machine is how another machine reaches it.
+  loopback, for development, and for the hooks on a private address
+  (below). Until the host serves TLS itself the API listens on
+  `127.0.0.1` only, so a proxy, a tunnel or an SSH forward on the same
+  machine is how another machine reaches it.
 - The host listens on a private address by default, on a port that
   moves with its dev slot ([README §4.2](README.md#42-crates)).
   Connectors that need a public webhook (WhatsApp) get their own path
   behind the proxy; the API does not have to be public for that.
+- **Hooks.** What a connector's service posts goes to `POST
+  /hooks/<name>`, the connector's name in `connectors.json`
+  ([connectors.md §5](connectors.md#5-generic-webhook)). That path is
+  part of the API's port, for a proxy, and `host.json` can have the host
+  serve it alone on a second address too: `"hooks": { "listen":
+  "10.0.0.5:7342" }`, read when the host starts. That address must be
+  private — loopback, 10/8, 172.16/12, 192.168/16, 100.64/10 (Tailscale)
+  or fc00::/7 — and serves nothing but the hooks, in plain HTTP, so a
+  monitor on the same network can post without a proxy while every
+  device route stays on loopback. A body is at most 1 MiB. A hook
+  answers 404 for a name `connectors.json` lacks, 401 without its token
+  or signature, 503 while the secret store lacks a key it needs, 422
+  with why for a body its connector cannot read, 202 for the bots
+  repo's push hook, and else 200 with `{"stored": true}`, or `false`
+  for a second delivery. While the address cannot be bound, the host
+  logs `hooks.off` and tries again every minute.
 
 ## 2. Pairing and devices
 
@@ -94,7 +111,7 @@ POST /v1/pair
 | `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for a proposal, the hash shown, so an approval can only be of what was shown, and the PIN for `irreversible` |
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of a proposal, such as a reply with one sentence changed. The host makes it a new proposal on the same ask, with its own hash, and the next answer approves that one |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
-| `GET /v1/connectors` | read | each connector: health, last event, cursor lag, last reconcile |
+| `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook` or `reconcile`), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
 | `GET /v1/usage` | read | the governor's view: plan windows, the bots' estimated share, what is held back |
 | `GET /v1/log?after=` | read | the audit log, paged |
 
@@ -106,7 +123,7 @@ change nothing answer 204.
 The table is the whole API; a host serves what its `features` list
 names. Phase 0 serves the host, bots with pause and resume, cases with
 messages, resolve and reopen, asks and answers without a proposal,
-wakes, the log and the stream. Files, memory, proposals, connectors,
+wakes, connectors, the log and the stream. Files, memory, proposals,
 usage, hand-off and attachments on a message come with the phases that
 need them; a request for them is a `not_found`, and a message with
 `attachments` a `bad_request`.
@@ -153,6 +170,9 @@ The host sends every change as one message:
 | `repo.sync_stopped` | syncing stopped at a commit the host cannot put on top of the remote's: the `commit`, its first line (`title`), `why`, and the `ask` on the host case that holds the sync until it is answered |
 | `repo.sync_off`, `repo.sync_failed`, `repo.sync_resumed` | the bots repo does not sync, and why: the clone follows nothing (`off`), or a fetch or a push failed; once per reason, and tried again every minute. `resumed` when a round works again |
 | `repo.loaded`, `repo.refused` | the host serves the configuration at a commit, or refuses the one at `HEAD` and keeps the one it had (`kept`), with why, the host's secrets left out |
+| `hooks.on`, `hooks.off` | the host serves the hooks on `host.json`'s `hooks.listen`, or cannot bind it, and why; it tries again every minute |
+| `connector.failing`, `connector.ok` | a connector has a problem on a part, `hook` (a key the secret store lacks) or `reconcile` (its service cannot be read), with why; once per reason, and `ok` when the part works again |
+| `connector.reconciled` | a reconcile found what the connector's service says and the host had not heard: the subjects it `reported` as synthetic events; a reconcile that finds nothing new is not logged |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
@@ -287,7 +307,7 @@ the database file (0600).
 | `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
 | `actions` | intent, then result; idempotency key | intent insert, result update once |
 | `outbox` | messages and idempotent actions owed to connectors, until acknowledged | insert, mark sent |
-| `cursors` | each pull connector's last acknowledged position; each push connector's last reconcile | update |
+| `cursors` | each pull connector's last acknowledged position; a push connector keeps no cursor, as its reconcile compares the service with the events the host stored | update |
 | `schedules` | next due time, last run, missed-run state per watch | update |
 | `bot_state` | paused or running, since when | update |
 | `devices` | paired devices: scopes, token hash, PIN hash, last use | insert, revoke |
