@@ -42,7 +42,7 @@ impl Allowed {
         Allowed { entries }
     }
 
-    /// Exactly `entries`: a pattern as `reads::glob` takes it, and a port.
+    /// Exactly `entries`: a pattern as `reads::host_matches` takes it, and a port.
     pub fn only(entries: Vec<(String, u16)>) -> Self {
         Allowed { entries }
     }
@@ -53,7 +53,7 @@ impl Allowed {
             && self
                 .entries
                 .iter()
-                .any(|(pattern, allowed)| *allowed == port && reads::glob(pattern, host))
+                .any(|(pattern, allowed)| *allowed == port && reads::host_matches(pattern, host))
     }
 }
 
@@ -238,6 +238,8 @@ mod tests {
         assert!(!allowed.allows("example.org", 443));
         assert!(!allowed.allows("API.anthropic.com", 443));
         assert!(!allowed.allows("[::1]", 443));
+        assert!(!allowed.allows("web-1.attacker.example", 22));
+        assert!(!allowed.allows("a.status.example.com", 443));
     }
 
     #[test]
