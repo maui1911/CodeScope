@@ -282,12 +282,6 @@ pub async fn run(host: &Host, started: Started) -> Result<()> {
         Ok(ended) => ended,
         Err(error) => Ended::failed(format!("{error:#}")),
     };
-    let now = host.state.now();
-    let (wake, case, bot) = (started.wake, started.case, started.bot.clone());
-    host.state
-        .db
-        .write(move |tx| record_end(tx, wake, case, &bot, &ended, now))
-        .await?;
     let dir = host.paths.wake_dir(&wake_ref(started.wake));
     match std::fs::remove_dir_all(&dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -295,7 +289,12 @@ pub async fn run(host: &Host, started: Started) -> Result<()> {
         }
         _ => {}
     }
-    Ok(())
+    let now = host.state.now();
+    let (wake, case, bot) = (started.wake, started.case, started.bot.clone());
+    host.state
+        .db
+        .write(move |tx| record_end(tx, wake, case, &bot, &ended, now))
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq)]
