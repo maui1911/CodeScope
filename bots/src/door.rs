@@ -146,7 +146,7 @@ impl Wake {
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
         let asking = name == "ask";
-        let repo = state.repo.clone();
+        let repo = state.repo();
         let ran = state
             .db
             .write(move |tx| {

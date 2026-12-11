@@ -118,7 +118,7 @@ async fn run_wakes(
         return wakes_off(&state, "wakes run on Linux only".into()).await;
     }
     let id = state.db.write(|tx| devices::host_id(tx)).await;
-    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo.host));
+    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo().host));
     let launcher: Arc<dyn Launcher> = match docker {
         Ok(docker) => Arc::new(docker),
         Err(error) => return wakes_off(&state, format!("{error:#}")).await,

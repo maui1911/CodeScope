@@ -267,7 +267,7 @@ pub async fn serve_wakes(host: Host, until: impl Future<Output = ()>) {
             Some(_) = running.join_next(), if !running.is_empty() => continue,
         }
         loop {
-            let repo = host.state.repo.clone();
+            let repo = host.state.repo();
             let now = host.state.now();
             let next = host
                 .state
@@ -355,7 +355,7 @@ impl Ended {
 }
 
 async fn drive(host: &Host, started: &Started) -> Result<Ended> {
-    let repo = host.state.repo.clone();
+    let repo = host.state.repo();
     let Some(bot) = repo.bots.get(&started.bot).cloned() else {
         bail!("{} is no longer in the bots repo", started.bot);
     };
