@@ -120,8 +120,9 @@ run on a subscription. Without `--bare`, Claude Code loads `CLAUDE.md`
 (and `AGENTS.md` when there is no `CLAUDE.md`) from the working directory
 and above, and a `CLAUDE.md` in a subdirectory as soon as the agent reads
 a file there. So the host guarantees there is none: the home is
-read-only and its export holds none, and in `/work` the hook refuses to
-write one and the host checks before every wake
+read-only and a wake whose export holds one fails, naming the file, and
+in `/work` the hook refuses to write one and the host checks before
+every wake
 ([security.md R1](security.md#r1--nothing-the-bot-wrote-decides-what-the-host-runs)).
 
 ### 2.2 Environment

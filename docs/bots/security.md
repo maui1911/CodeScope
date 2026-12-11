@@ -58,9 +58,9 @@ being a diff and started being an action in the world.
 - Its one writable directory, `/work`, may not hold anything an agent
   CLI loads by itself — `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
   `.claude/`, `.mcp.json`, `.codex/` — nor a `.git/`, whose config can
-  run commands, at any depth: the hook refuses to write those names, and before every wake the host checks `/work` and
-  the agent's config directory and fails a wake that finds one there,
-  naming the file. The wake runs once more, and its second failure asks
+  run commands, at any depth: the hook refuses to write those names, and before every wake the host checks `/work`,
+  the bot's exported home and the agent's config directory and fails a
+  wake that finds one there, naming the file. The wake runs once more, and its second failure asks
   you on the case.
 - Claude Code runs with `--setting-sources user`, auto memory off, and a
   per-bot config directory whose `settings.json` the host checks by hash

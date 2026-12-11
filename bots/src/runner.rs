@@ -31,8 +31,8 @@ use crate::written;
 /// The longest stream-json line the host reads; a longer one, a tool's whole output, is skipped.
 pub const MAX_LINE: usize = 8 << 20;
 
-/// What `/work` may not hold at any depth: what an agent CLI loads by itself, and a git folder,
-/// whose config can run commands.
+/// What `/work` and `/bot` may not hold at any depth: what an agent CLI loads by itself, and a
+/// git folder, whose config can run commands.
 pub const NOT_IN_WORK: [&str; 7] = [
     "CLAUDE.md",
     "CLAUDE.local.md",
@@ -462,6 +462,11 @@ fn prepare(
     let head = git.head()?;
     let home = dir.join("bot");
     git.export(&head, &format!("bots/{}", bot.id), &home)?;
+    check_tree(
+        &home,
+        "/bot",
+        "until it is gone from the bot's folder in the bots repo",
+    )?;
     let soul = read_if_there(&home.join("SOUL.md"))?;
     let memory = read_if_there(&home.join("MEMORY.md"))?;
     let text = instructions::compose(
@@ -503,7 +508,11 @@ fn read_if_there(path: &Path) -> Result<String> {
 
 /// Refuses a `/work` that holds, at any depth, a name of [`NOT_IN_WORK`], in any case.
 pub fn check_work(work: &Path) -> Result<()> {
-    let mut folders = vec![work.to_path_buf()];
+    check_tree(work, "/work", "on this case until it is gone")
+}
+
+fn check_tree(root: &Path, shown_as: &str, until: &str) -> Result<()> {
+    let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in
             std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))?
@@ -512,10 +521,10 @@ pub fn check_work(work: &Path) -> Result<()> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if NOT_IN_WORK.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
                 let inside = entry.path();
-                let shown = inside.strip_prefix(work).unwrap_or(&inside);
+                let shown = inside.strip_prefix(root).unwrap_or(&inside);
                 bail!(
-                    "/work/{} is there, which an agent would load or git would run; the host \
-                     starts no wake on this case until it is gone",
+                    "{shown_as}/{} is there, which an agent would load or git would run; the \
+                     host starts no wake {until}",
                     shown.display()
                 );
             }
