@@ -172,7 +172,7 @@ The host sends every change as one message:
 | `repo.loaded`, `repo.refused` | the host serves the configuration at a commit, or refuses the one at `HEAD` and keeps the one it had (`kept`), with why, the host's secrets left out |
 | `hooks.on`, `hooks.off` | the host serves the hooks on `host.json`'s `hooks.listen`, or cannot bind it, and why; it tries again every minute |
 | `connector.failing`, `connector.ok` | a connector has a problem on a part, `hook` (a key the secret store lacks) or `reconcile` (its service cannot be read), with why; once per reason, and `ok` when the part works again |
-| `connector.reconciled` | a reconcile found what the connector's service says and the host had not heard: the subjects it `reported` as synthetic events; a reconcile that finds nothing new is not logged |
+| `connector.reconciled` | a reconcile found what the connector's service says and the host had not heard: the subjects it `reported` as synthetic events, and how many more it `held` for the next round when it found more than a round reports; a reconcile that finds nothing new is not logged |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |

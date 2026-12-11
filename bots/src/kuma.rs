@@ -25,11 +25,18 @@ pub const RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long Kuma's `/metrics` may take to answer.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// The most of Kuma's `/metrics` the host reads, in bytes.
+pub const METRICS_MAX: usize = 4 * 1024 * 1024;
+
+/// The most synthetic events one reconcile reports; the rest wait for the next round.
+pub const REPORT_MAX: usize = 50;
+
 /// How long the host trusts Kuma's hook over `/metrics`: Kuma sets its gauge only after it has
 /// sent every notification of a beat.
 pub const SETTLE: Millis = 2 * MINUTE;
 
 const NAME_MAX: usize = 100;
+const ID_DIGITS: usize = 18;
 const TEXT_MAX: usize = 4_000;
 const DOWN: &str = "monitor.down";
 const UP: &str = "monitor.up";
@@ -308,7 +315,7 @@ pub async fn monitors(kuma: &Kuma, key: &str) -> Result<Vec<Monitor>> {
         .timeout(PATIENCE)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let response = client
+    let mut response = client
         .get(&url)
         .basic_auth("", Some(key))
         .send()
@@ -320,7 +327,18 @@ pub async fn monitors(kuma: &Kuma, key: &str) -> Result<Vec<Monitor>> {
         401 | 403 => bail!("{url} refuses the metrics key ({})", response.status()),
         _ => bail!("{url} answers {}", response.status()),
     }
-    let text = response.text().await.with_context(|| format!("reading {url}"))?;
+    let too_large = || anyhow::anyhow!("{url} answers with more than 4 MiB");
+    if response.content_length().is_some_and(|length| length > METRICS_MAX as u64) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.with_context(|| format!("reading {url}"))? {
+        if bytes.len() + chunk.len() > METRICS_MAX {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let monitors = parse(&text);
     if monitors.is_empty() && text.lines().any(|line| line.starts_with("monitor_status{")) {
         bail!("{url} names no monitor_id; the host reads Uptime Kuma 2 or later");
@@ -335,7 +353,8 @@ pub fn parse(text: &str) -> Vec<Monitor> {
         .filter(|(name, _, _)| name == "monitor_status")
         .filter_map(|(_, mut labels, value)| {
             let id = labels.remove("monitor_id")?;
-            id.bytes().all(|b| b.is_ascii_digit()).then_some(Monitor {
+            let digits = !id.is_empty() && id.len() <= ID_DIGITS;
+            (digits && id.bytes().all(|b| b.is_ascii_digit())).then_some(Monitor {
                 id,
                 status: value,
                 labels,
@@ -520,16 +539,20 @@ pub async fn reconcile(state: &AppState, secrets: &Path, name: &str, kuma: &Kuma
     let outcome = reconcile_once(state, secrets, name, kuma).await;
     let now = state.now();
     let (kind, data) = match outcome {
-        Ok(reported) => {
+        Ok((reported, held)) => {
             state.connectors.reconciled(name, now);
             if state.connectors.heal(name, Part::Reconcile) {
                 let data = json!({ "connector": name, "part": Part::Reconcile.as_str() });
                 hooks::note(state, "connector.ok", data).await;
             }
-            if reported.is_empty() {
+            if reported.is_empty() && held == 0 {
                 return;
             }
-            ("connector.reconciled", json!({ "connector": name, "reported": reported }))
+            let mut data = json!({ "connector": name, "reported": reported });
+            if held > 0 {
+                data["held"] = json!(held);
+            }
+            ("connector.reconciled", data)
         }
         Err(error) => {
             let why = format!("{error:#}");
@@ -549,7 +572,7 @@ async fn reconcile_once(
     secrets: &Path,
     name: &str,
     kuma: &Kuma,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, usize)> {
     let key = hooks::secret(secrets, &kuma.metrics_key.secret).map_err(anyhow::Error::msg)?;
     let owned = name.to_string();
     let (heard, newest) = state.db.read(move |conn| heard(conn, &owned)).await?;
@@ -562,7 +585,9 @@ async fn reconcile_once(
         .db
         .write(move |tx| {
             let differing = differing(&owned, &monitors, &heard, settled);
-            report(tx, &repo, &owned, &differing, newest, now)
+            let shown = differing.len().min(REPORT_MAX);
+            let reported = report(tx, &repo, &owned, &differing[..shown], newest, now)?;
+            Ok((reported, differing.len() - shown))
         })
         .await
 }

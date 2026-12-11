@@ -365,6 +365,42 @@ async fn a_kuma_that_cannot_be_read_is_failing_once_until_it_can() {
 }
 
 #[tokio::test]
+async fn a_metrics_answer_past_its_size_is_failing_and_read_no_further() {
+    let host = Host::new().await;
+    let line = "monitor_status{monitor_id=\"1\"} 0\n";
+    host.kuma.answer(200, &line.repeat(METRICS_MAX / line.len() + 1));
+    host.reconcile().await;
+    let failing = host.rows("SELECT data FROM log WHERE type = 'connector.failing'").await;
+    assert!(failing[0].contains("with more than 4 MiB"), "{failing:?}");
+    assert!(host.rows("SELECT CAST(id AS TEXT) FROM events").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_round_reports_at_most_its_share_and_the_rest_the_next() {
+    let host = Host::new().await;
+    let down = (1..=REPORT_MAX + 10)
+        .map(|id| format!("monitor_status{{monitor_name=\"m{id}\",monitor_id=\"{id}\"}} 0\n"))
+        .collect::<String>();
+    host.kuma.answer(200, &down);
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT CAST(id AS TEXT) FROM events").await.len(), REPORT_MAX);
+    let reconciled = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
+    assert!(reconciled[0].contains(r#""held":10,"#), "{reconciled:?}");
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT CAST(id AS TEXT) FROM events").await.len(), REPORT_MAX + 10);
+    let reconciled = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
+    assert!(!reconciled[1].contains("held"), "{reconciled:?}");
+}
+
+#[test]
+fn a_monitor_id_past_eighteen_digits_is_no_monitor() {
+    let text = "monitor_status{monitor_id=\"1234567890123456789\"} 0\n\
+                monitor_status{monitor_id=\"123456789012345678\"} 0\n";
+    let ids: Vec<String> = parse(text).into_iter().map(|m| m.id).collect();
+    assert_eq!(ids, ["123456789012345678"]);
+}
+
+#[tokio::test]
 async fn kumas_hook_opens_the_monitors_case_and_a_repeat_joins_it() {
     let host = Host::new().await;
     let (status, answer) = host.post(BEAT_DOWN).await;

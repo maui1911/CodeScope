@@ -235,13 +235,14 @@ reads Uptime Kuma 2 or later.
   within two minutes before the read, or while it was being read, waits
   for the next round: the hook and `/metrics` make no false flap. So a
   monitor that went down while the host was stopped opens its case as
-  the host starts again.
+  the host starts again. A round reports at most 50 monitors; the rest
+  wait for the next, and the log says how many were `held`.
 - **`/metrics`** takes a Kuma API key (*Settings → API Keys*) as the
-  basic-auth password with an empty user, within 30 seconds, and no
-  redirect is followed: `monitor_status{monitor_id="12"}` is `1` up, `0`
-  down, `2` pending, `3` maintenance; pausing a monitor removes its
-  series. A Kuma whose Prometheus endpoint is off answers 404, one that
-  refuses the key 401, and Kuma 1 names no `monitor_id`: each makes the
+  basic-auth password with an empty user, within 30 seconds and 4 MiB,
+  and no redirect is followed: `monitor_status{monitor_id="12"}` is `1`
+  up, `0` down, `2` pending, `3` maintenance; pausing a monitor removes
+  its series. A Kuma whose Prometheus endpoint is off answers 404, one
+  that refuses the key 401, and Kuma 1 names no `monitor_id`: each makes the
   connector `connector.failing` with the reason, which is its health in
   `GET /v1/connectors`, because without `/metrics` neither verify nor
   reconcile works.
