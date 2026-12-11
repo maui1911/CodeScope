@@ -37,6 +37,7 @@ const MOST_OPTIONS: usize = 6;
 const SHORTEST_EXPIRY_MINUTES: u32 = 10;
 const LONGEST_EXPIRY_MINUTES: u32 = 7 * 24 * 60;
 const ASKS_PER_WAKE: i64 = 3;
+const EXPIRIES_PER_CASE: i64 = 3;
 const LOGGED: usize = 1_000;
 const UNKEPT_REASON: &str = "Refused, and nothing was changed; the reason quoted the call's own \
     text, which the host does not keep.";
@@ -498,6 +499,19 @@ fn ask(conn: &Connection, caller: Caller, arguments: &Value, now: Millis) -> Res
             "This wake asked {asked} times already; end it, and the answer wakes you again"
         )));
     }
+    if expires_at.is_some() {
+        let expired: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM asks WHERE case_id = ?1 AND asker = ?2 AND status = 'expired'",
+            params![caller.case, caller.bot],
+            |row| row.get(0),
+        )?;
+        if expired >= EXPIRIES_PER_CASE {
+            return Ok(refusal(format!(
+                "{expired} of your asks on this case expired already, the most that may; ask \
+                 without expires_in_minutes, and the owner answers when they can"
+            )));
+        }
+    }
     let id = cases::open_ask(
         conn,
         &NewAsk {
@@ -943,6 +957,35 @@ pub(crate) mod tests {
         assert_eq!(f.case().status, CaseStatus::Open);
         let queued = f.count("SELECT COUNT(*) FROM wakes WHERE case_id = ?1 AND status = 'queued'");
         assert_eq!(queued, 1);
+    }
+
+    #[test]
+    fn a_case_lets_three_asks_expire_and_then_takes_asks_without_an_expiry() {
+        let f = Fixture::new();
+        let ask = |expiring: bool| {
+            let mut arguments = json!({ "question": "Restart api?",
+                                        "options": [{ "label": "Yes" }, { "label": "No" }] });
+            if expiring {
+                arguments["expires_in_minutes"] = json!(10);
+                arguments["on_expiry"] = json!("B");
+            }
+            arguments
+        };
+        for n in 0..EXPIRIES_PER_CASE {
+            let done = f.call("ask", ask(true), &format!("toolu_{n}"));
+            assert!(!done.is_error, "{}", done.text);
+            f.store
+                .conn()
+                .execute("UPDATE asks SET status = 'expired' WHERE status = 'open'", [])
+                .unwrap();
+            f.store
+                .conn()
+                .execute("DELETE FROM host_calls", [])
+                .unwrap();
+        }
+        let reason = refused(f.call("ask", ask(true), "toolu_x"));
+        assert!(reason.contains("3 of your asks on this case expired"), "{reason}");
+        assert!(!f.call("ask", ask(false), "toolu_y").is_error);
     }
 
     #[test]
