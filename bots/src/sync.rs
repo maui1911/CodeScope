@@ -2,6 +2,7 @@
 //! host's commits, rebasing them when the remote moved on, and reading the configuration again at
 //! each new commit. See `docs/bots/README.md` §4.4.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use tokio::sync::watch;
 use crate::api::AppState;
 use crate::cases::{self, Asker, HostPurpose, NewAsk};
 use crate::config::Repo;
-use crate::git::{Author, COMMITTER_EMAIL, Change, Git, Merged};
+use crate::git::{Author, COMMITTER_EMAIL, Change, CommitInfo, Git, Merged};
 use crate::router;
 use crate::runner::read_secrets;
 use crate::store::{self, ask_ref};
@@ -147,13 +148,18 @@ pub struct Stop {
 /// or pushes them. `take_theirs` drops the clone's commits the remote lacks instead.
 pub fn exchange(git: &Git, upstream: &Upstream, take_theirs: bool) -> Result<Round> {
     let env = upstream.env();
-    git.fetch(&upstream.remote, &upstream.branch, &env)?;
-    let theirs = git.resolve(&upstream.tracking())?;
+    let theirs = git.fetch(&upstream.remote, &upstream.branch, &env)?;
+    let tracking = upstream.tracking();
+    let had = git.resolve(&tracking)?;
     let mut round = {
         let _writing = git.writing();
-        settle_head(git, theirs.as_deref(), take_theirs)?
+        settle_head(git, &theirs, had.as_deref(), take_theirs)?
     };
-    if round.stopped.is_some() || theirs.as_deref() == Some(round.head.as_str()) {
+    if round.stopped.is_some() {
+        return Ok(round);
+    }
+    git.set_ref(&tracking, &theirs)?;
+    if theirs == round.head {
         return Ok(round);
     }
     match git.push(&upstream.remote, &upstream.branch, &round.head, &env) {
@@ -163,75 +169,102 @@ pub fn exchange(git: &Git, upstream: &Upstream, take_theirs: bool) -> Result<Rou
     Ok(round)
 }
 
-fn settle_head(git: &Git, theirs: Option<&str>, take_theirs: bool) -> Result<Round> {
+struct Own {
+    commit: String,
+    path: String,
+    info: CommitInfo,
+}
+
+fn settle_head(git: &Git, theirs: &str, had: Option<&str>, take_theirs: bool) -> Result<Round> {
     let head = git.head()?;
     let mut round = Round {
         from: head.clone(),
         head: head.clone(),
         ..Round::default()
     };
-    let Some(theirs) = theirs else {
-        return Ok(round);
-    };
-    if git.is_ancestor(theirs, &head)? {
-        return Ok(round);
-    }
     let local = git.between(&[theirs], &head)?;
-    let tip = if take_theirs {
-        round.dropped = local;
+    let keep = if take_theirs { Vec::new() } else { local.clone() };
+    let gone: BTreeSet<String> = match had {
+        Some(had) => git.between(&[theirs], had)?.into_iter().collect(),
+        None => BTreeSet::new(),
+    };
+    let mut own = Vec::new();
+    for commit in &keep {
+        match own_commit(git, commit, &gone)? {
+            Ok(memory) => own.push(memory),
+            Err(why) => {
+                round.stopped = Some(stop(git, commit, why, &local)?);
+                return Ok(round);
+            }
+        }
+    }
+    let dropped: Vec<String> = local.iter().filter(|c| !keep.contains(c)).cloned().collect();
+    let tip = if own.is_empty() {
         theirs.to_string()
+    } else if dropped.is_empty() && git.is_ancestor(theirs, &head)? {
+        head.clone()
     } else {
-        match rebase(git, &local, theirs)? {
+        match rebase(git, &own, theirs)? {
             Ok((tip, rebased)) => {
                 round.rebased = rebased;
                 tip
             }
-            Err(stop) => {
-                round.stopped = Some(stop);
+            Err((commit, why)) => {
+                round.stopped = Some(stop(git, &commit, why, &local)?);
                 return Ok(round);
             }
         }
     };
+    round.dropped = dropped;
     round.arrived = git.between(&[&head], theirs)?;
-    git.move_head(&head, &tip)?;
-    round.head = tip;
+    if tip != head {
+        git.move_head(&head, &tip)?;
+        round.head = tip;
+    }
     Ok(round)
+}
+
+fn own_commit(
+    git: &Git,
+    commit: &str,
+    gone: &BTreeSet<String>,
+) -> Result<std::result::Result<Own, String>> {
+    if gone.contains(commit) {
+        return Ok(Err(
+            "the remote held it before and lacks it now, as after a force push".into(),
+        ));
+    }
+    let info = git.info(commit)?;
+    let changed = git.changed(commit)?;
+    let by_the_host = info.committer_email == COMMITTER_EMAIL && info.parents == 1;
+    Ok(match changed.as_slice() {
+        [path] if by_the_host && is_memory(path) => Ok(Own {
+            commit: commit.to_string(),
+            path: path.clone(),
+            info,
+        }),
+        _ => Err("it is no memory commit of the host's, and the remote lacks it".into()),
+    })
 }
 
 fn rebase(
     git: &Git,
-    local: &[String],
+    own: &[Own],
     onto: &str,
-) -> Result<std::result::Result<(String, usize), Stop>> {
+) -> Result<std::result::Result<(String, usize), (String, String)>> {
     let mut tip = onto.to_string();
     let mut rebased = 0;
-    for commit in local {
-        let info = git.info(commit)?;
-        let changed = git.changed(commit)?;
-        let memory = match changed.as_slice() {
-            [path] if info.committer_email == COMMITTER_EMAIL && is_memory(path) => Some(path),
-            _ => None,
-        };
-        let stop = |why: String| -> Result<std::result::Result<(String, usize), Stop>> {
-            Ok(Err(Stop {
-                commit: commit.clone(),
-                title: title(git, commit)?,
-                why,
-                local: local.iter().map(|c| titled(git, c)).collect::<Result<_>>()?,
-            }))
-        };
-        let Some(path) = memory else {
-            return stop("it is no memory commit of the host's, and the remote lacks it".into());
-        };
+    for Own { commit, path, info } in own {
         let Some(mine) = git.read(commit, path)? else {
-            return stop(format!("it removes {path}"));
+            return Ok(Err((commit.clone(), format!("it removes {path}"))));
         };
         let base = git.read(&format!("{commit}^"), path)?.unwrap_or_default();
         let theirs = git.read(&tip, path)?;
         let content = match git.merge3(&base, theirs.as_deref().unwrap_or_default(), &mine)? {
             Merged::Clean(content) => content,
             Merged::Conflict => {
-                return stop(format!("it and the remote changed the same lines of {path}"));
+                let why = format!("it and the remote changed the same lines of {path}");
+                return Ok(Err((commit.clone(), why)));
             }
         };
         if theirs.as_deref() == Some(content.as_str()) {
@@ -253,8 +286,17 @@ fn rebase(
     Ok(Ok((tip, rebased)))
 }
 
-fn titled(git: &Git, commit: &str) -> Result<String> {
-    Ok(format!("{} \"{}\"", short(commit), title(git, commit)?))
+fn stop(git: &Git, commit: &str, why: String, local: &[String]) -> Result<Stop> {
+    let local = local
+        .iter()
+        .map(|c| Ok(format!("{} \"{}\"", short(c), title(git, c)?)))
+        .collect::<Result<_>>()?;
+    Ok(Stop {
+        commit: commit.to_string(),
+        title: title(git, commit)?,
+        why,
+        local,
+    })
 }
 
 fn title(git: &Git, commit: &str) -> Result<String> {
@@ -756,8 +798,7 @@ mod tests {
         }
 
         fn owner_pushes(&self, files: &[(&str, Option<&str>)]) -> String {
-            self.owner.fetch("origin", "main", &[]).unwrap();
-            let parent = self.owner.resolve("refs/remotes/origin/main").unwrap().unwrap();
+            let parent = self.owner.fetch("origin", "main", &[]).unwrap();
             let commit = owner_commit(&self.owner, &parent, files);
             self.owner.push("origin", "main", &commit, &[]).unwrap();
             commit
@@ -782,6 +823,14 @@ mod tests {
 
         fn remote_main(&self) -> String {
             self.remote.resolve("main").unwrap().unwrap()
+        }
+
+        fn remote_force_to(&self, commit: &str) {
+            self.remote.run(&["update-ref", "refs/heads/main", commit], None, &[]).unwrap();
+        }
+
+        fn sync(&self) -> Round {
+            exchange(&self.host, &self.upstream(), false).unwrap()
         }
     }
 
@@ -822,14 +871,14 @@ mod tests {
     fn a_round_fast_forwards_to_the_remote_and_names_what_arrived() {
         let sides = Sides::new();
         let commit = sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel\n"))]);
-        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let round = sides.sync();
         assert_eq!(round.head, commit);
         assert_eq!(round.arrived, std::slice::from_ref(&commit));
         assert_eq!((round.rebased, round.pushed.as_ref()), (0, None));
         assert_eq!(sides.host.head().unwrap(), commit);
         let soul = sides.host.dir().join("bots/sentinel/SOUL.md");
         assert_eq!(std::fs::read_to_string(soul).unwrap(), "# Sentinel\n");
-        let again = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let again = sides.sync();
         assert_eq!(again.from, again.head);
         assert!(again.arrived.is_empty() && again.pushed.is_none());
     }
@@ -838,7 +887,7 @@ mod tests {
     fn the_hosts_commit_reaches_the_remote_in_the_next_round() {
         let sides = Sides::new();
         let commit = sides.host_remembers("- a\n- b\n");
-        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let round = sides.sync();
         assert_eq!(round.pushed, Some(commit.clone()));
         assert_eq!(sides.remote_main(), commit);
     }
@@ -851,7 +900,7 @@ mod tests {
             ("host.json", Some("{ \"name\": \"ops\", \"backends\": {} }")),
         ]);
         let mine = sides.host_remembers("- a\n- b\n");
-        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let round = sides.sync();
         assert_eq!(round.arrived, std::slice::from_ref(&owners));
         assert_eq!(round.rebased, 1);
         assert_eq!(round.pushed.as_ref(), Some(&round.head));
@@ -871,7 +920,7 @@ mod tests {
         let sides = Sides::new();
         let before = sides.owner_pushes(&[(MEMORY, Some("- a, said the owner\n"))]);
         let mine = sides.host_remembers("- a, said the host\n");
-        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let round = sides.sync();
         let stop = round.stopped.clone().unwrap();
         assert_eq!(stop.commit, mine);
         assert_eq!(stop.title, "memory(sentinel): remember in MEMORY.md");
@@ -896,7 +945,7 @@ mod tests {
         let head = sides.host.head().unwrap();
         let theirs = owner_commit(&sides.host, &head, &[(MEMORY, Some("- a\n- c\n"))]);
         sides.host.move_head(&head, &theirs).unwrap();
-        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let round = sides.sync();
         let stop = round.stopped.unwrap();
         assert!(stop.why.contains("no memory commit of the host's"), "{stop:?}");
         assert_eq!(sides.host.head().unwrap(), theirs);
@@ -924,11 +973,11 @@ mod tests {
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let mine = sides.host_remembers("- a\n- b\n");
-        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let round = sides.sync();
         assert_eq!(round.pushed, None);
         assert!(round.push_failed.unwrap().contains("no thanks"));
         std::fs::remove_file(&hook).unwrap();
-        let again = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let again = sides.sync();
         assert_eq!(again.pushed, Some(mine));
     }
 
@@ -1112,7 +1161,7 @@ mod tests {
         let reloaded = reload(&sides.host, Some(&serving), None, &[]).unwrap();
         assert!(matches!(reloaded, Reloaded::Known));
         sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel\n"))]);
-        exchange(&sides.host, &sides.upstream(), false).unwrap();
+        sides.sync();
         let reloaded = reload(&sides.host, Some(&serving), None, &[]).unwrap();
         let Reloaded::Accepted(repo) = reloaded else {
             panic!("a SOUL.md is more than memory");
@@ -1129,13 +1178,13 @@ mod tests {
         let good = sides.host.head().unwrap();
         let bot = sides.host.read(&good, "bots/sentinel/bot.json").unwrap().unwrap();
         sides.owner_pushes(&[("bots/sentinel/bot.json", Some("{ \"priorty\": 1 }"))]);
-        exchange(&sides.host, &sides.upstream(), false).unwrap();
+        sides.sync();
         let reloaded = reload(&sides.host, Some(&good), None, &[]).unwrap();
         let Reloaded::Refused { commit: bad, .. } = reloaded else {
             panic!("the typo is refused");
         };
         sides.owner_pushes(&[("bots/sentinel/bot.json", Some(&bot))]);
-        exchange(&sides.host, &sides.upstream(), false).unwrap();
+        sides.sync();
         let reloaded = reload(&sides.host, Some(&good), Some(&bad), &[]).unwrap();
         let Reloaded::Accepted(repo) = reloaded else {
             panic!("the fix is read, though it matches what the host serves");
@@ -1249,5 +1298,53 @@ mod tests {
         }
         assert_eq!(logged(&state, "repo.refused").await, 2);
         assert_eq!(logged(&state, "repo.sync_failed").await, 0);
+    }
+
+    #[test]
+    fn a_remote_rewound_past_a_commit_the_host_took_stops_instead_of_getting_it_back() {
+        let sides = Sides::new();
+        let start = sides.remote_main();
+        let rewound = sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# a mistake\n"))]);
+        sides.sync();
+        assert_eq!(sides.host.head().unwrap(), rewound);
+        sides.remote_force_to(&start);
+        let round = sides.sync();
+        let stop = round.stopped.unwrap();
+        assert_eq!(stop.commit, rewound);
+        assert!(stop.why.contains("held it before and lacks it now"), "{stop:?}");
+        assert_eq!((round.pushed, sides.remote_main()), (None, start.clone()));
+        assert_eq!(sides.host.head().unwrap(), rewound);
+        assert!(sides.sync().stopped.is_some(), "syncing again finds the same");
+        assert_eq!(sides.remote_main(), start);
+        let taken = exchange(&sides.host, &sides.upstream(), true).unwrap();
+        assert_eq!(taken.head, start);
+        assert_eq!(taken.dropped, [rewound]);
+        assert_eq!(sides.remote_main(), start);
+        assert!(sides.sync().stopped.is_none());
+    }
+
+    #[test]
+    fn a_memory_commit_the_remote_dropped_after_a_push_is_not_pushed_again() {
+        let sides = Sides::new();
+        let start = sides.remote_main();
+        let mine = sides.host_remembers("- a\n- a poisoned fact\n");
+        assert_eq!(sides.sync().pushed, Some(mine.clone()));
+        sides.remote_force_to(&start);
+        let round = sides.sync();
+        let stop = round.stopped.unwrap();
+        assert_eq!(stop.commit, mine);
+        assert!(stop.why.contains("held it before"), "{stop:?}");
+        assert_eq!(sides.remote_main(), start);
+    }
+
+    #[test]
+    fn a_host_commit_ahead_of_the_remote_must_be_its_own_memory_commit_to_be_pushed() {
+        let sides = Sides::new();
+        let head = sides.host.head().unwrap();
+        let planted = owner_commit(&sides.host, &head, &[("actions.json", Some("{}\n"))]);
+        sides.host.move_head(&head, &planted).unwrap();
+        let round = sides.sync();
+        assert!(round.stopped.unwrap().why.contains("no memory commit"));
+        assert_eq!(sides.remote_main(), head);
     }
 }

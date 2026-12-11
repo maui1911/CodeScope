@@ -67,6 +67,8 @@ pub struct CommitInfo {
     pub at: Millis,
     /// The committer's mail: [`COMMITTER_EMAIL`] on the host's own commits.
     pub committer_email: String,
+    /// How many parents it has: two or more for a merge.
+    pub parents: usize,
     /// The whole message.
     pub message: String,
 }
@@ -326,6 +328,12 @@ impl Git {
         self.maybe(&["rev-parse", "--verify", "--quiet", &commit], &[])
     }
 
+    /// Points the ref `name` at `commit`.
+    pub fn set_ref(&self, name: &str, commit: &str) -> Result<()> {
+        self.run(&["update-ref", "-m", "codescope-bots", name, commit], None, &[])
+            .map(drop)
+    }
+
     /// Whether `ancestor` is `commit` or comes before it.
     pub fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
         let answered = self.maybe(&["merge-base", "--is-ancestor", ancestor, commit], &[])?;
@@ -353,21 +361,19 @@ impl Git {
 
     /// Who made `commit`, when, and why.
     pub fn info(&self, commit: &str) -> Result<CommitInfo> {
-        let text = self.run(
-            &["log", "-1", "--format=%an%x00%ae%x00%at%x00%ce%x00%B", commit],
-            None,
-            &[],
-        )?;
-        let mut fields = text.splitn(5, '\0');
+        let format = "--format=%an%x00%ae%x00%at%x00%ce%x00%P%x00%B";
+        let text = self.run(&["log", "-1", format, commit], None, &[])?;
+        let mut fields = text.splitn(6, '\0');
         let mut next = || fields.next().unwrap_or_default().to_string();
-        let (author_name, author_email, at, committer_email, message) =
-            (next(), next(), next(), next(), next());
+        let (author_name, author_email, at, committer_email, parents, message) =
+            (next(), next(), next(), next(), next(), next());
         let at: Millis = at.parse().with_context(|| format!("git dated {commit} {at:?}"))?;
         Ok(CommitInfo {
             author_name,
             author_email,
             at: at * SECOND,
             committer_email,
+            parents: parents.split_whitespace().count(),
             message,
         })
     }
@@ -381,11 +387,14 @@ impl Git {
         Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
-    /// Fetches `branch` of `remote` into `refs/remotes/<remote>/<branch>`. `env` reaches `ssh`;
-    /// a remote that does not answer within a minute fails it.
-    pub fn fetch(&self, remote: &str, branch: &str, env: &[(&str, &str)]) -> Result<()> {
-        let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        self.network(&["fetch", "--quiet", "--no-tags", remote, &refspec], env, NETWORK)
+    /// Fetches `branch` of `remote` and returns its commit; no ref but `FETCH_HEAD` moves. `env`
+    /// reaches `ssh`; a remote that does not answer within a minute fails it.
+    pub fn fetch(&self, remote: &str, branch: &str, env: &[(&str, &str)]) -> Result<String> {
+        let refspec = format!("refs/heads/{branch}");
+        let args = ["fetch", "--quiet", "--no-tags", "--refmap=", remote, &refspec];
+        self.network(&args, env, NETWORK)?;
+        self.resolve("FETCH_HEAD")?
+            .with_context(|| format!("git fetched no commit of {remote}'s {branch}"))
     }
 
     /// Pushes `commit` to `branch` of `remote`, never by force, and records it as the remote's; a
@@ -399,8 +408,7 @@ impl Git {
     ) -> Result<()> {
         let refspec = format!("{commit}:refs/heads/{branch}");
         self.network(&["push", "--quiet", remote, &refspec], env, NETWORK)?;
-        let tracking = format!("refs/remotes/{remote}/{branch}");
-        self.run(&["update-ref", &tracking, commit], None, &[]).map(drop)
+        self.set_ref(&format!("refs/remotes/{remote}/{branch}"), commit)
     }
 
     /// Merges the change from `base` to `theirs` into `ours`, line by line.
@@ -964,6 +972,7 @@ pub(crate) mod tests {
         assert_eq!(info.committer_email, COMMITTER_EMAIL);
         assert_eq!(info.at, 1_800_000_000_000);
         assert_eq!(info.message, "memory(sentinel): remember\n\n    a\n");
+        assert_eq!(info.parents, 1);
         assert_eq!(git.changed(&commit).unwrap(), ["bots/sentinel/MEMORY.md"]);
         assert_eq!(git.changed(&parent).unwrap(), ["host.json"]);
         assert_eq!(git.between(&[&parent], &commit).unwrap(), std::slice::from_ref(&commit));
@@ -996,8 +1005,8 @@ pub(crate) mod tests {
         let fresh = Git::new(other.path());
         fresh.run(&["init", "-q", "-b", "main"], None, &[]).unwrap();
         fresh.run(&["remote", "add", "origin", &url], None, &[]).unwrap();
-        fresh.fetch("origin", "main", &[]).unwrap();
-        assert_eq!(fresh.resolve("refs/remotes/origin/main").unwrap(), Some(commit));
+        assert_eq!(fresh.fetch("origin", "main", &[]).unwrap(), commit);
+        assert_eq!(fresh.resolve("refs/remotes/origin/main").unwrap(), None);
         let error = git.push("origin", "main", &head, &[]).unwrap_err();
         assert!(format!("{error:#}").contains("git push"), "{error:#}");
     }
