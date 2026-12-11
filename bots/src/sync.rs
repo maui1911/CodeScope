@@ -132,8 +132,10 @@ pub struct Round {
 /// A commit of the clone's that the sync cannot put on top of the remote's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stop {
-    /// That commit and its first line.
+    /// That commit.
     pub commit: String,
+    /// Its message's first line.
+    pub title: String,
     /// Why, as a clause.
     pub why: String,
     /// The commits the clone holds and the remote lacks, oldest first, each with its first line:
@@ -212,7 +214,8 @@ fn rebase(
         };
         let stop = |why: String| -> Result<std::result::Result<(String, usize), Stop>> {
             Ok(Err(Stop {
-                commit: titled(git, commit)?,
+                commit: commit.clone(),
+                title: title(git, commit)?,
                 why,
                 local: local.iter().map(|c| titled(git, c)).collect::<Result<_>>()?,
             }))
@@ -251,9 +254,12 @@ fn rebase(
 }
 
 fn titled(git: &Git, commit: &str) -> Result<String> {
+    Ok(format!("{} \"{}\"", short(commit), title(git, commit)?))
+}
+
+fn title(git: &Git, commit: &str) -> Result<String> {
     let info = git.info(commit)?;
-    let first = info.message.lines().next().unwrap_or_default();
-    Ok(format!("{} \"{first}\"", short(commit)))
+    Ok(info.message.lines().next().unwrap_or_default().to_string())
 }
 
 fn short(commit: &str) -> &str {
@@ -403,9 +409,11 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
             case,
             asker: Asker::Host(HostPurpose::SyncStopped),
             question: &format!(
-                "Syncing the bots repo stopped at the commit {}, as {}. The host keeps its \
-                 commits and neither pulls nor pushes until you answer.",
-                stop.commit, stop.why
+                "Syncing the bots repo stopped at the commit {} \"{}\", as {}. The host keeps \
+                 its commits and neither pulls nor pushes until you answer.",
+                short(&stop.commit),
+                stop.title,
+                stop.why
             ),
             options: vec![
                 option(
@@ -438,7 +446,8 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
         conn,
         now,
         "repo.sync_stopped",
-        json!({ "commit": stop.commit, "why": stop.why, "ask": ask_ref(ask) }),
+        json!({ "commit": stop.commit, "title": stop.title, "why": stop.why,
+                "ask": ask_ref(ask) }),
     )?;
     Ok(())
 }
@@ -864,11 +873,10 @@ mod tests {
         let mine = sides.host_remembers("- a, said the host\n");
         let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
         let stop = round.stopped.clone().unwrap();
-        assert!(stop.commit.starts_with(short(&mine)), "{stop:?}");
-        let title = "\"memory(sentinel): remember in MEMORY.md\"";
-        assert!(stop.commit.ends_with(title), "{stop:?}");
+        assert_eq!(stop.commit, mine);
+        assert_eq!(stop.title, "memory(sentinel): remember in MEMORY.md");
         assert!(stop.why.contains("same lines of bots/sentinel/MEMORY.md"), "{stop:?}");
-        assert_eq!(stop.local, std::slice::from_ref(&stop.commit));
+        assert_eq!(stop.local, [format!("{} \"{}\"", short(&mine), stop.title)]);
         assert_eq!((round.head.as_str(), round.pushed.as_ref()), (mine.as_str(), None));
         assert!(round.arrived.is_empty());
         assert_eq!(sides.host.head().unwrap(), mine);
@@ -991,9 +999,10 @@ mod tests {
         let conn = store.conn();
         assert_eq!(held(conn).unwrap(), Hold::Free);
         let stop = Stop {
-            commit: "1234567890ab memory(sentinel): remember in MEMORY.md".into(),
+            commit: "1234567890abcdef".into(),
+            title: "memory(sentinel): remember in MEMORY.md".into(),
             why: "it and the remote changed the same lines of bots/sentinel/MEMORY.md".into(),
-            local: vec!["1234567890ab memory(sentinel): remember in MEMORY.md".into()],
+            local: vec!["1234567890ab \"memory(sentinel): remember in MEMORY.md\"".into()],
         };
         let mut stopped = round(Some(stop));
         stopped.head = stopped.from.clone();
@@ -1009,8 +1018,18 @@ mod tests {
         let question: String = conn
             .query_row("SELECT question FROM asks WHERE id = ?1", [ask], |row| row.get(0))
             .unwrap();
-        let stopped_at = "Syncing the bots repo stopped at the commit 1234567890ab";
+        let stopped_at = "Syncing the bots repo stopped at the commit 1234567890ab \"memory";
         assert!(question.starts_with(stopped_at), "{question}");
+        let logged: String = conn
+            .query_row(
+                "SELECT data FROM log WHERE type = 'repo.sync_stopped'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let logged: serde_json::Value = serde_json::from_str(&logged).unwrap();
+        assert_eq!(logged["commit"], "1234567890abcdef");
+        assert_eq!(logged["title"], "memory(sentinel): remember in MEMORY.md");
         let answer = cases::Answer::Option("B".into());
         cases::answer_ask(conn, ask, &answer, "device:d_1", 4_000).unwrap();
         assert_eq!(held(conn).unwrap(), Hold::TakeTheirs);
@@ -1035,6 +1054,7 @@ mod tests {
         let conn = store.conn();
         let stop = Stop {
             commit: "c".into(),
+            title: "t".into(),
             why: "w".into(),
             local: vec!["c".into()],
         };
