@@ -38,12 +38,18 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let repo_dir = paths.repo_dir();
     let accepted = db.read(sync::accepted).await?;
     let git = Git::new(&repo_dir);
-    let (repo, refused) = sync::load_at_start(&git, accepted.as_deref()).with_context(|| {
-        format!(
-            "reading the bots repo at {}; clone it there first",
-            repo_dir.display()
-        )
-    })?;
+    let places = Places {
+        key: paths.deploy_key_file(),
+        secrets: paths.secrets_dir(),
+    };
+    let secrets = places.secrets()?;
+    let (repo, refused) = sync::load_at_start(&git, accepted.as_deref(), &secrets)
+        .with_context(|| {
+            format!(
+                "reading the bots repo at {}; clone it there first",
+                repo_dir.display()
+            )
+        })?;
     let name = repo.host.name.clone();
     let commit = repo.commit.clone().unwrap_or_default();
     if let Some((head, why)) = &refused {
@@ -70,10 +76,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
     let (stop_syncing, syncing) = tokio::sync::watch::channel(false);
-    let places = Places {
-        key: paths.deploy_key_file(),
-        secrets: paths.secrets_dir(),
-    };
+    let refused = refused.map(|(commit, _)| commit);
     let sync = tokio::spawn(sync::run(state.clone(), places, refused, syncing));
     let wakes = start_wakes(paths, &state);
     eprintln!(

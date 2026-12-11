@@ -466,7 +466,7 @@ pub fn accept(conn: &Connection, commit: &str, now: Millis) -> Result<()> {
 }
 
 /// Writes down that the configuration at `commit` was refused and the host keeps `kept`: in the
-/// log, and as an event on the host case.
+/// log, and as an event on the host case. `why` has the host's secrets left out already.
 pub fn refuse(conn: &Connection, commit: &str, kept: &str, why: &str, now: Millis) -> Result<()> {
     store::log(
         conn,
@@ -504,14 +504,20 @@ pub enum Reloaded {
     Refused {
         /// `HEAD`.
         commit: String,
-        /// The first problem found.
+        /// The first problem found, with the host's secrets left out.
         why: String,
     },
 }
 
 /// Reads the configuration at `HEAD`, unless `HEAD` is `serving` or `refused`, or, with no
-/// refusal standing, differs from `serving` in memory files alone.
-pub fn reload(git: &Git, serving: Option<&str>, refused: Option<&str>) -> Result<Reloaded> {
+/// refusal standing, differs from `serving` in memory files alone. `secrets` stay out of a
+/// refusal's reason.
+pub fn reload(
+    git: &Git,
+    serving: Option<&str>,
+    refused: Option<&str>,
+    secrets: &[String],
+) -> Result<Reloaded> {
     let head = git.head()?;
     if [serving, refused].contains(&Some(head.as_str())) {
         return Ok(Reloaded::Known);
@@ -526,16 +532,17 @@ pub fn reload(git: &Git, serving: Option<&str>, refused: Option<&str>) -> Result
         Ok(repo) => Reloaded::Accepted(Box::new(repo)),
         Err(error) => Reloaded::Refused {
             commit: head,
-            why: format!("{error:#}"),
+            why: redact(&format!("{error:#}"), secrets),
         },
     })
 }
 
 /// The configuration a starting host serves: `HEAD`'s, or when that is refused, that of
-/// `accepted`, with the refusal to write down. Fails when neither checks out.
+/// `accepted`, with the refusal to write down, `secrets` left out. Fails when neither checks out.
 pub fn load_at_start(
     git: &Git,
     accepted: Option<&str>,
+    secrets: &[String],
 ) -> Result<(Repo, Option<(String, String)>)> {
     let head = git.head()?;
     let error = match Repo::at(git, &head) {
@@ -547,7 +554,7 @@ pub fn load_at_start(
     };
     let repo = Repo::at(git, kept)
         .with_context(|| format!("{error:#}; and the commit it accepted last, {kept}"))?;
-    Ok((repo, Some((head, format!("{error:#}")))))
+    Ok((repo, Some((head, redact(&format!("{error:#}"), secrets)))))
 }
 
 /// The folders the sync reads from.
@@ -555,17 +562,27 @@ pub fn load_at_start(
 pub struct Places {
     /// The SSH key git reaches the remote with, when the file is there.
     pub key: PathBuf,
-    /// The host's secrets, left out of the diffs it shows.
+    /// The host's secrets, left out of the diffs and reasons it shows.
     pub secrets: PathBuf,
+}
+
+impl Places {
+    /// The values of the host's secrets.
+    pub fn secrets(&self) -> Result<Vec<String>> {
+        Ok(read_secrets(&self.secrets)?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect())
+    }
 }
 
 /// Runs a round a minute, and one at once when asked, until `stopping` turns true; reads the
 /// configuration again after each.
-/// `refused` is a refusal of `HEAD` the host wrote down at its start: `(commit, why)`.
+/// `refused` is the commit at `HEAD` the host refused at its start.
 pub async fn run(
     state: AppState,
     places: Places,
-    refused: Option<(String, String)>,
+    refused: Option<String>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let git = Git::new(&state.repo().root);
@@ -577,7 +594,7 @@ pub async fn run(
         if let Err(error) = syncing.round(&state, &git, &places).await {
             eprintln!("codescope-bots: syncing the bots repo: {error:#}");
         }
-        if let Err(error) = syncing.reload(&state, &git).await {
+        if let Err(error) = syncing.reload(&state, &git, &places).await {
             eprintln!("codescope-bots: reading the bots repo: {error:#}");
         }
         tokio::select! {
@@ -590,7 +607,7 @@ pub async fn run(
 
 struct Syncing {
     failed: Option<String>,
-    refused: Option<(String, String)>,
+    refused: Option<String>,
 }
 
 impl Syncing {
@@ -605,10 +622,7 @@ impl Syncing {
                 Ok(upstream) => upstream,
                 Err(why) => return Ok(Err(why)),
             };
-            let secrets: Vec<String> = read_secrets(&places.secrets)?
-                .into_iter()
-                .map(|(_, value)| value)
-                .collect();
+            let secrets = places.secrets()?;
             let round = exchange(&git, &upstream, hold == Hold::TakeTheirs)?;
             let events = policy_events(&git, &round.arrived, &secrets)
                 .map_err(|error| format!("describing the commits that arrived: {error:#}"));
@@ -657,12 +671,13 @@ impl Syncing {
         Ok(())
     }
 
-    async fn reload(&mut self, state: &AppState, git: &Git) -> Result<()> {
+    async fn reload(&mut self, state: &AppState, git: &Git, places: &Places) -> Result<()> {
         let serving = state.repo().commit.clone();
-        let refused = self.refused.as_ref().map(|(commit, _)| commit.clone());
-        let (git, current) = (git.clone(), serving.clone());
+        let (git, current, places) = (git.clone(), serving.clone(), places.clone());
+        let refused = self.refused.clone();
         let reloaded = tokio::task::spawn_blocking(move || {
-            reload(&git, current.as_deref(), refused.as_deref())
+            let secrets = places.secrets()?;
+            reload(&git, current.as_deref(), refused.as_deref(), &secrets)
         })
         .await??;
         let now = state.now();
@@ -675,15 +690,12 @@ impl Syncing {
                 state.db.write(move |tx| accept(tx, &commit, now)).await?;
             }
             Reloaded::Refused { commit, why } => {
-                let again = self.refused.as_ref().is_some_and(|(_, before)| *before == why);
-                self.refused = Some((commit.clone(), why.clone()));
-                if !again {
-                    let kept = serving.unwrap_or_default();
-                    state
-                        .db
-                        .write(move |tx| refuse(tx, &commit, &kept, &why, now))
-                        .await?;
-                }
+                self.refused = Some(commit.clone());
+                let kept = serving.unwrap_or_default();
+                state
+                    .db
+                    .write(move |tx| refuse(tx, &commit, &kept, &why, now))
+                    .await?;
             }
         }
         Ok(())
@@ -692,8 +704,11 @@ impl Syncing {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::config::tests::write_repo;
+    use crate::db::Db;
     use crate::git::tests::{commit_all, owner_commit};
     use crate::store::Store;
 
@@ -1074,15 +1089,16 @@ mod tests {
         let sides = Sides::new();
         let serving = sides.host.head().unwrap();
         sides.host_remembers("- a\n- b\n");
-        let reloaded = reload(&sides.host, Some(&serving), None).unwrap();
+        let reloaded = reload(&sides.host, Some(&serving), None, &[]).unwrap();
         assert!(matches!(reloaded, Reloaded::Known));
         sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel\n"))]);
         exchange(&sides.host, &sides.upstream(), false).unwrap();
-        let Reloaded::Accepted(repo) = reload(&sides.host, Some(&serving), None).unwrap() else {
+        let reloaded = reload(&sides.host, Some(&serving), None, &[]).unwrap();
+        let Reloaded::Accepted(repo) = reloaded else {
             panic!("a SOUL.md is more than memory");
         };
         assert_eq!(repo.commit, Some(sides.host.head().unwrap()));
-        let Reloaded::Accepted(_) = reload(&sides.host, None, None).unwrap() else {
+        let Reloaded::Accepted(_) = reload(&sides.host, None, None, &[]).unwrap() else {
             panic!("with nothing served, HEAD is read");
         };
     }
@@ -1094,13 +1110,14 @@ mod tests {
         let bot = sides.host.read(&good, "bots/sentinel/bot.json").unwrap().unwrap();
         sides.owner_pushes(&[("bots/sentinel/bot.json", Some("{ \"priorty\": 1 }"))]);
         exchange(&sides.host, &sides.upstream(), false).unwrap();
-        let Reloaded::Refused { commit: bad, .. } = reload(&sides.host, Some(&good), None).unwrap()
-        else {
+        let reloaded = reload(&sides.host, Some(&good), None, &[]).unwrap();
+        let Reloaded::Refused { commit: bad, .. } = reloaded else {
             panic!("the typo is refused");
         };
         sides.owner_pushes(&[("bots/sentinel/bot.json", Some(&bot))]);
         exchange(&sides.host, &sides.upstream(), false).unwrap();
-        let Reloaded::Accepted(repo) = reload(&sides.host, Some(&good), Some(&bad)).unwrap() else {
+        let reloaded = reload(&sides.host, Some(&good), Some(&bad), &[]).unwrap();
+        let Reloaded::Accepted(repo) = reloaded else {
             panic!("the fix is read, though it matches what the host serves");
         };
         assert_eq!(repo.commit, Some(sides.host.head().unwrap()));
@@ -1112,20 +1129,20 @@ mod tests {
         let good = sides.host.head().unwrap();
         let bad = owner_commit(&sides.host, &good, &[("host.json", Some("not json"))]);
         sides.host.move_head(&good, &bad).unwrap();
-        let (repo, refused) = load_at_start(&sides.host, Some(&good)).unwrap();
+        let (repo, refused) = load_at_start(&sides.host, Some(&good), &[]).unwrap();
         assert_eq!(repo.commit.as_deref(), Some(good.as_str()));
         let (commit, why) = refused.unwrap();
         assert_eq!(commit, bad);
         assert!(why.starts_with("parsing host.json"), "{why}");
-        assert!(load_at_start(&sides.host, None).is_err());
-        assert!(load_at_start(&sides.host, Some(&bad)).is_err());
-        let reloaded = reload(&sides.host, Some(&good), None).unwrap();
+        assert!(load_at_start(&sides.host, None, &[]).is_err());
+        assert!(load_at_start(&sides.host, Some(&bad), &[]).is_err());
+        let reloaded = reload(&sides.host, Some(&good), None, &[]).unwrap();
         let Reloaded::Refused { commit, .. } = reloaded else {
             panic!("HEAD is refused");
         };
         assert_eq!(commit, bad);
         assert!(matches!(
-            reload(&sides.host, Some(&good), Some(&bad)).unwrap(),
+            reload(&sides.host, Some(&good), Some(&bad), &[]).unwrap(),
             Reloaded::Known
         ));
         let store = Store::in_memory().unwrap();
@@ -1151,5 +1168,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(on_case, 1);
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_hosts_secrets_out_of_its_reason() {
+        let sides = Sides::new();
+        let good = sides.host.head().unwrap();
+        let held = "hunter2-held-by-the-host";
+        let host = format!("{{ \"name\": \"ops\", \"max_wakes\": \"{held}\" }}");
+        let bad = owner_commit(&sides.host, &good, &[("host.json", Some(&host))]);
+        sides.host.move_head(&good, &bad).unwrap();
+        let Reloaded::Refused { why, .. } =
+            reload(&sides.host, Some(&good), None, &[held.into()]).unwrap()
+        else {
+            panic!("max_wakes takes a number");
+        };
+        assert!(why.contains("[secret]") && !why.contains(held), "{why}");
+        let (_, refused) = load_at_start(&sides.host, Some(&good), &[held.into()]).unwrap();
+        let (_, why) = refused.unwrap();
+        assert!(!why.contains(held), "{why}");
+    }
+
+    fn syncing_host(sides: &Sides) -> (tempfile::TempDir, AppState, Places) {
+        let dir = dir();
+        let db = Db::open(&dir.path().join("host.db")).unwrap();
+        let head = sides.host.head().unwrap();
+        let repo = Repo::at(&sides.host, &head).unwrap();
+        let state = AppState::new(db, repo, Arc::new(|| 1_000));
+        let places = Places {
+            key: dir.path().join("no-key"),
+            secrets: dir.path().join("secrets"),
+        };
+        (dir, state, places)
+    }
+
+    async fn logged(state: &AppState, kind: &'static str) -> i64 {
+        state
+            .db
+            .read(move |conn| {
+                let sql = "SELECT COUNT(*) FROM log WHERE type = ?1";
+                Ok(conn.query_row(sql, [kind], |row| row.get(0))?)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_commit_refused_for_the_same_reason_is_written_down_too() {
+        let sides = Sides::new();
+        let (_dir, state, places) = syncing_host(&sides);
+        let mut syncing = Syncing {
+            failed: None,
+            refused: None,
+        };
+        for n in 1..=2 {
+            let bot = format!("{{ \"priorty\": {n} }}");
+            sides.owner_pushes(&[("bots/sentinel/bot.json", Some(&bot))]);
+            syncing.round(&state, &sides.host, &places).await.unwrap();
+            syncing.reload(&state, &sides.host, &places).await.unwrap();
+        }
+        assert_eq!(logged(&state, "repo.refused").await, 2);
+        assert_eq!(logged(&state, "repo.sync_failed").await, 0);
     }
 }
