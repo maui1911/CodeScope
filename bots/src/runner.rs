@@ -18,6 +18,7 @@ use crate::cases;
 use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
 use crate::config::Bot;
 use crate::door;
+use crate::egress;
 use crate::git::Git;
 use crate::instructions::{self, Facts};
 use crate::paths::HostPaths;
@@ -53,7 +54,15 @@ pub trait Launcher: Send + Sync {
     /// Starts the agent of `wake` with `invocation`; the sandbox mounts the wake's folders.
     fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent>;
 
-    /// Stops every sandbox a host that stopped left running.
+    /// Refuses to run wakes on a sandbox the host is not built for.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Removes what is left of the sandbox of `wake` once its agent has ended.
+    fn ended(&self, _wake: &Prepared) {}
+
+    /// Stops every sandbox of this host's that is still there.
     fn stop_leftovers(&self) -> Result<()> {
         Ok(())
     }
@@ -68,13 +77,13 @@ pub struct Prepared {
     pub case: i64,
     /// The bot.
     pub bot: String,
-    /// `/wake`: the instructions, the MCP configuration and the socket.
+    /// `/wake`: the instructions, the MCP configuration, the sockets and the SSH files.
     pub dir: PathBuf,
     /// `/bot`: the bot's folder, exported from the commit the host follows.
     pub home: PathBuf,
     /// `/work`: the case's scratch folder.
     pub work: PathBuf,
-    /// `/agent`: the agent CLI's own folder for the bot.
+    /// `/agent`: the agent CLI's own folder for the bot on this case.
     pub agent: PathBuf,
 }
 
@@ -242,12 +251,21 @@ impl Host {
     }
 }
 
-/// Starts the wakes the scheduler lets run, each in a task of its own, until the task is
-/// dropped.
-pub async fn serve_wakes(host: Host) {
+/// Starts the wakes the scheduler lets run, each in a task of its own, until `until` is done;
+/// then it drops every wake it started, waits until each has let go, and returns.
+pub async fn serve_wakes(host: Host, until: impl Future<Output = ()>) {
     let mut tick = tokio::time::interval(TICK);
+    let mut running = tokio::task::JoinSet::new();
+    tokio::pin!(until);
     loop {
-        tick.tick().await;
+        tokio::select! {
+            () = &mut until => {
+                running.shutdown().await;
+                return;
+            }
+            _ = tick.tick() => {}
+            Some(_) = running.join_next(), if !running.is_empty() => continue,
+        }
         loop {
             let repo = host.state.repo.clone();
             let now = host.state.now();
@@ -259,7 +277,7 @@ pub async fn serve_wakes(host: Host) {
             match next {
                 Ok(Some(started)) => {
                     let host = host.clone();
-                    tokio::spawn(async move {
+                    running.spawn(async move {
                         let wake = started.wake;
                         if let Err(error) = run(&host, started).await {
                             eprintln!("codescope-bots: {}: {error:#}", wake_ref(wake));
@@ -347,6 +365,7 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
             bot.config.backend.agent
         );
     }
+    let effort = claude::checked_effort(bot.config.backend.effort.as_deref())?;
     let secrets = read_secrets(&host.paths.secrets_dir())?;
     let Some(token) = secrets
         .iter()
@@ -386,15 +405,31 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let policy = Policy::new(&bot, &repo, &values);
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
     let _door = open_door(host, &prepared, door_wake.clone())?;
-    let invocation = claude::invocation(&session, bot.config.budgets.turns, &line, &token);
+    let allowed = egress::Allowed::for_bot(&bot.config.reach);
+    let _egress = open_egress(host, &prepared, allowed)?;
+    let turns = bot.config.budgets.turns;
+    let invocation = claude::invocation(&session, turns, effort, &line, &token);
     let agent = host.launcher.launch(&prepared, &invocation)?;
     let budget = host.minute * bot.config.budgets.wake_minutes;
-    Ok(watch(host, agent, &door_wake, budget, &session, &prepared).await)
+    let ended = watch(host, agent, &door_wake, budget, &session, &prepared).await;
+    let (launcher, gone) = (host.launcher.clone(), prepared.clone());
+    tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
+    Ok(ended)
 }
 
 #[cfg(unix)]
 fn open_door(host: &Host, prepared: &Prepared, wake: Arc<door::Wake>) -> Result<door::Door> {
     door::open(&prepared.dir.join("host.sock"), host.state.clone(), wake)
+}
+
+#[cfg(unix)]
+fn open_egress(
+    host: &Host,
+    prepared: &Prepared,
+    allowed: egress::Allowed,
+) -> Result<egress::Egress> {
+    let path = prepared.dir.join(egress::SOCKET_NAME);
+    egress::open(&path, allowed, host.state.clone(), prepared.wake)
 }
 
 #[cfg(not(unix))]
@@ -403,6 +438,11 @@ struct NoDoor;
 #[cfg(not(unix))]
 fn open_door(_host: &Host, _prepared: &Prepared, _wake: Arc<door::Wake>) -> Result<NoDoor> {
     bail!("a wake's door is a Unix socket, so wakes run on Linux only")
+}
+
+#[cfg(not(unix))]
+fn open_egress(_host: &Host, _prepared: &Prepared, _allowed: egress::Allowed) -> Result<NoDoor> {
+    bail!("a wake's egress is a Unix socket, so wakes run on Linux only")
 }
 
 fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
@@ -482,10 +522,13 @@ fn prepare(
     );
     std::fs::write(dir.join("instructions.md"), text)?;
     std::fs::write(dir.join("mcp.json"), claude::mcp_config())?;
+    if !bot.config.reach.ssh.is_empty() {
+        copy_ssh_files(paths, &dir.join("ssh"))?;
+    }
     let work = paths.work_dir(&case_ref(facts.case.id));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     check_work(&work)?;
-    let agent = paths.agent_dir(BACKEND, &bot.id);
+    let agent = paths.agent_dir(BACKEND, &bot.id, &case_ref(facts.case.id));
     std::fs::create_dir_all(&agent).with_context(|| format!("creating {}", agent.display()))?;
     check_agent(&agent)?;
     Ok(Prepared {
@@ -497,6 +540,41 @@ fn prepare(
         work,
         agent,
     })
+}
+
+fn copy_ssh_files(paths: &HostPaths, into: &Path) -> Result<()> {
+    std::fs::create_dir(into).with_context(|| format!("creating {}", into.display()))?;
+    for (from, name) in [
+        (paths.reader_key_file(), "key"),
+        (paths.known_hosts_file(), "known_hosts"),
+    ] {
+        let bytes = std::fs::read(&from).with_context(|| {
+            format!(
+                "reading {}, which a bot whose reach names servers needs",
+                from.display()
+            )
+        })?;
+        owner_only_file(&into.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn owner_only_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn owner_only_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 fn read_if_there(path: &Path) -> Result<String> {

@@ -15,6 +15,8 @@ const TOKEN: &str = "sk-ant-oat01-runner-test-0123456789";
 const NOW: Millis = 1_797_000_000_000;
 const GONE: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
 const PASSWORD: &str = "Tr0ub4dor-and-3-horses";
+const READER_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END";
+const KNOWN_HOSTS: &str = "web-1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\n";
 
 #[derive(Clone)]
 enum Plan {
@@ -27,21 +29,33 @@ struct Launched {
     invocation: Invocation,
     instructions: String,
     stops: Arc<Mutex<Vec<Stop>>>,
+    ssh_key: Option<(String, u32)>,
+    egress: bool,
 }
 
 struct Fake {
     plan: Plan,
     seen: Mutex<Vec<Launched>>,
+    ended: Mutex<Vec<i64>>,
 }
 
 impl Launcher for Fake {
     fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent> {
+        use std::os::unix::fs::PermissionsExt;
+
         let instructions = std::fs::read_to_string(wake.dir.join("instructions.md"))?;
+        let key = wake.dir.join("ssh/key");
+        let ssh_key = std::fs::read_to_string(&key).ok().map(|text| {
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            (text, mode)
+        });
         let stops = Arc::new(Mutex::new(Vec::new()));
         self.seen.lock().unwrap().push(Launched {
             invocation: invocation.clone(),
             instructions,
             stops: stops.clone(),
+            ssh_key,
+            egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
         });
         let (lines_to, lines) = mpsc::channel(16);
         let (exit_to, exit) = oneshot::channel();
@@ -60,6 +74,10 @@ impl Launcher for Fake {
             stops.lock().unwrap().push(how);
             let _ = stop_to.send(how);
         }))
+    }
+
+    fn ended(&self, wake: &Prepared) {
+        self.ended.lock().unwrap().push(wake.wake);
     }
 }
 
@@ -159,11 +177,14 @@ impl Fixture {
         std::fs::create_dir_all(paths.secrets_dir()).unwrap();
         std::fs::write(paths.secrets_dir().join(claude::TOKEN_SECRET), TOKEN).unwrap();
         std::fs::write(paths.secrets_dir().join("smtp-password"), PASSWORD).unwrap();
+        std::fs::write(paths.reader_key_file(), READER_KEY).unwrap();
+        std::fs::write(paths.known_hosts_file(), KNOWN_HOSTS).unwrap();
         let db = Db::open(&paths.database_file()).unwrap();
         let state = AppState::new(db, repo, Arc::new(|| NOW));
         let fake = Arc::new(Fake {
             plan,
             seen: Mutex::new(Vec::new()),
+            ended: Mutex::new(Vec::new()),
         });
         let host = Host {
             state,
@@ -300,6 +321,9 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
         let seen = f.fake.seen.lock().unwrap();
         let launched = &seen[0];
         assert_eq!(launched.invocation.args[4], "--session-id");
+        let args = launched.invocation.args.join(" ");
+        assert!(args.contains("--max-turns 40 --effort high "), "{args}");
+        assert!(launched.egress);
         assert!(
             launched
                 .invocation
@@ -339,7 +363,7 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
     let settings = f
         .host
         .paths
-        .agent_dir(BACKEND, "sentinel")
+        .agent_dir(BACKEND, "sentinel", &case_ref(case))
         .join("settings.json");
     assert_eq!(std::fs::read_to_string(settings).unwrap(), claude::SETTINGS);
 
@@ -438,6 +462,34 @@ async fn a_bot_folder_with_a_file_an_agent_loads_starts_nothing() {
         outcome.contains("/bot/skills/disk/CLAUDE.md is there"),
         "{outcome}"
     );
+    assert!(f.fake.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_wake_gets_the_ssh_files_its_reach_needs_and_leaves_no_folder_behind() {
+    let f = Fixture::new(
+        says(&[result("success", false, "NO_REPLY")]),
+        Duration::from_secs(60),
+    );
+    let started = f.started(None).await;
+    let wake = started.wake;
+    run(&f.host, started).await.unwrap();
+    let seen = f.fake.seen.lock().unwrap();
+    assert_eq!(seen[0].ssh_key, Some((READER_KEY.to_string(), 0o600)));
+    assert_eq!(*f.fake.ended.lock().unwrap(), [wake]);
+    assert!(!f.host.paths.wake_dir(&wake_ref(wake)).exists());
+}
+
+#[tokio::test]
+async fn a_bot_whose_reach_names_servers_starts_nothing_without_the_reader_key() {
+    let f = Fixture::new(says(&[]), Duration::from_secs(60));
+    std::fs::remove_file(f.host.paths.reader_key_file()).unwrap();
+    let started = f.started(None).await;
+    let wake = started.wake;
+    run(&f.host, started).await.unwrap();
+    let (status, outcome) = f.wake_row(wake).await;
+    assert_eq!(status, "queued");
+    assert!(outcome.contains("bot-reader-key"), "{outcome}");
     assert!(f.fake.seen.lock().unwrap().is_empty());
 }
 
@@ -664,7 +716,7 @@ async fn the_runner_starts_what_the_scheduler_lets_run() {
         })
         .await
         .unwrap();
-    let runner = tokio::spawn(serve_wakes(f.host.clone()));
+    let runner = tokio::spawn(serve_wakes(f.host.clone(), std::future::pending()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while f.wake_row(wake).await.0 != "finished" {
         assert!(
@@ -675,4 +727,39 @@ async fn the_runner_starts_what_the_scheduler_lets_run() {
     }
     runner.abort();
     assert_eq!(f.fake.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stopped_runner_lets_go_of_its_wakes_and_leaves_them_for_the_next_start() {
+    let f = Fixture::new(Plan::Hangs(None), Duration::from_secs(60));
+    let wake = f
+        .host
+        .state
+        .db
+        .write(|tx| {
+            let (_, wake) = crate::tools::tests::case_and_wake(tx);
+            tx.execute(
+                "UPDATE wakes SET status = 'queued', started_at = NULL WHERE id = ?1",
+                [wake],
+            )?;
+            Ok(wake)
+        })
+        .await
+        .unwrap();
+    let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(serve_wakes(f.host.clone(), async move {
+        let _ = stopping.await;
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while f.fake.seen.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "no wake started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("the runner kept going")
+        .unwrap();
+    assert_eq!(f.wake_row(wake).await.0, "running");
+    assert!(f.fake.ended.lock().unwrap().is_empty());
 }

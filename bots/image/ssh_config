@@ -1,0 +1,13 @@
+Host *
+    User bot-reader
+    IdentityFile /wake/ssh/key
+    IdentitiesOnly yes
+    UserKnownHostsFile /wake/ssh/known_hosts
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    BatchMode yes
+    ProxyCommand /usr/local/bin/codescope-bots connect %h %p
+    ForwardAgent no
+    ForwardX11 no
+    ControlMaster no

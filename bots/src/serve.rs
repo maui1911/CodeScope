@@ -13,17 +13,22 @@ use crate::api::{self, AppState};
 use crate::cases;
 use crate::config::Repo;
 use crate::db::Db;
+use crate::devices;
+use crate::docker::Docker;
 use crate::paths::HostPaths;
+use crate::runner::{self, Launcher};
 use crate::store;
 use crate::time;
 use crate::wakes;
 
+const MINUTE: Duration = Duration::from_secs(60);
+const RECHECK: Duration = Duration::from_secs(60);
 const EXPIRY_TICK: Duration = Duration::from_secs(15);
 const LOG_TICK: Duration = Duration::from_secs(1);
 const CLOSING: Duration = Duration::from_secs(2);
 
-/// Reads the bots repo, picks up the wakes a stop interrupted, and serves the API on loopback
-/// until Ctrl-C or SIGTERM.
+/// Reads the bots repo, picks up the wakes a stop interrupted, runs wakes, and serves the API on
+/// loopback until Ctrl-C or SIGTERM, which stops the running wakes for the next start to resume.
 pub async fn serve(paths: &HostPaths) -> Result<()> {
     paths.ensure_dirs().context("creating the host's folders")?;
     let _lock = lock_instance(&paths.run_dir)?;
@@ -45,6 +50,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let state = AppState::new(db, repo, Arc::new(time::now));
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
+    let wakes = start_wakes(paths, &state);
     eprintln!(
         "codescope-bots: {name} serves on http://{address}; {} interrupted wakes queued again",
         recovered.len()
@@ -56,6 +62,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             stopper.stop();
         })
         .await?;
+    wakes.stop().await;
     let deadline = tokio::time::Instant::now() + CLOSING;
     while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -81,6 +88,95 @@ pub fn lock_instance(run_dir: &Path) -> Result<File> {
         Err(TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("locking {}", path.display()))
         }
+    }
+}
+
+struct Wakes {
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Wakes {
+    async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
+    }
+}
+
+fn start_wakes(paths: &HostPaths, state: &AppState) -> Wakes {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run_wakes(paths.clone(), state.clone(), stopping));
+    Wakes { task, stop }
+}
+
+async fn run_wakes(
+    paths: HostPaths,
+    state: AppState,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    if !cfg!(target_os = "linux") {
+        return wakes_off(&state, "wakes run on Linux only".into()).await;
+    }
+    let id = state.db.write(|tx| devices::host_id(tx)).await;
+    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo.host));
+    let launcher: Arc<dyn Launcher> = match docker {
+        Ok(docker) => Arc::new(docker),
+        Err(error) => return wakes_off(&state, format!("{error:#}")).await,
+    };
+    let mut off: Option<String> = None;
+    loop {
+        let sandbox = launcher.clone();
+        let ready = tokio::task::spawn_blocking(move || {
+            sandbox.check().and_then(|()| sandbox.stop_leftovers())
+        })
+        .await;
+        let why = match ready {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(error) => format!("checking the sandbox: {error}"),
+        };
+        if off.as_ref() != Some(&why) {
+            wakes_off(&state, format!("{why}; the host tries again every minute")).await;
+            off = Some(why);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(RECHECK) => {}
+            _ = stopping.wait_for(|stop| *stop) => return,
+        }
+    }
+    if off.is_some() {
+        eprintln!("codescope-bots: wakes run again");
+        log(&state, "host.wakes_on", serde_json::json!({})).await;
+    }
+    let host = runner::Host {
+        state,
+        paths,
+        launcher: launcher.clone(),
+        minute: MINUTE,
+    };
+    runner::serve_wakes(host, async move {
+        let _ = stopping.wait_for(|stop| *stop).await;
+    })
+    .await;
+    let stopped = tokio::task::spawn_blocking(move || launcher.stop_leftovers()).await;
+    if let Ok(Err(error)) = stopped {
+        eprintln!("codescope-bots: stopping the wakes' containers: {error:#}");
+    }
+}
+
+async fn wakes_off(state: &AppState, why: String) {
+    eprintln!("codescope-bots: no wake runs, they stay queued: {why}");
+    log(state, "host.wakes_off", serde_json::json!({ "why": why })).await;
+}
+
+async fn log(state: &AppState, kind: &'static str, data: serde_json::Value) {
+    let now = state.now();
+    let logged = state
+        .db
+        .write(move |tx| store::log(tx, now, kind, data))
+        .await;
+    if let Err(error) = logged {
+        eprintln!("codescope-bots: logging {kind}: {error:#}");
     }
 }
 
