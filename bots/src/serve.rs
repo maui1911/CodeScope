@@ -15,6 +15,7 @@ use crate::db::Db;
 use crate::devices;
 use crate::docker::Docker;
 use crate::git::Git;
+use crate::hooks::{self, Hooks};
 use crate::paths::HostPaths;
 use crate::runner::{self, Launcher};
 use crate::store;
@@ -74,7 +75,15 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             wakes::recover(tx, now)
         })
         .await?;
+    let hooks_address = hooks::address(&repo.host)?;
     let state = AppState::new(db, repo, Arc::new(time::now));
+    let hooks = Hooks {
+        state: state.clone(),
+        secrets: paths.secrets_dir(),
+    };
+    if let Some(address) = hooks_address {
+        tokio::spawn(hooks::listen(address, hooks.clone()));
+    }
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
     let (stop_syncing, syncing) = tokio::sync::watch::channel(false);
@@ -86,7 +95,8 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         recovered.len()
     );
     let stopper = state.clone();
-    axum::serve(listener, api::router(state.clone()))
+    let app = api::router(state.clone()).merge(hooks::router(hooks));
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             stopped().await;
             stopper.stop();

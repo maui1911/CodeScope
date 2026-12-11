@@ -23,6 +23,7 @@ pub mod door;
 pub mod egress;
 pub mod git;
 pub mod hook;
+pub mod hooks;
 pub mod instructions;
 pub mod mcp;
 pub mod memory;
@@ -41,6 +42,7 @@ pub mod time;
 pub mod tools;
 pub mod views;
 pub mod wakes;
+pub mod webhook;
 pub mod wire;
 pub mod written;
 

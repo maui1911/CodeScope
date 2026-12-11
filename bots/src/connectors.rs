@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::time::Millis;
 use crate::{claude, paths};
 
 /// The names no connector may take: the host's own events and the CodeScope channel use them.
@@ -160,6 +162,66 @@ impl Connector {
             names.push(&kuma.metrics_key.secret);
         }
         names
+    }
+}
+
+/// Which side of a connector a problem is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// Checking what its service posts.
+    Hook,
+    /// Reading its service's state.
+    Reconcile,
+}
+
+impl Part {
+    /// The name logged with a problem.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Part::Hook => "hook",
+            Part::Reconcile => "reconcile",
+        }
+    }
+}
+
+/// What the host knows of one connector's health.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    /// The problem on each part that has one; none is healthy.
+    pub problems: BTreeMap<Part, String>,
+    /// When the last reconcile finished.
+    pub reconciled_at: Option<Millis>,
+}
+
+/// The connectors' health, kept in memory; a restart starts healthy and finds out again.
+#[derive(Debug, Default)]
+pub struct Health(Mutex<BTreeMap<String, Status>>);
+
+impl Health {
+    /// Records `why` against `part` of `connector`; true when that is news.
+    pub fn fail(&self, connector: &str, part: Part, why: &str) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let problems = &mut all.entry(connector.to_string()).or_default().problems;
+        problems.insert(part, why.to_string()).as_deref() != Some(why)
+    }
+
+    /// Clears the problem of `part` of `connector`; true when there was one.
+    pub fn heal(&self, connector: &str, part: Part) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get_mut(connector)
+            .is_some_and(|status| status.problems.remove(&part).is_some())
+    }
+
+    /// Records that a reconcile of `connector` finished at `at`.
+    pub fn reconciled(&self, connector: &str, at: Millis) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.entry(connector.to_string()).or_default().reconciled_at = Some(at);
+    }
+
+    /// What is known of `connector`.
+    pub fn of(&self, connector: &str) -> Status {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get(connector).cloned().unwrap_or_default()
     }
 }
 
@@ -435,6 +497,24 @@ pub(crate) mod tests {
             let error = refusal(&hook(map));
             assert!(error.contains(says), "{map}: {error}");
         }
+    }
+
+    #[test]
+    fn health_is_news_only_when_it_changes() {
+        let health = Health::default();
+        assert!(health.fail("kuma", Part::Reconcile, "no /metrics"));
+        assert!(!health.fail("kuma", Part::Reconcile, "no /metrics"));
+        assert!(health.fail("kuma", Part::Reconcile, "401"));
+        assert!(health.fail("kuma", Part::Hook, "no secret"));
+        assert!(health.heal("kuma", Part::Hook));
+        assert!(!health.heal("kuma", Part::Hook));
+        assert!(!health.heal("other", Part::Hook));
+        health.reconciled("kuma", 7);
+        let status = health.of("kuma");
+        assert_eq!(status.reconciled_at, Some(7));
+        assert_eq!(status.problems[&Part::Reconcile], "401");
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(health.of("other"), Status::default());
     }
 
     #[test]

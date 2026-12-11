@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::connectors::{self, Connector};
 use crate::docker;
 use crate::git::Git;
+use crate::hooks;
 use crate::reads::{self, ReadTemplate};
 use crate::time::{DAY, Millis, parse_duration};
 
@@ -32,6 +33,17 @@ pub struct HostConfig {
     /// The agent backends bots may name, by name; read by the backend, not checked here.
     #[serde(default)]
     pub backends: BTreeMap<String, serde_json::Value>,
+    /// Where hooks are heard besides the API's port; read when the host starts.
+    #[serde(default)]
+    pub hooks: Option<HooksConfig>,
+}
+
+/// `host.json`'s `hooks`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    /// A private address and a port, `10.0.0.5:7342`, served with the hooks alone.
+    pub listen: String,
 }
 
 fn default_max_wakes() -> usize {
@@ -414,6 +426,7 @@ impl Repo {
             bail!("host.json: max_wakes must be at least 1");
         }
         docker::image_for(&host)?;
+        hooks::address(&host)?;
         let owner: OwnerConfig = read_json(root, "owner.json")?;
         check_owner(&owner)?;
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();

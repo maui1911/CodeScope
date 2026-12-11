@@ -24,6 +24,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::cases::{self, Answer};
 use crate::config::Repo;
+use crate::connectors::Health;
 use crate::db::Db;
 use crate::devices::{self, Device};
 use crate::router::{self, Routed, codescope_subject};
@@ -54,6 +55,8 @@ pub struct Shared {
     stopping: watch::Sender<bool>,
     streams: AtomicUsize,
     sync: Notify,
+    /// The connectors' health.
+    pub connectors: Health,
 }
 
 impl AppState {
@@ -66,6 +69,7 @@ impl AppState {
             stopping: watch::Sender::new(false),
             streams: AtomicUsize::new(0),
             sync: Notify::new(),
+            connectors: Health::default(),
         }))
     }
 
@@ -169,7 +173,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Failure {
             status,
             code,
@@ -177,7 +181,7 @@ impl Failure {
         }
     }
 
-    fn not_found(what: &str) -> Self {
+    pub(crate) fn not_found(what: &str) -> Self {
         Failure::new(
             StatusCode::NOT_FOUND,
             "not_found",
