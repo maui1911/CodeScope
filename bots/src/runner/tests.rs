@@ -27,6 +27,7 @@ struct Launched {
     invocation: Invocation,
     instructions: String,
     stops: Arc<Mutex<Vec<Stop>>>,
+    egress: bool,
 }
 
 struct Fake {
@@ -42,6 +43,7 @@ impl Launcher for Fake {
             invocation: invocation.clone(),
             instructions,
             stops: stops.clone(),
+            egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
         });
         let (lines_to, lines) = mpsc::channel(16);
         let (exit_to, exit) = oneshot::channel();
@@ -302,6 +304,7 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
         assert_eq!(launched.invocation.args[4], "--session-id");
         let args = launched.invocation.args.join(" ");
         assert!(args.contains("--max-turns 40 --effort high "), "{args}");
+        assert!(launched.egress);
         assert!(
             launched
                 .invocation

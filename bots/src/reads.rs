@@ -426,7 +426,7 @@ fn host_in(value: &str, patterns: &[String], field: &str) -> std::result::Result
     }
 }
 
-fn is_host_name(value: &str) -> bool {
+pub(crate) fn is_host_name(value: &str) -> bool {
     value.len() <= 253
         && value.split('.').all(|label| {
             let bytes = label.as_bytes();

@@ -18,6 +18,7 @@ use crate::cases;
 use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
 use crate::config::Bot;
 use crate::door;
+use crate::egress;
 use crate::git::Git;
 use crate::instructions::{self, Facts};
 use crate::paths::HostPaths;
@@ -387,6 +388,8 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let policy = Policy::new(&bot, &repo, &values);
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
     let _door = open_door(host, &prepared, door_wake.clone())?;
+    let allowed = egress::Allowed::for_bot(&bot.config.reach);
+    let _egress = open_egress(host, &prepared, allowed)?;
     let turns = bot.config.budgets.turns;
     let invocation = claude::invocation(&session, turns, effort, &line, &token);
     let agent = host.launcher.launch(&prepared, &invocation)?;
@@ -399,12 +402,27 @@ fn open_door(host: &Host, prepared: &Prepared, wake: Arc<door::Wake>) -> Result<
     door::open(&prepared.dir.join("host.sock"), host.state.clone(), wake)
 }
 
+#[cfg(unix)]
+fn open_egress(
+    host: &Host,
+    prepared: &Prepared,
+    allowed: egress::Allowed,
+) -> Result<egress::Egress> {
+    let path = prepared.dir.join(egress::SOCKET_NAME);
+    egress::open(&path, allowed, host.state.clone(), prepared.wake)
+}
+
 #[cfg(not(unix))]
 struct NoDoor;
 
 #[cfg(not(unix))]
 fn open_door(_host: &Host, _prepared: &Prepared, _wake: Arc<door::Wake>) -> Result<NoDoor> {
     bail!("a wake's door is a Unix socket, so wakes run on Linux only")
+}
+
+#[cfg(not(unix))]
+fn open_egress(_host: &Host, _prepared: &Prepared, _allowed: egress::Allowed) -> Result<NoDoor> {
+    bail!("a wake's egress is a Unix socket, so wakes run on Linux only")
 }
 
 fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
