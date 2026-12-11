@@ -736,13 +736,7 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
     match why {
         Some(Why::Asked) => return Ended::new(Outcome::Done),
         Some(Why::Overran) => return Ended::new(Outcome::Overran),
-        Some(Why::SignedOut) => {
-            return failed(format!(
-                "Claude Code is signed out; put a new token from `claude setup-token` in the \
-                 host's secret {}",
-                claude::TOKEN_SECRET
-            ));
-        }
+        Some(Why::SignedOut) => return failed(signed_out()),
         Some(Why::NoHostTools) => return failed("the host's tools did not connect".into()),
         Some(Why::KeptRetrying) => return failed("the API kept failing; the host stopped".into()),
         None => {}
@@ -757,6 +751,9 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
         ended.forget_session = lost(&exit.stderr);
         return ended;
     };
+    if ending.signed_out() {
+        return failed(signed_out());
+    }
     if ending.hit_a_limit() {
         return failed(format!("a plan limit: {}", clip(&ending.text, 300)));
     }
@@ -773,6 +770,14 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
     let mut ended = Ended::new(Outcome::Done);
     ended.message = (!quiet).then(|| text.to_string());
     ended
+}
+
+fn signed_out() -> String {
+    format!(
+        "Claude Code is signed out; put a new token from `claude setup-token` in the host's \
+         secret {}",
+        claude::TOKEN_SECRET
+    )
 }
 
 fn record_end(

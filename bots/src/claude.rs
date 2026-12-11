@@ -213,6 +213,11 @@ impl Ending {
     pub fn hit_a_limit(&self) -> bool {
         self.is_error && self.text.contains("You've hit your") && self.text.contains("limit")
     }
+
+    /// Whether the text says the CLI has no valid sign-in, as 2.1.341 words a missing one.
+    pub fn signed_out(&self) -> bool {
+        self.is_error && (self.text.contains("Not logged in") || self.text.contains("/login"))
+    }
 }
 
 /// What `line` says; a line the host does not act on says nothing.

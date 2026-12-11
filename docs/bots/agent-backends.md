@@ -368,7 +368,10 @@ search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
   emitting `api_retry` each time. The host does not wait that out: after
   two minutes of retries it stops the wake, which fails, and a first
   failure runs again. An `authentication_failed` retry stops the wake
-  at once as signed out.
+  at once as signed out, and a result that says *Not logged in* ends it
+  the same way. Until the governor (README §9, Phase 1), a signed-out
+  wake and one that hit a plan limit fail like a crash and run once
+  more; waiting for a new token or the reset comes with the governor.
 - A plan limit shows at the end of a wake, in a result whose text says
   which window ran out (*You've hit your session limit*, *weekly
   limit*), and in the plan-usage reading. The documentation gives no

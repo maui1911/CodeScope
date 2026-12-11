@@ -807,8 +807,8 @@ wake's state.
 |---|---|
 | host killed mid-wake | on start, it first stops any wake container that outlived it; the wake is *interrupted*, queues again and resumes the same session, unless its case was resolved meanwhile. A restart does not count as a failure. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
 | agent process crashes | the wake fails with its stderr as evidence; one retry with the same events, then the host asks: *wake it again* runs it once more with those events, *leave it* lets only what came in since get a wake. A wake on a case resolved under it is not retried |
-| usage limit | the case waits for the reset; an urgent case gets the host's ask (§5.5) |
-| backend signed out | every case of that backend waits; one ask on the *host* case: sign in again; urgent cases get the host's ask |
+| usage limit | the case waits for the reset; an urgent case gets the host's ask (§5.5). Until the governor (Phase 1), the wake fails like a crash, with the CLI's words as its reason |
+| backend signed out | every case of that backend waits; one ask on the *host* case: sign in again; urgent cases get the host's ask. Until the governor, the wake fails like a crash, and its reason says where the new token goes |
 | connector down | its health goes red in the Control room. A connector that pulls picks up from its cursor; one that is posted to reconciles from the service's state when it is back |
 | action outcome unknown | the case needs you, with the intent and whatever was measured |
 | wake overruns its budget | stopped; the case says so |
@@ -960,7 +960,9 @@ Phase 0 is built as a stack of pull requests, each on the one before:
 - Runners: `ssh-exec` through `bot-actor`, `ansible` with
   check-then-apply.
 - Memory history and undo in CodeScope; pending facts; tidy-up.
-- The usage governor on both windows; the `claude-api` fallback;
+- The usage governor on both windows, with a wake that hits a plan
+  limit or finds its backend signed out waiting instead of failing
+  (§5.10); the `claude-api` fallback;
   schedules with precheck and grace; Herald.
 - `attach` and *Open in terminal*.
 

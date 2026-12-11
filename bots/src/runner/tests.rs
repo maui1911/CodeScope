@@ -529,6 +529,13 @@ fn how_a_wake_ended_follows_from_its_result() {
     assert!(matches!(limit.outcome, Outcome::Failed(ref why) if why.starts_with("a plan limit")));
     let signed_out = decide(Some(Why::SignedOut), None, &exit);
     assert!(matches!(signed_out.outcome, Outcome::Failed(ref why) if why.contains("signed out")));
+    let not_logged_in = decide(
+        None,
+        Some(ending("success", true, "Not logged in · Please run /login")),
+        &exit,
+    );
+    assert_eq!(not_logged_in.outcome, signed_out.outcome);
+    assert_eq!(not_logged_in.message, None);
     let crashed = decide(
         None,
         None,
