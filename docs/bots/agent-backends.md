@@ -52,14 +52,16 @@ pub enum WakeOutcome {
 ```
 
 `wake_dir` holds the instructions file, the MCP configuration and the
-wake's own socket; `wake_line` is the fixed line the backend starts
+wake's own sockets; `wake_line` is the fixed line the backend starts
 with. Outside text is only ever in the instructions file.
 
 As built, Phase 0 has one backend and no trait yet. `claude.rs` builds
 Claude Code's command line and environment and reads its stream;
 `runner.rs` prepares the wake's folders, opens its door, and starts the
-agent through a `Launcher`, the part that knows the sandbox. The trait
-above takes its shape when a second backend needs it.
+agent through a `Launcher`, the part that knows the sandbox: `docker.rs`
+runs it in a container per wake
+([security.md §5](security.md#5-the-sandbox)). The trait above takes its
+shape when a second backend needs it.
 
 What a backend must offer to be allowed to run bots:
 
@@ -131,19 +133,22 @@ every wake
 
 ```
 CLAUDE_CODE_OAUTH_TOKEN=<from the host's secret store>    # subscription mode
-ANTHROPIC_BASE_URL=http://egress:8080                      # api-key mode: the host's proxy
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080                  # api-key mode: the host's proxy
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
 CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>, mounted
-HTTPS_PROXY=http://egress:8080
+HOME=/tmp                         # the sandbox's tmpfs
+HTTPS_PROXY=http://127.0.0.1:8080 # the relay to the wake's egress socket
+https_proxy=http://127.0.0.1:8080
 ```
 
 In `-p` mode an `ANTHROPIC_API_KEY` that is set always wins over the
 OAuth token, and `ANTHROPIC_AUTH_TOKEN` outranks both. The host builds
 the environment from nothing — it does not inherit its own — and sets
-exactly one credential.
+exactly one credential. The container adds only what the image sets,
+such as `PATH`, and its host name ([security.md §5](security.md#5-the-sandbox)).
 
 - **Subscription mode.** The token has to be in the CLI's environment:
   the terms forbid putting anything between a Claude.ai sign-in and
@@ -396,11 +401,13 @@ search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
 
 ### 2.7 Versions
 
-The bot runtime image pins one Claude Code version, 2.1.295 or later
-(§2.3). The host checks `claude --version` and the `init` event's
-capabilities at start and refuses to run wakes on a version it was not
-built for. Upgrading is a change to the image tag in the bots repo, so
-it is reviewed like any other change to what bots are.
+The bot runtime image pins one Claude Code version, 2.1.341, which is
+2.1.295 or later (§2.3). The host runs `claude --version` in the image
+at start and runs no wake on a version it was not built for; a wake
+whose `init` does not list the host's MCP server as connected fails
+(§2.5). Upgrading is a new host version and a new image, and a change to
+the image in `host.json` when the bots repo names one, so it is
+reviewed like any other change to what bots are.
 
 ## 3. Authentication and the subscription
 
