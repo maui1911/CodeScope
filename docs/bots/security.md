@@ -351,7 +351,9 @@ matters.
   most 512 processes and 2 GB of memory, a `/tmp` of 256 MB that goes
   with the container. The agent runs as a user of its own: uid 10001
   when the host runs as root, which hands that user what it made for
-  the wake, or else the host's own user.
+  the wake, or else the host's own user. Either way the host mounts an
+  `/etc/passwd` and `/etc/group` that name it, since `ssh` will not
+  start for a uid without a name.
 - No network: the container's namespace holds only loopback. A relay
   in the sandbox listens on `127.0.0.1:8080`, the agent's
   `HTTPS_PROXY`, and carries each connection to the wake's egress

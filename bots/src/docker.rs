@@ -35,6 +35,9 @@ pub const MEMORY: &str = "2g";
 /// The sandbox's `/tmp`, also its `HOME`; it goes with the container.
 pub const TMP: &str = "/tmp:rw,nosuid,nodev,size=256m";
 
+const PASSWD: &str = "passwd";
+const GROUP: &str = "group";
+
 /// Runs each wake in a container of its own, through the `docker` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Docker {
@@ -117,13 +120,15 @@ impl Docker {
             MEMORY.into(),
         ]);
         for (source, target, writable) in [
-            (&wake.home, "/bot", false),
-            (&wake.work, "/work", true),
-            (&wake.agent, claude::CONFIG_DIR, true),
-            (&wake.dir, "/wake", false),
+            (wake.home.clone(), "/bot", false),
+            (wake.work.clone(), "/work", true),
+            (wake.agent.clone(), claude::CONFIG_DIR, true),
+            (wake.dir.clone(), "/wake", false),
+            (wake.dir.join(PASSWD), "/etc/passwd", false),
+            (wake.dir.join(GROUP), "/etc/group", false),
         ] {
             args.push("--mount".into());
-            args.push(bind(source, target, writable)?);
+            args.push(bind(&source, target, writable)?);
         }
         for (name, _) in &invocation.env {
             args.extend(["--env".into(), name.clone()]);
@@ -181,6 +186,7 @@ impl Docker {
 impl Launcher for Docker {
     fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent> {
         let user = hand_over(wake)?;
+        write_accounts(&wake.dir, user)?;
         let mut command = tokio::process::Command::new("docker");
         command
             .args(self.run_args(wake, invocation, user)?)
@@ -213,6 +219,25 @@ impl Launcher for Docker {
         );
         Ok(())
     }
+}
+
+/// The sandbox's `/etc/passwd`, which names its user whatever its uid: `ssh` will not start
+/// for a uid without a name.
+pub fn passwd((uid, gid): (u32, u32)) -> String {
+    format!("root:x:0:0:root:/root:/usr/sbin/nologin\nbot:x:{uid}:{gid}:bot:/tmp:/bin/bash\n")
+}
+
+/// The sandbox's `/etc/group`, to go with [`passwd`].
+pub fn group((_, gid): (u32, u32)) -> String {
+    format!("root:x:0:\nbot:x:{gid}:\n")
+}
+
+fn write_accounts(dir: &Path, user: (u32, u32)) -> Result<()> {
+    for (name, text) in [(PASSWD, passwd(user)), (GROUP, group(user))] {
+        let path = dir.join(name);
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Whether `name` can only be read as an image: no option, no space, nothing a shell reads.
@@ -347,6 +372,8 @@ mod tests {
             "--mount type=bind,source=/var/lib/codescope-bots/work/c_3,target=/work --mount",
             "target=/agent --mount",
             "--mount type=bind,source=/run/codescope-bots/wakes/w_7,target=/wake,readonly",
+            "source=/run/codescope-bots/wakes/w_7/passwd,target=/etc/passwd,readonly",
+            "source=/run/codescope-bots/wakes/w_7/group,target=/etc/group,readonly",
             "--env CLAUDE_CODE_OAUTH_TOKEN --env",
             "--env HTTPS_PROXY=http://127.0.0.1:8080",
             "/usr/local/bin/codescope-bots sandbox -- claude -p",
@@ -383,6 +410,12 @@ mod tests {
         let ssh = include_str!("../image/ssh_config");
         assert!(ssh.contains(&format!("ProxyCommand {} connect %h %p\n", sandbox::BINARY)));
         assert!(ssh.contains("StrictHostKeyChecking yes\n"));
+    }
+
+    #[test]
+    fn the_sandbox_user_has_a_name_whatever_its_uid() {
+        assert!(passwd((998, 997)).contains("\nbot:x:998:997:bot:/tmp:/bin/bash\n"));
+        assert!(group((998, 997)).contains("\nbot:x:997:\n"));
     }
 
     #[test]
