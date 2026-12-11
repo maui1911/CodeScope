@@ -33,7 +33,10 @@ sides.
   private — loopback, 10/8, 172.16/12, 192.168/16, 100.64/10 (Tailscale)
   or fc00::/7 — and serves nothing but the hooks, in plain HTTP, so a
   monitor on the same network can post without a proxy while every
-  device route stays on loopback. A body is at most 1 MiB. A hook
+  device route stays on loopback. There a connection carries one
+  request, has 10 seconds to send its headers and a minute to be
+  answered, and at most 256 are open at once, so whoever reaches the
+  address cannot tie up the host. A body is at most 1 MiB. A hook
   answers 404 for a name `connectors.json` lacks, 401 without its token
   or signature, 503 while the secret store lacks a key it needs, 422
   with why for a body its connector cannot read, 202 for the bots

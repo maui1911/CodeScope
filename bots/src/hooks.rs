@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -13,6 +14,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use hmac::{Hmac, Mac};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use rusqlite::{Connection, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -106,13 +109,58 @@ pub async fn listen(address: SocketAddr, hooks: Hooks) {
     eprintln!("codescope-bots: hooks are heard on http://{address}");
     note(&state, "hooks.on", json!({ "address": address })).await;
     let app = router(hooks).fallback(|| async { Failure::not_found("that path") });
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = stopping.wait_for(|stop| *stop).await;
-        })
-        .await;
-    if let Err(error) = served {
-        eprintln!("codescope-bots: serving the hooks on {address}: {error}");
+    serve(listener, app, LIMITS, stopping).await;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    connections: usize,
+    headers_within: Duration,
+    answered_within: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    connections: 256,
+    headers_within: Duration::from_secs(10),
+    answered_within: Duration::from_secs(2 * kuma::PATIENCE.as_secs()),
+};
+
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    limits: Limits,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    let permits = Arc::new(tokio::sync::Semaphore::new(limits.connections));
+    let service = TowerToHyperService::new(app);
+    loop {
+        let permit = tokio::select! {
+            permit = permits.clone().acquire_owned() => permit,
+            _ = stopping.wait_for(|stop| *stop) => return,
+        };
+        let Ok(permit) = permit else { return };
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = stopping.wait_for(|stop| *stop) => return,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                eprintln!("codescope-bots: accepting a hook's connection: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let service = service.clone();
+        tokio::spawn(async move {
+            let _held = permit;
+            let connection = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.headers_within)
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service);
+            let _ = tokio::time::timeout(limits.answered_within, connection).await;
+        });
     }
 }
 
@@ -618,5 +666,42 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
         drop(busy);
         drop(host.dir);
+    }
+
+    #[tokio::test]
+    async fn the_listener_drops_a_slow_connection_and_holds_only_so_many() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host = Host::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let limits = Limits {
+            connections: 1,
+            headers_within: Duration::from_millis(300),
+            answered_within: Duration::from_millis(600),
+        };
+        let app = router(host.hooks.clone());
+        tokio::spawn(serve(listener, app, limits, host.hooks.state.stopping()));
+        let closed = |mut stream: tokio::net::TcpStream| async move {
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut rest)).await
+        };
+        let started = tokio::time::Instant::now();
+        let idle = tokio::net::TcpStream::connect(at).await.unwrap();
+        let mut waiting = tokio::net::TcpStream::connect(at).await.unwrap();
+        let head = |length: usize| {
+            format!("POST /hooks/none HTTP/1.1\r\nhost: {at}\r\ncontent-length: {length}\r\n\r\n")
+        };
+        let request = head(0);
+        waiting.write_all(request.as_bytes()).await.unwrap();
+        assert!(closed(idle).await.is_ok(), "an idle connection is dropped");
+        let mut reply = String::new();
+        waiting.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+        assert!(started.elapsed() >= Duration::from_millis(250), "it waited for the idle one");
+        let mut slow = tokio::net::TcpStream::connect(at).await.unwrap();
+        slow.write_all(head(99).as_bytes()).await.unwrap();
+        slow.write_all(b"{").await.unwrap();
+        assert!(closed(slow).await.is_ok(), "a body that never ends is dropped");
+        host.hooks.state.stop();
     }
 }

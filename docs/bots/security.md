@@ -23,7 +23,8 @@ below names the part of the host that enforces it.
   system user who should not have access, a connector program that
   misbehaves. A hook takes nothing without its token or signature,
   compared in constant time; its listener binds a private address only,
-  and serves nothing but the hooks.
+  serves nothing but the hooks, and drops a connection that is slow to
+  send, so a stranger on that network can stop hooks but not the host.
 
 Not defended: someone with root on the bot host's server. That game is
 over before the host starts.
