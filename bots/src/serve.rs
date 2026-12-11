@@ -15,6 +15,7 @@ use crate::db::Db;
 use crate::devices;
 use crate::docker::Docker;
 use crate::git::Git;
+use crate::hooks::{self, Hooks};
 use crate::paths::HostPaths;
 use crate::runner::{self, Launcher};
 use crate::store;
@@ -74,7 +75,28 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             wakes::recover(tx, now)
         })
         .await?;
+    let hooks_address = hooks::address(&repo.host)?;
     let state = AppState::new(db, repo, Arc::new(time::now));
+    let hooks = Hooks {
+        state: state.clone(),
+        secrets: paths.secrets_dir(),
+    };
+    match (hooks_address, &paths.dev_slot) {
+        (Some(address), Some(slot)) => {
+            let why = format!(
+                "dev slot {slot} hears hooks on its API's port only, and leaves {address} to the \
+                 host it runs next to"
+            );
+            eprintln!("codescope-bots: no hook is heard on {address}: {why}");
+            let data = serde_json::json!({ "address": address, "why": why });
+            log(&state, "hooks.off", data).await;
+        }
+        (Some(address), None) => {
+            tokio::spawn(hooks::listen(address, hooks.clone()));
+        }
+        (None, _) => {}
+    }
+    tokio::spawn(hooks::watch(hooks.clone(), state.stopping()));
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
     let (stop_syncing, syncing) = tokio::sync::watch::channel(false);
@@ -86,7 +108,8 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         recovered.len()
     );
     let stopper = state.clone();
-    axum::serve(listener, api::router(state.clone()))
+    let app = api::router(state.clone()).merge(hooks::router(hooks));
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             stopped().await;
             stopper.stop();

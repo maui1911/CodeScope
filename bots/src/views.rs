@@ -14,6 +14,14 @@ use crate::config::{Bot, Repo};
 use crate::store::{self, LogEntry, ask_ref, case_ref, wake_ref};
 use crate::time::{Millis, rfc3339};
 
+/// When each connector's last event arrived, by connector.
+pub fn last_events(conn: &Connection) -> Result<std::collections::BTreeMap<String, Millis>> {
+    let mut query =
+        conn.prepare("SELECT connector, MAX(received_at) FROM events GROUP BY connector")?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every bot in the repo, in id order.
 pub fn bots(conn: &Connection, repo: &Repo) -> Result<Vec<BotView>> {
     repo.bots.values().map(|bot| bot_view(conn, bot)).collect()

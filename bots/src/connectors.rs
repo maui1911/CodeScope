@@ -1,0 +1,557 @@
+//! The connectors `connectors.json` names: Uptime Kuma, generic webhooks and the bots repo's
+//! push webhook. See `docs/bots/connectors.md`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use anyhow::{Result, bail};
+use serde::Deserialize;
+
+use crate::time::Millis;
+use crate::{claude, paths, webhook};
+
+/// The names no connector may take: the host's own events and the CodeScope channel use them.
+pub const RESERVED: [&str; 2] = [crate::config::HOST, "codescope"];
+
+/// The secrets the host keeps for itself, which no connector may name.
+pub const HOST_SECRETS: [&str; 3] = [claude::TOKEN_SECRET, paths::DEPLOY_KEY, paths::READER_KEY];
+
+/// The header a signature comes in when `connectors.json` names none; GitHub, Gitea and
+/// Forgejo all send it.
+pub const SIGNATURE_HEADER: &str = "X-Hub-Signature-256";
+
+/// One connector of `connectors.json`, which names it by its key there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Connector {
+    /// Uptime Kuma: its webhook notification, and a reconcile from its `/metrics`.
+    Kuma(Kuma),
+    /// Anything that can POST JSON, mapped to an event by JSON pointers.
+    Webhook(Webhook),
+    /// The bots repo's push webhook: a reason to fetch at once, and no event.
+    RepoPush(RepoPush),
+}
+
+/// A secret in the host's secret store, by its file name there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRef {
+    /// The file name in the secret store.
+    pub secret: String,
+}
+
+/// An HMAC-SHA256 of the request body, keyed with a secret, as hex in a header; a `sha256=`
+/// before it is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signature {
+    /// The key's file name in the secret store.
+    pub secret: String,
+    /// The header that carries it; `X-Hub-Signature-256` by default.
+    #[serde(default = "signature_header")]
+    pub header: String,
+}
+
+fn signature_header() -> String {
+    SIGNATURE_HEADER.to_string()
+}
+
+/// Uptime Kuma's settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kuma {
+    /// Where Kuma answers, `http://kuma.lan:3001`; the host reads `/metrics` there.
+    pub url: String,
+    /// The bearer token Kuma sends through its *Additional Headers*.
+    pub token: SecretRef,
+    /// The Kuma API key `/metrics` takes as basic auth with an empty user.
+    pub metrics_key: SecretRef,
+}
+
+/// A generic webhook's settings: a bearer token, a signature or both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Webhook {
+    /// The token the sender puts in `Authorization: Bearer`.
+    #[serde(default)]
+    pub token: Option<SecretRef>,
+    /// The signature the sender puts in a header.
+    #[serde(default)]
+    pub signature: Option<Signature>,
+    /// Where the event's fields come from in the body.
+    pub map: Mapping,
+    /// Whether the hook carries what someone outside wrote, such as a form; its events then
+    /// taint their case. False by default: a machine of the owner's posts.
+    #[serde(default)]
+    pub outside: bool,
+}
+
+/// Each of an event's fields as a JSON pointer into the body (`/event`), or as fixed text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mapping {
+    /// The event's kind: letters, digits, `.`, `_` and `-`.
+    pub kind: String,
+    /// The subject after the connector's name and a colon.
+    pub subject: String,
+    /// One line; the kind when absent.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// A pointer to the sender's own ID for the event; without one, a hash of the body
+    /// deduplicates for a day.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// The bots repo's push webhook settings: a bearer token, a signature or both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoPush {
+    /// The token the sender puts in `Authorization: Bearer`.
+    #[serde(default)]
+    pub token: Option<SecretRef>,
+    /// The signature the sender puts in a header.
+    #[serde(default)]
+    pub signature: Option<Signature>,
+}
+
+/// How a hook proves it comes from its sender; every part named must hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Auth<'a> {
+    /// The bearer token's secret.
+    pub token: Option<&'a SecretRef>,
+    /// The signature's secret and header.
+    pub signature: Option<&'a Signature>,
+}
+
+impl Connector {
+    /// What its hook asks of a request.
+    pub fn auth(&self) -> Auth<'_> {
+        match self {
+            Connector::Kuma(kuma) => Auth {
+                token: Some(&kuma.token),
+                signature: None,
+            },
+            Connector::Webhook(hook) => Auth {
+                token: hook.token.as_ref(),
+                signature: hook.signature.as_ref(),
+            },
+            Connector::RepoPush(push) => Auth {
+                token: push.token.as_ref(),
+                signature: push.signature.as_ref(),
+            },
+        }
+    }
+
+    /// The `type` it has in `connectors.json`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Connector::Kuma(_) => "kuma",
+            Connector::Webhook(_) => "webhook",
+            Connector::RepoPush(_) => "repo-push",
+        }
+    }
+
+    fn secrets(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        let auth = self.auth();
+        names.extend(auth.token.map(|t| t.secret.as_str()));
+        names.extend(auth.signature.map(|s| s.secret.as_str()));
+        if let Connector::Kuma(kuma) = self {
+            names.push(&kuma.metrics_key.secret);
+        }
+        names
+    }
+}
+
+/// Which side of a connector a problem is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// Checking what its service posts.
+    Hook,
+    /// Reading its service's state.
+    Reconcile,
+}
+
+impl Part {
+    /// The name logged with a problem.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Part::Hook => "hook",
+            Part::Reconcile => "reconcile",
+        }
+    }
+}
+
+/// What the host knows of one connector's health.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    /// The problem on each part that has one; none is healthy.
+    pub problems: BTreeMap<Part, String>,
+    /// When the last reconcile finished.
+    pub reconciled_at: Option<Millis>,
+}
+
+/// The connectors' health, kept in memory; a restart starts healthy and finds out again.
+#[derive(Debug, Default)]
+pub struct Health(Mutex<BTreeMap<String, Status>>);
+
+impl Health {
+    /// Records `why` against `part` of `connector`; true when that is news.
+    pub fn fail(&self, connector: &str, part: Part, why: &str) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let problems = &mut all.entry(connector.to_string()).or_default().problems;
+        problems.insert(part, why.to_string()).as_deref() != Some(why)
+    }
+
+    /// Clears the problem of `part` of `connector`; true when there was one.
+    pub fn heal(&self, connector: &str, part: Part) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get_mut(connector)
+            .is_some_and(|status| status.problems.remove(&part).is_some())
+    }
+
+    /// Records that a reconcile of `connector` finished at `at`.
+    pub fn reconciled(&self, connector: &str, at: Millis) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.entry(connector.to_string()).or_default().reconciled_at = Some(at);
+    }
+
+    /// Forgets what no longer holds for `connectors`: a connector gone, and the reconcile of
+    /// one that no longer reconciles.
+    pub fn keep(&self, connectors: &BTreeMap<String, Connector>) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|name, status| match connectors.get(name) {
+            None => false,
+            Some(Connector::Kuma(_)) => true,
+            Some(_) => {
+                status.problems.remove(&Part::Reconcile);
+                status.reconciled_at = None;
+                true
+            }
+        });
+    }
+
+    /// What is known of `connector`.
+    pub fn of(&self, connector: &str) -> Status {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get(connector).cloned().unwrap_or_default()
+    }
+}
+
+/// Reads `connectors.json` at `root`, none when the file is absent; the first problem fails it.
+pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
+    if !root.join("connectors.json").exists() {
+        return Ok(BTreeMap::new());
+    }
+    let connectors: BTreeMap<String, Connector> =
+        crate::config::read_json(root, "connectors.json")?;
+    for (name, connector) in &connectors {
+        let at = format!("connectors.json: {name}");
+        if !is_name(name) || RESERVED.contains(&name.as_str()) {
+            bail!(
+                "{at}: a connector's name takes lowercase letters, digits and '-', starts with a \
+                 letter, is at most 32 long, and is not {:?} or {:?}",
+                RESERVED[0],
+                RESERVED[1]
+            );
+        }
+        for secret in connector.secrets() {
+            if !is_secret_name(secret) {
+                bail!(
+                    "{at}: secret {secret:?} is no file name in the secret store: lowercase \
+                     letters, digits, '.', '_' and '-', not starting or ending with '.'"
+                );
+            }
+            if HOST_SECRETS.contains(&secret) {
+                bail!("{at}: {secret:?} is the host's own secret, which no connector may use");
+            }
+        }
+        if let Some(signature) = connector.auth().signature
+            && !is_header_name(&signature.header)
+        {
+            bail!("{at}: {:?} is no header name", signature.header);
+        }
+        match connector {
+            Connector::Kuma(kuma) => check_url(&at, &kuma.url)?,
+            Connector::Webhook(hook) => check_mapping(&at, &hook.map)?,
+            Connector::RepoPush(_) => {}
+        }
+        let auth = connector.auth();
+        if auth.token.is_none() && auth.signature.is_none() {
+            bail!("{at}: a hook needs a token, a signature or both");
+        }
+    }
+    Ok(connectors)
+}
+
+/// Whether `field` of a webhook's map is a JSON pointer into the body rather than fixed text.
+pub fn is_pointer(field: &str) -> bool {
+    field.starts_with('/')
+}
+
+/// Whether `kind` may be an event's kind: letters, digits, `.`, `_` and `-`, at most 64.
+pub fn is_kind(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn check_mapping(at: &str, map: &Mapping) -> Result<()> {
+    let fields = [
+        ("kind", Some(&map.kind)),
+        ("subject", Some(&map.subject)),
+        ("title", map.title.as_ref()),
+        ("id", map.id.as_ref()),
+    ];
+    for (field, value) in fields {
+        let Some(value) = value else { continue };
+        if is_pointer(value) {
+            if !is_pointer_syntax(value) {
+                bail!("{at}: map.{field} {value:?} is no JSON pointer: '~' goes before 0 or 1");
+            }
+        } else if value.trim().is_empty() {
+            bail!("{at}: map.{field} is empty");
+        }
+    }
+    if !is_pointer(&map.kind) && !is_kind(&map.kind) {
+        bail!(
+            "{at}: map.kind {:?} takes letters, digits, '.', '_' and '-', or a JSON pointer",
+            map.kind
+        );
+    }
+    if let Some(id) = &map.id
+        && !is_pointer(id)
+    {
+        bail!("{at}: map.id is a JSON pointer such as \"/id\", never fixed text");
+    }
+    let subject = &map.subject;
+    if !is_pointer(subject) && subject.chars().any(char::is_control) {
+        bail!("{at}: map.subject holds a control character");
+    }
+    if !is_pointer(subject) && subject.chars().count() > webhook::FIELD_MAX {
+        bail!("{at}: map.subject is longer than {} characters", webhook::FIELD_MAX);
+    }
+    Ok(())
+}
+
+fn check_url(at: &str, url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url);
+    let fine = parsed.as_ref().is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if !fine {
+        bail!(
+            "{at}: url {url:?} is no address such as \"http://kuma.lan:3001\": http or https, a \
+             host, no user, query or fragment"
+        );
+    }
+    Ok(())
+}
+
+fn is_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn is_pointer_syntax(pointer: &str) -> bool {
+    let bytes = pointer.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .all(|(at, &b)| b != b'~' || matches!(bytes.get(at + 1), Some(b'0' | b'1')))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn load_text(text: &str) -> Result<BTreeMap<String, Connector>> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("connectors.json"), text).unwrap();
+        load(dir.path())
+    }
+
+    fn refusal(text: &str) -> String {
+        format!("{:#}", load_text(text).unwrap_err())
+    }
+
+    pub(crate) const CONNECTORS: &str = r#"{
+      "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
+                "token": { "secret": "kuma-hook" }, "metrics_key": { "secret": "kuma-metrics" } },
+      "backups": { "type": "webhook", "token": { "secret": "backup-hook" },
+                   "signature": { "secret": "backup-hmac" },
+                   "map": { "kind": "/event", "subject": "/job", "title": "/message",
+                            "id": "/run" } },
+      "bots-repo": { "type": "repo-push",
+                     "signature": { "secret": "repo-hook", "header": "X-Gitea-Signature" } }
+    }"#;
+
+    #[test]
+    fn the_three_kinds_load_with_their_secrets_by_name() {
+        let connectors = load_text(CONNECTORS).unwrap();
+        let Connector::Kuma(kuma) = &connectors["kuma"] else {
+            panic!("{:?}", connectors["kuma"])
+        };
+        assert_eq!(kuma.url, "http://kuma.lan:3001");
+        assert_eq!(kuma.metrics_key.secret, "kuma-metrics");
+        let Connector::Webhook(hook) = &connectors["backups"] else {
+            panic!("{:?}", connectors["backups"])
+        };
+        assert_eq!(hook.map.id.as_deref(), Some("/run"));
+        assert!(!hook.outside);
+        let auth = connectors["backups"].auth();
+        assert_eq!(auth.signature.unwrap().header, "X-Hub-Signature-256");
+        assert_eq!(auth.token.unwrap().secret, "backup-hook");
+        let push = connectors["bots-repo"].auth();
+        assert_eq!(push.signature.unwrap().header, "X-Gitea-Signature");
+        assert_eq!(push.token, None);
+        assert_eq!(connectors["bots-repo"].kind(), "repo-push");
+    }
+
+    #[test]
+    fn no_file_is_no_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hook_without_a_token_or_a_signature_is_refused() {
+        let error = refusal(r#"{ "deploys": { "type": "webhook", "map": { "kind": "deploy",
+                                "subject": "/service" } } }"#);
+        assert!(error.contains("needs a token, a signature or both"), "{error}");
+        let error = refusal(r#"{ "repo": { "type": "repo-push" } }"#);
+        assert!(error.contains("needs a token"), "{error}");
+        let error = refusal(r#"{ "kuma": { "type": "kuma", "url": "http://k:3001",
+                                "metrics_key": { "secret": "m" } } }"#);
+        assert!(error.contains("token"), "{error}");
+    }
+
+    #[test]
+    fn a_field_the_host_does_not_know_is_refused() {
+        let error = refusal(r#"{ "repo": { "type": "repo-push", "token": { "secret": "t" },
+                                "branch": "main" } }"#);
+        assert!(error.contains("unknown field `branch`"), "{error}");
+        let error = refusal(r#"{ "repo": { "type": "gitlab", "token": { "secret": "t" } } }"#);
+        assert!(error.contains("unknown variant `gitlab`"), "{error}");
+        let error = refusal(r#"{ "repo": { "type": "repo-push", "token": { "name": "t" } } }"#);
+        assert!(error.contains("unknown field `name`"), "{error}");
+    }
+
+    #[test]
+    fn names_and_secrets_are_checked() {
+        let hook = |name: &str, secret: &str| {
+            let token = format!(r#"{{ "secret": "{secret}" }}"#);
+            format!(r#"{{ "{name}": {{ "type": "repo-push", "token": {token} }} }}"#)
+        };
+        for name in ["Kuma", "1kuma", "host", "codescope", "k_uma", &"k".repeat(33)] {
+            let error = refusal(&hook(name, "t"));
+            assert!(error.contains("a connector's name takes"), "{name}: {error}");
+        }
+        for secret in ["../etc/shadow", ".hidden", "a/b", "", "a b", "Claude-OAuth-Token", "x."] {
+            let error = refusal(&hook("repo", secret));
+            assert!(error.contains("no file name in the secret store"), "{secret}: {error}");
+        }
+        for secret in ["claude-oauth-token", "bots-repo-key", "bot-reader-key"] {
+            let error = refusal(&hook("repo", secret));
+            assert!(error.contains("the host's own secret"), "{secret}: {error}");
+        }
+        assert!(load_text(&hook("ops-2", "hook_1.key")).is_ok());
+    }
+
+    #[test]
+    fn a_kuma_url_is_an_address_without_a_user() {
+        let kuma = |url: &str| {
+            format!(
+                r#"{{ "kuma": {{ "type": "kuma", "url": "{url}", "token": {{ "secret": "t" }},
+                     "metrics_key": {{ "secret": "m" }} }} }}"#
+            )
+        };
+        for url in ["kuma.lan:3001", "ftp://kuma.lan", "http://u:p@kuma.lan", "http://k/?a=1"] {
+            let error = refusal(&kuma(url));
+            assert!(error.contains("is no address"), "{url}: {error}");
+        }
+        assert!(load_text(&kuma("https://status.example.com/kuma")).is_ok());
+    }
+
+    #[test]
+    fn a_webhook_map_takes_pointers_or_fixed_text() {
+        let hook = |map: &str| {
+            let token = r#"{ "secret": "t" }"#;
+            format!(r#"{{ "h": {{ "type": "webhook", "token": {token}, "map": {map} }} }}"#)
+        };
+        let fixed = load_text(&hook(r#"{ "kind": "backup.done", "subject": "nightly" }"#));
+        assert!(fixed.is_ok(), "{fixed:?}");
+        for (map, says) in [
+            (r#"{ "kind": "backup done", "subject": "/a" }"#, "map.kind"),
+            (r#"{ "kind": "/a~2", "subject": "/a" }"#, "no JSON pointer"),
+            (r#"{ "kind": "/a", "subject": " " }"#, "map.subject is empty"),
+            (r#"{ "kind": "/a", "subject": "a\tb" }"#, "map.subject holds a control"),
+            (r#"{ "kind": "/a", "subject": "/a", "id": "fixed" }"#, "map.id is a JSON pointer"),
+            (r#"{ "kind": "/a" }"#, "missing field `subject`"),
+        ] {
+            let error = refusal(&hook(map));
+            assert!(error.contains(says), "{map}: {error}");
+        }
+    }
+
+    #[test]
+    fn health_is_news_only_when_it_changes() {
+        let health = Health::default();
+        assert!(health.fail("kuma", Part::Reconcile, "no /metrics"));
+        assert!(!health.fail("kuma", Part::Reconcile, "no /metrics"));
+        assert!(health.fail("kuma", Part::Reconcile, "401"));
+        assert!(health.fail("kuma", Part::Hook, "no secret"));
+        assert!(health.heal("kuma", Part::Hook));
+        assert!(!health.heal("kuma", Part::Hook));
+        assert!(!health.heal("other", Part::Hook));
+        health.reconciled("kuma", 7);
+        let status = health.of("kuma");
+        assert_eq!(status.reconciled_at, Some(7));
+        assert_eq!(status.problems[&Part::Reconcile], "401");
+        assert_eq!(status.problems.len(), 1);
+        assert_eq!(health.of("other"), Status::default());
+        health.fail("gone", Part::Hook, "no secret");
+        let now = load_text(r#"{ "kuma": { "type": "repo-push", "token": { "secret": "t" } } }"#);
+        health.keep(&now.unwrap());
+        assert_eq!(health.of("gone"), Status::default(), "a connector gone is forgotten");
+        assert_eq!(health.of("kuma"), Status::default(), "a repo-push does not reconcile");
+    }
+
+    #[test]
+    fn a_signature_header_is_a_header_name() {
+        let error = refusal(
+            r#"{ "repo": { "type": "repo-push",
+                           "signature": { "secret": "s", "header": "X Sig" } } }"#,
+        );
+        assert!(error.contains("no header name"), "{error}");
+    }
+}
