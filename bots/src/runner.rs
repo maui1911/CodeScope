@@ -503,30 +503,63 @@ pub fn check_work(work: &Path) -> Result<()> {
 }
 
 /// Writes the bot's agent `settings.json` when it is missing, and refuses a folder whose
-/// settings changed or that holds what Claude Code would load by itself.
+/// settings changed or that holds what Claude Code would load by itself; a link counts as there.
 pub fn check_agent(agent: &Path) -> Result<()> {
     let settings = agent.join("settings.json");
-    match std::fs::read_to_string(&settings) {
-        Ok(text) if text == claude::SETTINGS => {}
-        Ok(_) => bail!(
+    let as_written = match kind_of(&settings)? {
+        None => {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&settings)
+                .with_context(|| format!("creating {}", settings.display()))?;
+            std::io::Write::write_all(&mut file, claude::SETTINGS.as_bytes())?;
+            true
+        }
+        Some(kind) if kind.is_file() => std::fs::read_to_string(&settings)? == claude::SETTINGS,
+        Some(_) => false,
+    };
+    if !as_written {
+        bail!(
             "{} is not what the host wrote; the host starts no wake of this bot until it is",
             settings.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::write(&settings, claude::SETTINGS)?;
-        }
-        Err(error) => return Err(error).with_context(|| format!("reading {}", settings.display())),
+        );
     }
     for name in claude::LOADED {
-        if agent.join(name).exists() {
-            bail!(
-                "{} is there, which Claude Code would load by itself; the host starts no wake of \
-                 this bot until it is gone",
-                agent.join(name).display()
-            );
+        let path = agent.join(name);
+        let Some(kind) = kind_of(&path)? else {
+            continue;
+        };
+        if name == "plugins" && kind.is_dir() && holds_only_plugins_own(&path)? {
+            continue;
         }
+        bail!(
+            "{} is there, which Claude Code would load by itself; the host starts no wake of \
+             this bot until it is gone",
+            path.display()
+        );
     }
     Ok(())
+}
+
+fn kind_of(path: &Path) -> Result<Option<std::fs::FileType>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn holds_only_plugins_own(plugins: &Path) -> Result<bool> {
+    for entry in
+        std::fs::read_dir(plugins).with_context(|| format!("reading {}", plugins.display()))?
+    {
+        let entry = entry?;
+        if entry.file_name() != claude::PLUGINS_OWN || !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

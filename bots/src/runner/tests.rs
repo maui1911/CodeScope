@@ -496,9 +496,30 @@ fn an_agent_folder_with_changed_settings_or_a_loaded_file_starts_nothing() {
     let error = check_agent(dir.path()).unwrap_err().to_string();
     assert!(error.contains("skills is there"), "{error}");
     std::fs::remove_dir(dir.path().join("skills")).unwrap();
+    std::fs::create_dir_all(dir.path().join("plugins/store")).unwrap();
+    check_agent(dir.path()).unwrap();
+    std::fs::create_dir(dir.path().join("plugins/marketplaces")).unwrap();
+    let error = check_agent(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("plugins is there"), "{error}");
+    std::fs::remove_dir_all(dir.path().join("plugins")).unwrap();
     std::fs::write(dir.path().join("settings.json"), r#"{"hooks":{}}"#).unwrap();
     let error = check_agent(dir.path()).unwrap_err().to_string();
     assert!(error.contains("not what the host wrote"), "{error}");
+}
+
+#[test]
+fn a_link_in_the_agent_folder_counts_as_there_and_is_never_written_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    std::os::unix::fs::symlink("../work/n.md", agent.join("CLAUDE.md")).unwrap();
+    check_agent(&agent).unwrap_err();
+    std::fs::remove_file(agent.join("CLAUDE.md")).unwrap();
+    std::fs::remove_file(agent.join("settings.json")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere.json", agent.join("settings.json")).unwrap();
+    let error = check_agent(&agent).unwrap_err().to_string();
+    assert!(error.contains("not what the host wrote"), "{error}");
+    assert!(!dir.path().join("elsewhere.json").exists());
 }
 
 #[tokio::test]

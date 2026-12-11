@@ -36,6 +36,10 @@ pub const LOADED: [&str; 8] = [
     "skills",
 ];
 
+/// What Claude Code writes in its `plugins` folder by itself on a first run: its built-in
+/// plugins' bookkeeping, which it does not load as a plugin.
+pub const PLUGINS_OWN: &str = "store";
+
 /// A wake's session: a new one with the id the host chose, or one to resume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Session {

@@ -167,7 +167,12 @@ settings: `CLAUDE.md`, `rules/`, agents, commands, skills, output
 styles, plugins, `settings.local.json`. Before every wake the host
 writes `settings.json` if it is missing, and fails the wake if that file
 no longer holds what the host wrote or if anything else the CLI would
-load is there (**verify** that list against the pinned version).
+load is there; a link counts as there, and the host never writes
+through one. Claude Code 2.1.341 leaves `.claude.json`, `backups/`,
+`projects/`, `sessions/` and `plugins/store/` behind on its first run,
+and loads none of them as settings or plugins, so a `plugins/` that
+holds only `store/` passes (**verify** the list against the version the
+image pins).
 
 ### 2.3 The veto
 
