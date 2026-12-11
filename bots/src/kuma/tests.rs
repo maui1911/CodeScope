@@ -162,16 +162,20 @@ fn metrics_give_each_monitors_status_and_labels() {
 #[test]
 fn a_monitor_differs_when_down_unheard_or_up_after_down() {
     let monitors = parse(METRICS);
+    let ids = |heard: &BTreeMap<String, Last>, settled: Millis| {
+        let found = differing("kuma", &monitors, heard, settled);
+        found.iter().map(|(m, k)| (m.id.clone(), *k)).collect::<Vec<_>>()
+    };
     let mut heard = BTreeMap::new();
-    let found = differing("kuma", &monitors, &heard);
-    let found: Vec<(&str, &str)> = found.iter().map(|(m, k)| (m.id.as_str(), *k)).collect();
-    assert_eq!(found, [("13", "monitor.down")], "up and pending need no news");
-    heard.insert("kuma:monitor/12".to_string(), "monitor.down".to_string());
-    heard.insert("kuma:monitor/13".to_string(), "monitor.down".to_string());
-    heard.insert("kuma:monitor/14".to_string(), "monitor.down".to_string());
-    let found = differing("kuma", &monitors, &heard);
-    let found: Vec<(&str, &str)> = found.iter().map(|(m, k)| (m.id.as_str(), *k)).collect();
-    assert_eq!(found, [("12", "monitor.up")], "pending is never news");
+    let found = ids(&heard, 0);
+    assert_eq!(found, [("13".to_string(), "monitor.down")], "up and pending need no news");
+    let down = |posted_at| Last { kind: "monitor.down".into(), posted_at };
+    heard.insert("kuma:monitor/12".to_string(), down(Some(5)));
+    heard.insert("kuma:monitor/13".to_string(), down(None));
+    heard.insert("kuma:monitor/14".to_string(), down(None));
+    let found = ids(&heard, 6);
+    assert_eq!(found, [("12".to_string(), "monitor.up")], "pending is never news");
+    assert_eq!(ids(&heard, 5), [], "Kuma's gauge lags its hook until settled");
 }
 
 #[derive(Clone)]
@@ -312,7 +316,7 @@ async fn a_hook_heard_while_the_metrics_were_read_wins_over_them() {
         .state
         .db
         .write(move |tx| {
-            let differing = differing("kuma", &monitors, &heard);
+            let differing = differing("kuma", &monitors, &heard, 0);
             report(tx, &repo, "kuma", &differing, newest, 1)
         })
         .await
@@ -320,6 +324,18 @@ async fn a_hook_heard_while_the_metrics_were_read_wins_over_them() {
     assert!(reported.is_empty(), "{reported:?}");
     let kinds = host.rows("SELECT kind FROM events").await;
     assert_eq!(kinds, ["monitor.up"]);
+}
+
+#[tokio::test]
+async fn kumas_hook_wins_over_metrics_that_do_not_show_it_yet_until_it_settles() {
+    let host = Host::new().await;
+    assert_eq!(host.post(BEAT_DOWN).await.0, 200);
+    host.reconcile().await;
+    let twelve = "SELECT kind FROM events WHERE subject = 'kuma:monitor/12' ORDER BY id";
+    assert_eq!(host.rows(twelve).await, ["monitor.down"], "Kuma's gauge lags its hook");
+    host.clock.fetch_add(SETTLE, Ordering::SeqCst);
+    host.reconcile().await;
+    assert_eq!(host.rows(twelve).await, ["monitor.down", "monitor.up"]);
 }
 
 #[tokio::test]

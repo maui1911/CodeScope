@@ -16,7 +16,7 @@ use crate::connectors::{Connector, Kuma, Part};
 use crate::hooks;
 use crate::reads::clip;
 use crate::router::{self, Routed};
-use crate::time::{Millis, rfc3339};
+use crate::time::{MINUTE, Millis, rfc3339};
 use crate::webhook::{Draft, Once};
 
 /// How often the host compares each Kuma's state with what it last heard.
@@ -25,10 +25,23 @@ pub const RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long Kuma's `/metrics` may take to answer.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How long the host trusts Kuma's hook over `/metrics`: Kuma sets its gauge only after it has
+/// sent every notification of a beat.
+pub const SETTLE: Millis = 2 * MINUTE;
+
 const NAME_MAX: usize = 100;
 const TEXT_MAX: usize = 4_000;
 const DOWN: &str = "monitor.down";
 const UP: &str = "monitor.up";
+
+/// The last `monitor.down` or `monitor.up` the host stored for one monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Last {
+    /// `monitor.down` or `monitor.up`.
+    pub kind: String,
+    /// When it arrived, if Kuma's hook said it; none when a reconcile did.
+    pub posted_at: Option<Millis>,
+}
 
 /// What Kuma's hook posted, read before anything is asked of Kuma.
 #[derive(Debug, Clone, PartialEq)]
@@ -378,34 +391,41 @@ fn series(line: &str) -> Option<(String, BTreeMap<String, String>, f64)> {
 /// What the host last heard of each monitor of connector `name`: the subject's last
 /// `monitor.down` or `monitor.up`, and an event ID no later than any of them, so an event
 /// stored while it looked counts as heard after.
-pub fn heard(conn: &Connection, name: &str) -> Result<(BTreeMap<String, String>, i64)> {
+pub fn heard(conn: &Connection, name: &str) -> Result<(BTreeMap<String, Last>, i64)> {
     let newest: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?;
     let mut query = conn.prepare(
-        "SELECT subject, kind FROM events WHERE connector = ?1 AND kind IN (?2, ?3) ORDER BY id",
+        "SELECT subject, kind, received_at, external_id GLOB ?4 FROM events
+         WHERE connector = ?1 AND kind IN (?2, ?3) ORDER BY id",
     )?;
-    let rows = query.query_map(params![name, DOWN, UP], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    let rows = query.query_map(params![name, DOWN, UP, "*/reconcile/*"], |row| {
+        let posted_at = (!row.get::<_, bool>(3)?).then(|| row.get(2)).transpose()?;
+        Ok((row.get::<_, String>(0)?, Last { kind: row.get(1)?, posted_at }))
     })?;
     let mut last = BTreeMap::new();
     for row in rows {
-        let (subject, kind) = row?;
-        last.insert(subject, kind);
+        let (subject, heard) = row?;
+        last.insert(subject, heard);
     }
     Ok((last, newest))
 }
 
 /// The monitors whose state in `monitors` differs from `heard`: down when the host last heard
-/// otherwise or nothing, up when it last heard down. Pending and maintenance never differ.
+/// otherwise or nothing, up when it last heard down. Pending and maintenance never differ, nor
+/// does a monitor Kuma's hook told of at or after `settled`.
 pub fn differing<'a>(
     name: &str,
     monitors: &'a [Monitor],
-    heard: &BTreeMap<String, String>,
+    heard: &BTreeMap<String, Last>,
+    settled: Millis,
 ) -> Vec<(&'a Monitor, &'static str)> {
     monitors
         .iter()
         .filter_map(|monitor| {
             let last = heard.get(&format!("{name}:monitor/{}", monitor.id));
-            let last = last.map(String::as_str);
+            if last.and_then(|last| last.posted_at).is_some_and(|at| at >= settled) {
+                return None;
+            }
+            let last = last.map(|last| last.kind.as_str());
             let kind = if monitor.status == 0.0 && last != Some(DOWN) {
                 DOWN
             } else if monitor.status == 1.0 && last == Some(DOWN) {
@@ -533,6 +553,7 @@ async fn reconcile_once(
     let key = hooks::secret(secrets, &kuma.metrics_key.secret).map_err(anyhow::Error::msg)?;
     let owned = name.to_string();
     let (heard, newest) = state.db.read(move |conn| heard(conn, &owned)).await?;
+    let settled = state.now() - SETTLE;
     let monitors = monitors(kuma, &key).await?;
     let repo = state.repo();
     let owned = name.to_string();
@@ -540,7 +561,7 @@ async fn reconcile_once(
     state
         .db
         .write(move |tx| {
-            let differing = differing(&owned, &monitors, &heard);
+            let differing = differing(&owned, &monitors, &heard, settled);
             report(tx, &repo, &owned, &differing, newest, now)
         })
         .await

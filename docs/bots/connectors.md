@@ -230,10 +230,12 @@ reads Uptime Kuma 2 or later.
   the last `monitor.down` or `monitor.up` it heard for that monitor. A
   monitor down that it never heard of, or up after it heard down,
   becomes a synthetic event (`"synthetic": true` in its data); pending
-  and maintenance are never news. A hook heard while `/metrics` was
-  being read wins, so the two never make a false flap. So a monitor that
-  went down while the host was stopped opens its case as the host
-  starts again.
+  and maintenance are never news. Kuma sets its gauge only after it has
+  sent every notification of a beat, so a monitor whose hook arrived
+  within two minutes before the read, or while it was being read, waits
+  for the next round: the hook and `/metrics` make no false flap. So a
+  monitor that went down while the host was stopped opens its case as
+  the host starts again.
 - **`/metrics`** takes a Kuma API key (*Settings → API Keys*) as the
   basic-auth password with an empty user, within 30 seconds, and no
   redirect is followed: `monitor_status{monitor_id="12"}` is `1` up, `0`
