@@ -313,7 +313,7 @@ One binary, several entry points:
 
 | Command | Who runs it | What it does |
 |---|---|---|
-| `codescope-bots serve` | systemd or a container | the host |
+| `codescope-bots serve` | systemd, or a container that sees the host's folders at their own paths ([security.md §5](security.md#5-the-sandbox)) | the host |
 | `codescope-bots mcp` | the agent CLI, as its MCP server | the bot's host tools, proxied to `serve` over the wake's own socket |
 | `codescope-bots hook <event>` | the agent CLI, as a hook | the host's veto on every tool call |
 | `codescope-bots sandbox -- <agent>` | a wake's container | starts the relay to the wake's egress socket, then becomes the agent CLI |

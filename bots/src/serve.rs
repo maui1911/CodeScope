@@ -13,6 +13,7 @@ use crate::api::{self, AppState};
 use crate::cases;
 use crate::config::Repo;
 use crate::db::Db;
+use crate::devices;
 use crate::docker::Docker;
 use crate::paths::HostPaths;
 use crate::runner::{self, Launcher};
@@ -116,7 +117,9 @@ async fn run_wakes(
     if !cfg!(target_os = "linux") {
         return wakes_off(&state, "wakes run on Linux only".into()).await;
     }
-    let launcher: Arc<dyn Launcher> = match Docker::for_host(&paths, &state.repo.host) {
+    let id = state.db.write(|tx| devices::host_id(tx)).await;
+    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo.host));
+    let launcher: Arc<dyn Launcher> = match docker {
         Ok(docker) => Arc::new(docker),
         Err(error) => return wakes_off(&state, format!("{error:#}")).await,
     };

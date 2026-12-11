@@ -5,11 +5,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 
 use crate::claude::{self, Invocation};
 use crate::config::HostConfig;
-use crate::paths::HostPaths;
 use crate::runner::{Agent, Launcher, Prepared, Stop};
 use crate::sandbox;
 use crate::store::wake_ref;
@@ -46,8 +44,8 @@ pub struct Docker {
 }
 
 impl Docker {
-    /// A launcher for the host at `paths`, on the image `host.json` names for `claude`.
-    pub fn for_host(paths: &HostPaths, host: &HostConfig) -> Result<Self> {
+    /// A launcher for the host whose ID is `id`, on the image `host.json` names for `claude`.
+    pub fn for_host(id: &str, host: &HostConfig) -> Result<Self> {
         let named = host
             .backends
             .get(claude::BACKEND)
@@ -60,9 +58,13 @@ impl Docker {
                 claude::BACKEND
             ),
         };
-        let hash = Sha256::digest(paths.run_dir.to_string_lossy().as_bytes());
-        let host = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Docker { image, host })
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || id.is_empty() {
+            bail!("the host's ID {id:?} cannot name a container");
+        }
+        Ok(Docker {
+            image,
+            host: id.to_string(),
+        })
     }
 
     /// The image wakes run in.
@@ -70,7 +72,8 @@ impl Docker {
         &self.image
     }
 
-    /// The name of the container that runs `wake`; unique among this machine's hosts.
+    /// The name of the container that runs `wake`; the host's ID keeps it apart from other
+    /// hosts' on the machine, also when each runs in a container of its own.
     pub fn name(&self, wake: i64) -> String {
         format!("codescope-bots-{}-{}", self.host, wake_ref(wake))
     }
@@ -327,13 +330,11 @@ fn hand_over(_wake: &Prepared) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths::Roots;
     use std::path::PathBuf;
 
-    fn docker_in(dir: &Path) -> Docker {
-        let paths = HostPaths::resolve(Some("test"), &Roots::under(dir));
+    fn docker_of(id: &str) -> Docker {
         let host: HostConfig = serde_json::from_str(r#"{ "name": "ops" }"#).unwrap();
-        Docker::for_host(&paths, &host).unwrap()
+        Docker::for_host(id, &host).unwrap()
     }
 
     fn prepared() -> Prepared {
@@ -350,8 +351,7 @@ mod tests {
 
     #[test]
     fn a_wake_runs_without_network_rights_or_secrets_on_its_command_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let docker = docker_in(dir.path());
+        let docker = docker_of("h_0123456789abcdef");
         let invocation = claude::invocation(
             &claude::Session::Resume("0a1b2c3d-0000-4000-8000-000000000000".into()),
             40,
@@ -420,22 +420,21 @@ mod tests {
 
     #[test]
     fn two_hosts_on_one_machine_name_their_containers_apart() {
-        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (one, two) = (docker_in(one.path()), docker_in(two.path()));
+        let (one, two) = (docker_of("h_0000000000000001"), docker_of("h_0000000000000002"));
         assert_ne!(one.name(7), two.name(7));
-        assert!(one.name(7).starts_with("codescope-bots-") && one.name(7).ends_with("-w_7"));
+        assert_eq!(one.name(7), "codescope-bots-h_0000000000000001-w_7");
+        let host: HostConfig = serde_json::from_str(r#"{ "name": "ops" }"#).unwrap();
+        assert!(Docker::for_host("h_1,x=y", &host).is_err());
     }
 
     #[test]
     fn host_json_names_the_image_or_the_host_refuses_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = HostPaths::resolve(Some("test"), &Roots::under(dir.path()));
         let named = |image: &str| {
             let host: HostConfig = serde_json::from_str(&format!(
                 r#"{{ "name": "ops", "backends": {{ "claude": {{ "image": {image} }} }} }}"#
             ))
             .unwrap();
-            Docker::for_host(&paths, &host).map(|docker| docker.image().to_string())
+            Docker::for_host("h_1", &host).map(|docker| docker.image().to_string())
         };
         assert_eq!(
             named(r#""registry.example.com/bots/runtime:2.1.341""#).unwrap(),
@@ -448,8 +447,7 @@ mod tests {
 
     #[test]
     fn a_folder_whose_name_would_split_the_mount_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let docker = docker_in(dir.path());
+        let docker = docker_of("h_1");
         let mut wake = prepared();
         wake.work = PathBuf::from("/var/lib/work/c_3,target=/etc");
         let invocation = claude::invocation(&claude::Session::New("x".into()), 1, None, "w", "t");

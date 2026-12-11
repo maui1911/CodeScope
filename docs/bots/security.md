@@ -367,10 +367,14 @@ matters.
   `codescope-bots connect`. A lookup that could carry data out has
   nowhere to go.
 - The bots repo's `.git` is never mounted. The host commits.
-- Every container is named and labelled with its host and its wake. A
-  host that starts removes every container of its own it finds before
-  it resumes anything, and so does a host that stops, after it has
-  dropped its running wakes, which the next start resumes.
+- Every container is named and labelled with its host's ID and its
+  wake. A host that starts removes every container of its own it finds
+  before it resumes anything, and so does a host that stops, after it
+  has dropped its running wakes, which the next start resumes.
+- A host that runs in a container itself drives the machine's docker,
+  which mounts a wake's folders and sockets from the machine. Its
+  config, state and run folders must therefore be mounted at the same
+  paths inside as on the machine.
 
 The bot runtime image is built from `bots/image/Dockerfile` in the
 CodeScope repo, with the repo's root as its context: Debian's Node 22,
