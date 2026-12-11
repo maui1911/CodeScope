@@ -81,8 +81,20 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         state: state.clone(),
         secrets: paths.secrets_dir(),
     };
-    if let Some(address) = hooks_address {
-        tokio::spawn(hooks::listen(address, hooks.clone()));
+    match (hooks_address, &paths.dev_slot) {
+        (Some(address), Some(slot)) => {
+            let why = format!(
+                "dev slot {slot} hears hooks on its API's port only, and leaves {address} to the \
+                 host it runs next to"
+            );
+            eprintln!("codescope-bots: no hook is heard on {address}: {why}");
+            let data = serde_json::json!({ "address": address, "why": why });
+            log(&state, "hooks.off", data).await;
+        }
+        (Some(address), None) => {
+            tokio::spawn(hooks::listen(address, hooks.clone()));
+        }
+        (None, _) => {}
     }
     tokio::spawn(hooks::watch(hooks.clone(), state.stopping()));
     tokio::spawn(expire_asks(state.clone()));

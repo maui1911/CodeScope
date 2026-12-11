@@ -39,7 +39,8 @@ sides.
   with why for a body its connector cannot read, 202 for the bots
   repo's push hook, and else 200 with `{"stored": true}`, or `false`
   for a second delivery. While the address cannot be bound, the host
-  logs `hooks.off` and tries again every minute.
+  logs `hooks.off` and tries again every minute. A host in a dev slot
+  leaves the address to the real host and logs `hooks.off` with why.
 
 ## 2. Pairing and devices
 

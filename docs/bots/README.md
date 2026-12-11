@@ -331,7 +331,9 @@ desktop: configuration in `/etc/codescope-bots`, state in
 and the API from port 7341 to another, with the same name rules as
 `CODESCOPE_DEV`, so a dev host runs next to a real one on the same
 machine. Two named slots can land on the same port; `CODESCOPE_BOTS_PORT`
-sets it by hand. `codescope-bots paths` prints what it resolved.
+sets it by hand. A dev host hears hooks on that port only, and leaves
+`host.json`'s `hooks.listen` to the real host. `codescope-bots paths`
+prints what it resolved.
 
 ### 4.3 Configuration files
 
