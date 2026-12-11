@@ -156,8 +156,9 @@ job, a cron on another machine, a monitoring tool without a connector.
   printed and clipped at 20 000 characters, and its data the body
   whole. A body that does not fit the map is refused with 422 and the
   reason, so the sender sees what to fix.
-- **Once:** a second delivery with the same `id` is dropped; without an
-  `id`, the same bytes within a day are.
+- **Once:** a second delivery of the same kind with the same `id` is
+  dropped, so a run's ID serves for each of its events; without an `id`,
+  the same bytes within a day are.
 - **Auth:** a static `Authorization: Bearer` token (`"token": {"secret":
   …}`), an HMAC-SHA256 of the body as hex in a header (`"signature":
   {"secret": …, "header": …}`, `X-Hub-Signature-256` by default, with or

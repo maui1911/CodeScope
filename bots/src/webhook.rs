@@ -27,7 +27,7 @@ pub struct Draft {
 /// How a second delivery of an event is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Once {
-    /// By the event's ID, the sender's own: the events table keeps one.
+    /// By the event's ID, the sender's own with the kind: the events table keeps one.
     Sent,
     /// By the body's SHA-256 as hex, for a day.
     Body(String),
@@ -63,7 +63,7 @@ pub fn event(name: &str, hook: &Webhook, body: &[u8], now: Millis) -> Result<Dra
         None => kind.clone(),
     };
     let (id, once) = match &map.id {
-        Some(spec) => (format!("id/{}", field(&value, spec, "id")?), Once::Sent),
+        Some(spec) => (format!("id/{kind}/{}", field(&value, spec, "id")?), Once::Sent),
         None => (String::new(), Once::body(body)),
     };
     let text = serde_json::to_string_pretty(&value).unwrap_or_default();
@@ -142,7 +142,7 @@ mod tests {
         let draft = event("backups", &hook, body, 1_800_000_000_000).unwrap();
         assert_eq!(draft.once, Once::Sent);
         let event = draft.event;
-        assert_eq!(event.id, "id/812");
+        assert_eq!(event.id, "id/backup.failed/812");
         assert_eq!(event.connector, "backups");
         assert_eq!(event.kind, "backup.failed");
         assert_eq!(event.subject, "backups:nightly");
@@ -151,6 +151,17 @@ mod tests {
         assert_eq!(event.data["job"]["name"], "nightly");
         assert!(event.body.contains("\"run\": 812"), "{}", event.body);
         assert_eq!(event.occurred_at, rfc3339(1_800_000_000_000));
+    }
+
+    #[test]
+    fn one_run_of_the_sender_makes_one_event_of_each_kind() {
+        let hook = hook("/event", "/app", None, Some("/run"));
+        let started = br#"{ "event": "deploy.started", "app": "web", "run": 41 }"#;
+        let failed = br#"{ "event": "deploy.failed", "app": "web", "run": 41 }"#;
+        let started = event("deploys", &hook, started, 0).unwrap().event.id;
+        let failed = event("deploys", &hook, failed, 0).unwrap().event.id;
+        assert_eq!(started, "id/deploy.started/41");
+        assert_eq!(failed, "id/deploy.failed/41");
     }
 
     #[test]
