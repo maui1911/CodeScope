@@ -30,6 +30,8 @@ const POLICY_FILES: [&str; 5] = [
     "connectors.json",
     "host.json",
 ];
+const SSH_OPTIONS: &str =
+    "-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 const STOP_ASK: &str = "sync_ask";
 const ACCEPTED: &str = "repo_accepted";
 
@@ -60,14 +62,14 @@ pub struct Upstream {
     pub remote: String,
     /// The branch on the remote.
     pub branch: String,
-    ssh: Option<String>,
+    ssh: String,
 }
 
 impl Upstream {
     /// What the branch `HEAD` is on follows, as the clone's own config says: its remote, or
-    /// `origin`, and its branch there, or the same name. With a file at `key`, git reaches the
-    /// remote with that SSH key; `ssh` never waits for an answer. `Err` says why there is
-    /// nothing to follow.
+    /// `origin`, and its branch there, or the same name. Git reaches it with the SSH key at `key`
+    /// when that file is there, else with `core.sshCommand` or `ssh`; either way `ssh` never asks
+    /// and gives up on a silent remote. `Err` says why there is nothing to follow.
     pub fn of(git: &Git, key: &Path) -> Result<std::result::Result<Self, String>> {
         let Some(branch) = git.branch()? else {
             return Ok(Err("the clone's HEAD is on no branch".into()));
@@ -84,11 +86,11 @@ impl Upstream {
             .and_then(|merge| merge.strip_prefix("refs/heads/"))
             .map_or(branch.clone(), str::to_string);
         let ssh = if key.is_file() {
-            Some(ssh_command(Some(key)))
+            let path = key.to_string_lossy().replace('\'', r"'\''");
+            format!("ssh -i '{path}' -o IdentitiesOnly=yes {SSH_OPTIONS}")
         } else {
-            git.config("core.sshCommand")?
-                .is_none()
-                .then(|| ssh_command(None))
+            let own = git.config("core.sshCommand")?;
+            format!("{} {SSH_OPTIONS}", own.as_deref().unwrap_or("ssh"))
         };
         Ok(Ok(Upstream {
             remote,
@@ -97,25 +99,13 @@ impl Upstream {
         }))
     }
 
-    fn env(&self) -> Vec<(&str, &str)> {
-        self.ssh
-            .as_deref()
-            .map(|ssh| ("GIT_SSH_COMMAND", ssh))
-            .into_iter()
-            .collect()
+    fn env(&self) -> [(&str, &str); 1] {
+        [("GIT_SSH_COMMAND", self.ssh.as_str())]
     }
 
     fn tracking(&self) -> String {
         format!("refs/remotes/{}/{}", self.remote, self.branch)
     }
-}
-
-fn ssh_command(key: Option<&Path>) -> String {
-    let Some(key) = key else {
-        return "ssh -o BatchMode=yes".into();
-    };
-    let path = key.to_string_lossy().replace('\'', r"'\''");
-    format!("ssh -i '{path}' -o IdentitiesOnly=yes -o BatchMode=yes")
 }
 
 /// What one round of the sync did to the clone.
@@ -780,19 +770,20 @@ mod tests {
         let sides = Sides::new();
         let upstream = sides.upstream();
         assert_eq!((upstream.remote.as_str(), upstream.branch.as_str()), ("origin", "main"));
-        assert_eq!(upstream.env(), [("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")]);
+        let plain = format!("ssh {SSH_OPTIONS}");
+        assert_eq!(upstream.env(), [("GIT_SSH_COMMAND", plain.as_str())]);
+        assert!(SSH_OPTIONS.contains("BatchMode=yes") && SSH_OPTIONS.contains("ServerAlive"));
         let own = ["config", "core.sshCommand", "ssh -i /keys/mine"];
         sides.host.run(&own, None, &[]).unwrap();
-        assert!(sides.upstream().env().is_empty());
+        let own = sides.upstream();
+        assert_eq!(own.env()[0].1, format!("ssh -i /keys/mine {SSH_OPTIONS}"));
         let key = dir();
         let file = key.path().join("it's-a-key");
         std::fs::write(&file, "key").unwrap();
         let keyed = Upstream::of(&sides.host, &file).unwrap().unwrap();
-        let [(name, ssh)] = keyed.env()[..] else {
-            panic!("{:?}", keyed.env());
-        };
+        let [(name, ssh)] = keyed.env();
         assert_eq!(name, "GIT_SSH_COMMAND");
-        assert!(ssh.contains("-o IdentitiesOnly=yes -o BatchMode=yes"), "{ssh}");
+        assert!(ssh.contains(&format!("-o IdentitiesOnly=yes {SSH_OPTIONS}")), "{ssh}");
         assert!(ssh.contains(r"it'\''s-a-key'"), "{ssh}");
         sides.host.run(&["remote", "remove", "origin"], None, &[]).unwrap();
         let none = Upstream::of(&sides.host, &file).unwrap().unwrap_err();

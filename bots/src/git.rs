@@ -2,10 +2,12 @@
 //! but the clone itself, reads only the clone's own config, and commits through a scratch index, so
 //! a change in the working tree never reaches a commit. See `docs/bots/README.md` §4.4.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -20,6 +22,7 @@ static SCRATCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: Mutex<()> = Mutex::new(());
 
 const MARKER: usize = 40;
+const NETWORK: Duration = Duration::from_secs(60);
 
 /// The host's clone of the bots repo.
 #[derive(Debug, Clone)]
@@ -378,14 +381,15 @@ impl Git {
         Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
-    /// Fetches `branch` of `remote` into `refs/remotes/<remote>/<branch>`; `env` reaches `ssh`.
+    /// Fetches `branch` of `remote` into `refs/remotes/<remote>/<branch>`. `env` reaches `ssh`;
+    /// a remote that does not answer within a minute fails it.
     pub fn fetch(&self, remote: &str, branch: &str, env: &[(&str, &str)]) -> Result<()> {
         let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        self.run(&["fetch", "--quiet", "--no-tags", remote, &refspec], None, env)
-            .map(drop)
+        self.network(&["fetch", "--quiet", "--no-tags", remote, &refspec], env, NETWORK)
     }
 
-    /// Pushes `commit` to `branch` of `remote`, never by force, and records it as the remote's.
+    /// Pushes `commit` to `branch` of `remote`, never by force, and records it as the remote's; a
+    /// remote that does not answer within a minute fails it.
     pub fn push(
         &self,
         remote: &str,
@@ -394,7 +398,7 @@ impl Git {
         env: &[(&str, &str)],
     ) -> Result<()> {
         let refspec = format!("{commit}:refs/heads/{branch}");
-        self.run(&["push", "--quiet", remote, &refspec], None, env)?;
+        self.network(&["push", "--quiet", remote, &refspec], env, NETWORK)?;
         let tracking = format!("refs/remotes/{remote}/{branch}");
         self.run(&["update-ref", &tracking, commit], None, &[]).map(drop)
     }
@@ -498,7 +502,59 @@ impl Git {
         Ok(output.stdout)
     }
 
+    fn network(&self, args: &[&str], env: &[(&str, &str)], patience: Duration) -> Result<()> {
+        let mut child = self.command(args, false, env)?.spawn().context("starting git")?;
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let _out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let deadline = Instant::now() + patience;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("waiting for git")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "git {}: no answer within {} s",
+                    args.first().copied().unwrap_or_default(),
+                    patience.as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if status.success() {
+            return Ok(());
+        }
+        let stderr = err.join().unwrap_or_default();
+        bail!(
+            "git {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&stderr).trim()
+        )
+    }
+
     fn spawn(&self, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Result<Output> {
+        let mut child = self
+            .command(args, input.is_some(), env)?
+            .spawn()
+            .context("starting git")?;
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().context("git's stdin")?;
+            stdin.write_all(input).context("writing to git")?;
+        }
+        child.wait_with_output().context("waiting for git")
+    }
+
+    fn command(&self, args: &[&str], input: bool, env: &[(&str, &str)]) -> Result<Command> {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.dir).args(args);
         for (name, _) in std::env::vars_os() {
@@ -514,20 +570,10 @@ impl Git {
             .env("GIT_CONFIG_GLOBAL", DEVICE_NULL)
             .env("GIT_TERMINAL_PROMPT", "0")
             .envs(env.iter().copied())
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().context("starting git")?;
-        if let Some(input) = input {
-            use std::io::Write;
-            let mut stdin = child.stdin.take().context("git's stdin")?;
-            stdin.write_all(input).context("writing to git")?;
-        }
-        child.wait_with_output().context("waiting for git")
+        Ok(command)
     }
 }
 
@@ -954,6 +1000,22 @@ pub(crate) mod tests {
         assert_eq!(fresh.resolve("refs/remotes/origin/main").unwrap(), Some(commit));
         let error = git.push("origin", "main", &head, &[]).unwrap_err();
         assert!(format!("{error:#}").contains("git push"), "{error:#}");
+    }
+
+    #[test]
+    fn a_remote_that_does_not_answer_is_given_up() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let silent = [("GIT_SSH_COMMAND", "sleep 30; true")];
+        let started = Instant::now();
+        let error = git
+            .network(
+                &["fetch", "--quiet", "ssh://silent.invalid/bots.git", "main"],
+                &silent,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("no answer within 1 s"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     #[test]
