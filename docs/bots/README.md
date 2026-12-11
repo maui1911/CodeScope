@@ -435,12 +435,15 @@ a remote you choose (`main` by default).
   reaches a wake.
 - The host's own commits — memory, files saved from CodeScope — are
   made on the commit the clone's `HEAD` is at, through a scratch index,
-  so a file changed in the working tree never reaches one, and with only
-  the clone's own git config. They are pushed at once, with a deploy key
-  that can write to this repository only. If the remote moved on, the host rebases its commits onto it.
-  They touch only what the host wrote, so a conflict is rare; when one
-  happens, the host stops syncing and raises an ask on the *host* case
-  instead of guessing.
+  so a file changed in the working tree never reaches one. Git finds no
+  repository but the clone itself and reads only the clone's own config.
+  The commits are pushed at once, with a deploy key that can write to
+  this repository only. If the remote moved on, the host rebases its
+  commits onto it. A memory commit appends lines to a file the owner may
+  also have appended to meanwhile; that conflict, lines added at the
+  same place on both sides, the host settles by keeping both sides'
+  lines. Any other conflict stops syncing and raises an ask on the
+  *host* case instead of guessing.
 - Whoever can push to that branch can change what bots may do, so
   protect it on the Git host the way you protect production. A commit
   that changes `actions.json`, `reads.json`, `owner.json`,
@@ -726,8 +729,9 @@ Orca's mechanics, with the lab's suspicion:
   The host writes the date and the source; a line the owner writes says
   `from: owner`, or nothing. Details on one subject go in
   `memory/<topic>.md`, a topic of lowercase letters, digits and `-`. A
-  file holds 200 facts at most; past that, the bot forgets one or moves
-  details into a topic.
+  file holds 200 lines at most, the facts waiting for the owner counted
+  in, which is as much of `MEMORY.md` as a wake loads; past that, the
+  bot forgets one or moves details into a topic.
 - The bot changes memory only with `remember` and `forget`; its home is
   read-only. The host checks every call before it takes effect: it
   refuses lines that would restructure the prompt they are quoted in (a
@@ -744,8 +748,9 @@ Orca's mechanics, with the lab's suspicion:
   are live at once. This is the middle between the lab (every
   note approved, which nobody keeps up) and Orca (nothing approved, so a
   customer can teach your bot). A fact forgotten in a tainted case waits
-  the same way. Until CodeScope can accept them (Phase 1), held changes
-  stay in the host's database and memory stays as it is.
+  the same way, and one wake leaves ten changes waiting at most. Until
+  CodeScope can accept them (Phase 1), held changes stay in the host's
+  database and memory stays as it is.
 - A nightly tidy-up, without tools, proposes merges and retirements;
   the host checks them against hard limits (a fifth of the lines at
   most, owner lines untouched) and commits them.

@@ -302,8 +302,13 @@ question when the case turns out not to be resolved.
 `remember` and `forget` commit to the host's clone of the bots repo
 ([README §5.7](README.md#57-memory)), so their effect lies outside the
 database. The commit carries the call as a `Host-Call: <wake> <id>`
-line; a call the host committed before it went down finds that line and
-is not committed twice.
+line, and that line is their record of intent: a call the host
+committed before it went down, or before its transaction failed, finds
+the line and is not committed twice, and the host records it then. The
+host keeps a call id only when it is 1 to 100 letters, digits, `_` and
+`-`, as Claude Code's are; a call with another id is refused before it
+does anything. When a memory call fails after its commit, the bot hears
+that it may or may not have taken effect.
 
 ### 2.5 Reading the stream
 

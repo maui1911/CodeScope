@@ -80,10 +80,10 @@ POST /v1/pair
 | `GET /v1/bots/{bot}` | read | one bot as the host loaded it (`bot.json` and watches, defaults filled in) and its recent wakes |
 | `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
 | `PUT /v1/bots/{bot}/files/{path}` | approve | save a file; body has the content and the commit it was based on; the host commits and pushes it, or answers 409 when the file moved on |
-| `GET /v1/bots/{bot}/memory` | read | the lines, each with date, source and whether it is pending |
+| `GET /v1/bots/{bot}/memory` | read | the facts of `MEMORY.md` and the topic notes, each with date and source, and the changes held for the owner, each with its `m_<id>`, `remember` or `forget`, the fact, the case and the wake |
 | `GET /v1/bots/{bot}/memory/history` | read | the memory commits, each with its diff and the wake that made it |
 | `POST /v1/bots/{bot}/memory/revert` | approve | `{commit}`: revert one memory commit, refusing lines a later commit touched |
-| `POST /v1/bots/{bot}/memory/accept` | approve | `{lines}`: make pending facts live; `/reject` drops them |
+| `POST /v1/bots/{bot}/memory/accept` | approve | `{pending: ["m_3", …]}`: make held changes take effect, as commits; `/reject` drops them |
 | `POST /v1/bots/{bot}/pause` · `/resume` | chat | stop or restart a bot's wakes; running wakes finish |
 | `GET /v1/cases?bot=&status=&before=` | read | cases, newest first, paged |
 | `GET /v1/cases/{case}` | read | a case with its timeline |
@@ -146,7 +146,7 @@ The host sends every change as one message:
 | `wake.host_tool` | a host tool ran or was refused: the tool, the call, whether it took effect, and why not |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
-| `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`): the bot, `remember` or `forget`, the file, the case and the wake |
+| `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
 | `bot.changed` | soul, skills, watches, status |
 | `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
