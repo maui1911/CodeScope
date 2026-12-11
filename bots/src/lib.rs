@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod cases;
+pub mod claude;
 pub mod config;
 pub mod ctl;
 pub mod db;
