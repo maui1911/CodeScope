@@ -438,42 +438,55 @@ the clone's own config names for it (`origin` by default), so
 
 - It fetches every minute, right after a commit of its own or an answer
   to an ask, or when the remote's push webhook says so, and
-  fast-forwards. A wake uses the commit that was `HEAD` when it
-  started: the host exports the bot's folder at that commit into the
-  wake's directory. A file changed in the working tree, by anyone, never
-  reaches a wake; the working tree follows `HEAD` wherever nobody
-  changed it.
+  fast-forwards. A wake gets the bot's folder at the commit whose
+  configuration the host serves, with the bot's memory files as they
+  are at `HEAD`: the host exports them into the wake's directory. A file
+  changed in the working tree, by anyone, never reaches a wake; the
+  working tree follows `HEAD` wherever nobody changed it and no folder
+  above the file is a link.
 - The host's own commits — memory, files saved from CodeScope — are
   made on the commit the clone's `HEAD` is at, through a scratch index,
   so a file changed in the working tree never reaches one. Git finds no
   repository but the clone itself and reads only the clone's own config.
   The commits are pushed at once, with a deploy key that can write to
   this repository only: `bots-repo-key` in the host's secret store.
-  Without that file git reaches the remote as the clone's config says;
-  either way `ssh` never waits for an answer. If the remote moved on,
-  the host rebases its commits onto it. A memory commit appends lines
-  to a file the owner may also have appended to meanwhile; that
-  conflict, lines added at the same place on both sides, the host
-  settles by keeping both sides' lines, the remote's first.
+  Without that file git reaches the remote as the clone's config says.
+  Either way `ssh` never asks for anything and gives up on a remote
+  that stops answering, and a fetch or push still running after a
+  minute fails the round. If the remote moved on, the host rebases its
+  commits onto it. A memory commit appends lines to a file the owner
+  may also have appended to meanwhile; that conflict, lines added at
+  the same place on both sides, the host settles by keeping both sides'
+  lines, the remote's first.
 - Any other conflict stops syncing and raises an ask on the *host* case
-  instead of guessing: lines both sides changed, or a commit in the
-  clone that is not one of the host's memory commits, as after a force
-  push. *Sync again* tries once more after you changed the remote;
-  *Take the remote's* drops the clone's commits the remote lacks, which
-  the ask names one by one. Until you answer, the host neither pulls
-  nor pushes, and its own commits stay in the clone.
+  instead of guessing: lines both sides changed, a commit in the clone
+  that is not one of the host's memory commits, or one the remote held
+  before and lacks now, as after a force push. The host never pushes
+  back what the remote dropped. *Sync again* tries once more after you
+  changed the remote; *Take the remote's* drops the commits the ask
+  names one by one, and puts what the bots remembered after the ask on
+  top of the remote's. Until you answer, the host neither pulls nor
+  pushes, and its own commits stay in the clone.
 - The host reads its configuration again at each new `HEAD`, from the
   commit rather than the working tree. A commit it refuses becomes an
-  event on the host case with the first problem it found, and the host
-  keeps the configuration it accepted last, across a restart too. A
-  running wake keeps the configuration it started with.
+  event on the host case with the first problem it found, the host's
+  secrets left out, and the host keeps the configuration it accepted
+  last, across a restart too. A running wake keeps the configuration it
+  started with. The image `host.json` names for wakes is read when the
+  host starts: a new one takes effect at the next start, and a value
+  that is no image name is refused with the rest of the commit.
 - Whoever can push to that branch can change what bots may do, so
   protect it on the Git host the way you protect production. A commit
   that changes `actions.json`, `reads.json`, `owner.json`,
   `connectors.json`, `host.json` or a `bot.json` becomes an event on the
   host case, with its author and diff: a change of policy is never
-  silent. A merge counts with the changes it made itself, and the diff
-  leaves out the host's secrets and any line shaped like one.
+  silent. A merge counts with each file it holds other than one of its
+  parents. When the history was rewritten, the policy files that differ
+  from the last commit the host described are one more event, and a
+  commit git cannot describe is an event that says so. The host writes
+  down how far it described, so after a restart it describes what it
+  missed. The diff leaves out the host's secrets and any line shaped
+  like one.
 
 ---
 

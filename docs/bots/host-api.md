@@ -150,9 +150,9 @@ The host sends every change as one message:
 | `host.wakes_off` | the host runs no wake, and says why: not on Linux, an image it cannot use, or a docker it cannot reach; the wakes stay queued, and the host checks again every minute |
 | `host.wakes_on` | the host runs wakes again after a `host.wakes_off` |
 | `repo.synced` | a round of the bots repo's sync moved `HEAD` or pushed: `from` and `head`, how many of the remote's commits `arrived`, how many of the host's it `rebased`, the host's commits it `dropped` when told to take the remote's, and the commit it `pushed` |
-| `repo.sync_stopped` | syncing stopped at a commit the host cannot put on top of the remote's: the commit, why, and the ask on the host case that holds the sync until it is answered |
+| `repo.sync_stopped` | syncing stopped at a commit the host cannot put on top of the remote's: the `commit`, its first line (`title`), `why`, and the `ask` on the host case that holds the sync until it is answered |
 | `repo.sync_off`, `repo.sync_failed`, `repo.sync_resumed` | the bots repo does not sync, and why: the clone follows nothing (`off`), or a fetch or a push failed; once per reason, and tried again every minute. `resumed` when a round works again |
-| `repo.loaded`, `repo.refused` | the host serves the configuration at a commit, or refuses the one at `HEAD` and keeps the one it had (`kept`), with why |
+| `repo.loaded`, `repo.refused` | the host serves the configuration at a commit, or refuses the one at `HEAD` and keeps the one it had (`kept`), with why, the host's secrets left out |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
@@ -204,7 +204,10 @@ is one per host and never closes. The host reports on it as the
 connector `host`, subject `host:repo`: `repo.policy_changed` for a
 commit that changes policy, with its author as the `actor` and the
 diff in the `body`, and `repo.refused` for a commit whose configuration
-it refused, with why. Every case also holds the subject
+it refused, with why. A `repo.policy_changed` without an `actor` covers
+a rewritten history, the policy files that differ between the last
+commit the host described (`data.from`) and the new one, or a commit
+the host could not describe, with git's error as the `body`. Every case also holds the subject
 `codescope:case/<id>`, so a message on it from CodeScope finds it.
 
 A timeline entry is one of:
