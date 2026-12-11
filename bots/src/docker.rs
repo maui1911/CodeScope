@@ -361,6 +361,31 @@ mod tests {
     }
 
     #[test]
+    fn the_image_pins_what_the_host_is_built_for() {
+        let dockerfile = include_str!("../image/Dockerfile");
+        assert!(dockerfile.contains(&format!("@anthropic-ai/claude-code@{} ", claude::VERSION)));
+        assert!(dockerfile.contains(&format!("--uid {} ", SANDBOX_USER.0)));
+        assert!(dockerfile.contains(&format!("/codescope-bots {}\n", sandbox::BINARY)));
+        assert!(!dockerfile.contains(" git"));
+        let settings: serde_json::Value =
+            serde_json::from_str(include_str!("../image/managed-settings.json")).unwrap();
+        assert_eq!(settings["allowManagedHooksOnly"], true);
+        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0]["matcher"], "*");
+        let hook = &hooks[0]["hooks"][0];
+        assert_eq!(hook["command"], sandbox::BINARY);
+        assert_eq!(hook["args"], serde_json::json!(["hook", "pre-tool-use"]));
+        assert_eq!(hook["onFailure"], "block");
+        assert!(
+            hook["timeout"].as_u64().unwrap() * 1000 > crate::hook::DEADLINE.as_millis() as u64
+        );
+        let ssh = include_str!("../image/ssh_config");
+        assert!(ssh.contains(&format!("ProxyCommand {} connect %h %p\n", sandbox::BINARY)));
+        assert!(ssh.contains("StrictHostKeyChecking yes\n"));
+    }
+
+    #[test]
     fn two_hosts_on_one_machine_name_their_containers_apart() {
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (one, two) = (docker_in(one.path()), docker_in(two.path()));
