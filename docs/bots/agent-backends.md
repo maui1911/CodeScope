@@ -350,9 +350,12 @@ reading stdout until the process exits.
   conversation found* fails the wake and forgets the session, so the
   next run starts a new one.
 - A `success` result's text is the bot's last message. It reaches the
-  owner like a `reply`, after the same checks, unless its last line is
-  `NO_REPLY`; a last message the checks refuse is logged as
-  `wake.message_refused` and not sent.
+  owner like a `reply`, after the same checks, the host's own secrets
+  included, unless its last line is `NO_REPLY`; a last message the
+  checks refuse is logged as `wake.message_refused` and not sent. A
+  failed wake's reason, taken from the result or the CLI's stderr, has
+  every secret of the host's replaced by `[secret]` before it is
+  stored.
 - A line longer than 8 MiB, a tool's whole output, is skipped.
 
 On Linux, Claude Code has no `Grep` and `Glob` tools: it searches with

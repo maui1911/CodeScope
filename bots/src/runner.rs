@@ -299,16 +299,38 @@ pub async fn run(host: &Host, started: Started) -> Result<()> {
 struct Ended {
     outcome: Outcome,
     message: Option<String>,
+    refused: Option<String>,
     forget_session: bool,
 }
 
 impl Ended {
-    fn failed(why: String) -> Self {
+    fn new(outcome: Outcome) -> Self {
         Ended {
-            outcome: Outcome::Failed(clip(&why, REASON_MAX)),
+            outcome,
             message: None,
+            refused: None,
             forget_session: false,
         }
+    }
+
+    fn failed(why: String) -> Self {
+        Ended::new(Outcome::Failed(clip(&why, REASON_MAX)))
+    }
+
+    fn screened(mut self, leaked: bool) -> Self {
+        let Some(text) = self.message.take() else {
+            return self;
+        };
+        let checked = if leaked {
+            Err("The last message holds a secret of the host's".to_string())
+        } else {
+            written::message(&text, "The last message", MESSAGE_MAX)
+        };
+        match checked {
+            Ok(()) => self.message = Some(text),
+            Err(why) => self.refused = Some(clip(&why, REASON_MAX)),
+        }
+        self
     }
 }
 
@@ -664,7 +686,19 @@ async fn watch(
             agent.exit.await.unwrap_or_default()
         }
     };
-    decide(stopping.why, ending, &exit)
+    let policy = &wake.policy;
+    let leaked = ending
+        .as_ref()
+        .is_some_and(|ending| policy.holds_secret(&json!(ending.text)));
+    let ending = ending.map(|ending| Ending {
+        text: policy.redact(&ending.text),
+        ..ending
+    });
+    let exit = Exit {
+        stderr: policy.redact(&exit.stderr),
+        ..exit
+    };
+    decide(stopping.why, ending, &exit).screened(leaked)
 }
 
 async fn keep_session(host: &Host, prepared: &Prepared, id: &str) {
@@ -693,20 +727,8 @@ async fn keep_session(host: &Host, prepared: &Prepared, id: &str) {
 fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
     let failed = Ended::failed;
     match why {
-        Some(Why::Asked) => {
-            return Ended {
-                outcome: Outcome::Done,
-                message: None,
-                forget_session: false,
-            };
-        }
-        Some(Why::Overran) => {
-            return Ended {
-                outcome: Outcome::Overran,
-                message: None,
-                forget_session: false,
-            };
-        }
+        Some(Why::Asked) => return Ended::new(Outcome::Done),
+        Some(Why::Overran) => return Ended::new(Outcome::Overran),
         Some(Why::SignedOut) => {
             return failed(format!(
                 "Claude Code is signed out; put a new token from `claude setup-token` in the \
@@ -732,11 +754,7 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
         return failed(format!("a plan limit: {}", clip(&ending.text, 300)));
     }
     if ending.subtype == "error_max_turns" {
-        return Ended {
-            outcome: Outcome::Overran,
-            message: None,
-            forget_session: false,
-        };
+        return Ended::new(Outcome::Overran);
     }
     if ending.is_error || ending.subtype != "success" {
         let mut ended = failed(format!("{}: {}", ending.subtype, clip(&ending.text, 300)));
@@ -745,11 +763,9 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
     }
     let text = ending.text.trim();
     let quiet = text.is_empty() || text.lines().last().is_some_and(|l| l.trim() == "NO_REPLY");
-    Ended {
-        outcome: Outcome::Done,
-        message: (!quiet).then(|| text.to_string()),
-        forget_session: false,
-    }
+    let mut ended = Ended::new(Outcome::Done);
+    ended.message = (!quiet).then(|| text.to_string());
+    ended
 }
 
 fn record_end(
@@ -767,27 +783,22 @@ fn record_end(
         )?;
     }
     if let Some(text) = &ended.message {
-        match written::message(text, "The last message", MESSAGE_MAX) {
-            Ok(()) => {
-                cases::timeline(
-                    conn,
-                    case,
-                    "message",
-                    json!({ "from": bot, "channel": "codescope", "text": text,
-                            "wake": wake_ref(wake), "last": true }),
-                    now,
-                )?;
-            }
-            Err(why) => {
-                store::log(
-                    conn,
-                    now,
-                    "wake.message_refused",
-                    json!({ "wake": wake_ref(wake), "case": case_ref(case), "bot": bot,
-                            "reason": clip(&why, REASON_MAX) }),
-                )?;
-            }
-        }
+        cases::timeline(
+            conn,
+            case,
+            "message",
+            json!({ "from": bot, "channel": "codescope", "text": text,
+                    "wake": wake_ref(wake), "last": true }),
+            now,
+        )?;
+    }
+    if let Some(why) = &ended.refused {
+        store::log(
+            conn,
+            now,
+            "wake.message_refused",
+            json!({ "wake": wake_ref(wake), "case": case_ref(case), "bot": bot, "reason": why }),
+        )?;
     }
     wakes::finish(conn, wake, &ended.outcome, now)
 }
