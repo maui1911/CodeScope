@@ -31,6 +31,7 @@ const LOGGED_REASON: usize = 1_000;
 const LOGGED_NAME: usize = 100;
 const VERDICT_REASON: usize = 8_000;
 const PASSES_KEPT: usize = 16;
+const PASS_LASTS: Millis = 60_000;
 
 /// The wake behind a door.
 #[derive(Debug)]
@@ -43,14 +44,23 @@ pub struct Wake {
     pub bot: String,
     /// What the bot may do in it.
     pub policy: Policy,
-    passed: Mutex<VecDeque<Passed>>,
+    passed: Mutex<Passes>,
+}
+
+#[derive(Debug, Default)]
+struct Passes {
+    next: u64,
+    kept: VecDeque<Passed>,
 }
 
 #[derive(Debug)]
 struct Passed {
+    #[cfg_attr(not(unix), expect(dead_code))]
+    number: u64,
     tool: String,
     input: Value,
     call: Option<String>,
+    at: Millis,
 }
 
 impl Wake {
@@ -61,20 +71,25 @@ impl Wake {
             case,
             bot: bot.into(),
             policy,
-            passed: Mutex::new(VecDeque::new()),
+            passed: Mutex::new(Passes::default()),
         }
     }
 
     /// Decides a hook's question and records it in the log as `wake.tool`; a call the host
     /// cannot record is refused.
     pub async fn answer(&self, db: &Db, question: Question, now: Millis) -> Verdict {
+        self.judge(db, question, now).await.0
+    }
+
+    async fn judge(&self, db: &Db, question: Question, now: Millis) -> (Verdict, Option<u64>) {
         let Question::PreToolUse {
             tool_name,
             tool_input,
             tool_use_id,
         } = question
         else {
-            return Verdict::deny("The hook asks only whether a tool call may run.");
+            let refused = Verdict::deny("The hook asks only whether a tool call may run.");
+            return (refused, None);
         };
         let mut verdict = match self.policy.decide(&tool_name, &tool_input) {
             Decision::Allow => Verdict {
@@ -95,34 +110,29 @@ impl Wake {
         if !self.record(db, "wake.tool", entry, now).await {
             verdict = Verdict::deny("The host could not record this call, so it is refused.");
         }
-        if verdict.allow && tool_name.starts_with(HOST_TOOLS) {
-            let mut passed = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
-            if passed.len() == PASSES_KEPT {
-                passed.pop_front();
-            }
-            passed.push_back(Passed {
-                tool: tool_name,
-                input: tool_input,
-                call: tool_use_id,
-            });
+        if !verdict.allow || !tool_name.starts_with(HOST_TOOLS) {
+            return (verdict, None);
         }
-        verdict
+        let mut passes = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
+        if passes.kept.len() == PASSES_KEPT {
+            passes.kept.pop_front();
+        }
+        let number = passes.next;
+        passes.next += 1;
+        passes.kept.push_back(Passed {
+            number,
+            tool: tool_name,
+            input: tool_input,
+            call: tool_use_id,
+            at: now,
+        });
+        (verdict, Some(number))
     }
 
     /// Runs a host tool, once per call, and records it as `wake.host_tool`; a call the hook did
     /// not let through first is refused.
     pub async fn call(&self, db: &Db, name: String, arguments: Value, now: Millis) -> ToolResult {
-        let Some(call) = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments) else {
-            let refused = ToolResult::refused(
-                "This call did not pass the hook, so the host refuses it. Nothing was changed.",
-            );
-            let mut entry = self.entry(None);
-            entry["tool"] = json!(clip(&name, LOGGED_NAME));
-            entry["done"] = json!(false);
-            entry["reason"] = json!(refused.text);
-            self.record(db, "wake.host_tool", entry, now).await;
-            return refused;
-        };
+        let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let ran = db
             .write(move |tx| {
@@ -130,6 +140,14 @@ impl Wake {
                     wake,
                     case,
                     bot: &bot,
+                };
+                let Some(call) = pass else {
+                    let refused = ToolResult::refused(
+                        "This call did not pass the hook, so the host refuses it. Nothing was \
+                         changed.",
+                    );
+                    tools::record(tx, caller, &name, &arguments, None, &refused, now)?;
+                    return Ok(refused);
                 };
                 tools::run(tx, caller, &name, &arguments, call.as_deref(), now)
             })
@@ -145,19 +163,21 @@ impl Wake {
         })
     }
 
-    fn take_pass(&self, tool: &str, input: &Value) -> Option<Option<String>> {
-        let mut passed = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = passed
+    fn take_pass(&self, tool: &str, input: &Value, now: Millis) -> Option<Option<String>> {
+        let mut passes = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
+        passes.kept.retain(|pass| now - pass.at <= PASS_LASTS);
+        let at = passes
+            .kept
             .iter()
-            .position(|pass| pass.tool == tool && pass.input == *input)?;
-        passed.remove(at).map(|pass| pass.call)
+            .rposition(|pass| pass.tool == tool && pass.input == *input)?;
+        passes.kept.remove(at).map(|pass| pass.call)
     }
 
     #[cfg(unix)]
-    fn drop_pass(&self, call: Option<&str>) {
-        let Some(call) = call else { return };
-        let mut passed = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
-        passed.retain(|pass| pass.call.as_deref() != Some(call));
+    fn drop_pass(&self, number: Option<u64>) {
+        let Some(number) = number else { return };
+        let mut passes = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
+        passes.kept.retain(|pass| pass.number != number);
     }
 
     /// Refuses a question the door could not read, and records the refusal.
@@ -313,7 +333,7 @@ async fn serve_one(
             serde_json::from_str::<Question>(line.trim_end()).map_err(|_| "it is not a question")
         }
     };
-    let mut call = None;
+    let (mut call, mut pass) = (None, None);
     let mut verdict = match question {
         Ok(Question::HostTool { name, arguments }) => {
             let result = wake.call(&state.db, name, arguments, state.now()).await;
@@ -327,13 +347,15 @@ async fn serve_one(
             if let Question::PreToolUse { tool_use_id, .. } = &question {
                 call = tool_use_id.clone();
             }
-            wake.answer(&state.db, question, state.now()).await
+            let verdict;
+            (verdict, pass) = wake.judge(&state.db, question, state.now()).await;
+            verdict
         }
         Err(why) => wake.refuse_unread(&state.db, why, state.now()).await,
     };
     if verdict.allow && started.elapsed() > ANSWER_WITHIN {
         let why = "the host decided too late, so the call is refused";
-        wake.drop_pass(call.as_deref());
+        wake.drop_pass(pass);
         wake.record_undelivered(&state.db, call.as_deref(), why, state.now())
             .await;
         verdict = Verdict::deny(format!("{}. Try again.", capitalized(why)));
@@ -343,7 +365,7 @@ async fn serve_one(
     let sent = write.write_all(&answer).await;
     if verdict.allow && sent.is_err() {
         let why = "the hook was gone before the answer reached it";
-        wake.drop_pass(call.as_deref());
+        wake.drop_pass(pass);
         wake.record_undelivered(&state.db, call.as_deref(), why, state.now())
             .await;
     }
@@ -494,6 +516,35 @@ mod tests {
         let done: Vec<bool> = host_calls.iter().map(|e| e["done"] == true).collect();
         assert_eq!(done, [false, false, true, false, false]);
         assert_eq!(host_calls[2]["call"], "toolu_9");
+    }
+
+    #[tokio::test]
+    async fn a_call_takes_the_newest_live_pass_and_a_refused_call_has_a_row() {
+        let (_dir, state, wake) = setup().await;
+        let text = json!({ "text": "web-1 is back" });
+        for (call, at) in [("toolu_1", 1), ("toolu_2", 2)] {
+            let pass = hook_asks("mcp__host__reply", text.clone(), call);
+            assert!(wake.answer(&state.db, pass, at).await.allow);
+        }
+        let done = wake.call(&state.db, "reply".into(), text.clone(), 3).await;
+        assert!(!done.is_error, "{done:?}");
+        let late = wake
+            .call(&state.db, "reply".into(), text, 3 + PASS_LASTS)
+            .await;
+        assert!(late.is_error, "an old pass lapses: {late:?}");
+        let rows = state
+            .db
+            .read(|conn| {
+                let sql = "SELECT call_id, is_error FROM host_calls ORDER BY id";
+                let mut query = conn.prepare(sql)?;
+                let rows = query
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(Option<String>, bool)>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, [(Some("toolu_2".into()), false), (None, true)]);
     }
 
     #[tokio::test]

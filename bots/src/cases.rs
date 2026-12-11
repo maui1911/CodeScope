@@ -490,30 +490,43 @@ pub struct AskState {
     pub asker: String,
     /// Open, answered, expired or withdrawn.
     pub status: AskStatus,
+    /// What the host does with the answer, for an ask of the host's.
+    pub purpose: Option<HostPurpose>,
 }
 
 /// Reads where an ask stands; `None` when there is no such ask.
 pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
     let row = conn
         .query_row(
-            "SELECT case_id, asker, status FROM asks WHERE id = ?1",
+            "SELECT case_id, asker, status, purpose, wake_id FROM asks WHERE id = ?1",
             [id],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((case, asker, status)) = row else {
+    let Some((case, asker, status, purpose, wake)) = row else {
         return Ok(None);
+    };
+    let purpose = match purpose {
+        None => None,
+        Some(text) => Some(store::decode(
+            &text,
+            |t| HostPurpose::parse(t, wake),
+            "ask purpose",
+        )?),
     };
     Ok(Some(AskState {
         case,
         asker,
         status: store::decode(&status, AskStatus::parse, "ask status")?,
+        purpose,
     }))
 }
 
@@ -660,7 +673,7 @@ pub fn answer_ask(
         id,
         &ask,
         answer_json,
-        Origin::Owner,
+        (Origin::Owner, via),
         Priority::Urgent,
         now,
     )
@@ -694,7 +707,8 @@ pub fn expire_asks(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
             json!({ "ask": ask_ref(id), "case": case_ref(ask.case) }),
         )?;
         let priority = get(conn, ask.case)?.map_or(Priority::Normal, |c| c.priority);
-        follow_answer(conn, id, &ask, answer_json, Origin::Machine, priority, now)?;
+        let from = (Origin::Machine, "expiry");
+        follow_answer(conn, id, &ask, answer_json, from, priority, now)?;
     }
     Ok(due)
 }
@@ -771,7 +785,7 @@ fn follow_answer(
     id: i64,
     ask: &OpenAsk,
     answer: Value,
-    origin: Origin,
+    (origin, by): (Origin, &str),
     priority: Priority,
     now: Millis,
 ) -> Result<()> {
@@ -792,7 +806,7 @@ fn follow_answer(
         }
         Some(HostPurpose::ConfirmResolved) => {
             if answer["option"] == "A" {
-                return resolve(conn, case.id, "owner", now);
+                return resolve(conn, case.id, by, now);
             }
             true
         }
