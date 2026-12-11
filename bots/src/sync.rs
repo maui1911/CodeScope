@@ -36,6 +36,7 @@ const SSH_OPTIONS: &str =
 const STOP_ASK: &str = "sync_ask";
 const STOPPED_AT: &str = "sync_stopped_at";
 const ACCEPTED: &str = "repo_accepted";
+const DESCRIBED: &str = "repo_described";
 
 /// Whether a change of `path` is a change of policy: what bots may do, and for whom.
 pub fn is_policy(path: &str) -> bool {
@@ -318,38 +319,117 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// An event for each commit in `arrived` that changes policy: its author, the policy files it
-/// changes, and their diff with the host's secrets and secret-shaped lines left out.
-pub fn policy_events(git: &Git, arrived: &[String], secrets: &[String]) -> Result<Vec<Event>> {
-    let mut events = Vec::new();
-    for commit in arrived {
-        let files: Vec<String> = git
-            .changed(commit)?
-            .into_iter()
-            .filter(|f| is_policy(f))
-            .collect();
-        if files.is_empty() {
-            continue;
-        }
-        let info = git.info(commit)?;
-        let paths: Vec<&str> = files.iter().map(String::as_str).collect();
-        let diff = clip(&redact(&git.patch(commit, &paths)?, secrets), DIFF_MAX);
-        let message = redact(info.message.trim_end(), secrets);
-        let author = redact(&info.author_name, secrets);
-        events.push(Event {
-            id: format!("repo/policy/{commit}"),
-            connector: String::new(),
-            kind: "repo.policy_changed".into(),
-            subject: "host:repo".into(),
-            actor: Some(json!({ "name": author, "email": redact(&info.author_email, secrets) })),
-            to: None,
-            occurred_at: rfc3339(info.at),
-            title: format!("{author} changed {} in {}", files.join(", "), short(commit)),
-            body: format!("{message}\n\n{diff}"),
-            data: json!({ "commit": commit, "files": files }),
-        });
+/// An event for each commit from `from` to `to` that changes policy: its author, the policy files
+/// it changes, and their diff with the host's secrets and secret-shaped lines left out. When `to`
+/// is not built on `from`, one more for the policy files that differ between them. What git
+/// cannot describe is an event that says so.
+pub fn describe(git: &Git, from: &str, to: &str, secrets: &[String], now: Millis) -> Vec<Event> {
+    let span = format!("{from}..{to}");
+    let shown_span = format!("{}..{}", short(from), short(to));
+    let commits = match git.between(&[from], to) {
+        Ok(commits) => commits,
+        Err(error) => return vec![undescribed(&span, &shown_span, &error, secrets, now)],
+    };
+    let mut events: Vec<Event> = commits
+        .iter()
+        .filter_map(|commit| match policy_event(git, commit, secrets) {
+            Ok(event) => event,
+            Err(error) => Some(undescribed(commit, short(commit), &error, secrets, now)),
+        })
+        .collect();
+    match rewritten(git, from, to, secrets, now) {
+        Ok(event) => events.extend(event),
+        Err(error) => events.push(undescribed(&span, &shown_span, &error, secrets, now)),
     }
-    Ok(events)
+    events
+}
+
+fn policy_event(git: &Git, commit: &str, secrets: &[String]) -> Result<Option<Event>> {
+    let files: Vec<String> = git
+        .changed(commit)?
+        .into_iter()
+        .filter(|f| is_policy(f))
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let info = git.info(commit)?;
+    let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+    let diff = clip(&redact(&git.patch(&[commit], &paths)?, secrets), DIFF_MAX);
+    let message = redact(info.message.trim_end(), secrets);
+    let author = redact(&info.author_name, secrets);
+    Ok(Some(Event {
+        id: format!("repo/policy/{commit}"),
+        connector: String::new(),
+        kind: "repo.policy_changed".into(),
+        subject: "host:repo".into(),
+        actor: Some(json!({ "name": author, "email": redact(&info.author_email, secrets) })),
+        to: None,
+        occurred_at: rfc3339(info.at),
+        title: format!("{author} changed {} in {}", files.join(", "), short(commit)),
+        body: format!("{message}\n\n{diff}"),
+        data: json!({ "commit": commit, "files": files }),
+    }))
+}
+
+fn rewritten(
+    git: &Git,
+    from: &str,
+    to: &str,
+    secrets: &[String],
+    now: Millis,
+) -> Result<Option<Event>> {
+    if git.is_ancestor(from, to)? {
+        return Ok(None);
+    }
+    let files: Vec<String> = git
+        .differ(from, to)?
+        .into_iter()
+        .filter(|f| is_policy(f))
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+    let diff = clip(&redact(&git.patch(&[from, to], &paths)?, secrets), DIFF_MAX);
+    Ok(Some(Event {
+        id: format!("repo/policy/{from}..{to}"),
+        connector: String::new(),
+        kind: "repo.policy_changed".into(),
+        subject: "host:repo".into(),
+        actor: None,
+        to: None,
+        occurred_at: rfc3339(now),
+        title: format!(
+            "{} differ between {} and {}, which is not built on it",
+            files.join(", "),
+            short(from),
+            short(to)
+        ),
+        body: diff,
+        data: json!({ "from": from, "commit": to, "files": files }),
+    }))
+}
+
+fn undescribed(
+    what: &str,
+    shown: &str,
+    error: &anyhow::Error,
+    secrets: &[String],
+    now: Millis,
+) -> Event {
+    Event {
+        id: format!("repo/policy/{what}"),
+        connector: String::new(),
+        kind: "repo.policy_changed".into(),
+        subject: "host:repo".into(),
+        actor: None,
+        to: None,
+        occurred_at: rfc3339(now),
+        title: format!("The host could not tell what {shown} changed in the bots repo"),
+        body: redact(&format!("{error:#}"), secrets),
+        data: json!({ "commit": what }),
+    }
 }
 
 fn redact(text: &str, secrets: &[String]) -> String {
@@ -430,8 +510,25 @@ pub fn held(conn: &Connection) -> Result<Hold> {
     })
 }
 
-/// Writes down what a round did: the log, an event on the host case for each change of policy,
-/// and an ask there when syncing stopped, which holds the sync back until it is answered.
+/// The commit up to which the host described what changed in the bots repo; `None` before it
+/// wrote down a start.
+pub fn described(conn: &Connection) -> Result<Option<String>> {
+    meta(conn, DESCRIBED)
+}
+
+/// Writes down `head` as where describing the bots repo's commits starts, unless a start is
+/// written down already.
+pub fn describe_from(conn: &Connection, head: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+        params![DESCRIBED, head],
+    )?;
+    Ok(())
+}
+
+/// Writes down what a round did: the log, the events that describe what arrived, which land on
+/// the host case, and an ask there when syncing stopped, which holds the sync back until it is
+/// answered.
 pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -> Result<()> {
     if round.head != round.from || round.pushed.is_some() {
         store::log(
@@ -445,6 +542,7 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
     for event in events {
         router::record_on_host_case(conn, event, now)?;
     }
+    set_meta(conn, DESCRIBED, &round.head)?;
     let Some(stop) = &round.stopped else {
         conn.execute(
             "DELETE FROM host_meta WHERE key IN (?1, ?2)",
@@ -597,7 +695,9 @@ pub fn reload(
     }
     if let Some(serving) = serving
         && refused.is_none()
-        && git.differ(serving, &head)?.iter().all(|path| is_memory(path))
+        && git
+            .differ(serving, &head)
+            .is_ok_and(|paths| paths.iter().all(|path| is_memory(path)))
     {
         return Ok(Reloaded::Known);
     }
@@ -685,10 +785,14 @@ struct Syncing {
 
 impl Syncing {
     async fn round(&mut self, state: &AppState, git: &Git, places: &Places) -> Result<()> {
-        let hold = state.db.read(held).await?;
+        let (hold, described) = state
+            .db
+            .read(|conn| Ok((held(conn)?, described(conn)?)))
+            .await?;
         if hold == Hold::Waiting {
             return Ok(());
         }
+        let now = state.now();
         let (git, places) = (git.clone(), places.clone());
         let exchanged = tokio::task::spawn_blocking(move || {
             let upstream = match Upstream::of(&git, &places.key)? {
@@ -701,8 +805,8 @@ impl Syncing {
                 Hold::Free | Hold::Waiting => None,
             };
             let round = exchange(&git, &upstream, drop_up_to)?;
-            let events = policy_events(&git, &round.arrived, &secrets)
-                .map_err(|error| format!("describing the commits that arrived: {error:#}"));
+            let from = described.unwrap_or_else(|| round.from.clone());
+            let events = describe(&git, &from, &round.head, &secrets, now);
             anyhow::Ok(Ok((round, events)))
         })
         .await?;
@@ -711,9 +815,7 @@ impl Syncing {
             Ok(Err(why)) => return self.failed(state, "repo.sync_off", why).await,
             Err(error) => return self.failed(state, "repo.sync_failed", format!("{error:#}")).await,
         };
-        let failed = round.push_failed.clone().or(events.as_ref().err().cloned());
-        let events = events.unwrap_or_default();
-        let now = state.now();
+        let failed = round.push_failed.clone();
         state.db.write(move |tx| record(tx, &round, &events, now)).await?;
         match failed {
             Some(why) => self.failed(state, "repo.sync_failed", why).await,
@@ -786,7 +888,7 @@ mod tests {
     use super::*;
     use crate::config::tests::write_repo;
     use crate::db::Db;
-    use crate::git::tests::{commit_all, owner_commit};
+    use crate::git::tests::{OWNER, commit_all, owner_commit, raw_commit};
     use crate::store::Store;
 
     const MEMORY: &str = "bots/sentinel/MEMORY.md";
@@ -1042,7 +1144,8 @@ mod tests {
             ),
         ]);
         let quiet = sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel 2\n"))]);
-        let events = policy_events(&sides.owner, &[commit.clone(), quiet], &[held.into()]).unwrap();
+        let from = sides.owner.head().unwrap();
+        let events = describe(&sides.owner, &from, &quiet, &[held.into()], 0);
         let [event] = &events[..] else {
             panic!("{events:?}");
         };
@@ -1270,67 +1373,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_leaves_the_hosts_secrets_out_of_its_reason() {
-        let sides = Sides::new();
-        let good = sides.host.head().unwrap();
-        let held = "hunter2-held-by-the-host";
-        let host = format!("{{ \"name\": \"ops\", \"max_wakes\": \"{held}\" }}");
-        let bad = owner_commit(&sides.host, &good, &[("host.json", Some(&host))]);
-        sides.host.move_head(&good, &bad).unwrap();
-        let Reloaded::Refused { why, .. } =
-            reload(&sides.host, Some(&good), None, &[held.into()]).unwrap()
-        else {
-            panic!("max_wakes takes a number");
-        };
-        assert!(why.contains("[secret]") && !why.contains(held), "{why}");
-        let (_, refused) = load_at_start(&sides.host, Some(&good), &[held.into()]).unwrap();
-        let (_, why) = refused.unwrap();
-        assert!(!why.contains(held), "{why}");
-    }
-
-    fn syncing_host(sides: &Sides) -> (tempfile::TempDir, AppState, Places) {
-        let dir = dir();
-        let db = Db::open(&dir.path().join("host.db")).unwrap();
-        let head = sides.host.head().unwrap();
-        let repo = Repo::at(&sides.host, &head).unwrap();
-        let state = AppState::new(db, repo, Arc::new(|| 1_000));
-        let places = Places {
-            key: dir.path().join("no-key"),
-            secrets: dir.path().join("secrets"),
-        };
-        (dir, state, places)
-    }
-
-    async fn logged(state: &AppState, kind: &'static str) -> i64 {
-        state
-            .db
-            .read(move |conn| {
-                let sql = "SELECT COUNT(*) FROM log WHERE type = ?1";
-                Ok(conn.query_row(sql, [kind], |row| row.get(0))?)
-            })
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_new_commit_refused_for_the_same_reason_is_written_down_too() {
-        let sides = Sides::new();
-        let (_dir, state, places) = syncing_host(&sides);
-        let mut syncing = Syncing {
-            failed: None,
-            refused: None,
-        };
-        for n in 1..=2 {
-            let bot = format!("{{ \"priorty\": {n} }}");
-            sides.owner_pushes(&[("bots/sentinel/bot.json", Some(&bot))]);
-            syncing.round(&state, &sides.host, &places).await.unwrap();
-            syncing.reload(&state, &sides.host, &places).await.unwrap();
-        }
-        assert_eq!(logged(&state, "repo.refused").await, 2);
-        assert_eq!(logged(&state, "repo.sync_failed").await, 0);
-    }
-
-    #[test]
     fn a_remote_rewound_past_a_commit_the_host_took_stops_instead_of_getting_it_back() {
         let sides = Sides::new();
         let start = sides.remote_main();
@@ -1396,5 +1438,157 @@ mod tests {
         assert_eq!(read(MEMORY).as_deref(), Some("- a, said the owner\n"));
         assert_eq!(read(topic).as_deref(), Some("- sda fills up on Mondays\n"));
         assert_eq!(sides.host.info(&head).unwrap(), sides.host.info(&later).unwrap());
+    }
+
+    #[test]
+    fn a_merge_that_takes_back_an_older_policy_file_is_an_event() {
+        let sides = Sides::new();
+        let from = sides.owner.head().unwrap();
+        let tightened = sides.owner_pushes(&[("actions.json", Some("{ \"tight\": true }\n"))]);
+        let aside = owner_commit(&sides.owner, &from, &[("bots/sentinel/SOUL.md", Some("# S\n"))]);
+        let tree = format!("{aside}^{{tree}}");
+        let args = ["commit-tree", &tree, "-p", &tightened, "-p", &aside, "-m", "merge"];
+        let merge = sides.owner.run(&args, None, &OWNER).unwrap();
+        let events = describe(&sides.owner, &tightened, &merge, &[], 0);
+        let [event] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(event.id, format!("repo/policy/{merge}"));
+        assert_eq!(event.data["files"], json!(["actions.json"]));
+        assert!(event.body.contains("-{ \"tight\": true }"), "{}", event.body);
+    }
+
+    #[test]
+    fn a_policy_file_that_differs_after_a_rewrite_is_an_event_without_a_commit_to_blame() {
+        let sides = Sides::new();
+        let from = sides.owner.head().unwrap();
+        let tightened = sides.owner_pushes(&[("actions.json", Some("{ \"tight\": true }\n"))]);
+        let soul = [("bots/sentinel/SOUL.md", Some("# S\n"))];
+        let rewritten = owner_commit(&sides.owner, &from, &soul);
+        let events = describe(&sides.owner, &tightened, &rewritten, &[], 7_000);
+        let [event] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(event.id, format!("repo/policy/{tightened}..{rewritten}"));
+        assert_eq!(event.actor, None);
+        assert!(event.title.starts_with("actions.json differ between"), "{}", event.title);
+        assert!(event.body.contains("-{ \"tight\": true }"), "{}", event.body);
+    }
+
+    #[test]
+    fn what_git_cannot_describe_is_an_event_that_says_so() {
+        let sides = Sides::new();
+        let head = sides.host.head().unwrap();
+        let gone = "0123456789abcdef0123456789abcdef01234567";
+        let events = describe(&sides.host, gone, &head, &[], 0);
+        let [event] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(event.kind, "repo.policy_changed");
+        let title = &event.title;
+        assert!(title.starts_with("The host could not tell what 0123456789ab.."), "{title}");
+        let odd = raw_commit(&sides.host, &head, b"\xff");
+        let policy = owner_commit(&sides.host, &odd, &[("actions.json", Some("{}\n"))]);
+        let events = describe(&sides.host, &head, &policy, &[], 0);
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_hosts_secrets_out_of_its_reason() {
+        let sides = Sides::new();
+        let good = sides.host.head().unwrap();
+        let held = "hunter2-held-by-the-host";
+        let host = format!("{{ \"name\": \"ops\", \"max_wakes\": \"{held}\" }}");
+        let bad = owner_commit(&sides.host, &good, &[("host.json", Some(&host))]);
+        sides.host.move_head(&good, &bad).unwrap();
+        let Reloaded::Refused { why, .. } =
+            reload(&sides.host, Some(&good), None, &[held.into()]).unwrap()
+        else {
+            panic!("max_wakes takes a number");
+        };
+        assert!(why.contains("[secret]") && !why.contains(held), "{why}");
+        let (_, refused) = load_at_start(&sides.host, Some(&good), &[held.into()]).unwrap();
+        let (_, why) = refused.unwrap();
+        assert!(!why.contains(held), "{why}");
+    }
+
+    #[test]
+    fn the_start_of_describing_is_kept_and_each_round_moves_it() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(described(conn).unwrap(), None);
+        describe_from(conn, "a").unwrap();
+        describe_from(conn, "b").unwrap();
+        assert_eq!(described(conn).unwrap().as_deref(), Some("a"));
+        record(conn, &round(None), &[], 1_000).unwrap();
+        assert_eq!(described(conn).unwrap(), Some("b".repeat(40)));
+    }
+
+    fn syncing_host(sides: &Sides) -> (tempfile::TempDir, AppState, Places) {
+        let dir = dir();
+        let db = Db::open(&dir.path().join("host.db")).unwrap();
+        let head = sides.host.head().unwrap();
+        let repo = Repo::at(&sides.host, &head).unwrap();
+        let state = AppState::new(db, repo, Arc::new(|| 1_000));
+        let places = Places {
+            key: dir.path().join("no-key"),
+            secrets: dir.path().join("secrets"),
+        };
+        (dir, state, places)
+    }
+
+    async fn logged(state: &AppState, kind: &'static str) -> i64 {
+        state
+            .db
+            .read(move |conn| {
+                let sql = "SELECT COUNT(*) FROM log WHERE type = ?1";
+                Ok(conn.query_row(sql, [kind], |row| row.get(0))?)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_commit_refused_for_the_same_reason_is_written_down_too() {
+        let sides = Sides::new();
+        let (_dir, state, places) = syncing_host(&sides);
+        let mut syncing = Syncing {
+            failed: None,
+            refused: None,
+        };
+        for n in 1..=2 {
+            let bot = format!("{{ \"priorty\": {n} }}");
+            sides.owner_pushes(&[("bots/sentinel/bot.json", Some(&bot))]);
+            syncing.round(&state, &sides.host, &places).await.unwrap();
+            syncing.reload(&state, &sides.host, &places).await.unwrap();
+        }
+        assert_eq!(logged(&state, "repo.refused").await, 2);
+        assert_eq!(logged(&state, "repo.sync_failed").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_policy_change_a_round_left_undescribed_is_described_by_the_next() {
+        let sides = Sides::new();
+        let (_dir, state, places) = syncing_host(&sides);
+        let start = sides.host.head().unwrap();
+        let mut syncing = Syncing {
+            failed: None,
+            refused: None,
+        };
+        state.db.write(move |tx| describe_from(tx, &start)).await.unwrap();
+        let policy = sides.owner_pushes(&[("actions.json", Some("{}\n"))]);
+        sides.sync();
+        assert_eq!(sides.host.head().unwrap(), policy);
+        syncing.round(&state, &sides.host, &places).await.unwrap();
+        let on_case = state
+            .db
+            .read(move |conn| {
+                let sql = "SELECT COUNT(*) FROM events WHERE external_id = ?1";
+                let id = format!("repo/policy/{policy}");
+                Ok(conn.query_row(sql, [id], |row| row.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(on_case, 1);
     }
 }

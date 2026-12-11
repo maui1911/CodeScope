@@ -50,6 +50,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
                 repo_dir.display()
             )
         })?;
+    let head = git.head()?;
     let name = repo.host.name.clone();
     let commit = repo.commit.clone().unwrap_or_default();
     if let Some((head, why)) = &refused {
@@ -66,6 +67,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             if accepted.as_deref() != Some(commit.as_str()) {
                 sync::accept(tx, &commit, now)?;
             }
+            sync::describe_from(tx, &head)?;
             if let Some((head, why)) = &noted {
                 sync::refuse(tx, head, &commit, why, now)?;
             }
