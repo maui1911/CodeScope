@@ -96,7 +96,8 @@ Every event that reaches a bot is fenced and headed by the host:
   message a backend starts with is a fixed line of the host's.
 - An outsider's message is an event on a case, never a message to the
   bot: it cannot change the bot's job, start an action or answer an ask.
-- Lines a host heading uses (`[host: …]`, `[host <word>: …]`) are refused in anything a bot
+- Lines a host heading uses (`[host: …]`, and `[host <word>: …]` with a
+  word of four or more hex digits) are refused in anything a bot
   writes that comes back into its context — memory, case titles and
   summaries, asks, handoff notes — so a bot cannot forge one for its
   next wake, and in a reply, which the owner reads. Other brackets and

@@ -72,7 +72,8 @@ pub fn catalog() -> Value {
             "name": "reply",
             "description": "Write to the owner: the text goes on this case's timeline in \
                 CodeScope. Never reaches anyone outside; for that, propose an action. It may \
-                not hold \"[host:\", an image, or anything shaped like a secret.",
+                not hold a host heading (\"[host:\", \"[host 0a1b:\"), an image, or anything \
+                shaped like a secret.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -89,7 +90,7 @@ pub fn catalog() -> Value {
             "description": "Change this case's title or your running summary of it, or say it \
                 is resolved. The summary comes back to you on the next wake, so keep it \
                 current: what is wrong, what you found, what is left. The title and summary \
-                take no headings, fences, \"[host:\" or secrets. A case closes on evidence or \
+                take no headings, fences, host headings or secrets. A case closes on evidence or \
                 by the owner: saying resolved asks the owner when the host cannot confirm it.",
             "inputSchema": {
                 "type": "object",
@@ -159,7 +160,7 @@ pub fn catalog() -> Value {
             "name": "remember",
             "description": "Keep a lasting fact for later wakes: one line, which the host dates \
                 and marks with this case. Details on one subject go to a topic note. A fact \
-                takes no headings, fences, \"[host:\", \"from:\" or secrets. In a case with \
+                takes no headings, fences, host headings, \"from:\" or secrets. In a case with \
                 outside text, it waits for the owner to accept it.",
             "inputSchema": {
                 "type": "object",
