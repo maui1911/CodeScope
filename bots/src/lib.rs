@@ -19,6 +19,7 @@ pub mod stream;
 pub mod time;
 pub mod views;
 pub mod wakes;
+pub mod written;
 
 #[cfg(test)]
 mod api_tests;
