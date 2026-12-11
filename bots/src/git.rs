@@ -215,6 +215,13 @@ impl Git {
     }
 
     fn follow(&self, from: &str, to: &str, path: &str) {
+        if self.beyond_a_link(path) {
+            eprintln!(
+                "codescope-bots: left {path} in the bots repo's working tree as it is: a folder \
+                 above it is a link"
+            );
+            return;
+        }
         let on_disk = std::fs::read_to_string(self.dir.join(path)).ok();
         let followed = match self.read(from, path) {
             Ok(before) if before != on_disk => {
@@ -238,6 +245,15 @@ impl Git {
                 "codescope-bots: could not bring {path} in the working tree along: {error:#}"
             );
         }
+    }
+
+    fn beyond_a_link(&self, path: &str) -> bool {
+        let mut at = self.dir.clone();
+        let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders);
+        folders.split('/').filter(|part| !part.is_empty()).any(|part| {
+            at.push(part);
+            std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink())
+        })
     }
 
     fn commit_through(&self, index: &Path, blob: &str, change: &Change) -> Result<String> {
@@ -873,6 +889,20 @@ pub(crate) mod tests {
         assert_eq!(read("bots/c/SOUL.md"), None);
         assert_eq!(read("bots/d/SOUL.md").as_deref(), Some("d\n"));
         assert!(git.move_head(&from, &to).is_err(), "HEAD left from");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_beyond_a_link_in_the_working_tree_is_left_alone() {
+        let (dir, git) = clone_with(&[("bots/x/victim", "K\n"), ("host.json", "{}\n")]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim"), "K\n").unwrap();
+        std::fs::remove_dir_all(dir.path().join("bots/x")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("bots/x")).unwrap();
+        let from = git.head().unwrap();
+        let to = owner_commit(&git, &from, &[("bots/x/victim", None)]);
+        git.move_head(&from, &to).unwrap();
+        assert!(outside.path().join("victim").is_file(), "the file outside the clone stays");
     }
 
     #[test]
