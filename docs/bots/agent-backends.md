@@ -55,6 +55,12 @@ pub enum WakeOutcome {
 wake's own socket; `wake_line` is the fixed line the backend starts
 with. Outside text is only ever in the instructions file.
 
+As built, Phase 0 has one backend and no trait yet. `claude.rs` builds
+Claude Code's command line and environment and reads its stream;
+`runner.rs` prepares the wake's folders, opens its door, and starts the
+agent through a `Launcher`, the part that knows the sandbox. The trait
+above takes its shape when a second backend needs it.
+
 What a backend must offer to be allowed to run bots:
 
 1. **A non-interactive mode** with a machine-readable event stream.
@@ -126,7 +132,8 @@ ANTHROPIC_BASE_URL=http://egress:8080                      # api-key mode: the h
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
 CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
-CLAUDE_CONFIG_DIR=/var/lib/codescope-bots/agents/claude/<bot>
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>, mounted
 HTTPS_PROXY=http://egress:8080
 ```
 
@@ -150,14 +157,17 @@ exactly one credential.
   keys central.
 - **Auto memory off.** The bot's memory is the host's; the CLI's own
   auto memory would load notes the host never checked.
+- **Nonessential traffic off.** No telemetry, error reports or update
+  checks, so the egress proxy has only the API to allow.
 
 `CLAUDE_CONFIG_DIR` is per bot, so sessions, transcripts and any
 user-level settings are the bot's alone. The bot cannot write there —
 its writes are limited to `/work` — but the CLI loads more from it than
 settings: `CLAUDE.md`, `rules/`, agents, commands, skills, output
-styles. Before every wake the host compares `settings.json` with the
-hash it wrote at install, and refuses to start if anything else the CLI
-would load is there (**verify** that list against the pinned version).
+styles, plugins, `settings.local.json`. Before every wake the host
+writes `settings.json` if it is missing, and fails the wake if that file
+no longer holds what the host wrote or if anything else the CLI would
+load is there (**verify** that list against the pinned version).
 
 ### 2.3 The veto
 
@@ -294,7 +304,9 @@ question), no heading and no fence either, also inside a quote or a
 list.
 
 A bot has one open ask on a case at a time and three asks a wake, and an
-ask expires after ten minutes at the soonest. `case_update` with
+ask expires after ten minutes at the soonest. Three of a bot's asks may
+expire on one case; after that it asks without an expiry, so a bot
+cannot keep waking itself with asks nobody answers. `case_update` with
 `resolved` asks the owner while the host has no evidence for it
 ([README §5.9](README.md#59-closing-a-case)); the bot can withdraw that
 question when the case turns out not to be resolved.
@@ -323,6 +335,18 @@ that it may or may not have taken effect.
 The host matches on `type == "result"`, not on "the last line", and keeps
 reading stdout until the process exits.
 
+- An `init` whose `mcp_servers` does not list `host` as `connected`
+  stops the wake, which fails.
+- A first wake's `init` records its session, so the bot's next wake on
+  the case resumes it. A resume the CLI answers with *No conversation
+  found* fails the wake and forgets the session, so the next run starts
+  a new one.
+- A `success` result's text is the bot's last message. It reaches the
+  owner like a `reply`, after the same checks, unless its last line is
+  `NO_REPLY`; a last message the checks refuse is logged as
+  `wake.message_refused` and not sent.
+- A line longer than 8 MiB, a tool's whole output, is skipped.
+
 On Linux, Claude Code has no `Grep` and `Glob` tools: it searches with
 Bash. The host sees those searches as Bash calls, matched against the
 search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
@@ -330,17 +354,22 @@ search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
 ### 2.6 Limits, retries and the watchdog
 
 - Claude Code retries transient failures up to ten times with backoff,
-  emitting `api_retry` each time. For background wakes the host does not
-  wait that out: after two minutes of retries it stops the wake and
-  queues it again.
+  emitting `api_retry` each time. The host does not wait that out: after
+  two minutes of retries it stops the wake, which fails, and a first
+  failure runs again. An `authentication_failed` retry stops the wake
+  at once as signed out.
 - A plan limit shows at the end of a wake, in a result whose text says
   which window ran out (*You've hit your session limit*, *weekly
   limit*), and in the plan-usage reading. The documentation gives no
   structured reset time, so the governor takes it from that reading
   (ADR-0032).
-- A wake has a wall-clock budget (`bot.json`, default 15 minutes). On
-  expiry the host sends SIGINT, which ends the turn, then SIGTERM after
-  30 seconds; exit 143 is recorded as *stopped by the host*.
+- A wake has a wall-clock budget (`bot.json`, default 15 minutes) and a
+  budget of turns (`budgets.turns`, default 40, passed as
+  `--max-turns`). On expiry the host sends SIGINT, which ends the turn,
+  then SIGTERM after 30 seconds; the wake is recorded as *overran its
+  budget*, and so is a result of `error_max_turns`.
+- An `ask` that opened ends the wake the same way: SIGINT, then SIGTERM
+  after 30 seconds. The answer starts the next wake.
 - One process per session at a time: two `-p` runs resuming one session
   write to one transcript and can lose messages. The scheduler's *one
   wake per case* rule is what guarantees this.
