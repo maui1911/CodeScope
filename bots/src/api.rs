@@ -1,6 +1,7 @@
 //! The host API over HTTP: requests, the devices that make them, and one error shape. See
 //! `docs/bots/host-api.md` §1 to §3.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -25,7 +26,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::cases::{self, Answer};
 use crate::config::Repo;
-use crate::connectors::Health;
+use crate::connectors::{Connector, Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device};
 use crate::router::{self, Routed, codescope_subject};
@@ -90,6 +91,7 @@ impl AppState {
 
     /// Serves `repo` from now on, in place of the one accepted before.
     pub fn accept(&self, repo: Repo) {
+        self.0.connectors.keep(&repo.connectors);
         *self.0.repo.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(repo);
     }
 
@@ -383,17 +385,20 @@ async fn connectors(
         .iter()
         .map(|(name, connector)| {
             let status = state.connectors.of(name);
+            let reconciles = matches!(connector, Connector::Kuma(_));
+            let problems: BTreeMap<String, String> = status
+                .problems
+                .iter()
+                .filter(|(part, _)| reconciles || **part != Part::Reconcile)
+                .map(|(part, why)| (part.as_str().to_string(), why.clone()))
+                .collect();
             ConnectorView {
                 name: name.clone(),
                 kind: connector.kind().to_string(),
-                ok: status.problems.is_empty(),
-                problems: status
-                    .problems
-                    .iter()
-                    .map(|(part, why)| (part.as_str().to_string(), why.clone()))
-                    .collect(),
+                ok: problems.is_empty(),
+                problems,
                 last_event_at: last.get(name).map(|at| rfc3339(*at)),
-                reconciled_at: status.reconciled_at.map(rfc3339),
+                reconciled_at: status.reconciled_at.filter(|_| reconciles).map(rfc3339),
             }
         })
         .collect();

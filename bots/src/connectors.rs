@@ -218,6 +218,21 @@ impl Health {
         all.entry(connector.to_string()).or_default().reconciled_at = Some(at);
     }
 
+    /// Forgets what no longer holds for `connectors`: a connector gone, and the reconcile of
+    /// one that no longer reconciles.
+    pub fn keep(&self, connectors: &BTreeMap<String, Connector>) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|name, status| match connectors.get(name) {
+            None => false,
+            Some(Connector::Kuma(_)) => true,
+            Some(_) => {
+                status.problems.remove(&Part::Reconcile);
+                status.reconciled_at = None;
+                true
+            }
+        });
+    }
+
     /// What is known of `connector`.
     pub fn of(&self, connector: &str) -> Status {
         let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -524,6 +539,11 @@ pub(crate) mod tests {
         assert_eq!(status.problems[&Part::Reconcile], "401");
         assert_eq!(status.problems.len(), 1);
         assert_eq!(health.of("other"), Status::default());
+        health.fail("gone", Part::Hook, "no secret");
+        let now = load_text(r#"{ "kuma": { "type": "repo-push", "token": { "secret": "t" } } }"#);
+        health.keep(&now.unwrap());
+        assert_eq!(health.of("gone"), Status::default(), "a connector gone is forgotten");
+        assert_eq!(health.of("kuma"), Status::default(), "a repo-push does not reconcile");
     }
 
     #[test]

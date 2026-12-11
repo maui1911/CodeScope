@@ -948,6 +948,16 @@ async fn the_connectors_show_their_health_and_their_last_event() {
     assert_eq!(kuma["problems"], json!({ "reconcile": "Kuma's /metrics answers 404" }));
     assert_eq!(kuma["last_event_at"], crate::time::rfc3339(now));
     assert_eq!(kuma["reconciled_at"], crate::time::rfc3339(now));
+    std::fs::write(
+        repo_dir.join("connectors.json"),
+        r#"{ "kuma": { "type": "repo-push", "token": { "secret": "h" } } }"#,
+    )
+    .unwrap();
+    api.state.accept(Repo::load(&repo_dir).unwrap());
+    let (_, list) = api.get("/v1/connectors", &token).await;
+    let kuma = &list["connectors"][0];
+    assert_eq!(kuma["problems"], json!({}), "no reconcile once it is no Kuma: {list}");
+    assert_eq!(kuma["reconciled_at"], Value::Null);
     let (status, _) = api.call(Method::GET, "/v1/connectors", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (_, host) = api.get("/v1/host", &token).await;
