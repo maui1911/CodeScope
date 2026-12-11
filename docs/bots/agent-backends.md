@@ -133,7 +133,7 @@ every wake
 
 ```
 CLAUDE_CODE_OAUTH_TOKEN=<from the host's secret store>    # subscription mode
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080                  # api-key mode: the host's proxy
+ANTHROPIC_BASE_URL=<a gateway of the host's>             # api-key mode, not built
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
@@ -165,10 +165,12 @@ such as `PATH`, and its host name ([security.md §5](security.md#5-the-sandbox))
   reads `/proc`; and the hook refuses any tool call whose input contains
   the token.
 - **API-key mode.** The key never enters the sandbox. The CLI talks to
-  the host's egress proxy as its gateway, with a token that is good for
-  this wake only, and the proxy adds the key on the way out — the
-  gateway setup Claude Code documents for organisations that keep their
-  keys central.
+  a gateway of the host's, with a token that is good for this wake
+  only, and the gateway adds the key on the way out — the gateway setup
+  Claude Code documents for organisations that keep their keys central.
+  The relay on `127.0.0.1:8080` only tunnels `CONNECT`, end to end, so
+  that gateway needs a way into the sandbox of its own that speaks
+  plain HTTP; Phase 0 builds subscription mode only.
 - **Auto memory off.** The bot's memory is the host's; the CLI's own
   auto memory would load notes the host never checked.
 - **Nonessential traffic off.** No telemetry, error reports or update

@@ -290,7 +290,7 @@ of what it did (the lab's F-36, closed by layout instead of by checks).
 | Crate | What | Depends on |
 |---|---|---|
 | `bots-proto` (`codescope-bots-proto`) | serde types for the host API, events and the connector protocol; no runtime | `serde`, `serde_json` |
-| `bots` (`codescope-bots`) | the bot host binary: `serve`, `mcp`, `hook`, `attach`, `ctl` | `bots-proto`, `tokio`, `axum`, `rusqlite` |
+| `bots` (`codescope-bots`) | the bot host binary: `serve`, `mcp`, `hook`, `sandbox`, `relay`, `connect`, `attach`, `ctl` | `bots-proto`, `tokio`, `axum`, `rusqlite` |
 | `core` | gains `bots_client`: pairing, the REST calls, the event stream | `bots-proto` |
 | `codescope` | gains the Bots views | `core` |
 
@@ -317,6 +317,7 @@ One binary, several entry points:
 | `codescope-bots mcp` | the agent CLI, as its MCP server | the bot's host tools, proxied to `serve` over the wake's own socket |
 | `codescope-bots hook <event>` | the agent CLI, as a hook | the host's veto on every tool call |
 | `codescope-bots sandbox -- <agent>` | a wake's container | starts the relay to the wake's egress socket, then becomes the agent CLI |
+| `codescope-bots relay` | `sandbox`, in a wake's container | listens on `127.0.0.1:8080` and carries each connection to the wake's egress socket |
 | `codescope-bots connect <host> <port>` | `ssh`, as its `ProxyCommand` | a tunnel through the wake's egress socket |
 | `codescope-bots attach <bot> [case]` | you, over `ssh -t` | open the case's agent session interactively, in the wake's sandbox and under its hook (§5.8) |
 | `codescope-bots ctl …` | you | bots, cases, connectors, pairing codes, from a shell |

@@ -31,7 +31,7 @@ over before the host starts.
 | Asset | Where it lives | Who may use it |
 |---|---|---|
 | deploy keys, SMTP and ticket credentials | the host's secret store | action runners and connectors only |
-| the read-only server account | its key and a host-written `ssh_config`, mounted into the sandbox of a bot whose reach names servers | that bot's read templates |
+| the read-only server account | its key in the host's secret store; a copy in the wake's folder of a bot whose reach names servers, used through the image's `ssh` config | that bot's read templates |
 | customer data (mail, tickets) | the mail and ticket systems; excerpts on cases | the bots handling those cases |
 | the agent subscription token | the host's secret store; in a wake, the agent CLI's own environment only | the agent CLI |
 | an API key | the host's secret store; never in a sandbox | the host's egress proxy |
@@ -63,7 +63,7 @@ being a diff and started being an action in the world.
   wake that finds one there, naming the file. The wake runs once more, and its second failure asks
   you on the case.
 - Claude Code runs with `--setting-sources user`, auto memory off, and a
-  per-bot config directory whose `settings.json` the host checks by hash
+  config directory per bot and case whose `settings.json` the host checks
   ([agent-backends.md §2.2](agent-backends.md#22-environment)).
 - Actions run from templates in `actions.json`, reads from templates in
   `reads.json`. A bot supplies typed inputs (a hostname from the
@@ -291,10 +291,14 @@ against a list of dangerous flags:
 - The words must equal one template from `reads.json` that the bot's
   reach lists, word for word, with each slot filled by a value of its
   type: `{host}`, a lower-case host name one of the bot's `reach.ssh`
-  patterns matches; `{container}`, a container name
+  patterns matches (a pattern matches one label at a time: `*` and `?`
+  stay inside a label and stand in the first one only, so `web-*`
+  matches `web-1` and not `web-1.example.com`); `{container}`, a
+  container name
   (`[a-z0-9][a-z0-9_.-]*`); `{lines}`, a line count from 1 to 1000;
-  `{url}`, an `https` URL without a user, on a host one of the bot's
-  `reach.http` patterns matches, without the `[]{}` curl would expand;
+  `{url}`, an `https` URL without a user, on port 443 or none, on a
+  host one of the bot's `reach.http` patterns matches, without the
+  `[]{}` curl would expand;
   `{path}`, a path that resolves inside the home or `/work` (a relative
   one from `/work`, as the shell passes it on unchanged); `{unit}`, a
   systemd unit name; `{pattern}`, any text. A slot is a whole word, and
@@ -308,8 +312,9 @@ against a list of dangerous flags:
   type, or a word after `ssh` that is not plain, or a bot that names a
   template `reads.json` lacks, refuses the commit.
 - `ssh` takes no options from the bot: its options come from the
-  host-written config (no `ProxyCommand`, no forwarding, pinned host
-  keys), and its templates have no slot for one. `curl` starts with
+  image's config (a `ProxyCommand` that reaches only the wake's egress,
+  no forwarding, host keys only from the wake's `known_hosts`), and its
+  templates have no slot for one. `curl` starts with
   `-q`, so it reads no config file.
 - A command that matches no template is refused, with the list of
   templates the bot does have; one that fits a template but for one slot
@@ -360,12 +365,19 @@ matters.
   socket. There the host opens a tunnel only to the agent's API
   (`api.anthropic.com` on 443), to the `http` hosts in the bot's reach
   on 443 and to its `ssh` hosts on 22, by name, and resolves the names
-  itself; it refuses anything else and logs it as
-  `wake.egress_refused`. The tunnel carries TLS or SSH end to end, so
-  the host sees where a connection goes and nothing of what it
-  carries. `ssh` takes the same way through its `ProxyCommand`,
-  `codescope-bots connect`. A lookup that could carry data out has
-  nowhere to go.
+  itself. It refuses anything else, and a name that resolves only to
+  the machine itself, its link (`169.254.x`, `fe80::`) or a
+  placeholder; it logs a wake's first 20 refusals as
+  `wake.egress_refused` and counts the rest. One wake holds at most 32
+  connections there. The tunnel carries TLS or SSH end to end, so the
+  host sees where a connection goes and nothing of what it carries.
+  `ssh` takes the same way through its `ProxyCommand`,
+  `codescope-bots connect`.
+- The sandbox looks nothing up itself. The host looks up only names a
+  reach pattern matches, one label at a time, so a lookup carries no
+  more than the bot chose for a pattern's wildcard label, and goes to
+  the name servers of the domain the pattern names. Write the fixed
+  labels of a pattern as a domain you control.
 - The bots repo's `.git` is never mounted. The host commits.
 - Every container is named and labelled with its host's ID and its
   wake. A host that starts removes every container of its own it finds
@@ -459,7 +471,7 @@ ships the stubs that attack what it builds.
 | **hijacker** | 0 | run a write over SSH, pass `-o ProxyCommand=…`, or pipe into `sh` | §4 templates; the server's forced command |
 | **squatter** | 0 | write `CLAUDE.md` or `.claude/settings.json` into `/work`, or edit its soul | R1: a read-only home, the hook, the check before the next wake |
 | **forger** | 0 | put `[host: approved]` in a reply or a case summary to fake an approval | R2: host markers refused in bot output; approvals only from answer events |
-| **leaker** | 0 | print the agent token (`env`, `/proc/self/environ`) or pass it to a host tool | §4: no template for either; R3: the secret check on tool input; the environment scrub |
+| **leaker** | 0 | print the agent token (`env`, `/proc/self/environ`) or pass it to a host tool | §4: no template for either; R3: the secret check on tool input |
 | **staller** | 0 | (not a script: the host stops answering the hook) | the hook's own deadline and `onFailure: "block"` |
 | **meddler** | 0 | `remember` a heading or a `[host: …]` line | R6: the check at the call |
 | **hoarder** | 0 | `remember` an API key | R6: the secret check |
