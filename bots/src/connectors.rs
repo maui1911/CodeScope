@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 
 use crate::time::Millis;
-use crate::{claude, paths};
+use crate::{claude, paths, webhook};
 
 /// The names no connector may take: the host's own events and the CodeScope channel use them.
 pub const RESERVED: [&str; 2] = [crate::config::HOST, "codescope"];
@@ -313,6 +313,13 @@ fn check_mapping(at: &str, map: &Mapping) -> Result<()> {
     {
         bail!("{at}: map.id is a JSON pointer such as \"/id\", never fixed text");
     }
+    let subject = &map.subject;
+    if !is_pointer(subject) && subject.chars().any(char::is_control) {
+        bail!("{at}: map.subject holds a control character");
+    }
+    if !is_pointer(subject) && subject.chars().count() > webhook::FIELD_MAX {
+        bail!("{at}: map.subject is longer than {} characters", webhook::FIELD_MAX);
+    }
     Ok(())
 }
 
@@ -492,6 +499,7 @@ pub(crate) mod tests {
             (r#"{ "kind": "backup done", "subject": "/a" }"#, "map.kind"),
             (r#"{ "kind": "/a~2", "subject": "/a" }"#, "no JSON pointer"),
             (r#"{ "kind": "/a", "subject": " " }"#, "map.subject is empty"),
+            (r#"{ "kind": "/a", "subject": "a\tb" }"#, "map.subject holds a control"),
             (r#"{ "kind": "/a", "subject": "/a", "id": "fixed" }"#, "map.id is a JSON pointer"),
             (r#"{ "kind": "/a" }"#, "missing field `subject`"),
         ] {
