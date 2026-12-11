@@ -46,18 +46,7 @@ pub struct Docker {
 impl Docker {
     /// A launcher for the host whose ID is `id`, on the image `host.json` names for `claude`.
     pub fn for_host(id: &str, host: &HostConfig) -> Result<Self> {
-        let named = host
-            .backends
-            .get(claude::BACKEND)
-            .and_then(|backend| backend.get("image"));
-        let image = match named {
-            None => IMAGE.to_string(),
-            Some(serde_json::Value::String(image)) if is_image(image) => image.clone(),
-            Some(other) => bail!(
-                "host.json: backends.{}.image takes an image name such as {IMAGE:?}, not {other}",
-                claude::BACKEND
-            ),
-        };
+        let image = image_for(host)?;
         if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || id.is_empty() {
             bail!("the host's ID {id:?} cannot name a container");
         }
@@ -241,6 +230,23 @@ fn write_accounts(dir: &Path, user: (u32, u32)) -> Result<()> {
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
+}
+
+/// The image `host.json` names for `claude` wakes, or [`IMAGE`] when it names none; fails on a
+/// value that is no image name.
+pub fn image_for(host: &HostConfig) -> Result<String> {
+    let named = host
+        .backends
+        .get(claude::BACKEND)
+        .and_then(|backend| backend.get("image"));
+    Ok(match named {
+        None => IMAGE.to_string(),
+        Some(serde_json::Value::String(image)) if is_image(image) => image.clone(),
+        Some(other) => bail!(
+            "host.json: backends.{}.image takes an image name such as {IMAGE:?}, not {other}",
+            claude::BACKEND
+        ),
+    })
 }
 
 /// Whether `name` can only be read as an image: no option, no space, nothing a shell reads.

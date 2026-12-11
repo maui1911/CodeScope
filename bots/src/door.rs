@@ -146,7 +146,8 @@ impl Wake {
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
         let asking = name == "ask";
-        let repo = state.repo.clone();
+        let commits = matches!(name.as_str(), "remember" | "forget");
+        let repo = state.repo();
         let ran = state
             .db
             .write(move |tx| {
@@ -180,6 +181,9 @@ impl Wake {
         });
         if asking && !result.is_error {
             self.asked.notify_one();
+        }
+        if commits && !result.is_error {
+            state.sync_now();
         }
         result
     }
