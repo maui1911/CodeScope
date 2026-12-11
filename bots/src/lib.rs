@@ -7,6 +7,7 @@ pub mod ctl;
 pub mod db;
 pub mod devices;
 pub mod door;
+pub mod git;
 pub mod hook;
 pub mod mcp;
 pub mod origin;
