@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
 use serde::{Deserialize, Serialize};
 
+use crate::connectors::{self, Connector};
 use crate::docker;
 use crate::git::Git;
 use crate::reads::{self, ReadTemplate};
@@ -390,6 +391,8 @@ pub struct Repo {
     pub bots: BTreeMap<String, Bot>,
     /// `reads.json`: the read commands, by id; a bot runs those its `reach.reads` names.
     pub reads: BTreeMap<String, ReadTemplate>,
+    /// `connectors.json`: the connectors, by name.
+    pub connectors: BTreeMap<String, Connector>,
 }
 
 impl Repo {
@@ -415,6 +418,7 @@ impl Repo {
         check_owner(&owner)?;
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
         let reads = reads::load(root)?;
+        let connectors = connectors::load(root)?;
         let mut bots = BTreeMap::new();
         let bots_dir = root.join("bots");
         if bots_dir.is_dir() {
@@ -463,6 +467,7 @@ impl Repo {
             owner,
             bots,
             reads,
+            connectors,
         })
     }
 }

@@ -1008,6 +1008,7 @@ dependencies = [
  "codescope-bots-proto",
  "futures-util",
  "getrandom 0.3.4",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
