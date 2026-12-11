@@ -673,7 +673,7 @@ pub(crate) mod tests {
         .enumerate()
         {
             let reason = refused(f.call(tool, arguments, &format!("toolu_f{at}")));
-            assert!(reason.contains("[host:"), "{tool}: {reason}");
+            assert!(reason.contains("host marker"), "{tool}: {reason}");
         }
         assert_eq!(f.count(MESSAGES), 0);
         assert_eq!(f.count(ASKS), 0);
