@@ -11,6 +11,7 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::config::tests::write_repo;
+use crate::connectors::Connector;
 use crate::db::Db;
 use crate::hooks::{self, Hooks};
 use crate::time::DAY;

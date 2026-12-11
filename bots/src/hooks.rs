@@ -212,6 +212,34 @@ impl Keys {
     }
 }
 
+/// At once and then every five minutes, until `stopping`: checks each connector's secrets and
+/// reconciles each Kuma.
+pub async fn watch(hooks: Hooks, mut stopping: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        check(&hooks).await;
+        let repo = hooks.state.repo();
+        for (name, connector) in &repo.connectors {
+            if let Connector::Kuma(kuma) = connector {
+                kuma::reconcile(&hooks.state, &hooks.secrets, name, kuma).await;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(kuma::RECONCILE_EVERY) => {}
+            _ = stopping.wait_for(|stop| *stop) => return,
+        }
+    }
+}
+
+/// Whether the secret store has each connector's hook secrets, as its health, so a key that
+/// is missing shows before a post is refused for it.
+pub async fn check(hooks: &Hooks) {
+    let repo = hooks.state.repo();
+    for (name, connector) in &repo.connectors {
+        let problem = keys(&hooks.secrets, connector.auth()).err();
+        health(&hooks.state, name, problem).await;
+    }
+}
+
 fn keys(dir: &Path, auth: Auth<'_>) -> Result<Keys, String> {
     let token = auth.token.map(|t| secret(dir, &t.secret)).transpose()?;
     let signature = auth
@@ -482,6 +510,21 @@ mod tests {
         assert!(host.hooks.state.connectors.of("lost").problems.is_empty());
         host.post("/hooks/lost", &token, "{}").await;
         assert_eq!(host.logged("connector.ok").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_shows_before_anything_posts() {
+        let host = Host::new();
+        check(&host.hooks).await;
+        let failing = host.logged("connector.failing").await;
+        assert_eq!(failing.len(), 1, "{failing:?}");
+        assert_eq!(failing[0]["connector"], "lost");
+        check(&host.hooks).await;
+        assert_eq!(host.logged("connector.failing").await.len(), 1, "once");
+        std::fs::write(host.hooks.secrets.join("not-there"), "x").unwrap();
+        check(&host.hooks).await;
+        assert_eq!(host.logged("connector.ok").await.len(), 1);
+        assert!(host.hooks.state.connectors.of("lost").problems.is_empty());
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //! `docs/bots/connectors.md` §6.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
 use crate::config::Repo;
-use crate::connectors::{Connector, Kuma, Part};
+use crate::connectors::{Kuma, Part};
 use crate::hooks;
 use crate::reads::clip;
 use crate::router::{self, Routed};
@@ -516,26 +516,6 @@ pub fn report(
         }
     }
     Ok(reported)
-}
-
-/// Reconciles every Kuma connector at once and then every five minutes, until `stopping`.
-pub async fn run(
-    state: AppState,
-    secrets: PathBuf,
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-) {
-    loop {
-        let repo = state.repo();
-        for (name, connector) in &repo.connectors {
-            if let Connector::Kuma(kuma) = connector {
-                reconcile(&state, &secrets, name, kuma).await;
-            }
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(RECONCILE_EVERY) => {}
-            _ = stopping.wait_for(|stop| *stop) => return,
-        }
-    }
 }
 
 /// Compares Kuma `name`'s `/metrics` with what the host last heard, and reports the difference
