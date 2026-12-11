@@ -34,6 +34,7 @@ const POLICY_FILES: [&str; 5] = [
 const SSH_OPTIONS: &str =
     "-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 const STOP_ASK: &str = "sync_ask";
+const STOPPED_AT: &str = "sync_stopped_at";
 const ACCEPTED: &str = "repo_accepted";
 
 /// Whether a change of `path` is a change of policy: what bots may do, and for whom.
@@ -145,15 +146,16 @@ pub struct Stop {
 }
 
 /// Fetches the remote's branch, then fast-forwards to it, puts the host's commits on top of it,
-/// or pushes them. `take_theirs` drops the clone's commits the remote lacks instead.
-pub fn exchange(git: &Git, upstream: &Upstream, take_theirs: bool) -> Result<Round> {
+/// or pushes them. With `drop_up_to`, the commit `HEAD` was at when syncing stopped, the clone's
+/// commits up to it that the remote lacks are dropped instead, on the owner's word.
+pub fn exchange(git: &Git, upstream: &Upstream, drop_up_to: Option<&str>) -> Result<Round> {
     let env = upstream.env();
     let theirs = git.fetch(&upstream.remote, &upstream.branch, &env)?;
     let tracking = upstream.tracking();
     let had = git.resolve(&tracking)?;
     let mut round = {
         let _writing = git.writing();
-        settle_head(git, &theirs, had.as_deref(), take_theirs)?
+        settle_head(git, &theirs, had.as_deref(), drop_up_to)?
     };
     if round.stopped.is_some() {
         return Ok(round);
@@ -175,7 +177,12 @@ struct Own {
     info: CommitInfo,
 }
 
-fn settle_head(git: &Git, theirs: &str, had: Option<&str>, take_theirs: bool) -> Result<Round> {
+fn settle_head(
+    git: &Git,
+    theirs: &str,
+    had: Option<&str>,
+    drop_up_to: Option<&str>,
+) -> Result<Round> {
     let head = git.head()?;
     let mut round = Round {
         from: head.clone(),
@@ -183,7 +190,10 @@ fn settle_head(git: &Git, theirs: &str, had: Option<&str>, take_theirs: bool) ->
         ..Round::default()
     };
     let local = git.between(&[theirs], &head)?;
-    let keep = if take_theirs { Vec::new() } else { local.clone() };
+    let keep = match drop_up_to {
+        Some(at) => git.between(&[theirs, at], &head)?,
+        None => local.clone(),
+    };
     let gone: BTreeSet<String> = match had {
         Some(had) => git.between(&[theirs], had)?.into_iter().collect(),
         None => BTreeSet::new(),
@@ -385,14 +395,15 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// Where the sync stands with the owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hold {
     /// Sync as usual.
     Free,
     /// The ask about a stop is open: no round runs until it is answered.
     Waiting,
-    /// The owner said to take the remote's: the next round drops the clone's own commits.
-    TakeTheirs,
+    /// The owner said to take the remote's: the next round drops the clone's commits up to this
+    /// one, where syncing stopped, that the remote lacks.
+    TakeTheirs(String),
 }
 
 /// Reads whether an ask about a stop holds the sync back, and how the owner answered it.
@@ -411,7 +422,10 @@ pub fn held(conn: &Connection) -> Result<Hold> {
     let took_theirs = state.answer.as_ref().is_some_and(|answer| answer["option"] == "B");
     Ok(match state.status {
         AskStatus::Open => Hold::Waiting,
-        AskStatus::Answered if took_theirs => Hold::TakeTheirs,
+        AskStatus::Answered if took_theirs => match meta(conn, STOPPED_AT)? {
+            Some(at) => Hold::TakeTheirs(at),
+            None => Hold::Free,
+        },
         _ => Hold::Free,
     })
 }
@@ -432,7 +446,10 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
         router::record_on_host_case(conn, event, now)?;
     }
     let Some(stop) = &round.stopped else {
-        conn.execute("DELETE FROM host_meta WHERE key = ?1", [STOP_ASK])?;
+        conn.execute(
+            "DELETE FROM host_meta WHERE key IN (?1, ?2)",
+            [STOP_ASK, STOPPED_AT],
+        )?;
         return Ok(());
     };
     let case = cases::host_case(conn, now)?;
@@ -469,7 +486,8 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
                     "B",
                     "Take the remote's",
                     format!(
-                        "The host drops the commits it holds that the remote lacks: {}.",
+                        "The host drops the commits it holds that the remote lacks: {}. What \
+                         the bots remember after this ask goes on top of the remote's.",
                         stop.local.join("; ")
                     ),
                 ),
@@ -479,11 +497,8 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
         },
         now,
     )?;
-    conn.execute(
-        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![STOP_ASK, ask.to_string()],
-    )?;
+    set_meta(conn, STOP_ASK, &ask.to_string())?;
+    set_meta(conn, STOPPED_AT, &round.head)?;
     store::log(
         conn,
         now,
@@ -494,24 +509,31 @@ pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -
     Ok(())
 }
 
+fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM host_meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 /// The commit the host last accepted the configuration of, for the next start.
 pub fn accepted(conn: &Connection) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT value FROM host_meta WHERE key = ?1",
-            [ACCEPTED],
-            |row| row.get(0),
-        )
-        .optional()?)
+    meta(conn, ACCEPTED)
 }
 
 /// Writes down that the host serves the configuration at `commit` from now on.
 pub fn accept(conn: &Connection, commit: &str, now: Millis) -> Result<()> {
-    conn.execute(
-        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![ACCEPTED, commit],
-    )?;
+    set_meta(conn, ACCEPTED, commit)?;
     store::log(conn, now, "repo.loaded", json!({ "commit": commit }))?;
     Ok(())
 }
@@ -674,7 +696,11 @@ impl Syncing {
                 Err(why) => return Ok(Err(why)),
             };
             let secrets = places.secrets()?;
-            let round = exchange(&git, &upstream, hold == Hold::TakeTheirs)?;
+            let drop_up_to = match &hold {
+                Hold::TakeTheirs(at) => Some(at.as_str()),
+                Hold::Free | Hold::Waiting => None,
+            };
+            let round = exchange(&git, &upstream, drop_up_to)?;
             let events = policy_events(&git, &round.arrived, &secrets)
                 .map_err(|error| format!("describing the commits that arrived: {error:#}"));
             anyhow::Ok(Ok((round, events)))
@@ -805,11 +831,15 @@ mod tests {
         }
 
         fn host_remembers(&self, content: &str) -> String {
+            self.host_remembers_in(MEMORY, content)
+        }
+
+        fn host_remembers_in(&self, path: &str, content: &str) -> String {
             let head = self.host.head().unwrap();
             self.host
                 .commit(&Change {
                     parent: &head,
-                    path: MEMORY,
+                    path,
                     content,
                     author: Author {
                         name: "Sentinel",
@@ -830,7 +860,7 @@ mod tests {
         }
 
         fn sync(&self) -> Round {
-            exchange(&self.host, &self.upstream(), false).unwrap()
+            exchange(&self.host, &self.upstream(), None).unwrap()
         }
     }
 
@@ -930,7 +960,7 @@ mod tests {
         assert!(round.arrived.is_empty());
         assert_eq!(sides.host.head().unwrap(), mine);
         assert_eq!(sides.remote_main(), before);
-        let taken = exchange(&sides.host, &sides.upstream(), true).unwrap();
+        let taken = exchange(&sides.host, &sides.upstream(), Some(&mine)).unwrap();
         assert_eq!(taken.head, before);
         assert_eq!(taken.dropped, [mine]);
         assert_eq!(taken.arrived, std::slice::from_ref(&before));
@@ -956,7 +986,7 @@ mod tests {
         let sides = Sides::new();
         sides.remote.run(&["update-ref", "-d", "refs/heads/main"], None, &[]).unwrap();
         let head = sides.host_remembers("- a\n- b\n");
-        let round = exchange(&sides.host, &sides.upstream(), false);
+        let round = exchange(&sides.host, &sides.upstream(), None);
         assert!(round.is_err(), "{round:?}");
         assert_eq!(sides.host.head().unwrap(), head);
         assert_eq!(sides.remote.resolve("main").unwrap(), None);
@@ -1081,7 +1111,7 @@ mod tests {
         assert_eq!(logged["title"], "memory(sentinel): remember in MEMORY.md");
         let answer = cases::Answer::Option("B".into());
         cases::answer_ask(conn, ask, &answer, "device:d_1", 4_000).unwrap();
-        assert_eq!(held(conn).unwrap(), Hold::TakeTheirs);
+        assert_eq!(held(conn).unwrap(), Hold::TakeTheirs("a".repeat(40)));
         let mut taken = round(None);
         taken.dropped = vec!["1234567890ab".into()];
         record(conn, &taken, &[], 5_000).unwrap();
@@ -1316,7 +1346,7 @@ mod tests {
         assert_eq!(sides.host.head().unwrap(), rewound);
         assert!(sides.sync().stopped.is_some(), "syncing again finds the same");
         assert_eq!(sides.remote_main(), start);
-        let taken = exchange(&sides.host, &sides.upstream(), true).unwrap();
+        let taken = exchange(&sides.host, &sides.upstream(), Some(&rewound)).unwrap();
         assert_eq!(taken.head, start);
         assert_eq!(taken.dropped, [rewound]);
         assert_eq!(sides.remote_main(), start);
@@ -1346,5 +1376,25 @@ mod tests {
         let round = sides.sync();
         assert!(round.stopped.unwrap().why.contains("no memory commit"));
         assert_eq!(sides.remote_main(), head);
+    }
+
+    #[test]
+    fn taking_the_remotes_drops_what_the_ask_named_and_keeps_what_came_after() {
+        let sides = Sides::new();
+        let theirs = sides.owner_pushes(&[(MEMORY, Some("- a, said the owner\n"))]);
+        let named = sides.host_remembers("- a, said the host\n");
+        assert!(sides.sync().stopped.is_some());
+        let topic = "bots/sentinel/memory/disks.md";
+        let later = sides.host_remembers_in(topic, "- sda fills up on Mondays\n");
+        let taken = exchange(&sides.host, &sides.upstream(), Some(&named)).unwrap();
+        assert!(taken.stopped.is_none(), "{taken:?}");
+        assert_eq!((taken.dropped.as_slice(), taken.rebased), (&[named][..], 1));
+        let head = sides.host.head().unwrap();
+        assert_eq!(sides.remote_main(), head);
+        assert_eq!(sides.host.resolve(&format!("{head}^")).unwrap(), Some(theirs));
+        let read = |path| sides.host.read(&head, path).unwrap();
+        assert_eq!(read(MEMORY).as_deref(), Some("- a, said the owner\n"));
+        assert_eq!(read(topic).as_deref(), Some("- sda fills up on Mondays\n"));
+        assert_eq!(sides.host.info(&head).unwrap(), sides.host.info(&later).unwrap());
     }
 }
