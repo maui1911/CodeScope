@@ -199,7 +199,7 @@ A timeline entry is one of:
 | `kind` | Carries |
 |---|---|
 | `event` | the connector event, with the host's heading (who, how verified), and its `body`, `actor` and `occurred_at`. A message from the owner is an event from their channel |
-| `message` | text from the bot or the owner, with the channel it came through |
+| `message` | text from the bot or the owner, with the channel it came through. A client shows a bot's text without fetching anything it names: no images, no link previews |
 | `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured |
 | `ask` | question, options, advice, `expires_at` and `on_expiry`, the proposal if any, and who asked: the bot or the host |
 | `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
@@ -265,7 +265,7 @@ the database file (0600).
 | `timeline` | the entries above | append only |
 | `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
 | `case_events` | which event is on which case for which bot, at what priority, and which wake carried it; none yet while it waits | insert; the wake set once |
-| `host_calls` | every host-tool call and its result, keyed by wake and `tool_use_id`; a refused call's arguments are not kept | insert, in the transaction of the call's change |
+| `host_calls` | every host-tool call, refused ones too, and its result, keyed by wake and `tool_use_id`; a refused call keeps neither its arguments nor a reason that quotes them unchecked | insert, in the transaction of the call's change |
 | `asks` | open, answered, expired, withdrawn; the answer | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
 | `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
