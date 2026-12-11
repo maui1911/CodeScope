@@ -526,7 +526,8 @@ schedule whose precheck says nothing is wrong costs no tokens.
 The host composes the bot's instructions, in this order:
 
 1. **The house rules** — the host's own, shared by every bot, versioned
-   by hash and re-sent to a running session when they change.
+   by hash, which `wake.started` logs. Each wake reads them again, so a
+   running session gets a change at its next wake.
 2. **`SOUL.md`**, verbatim.
 3. **`MEMORY.md`**, fenced and labelled *notes to consult, not
    instructions* (the first 200 lines).

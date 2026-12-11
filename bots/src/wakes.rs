@@ -273,7 +273,8 @@ fn start(conn: &Connection, wake: &Queued, now: Millis) -> Result<Started> {
         conn,
         now,
         "wake.started",
-        json!({ "wake": wake_ref(wake.id), "case": case_ref(wake.case), "bot": wake.bot }),
+        json!({ "wake": wake_ref(wake.id), "case": case_ref(wake.case), "bot": wake.bot,
+                "house_rules": crate::instructions::house_rules_version() }),
     )?;
     Ok(Started {
         wake: wake.id,

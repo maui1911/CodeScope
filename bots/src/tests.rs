@@ -734,6 +734,10 @@ fn every_change_reaches_the_log_in_order() {
     assert!(position("wake.queued") < position("wake.started"));
     assert!(position("wake.started") < position("wake.finished"));
     assert_eq!(entries[position("case.opened")].data["case"], "c_1");
+    assert_eq!(
+        entries[position("wake.started")].data["house_rules"],
+        crate::instructions::house_rules_version()
+    );
 }
 
 #[test]

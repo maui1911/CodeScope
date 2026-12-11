@@ -332,11 +332,11 @@ that it may or may not have taken effect.
 
 | Event | The host |
 |---|---|
-| `system` / `init` | records the model and tools; checks `mcp_servers` |
-| `assistant` text | streams to CodeScope as `wake.delta`; keeps the last as the final message |
+| `system` / `init` | checks `mcp_servers`; on a first wake, records the session |
+| `assistant` text | ends a run of retries; streaming it to CodeScope as `wake.delta` comes with the CodeScope screens (README §9) |
 | `assistant` tool use, `user` tool result | logs every call and its outcome on the wake; reads go to the case as evidence when the bot cites them |
 | `system` / `api_retry` | `rate_limit` is throttling to wait out, not a plan window; `authentication_failed` means signed out |
-| `result` | ends the wake: `subtype` `success` or one of `error_max_turns`, `error_max_budget_usd`, `error_during_execution`; `session_id`, `total_cost_usd`, `usage`, `num_turns`, `stop_reason` |
+| `result` | ends the wake: `subtype` `success` or one of `error_max_turns`, `error_max_budget_usd`, `error_during_execution`; `session_id`, `total_cost_usd`, `usage`, `num_turns`, `stop_reason`. The host reads the cost and the turns; the usage governor keeps them (Phase 1) |
 
 The host matches on `type == "result"`, not on "the last line", and keeps
 reading stdout until the process exits.
