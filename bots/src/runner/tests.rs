@@ -20,7 +20,7 @@ const PASSWORD: &str = "Tr0ub4dor-and-3-horses";
 enum Plan {
     Says(Vec<String>),
     Asks,
-    Hangs,
+    Hangs(Option<Stop>),
 }
 
 struct Launched {
@@ -121,14 +121,14 @@ async fn play(
                 _ => None,
             }
         }
-        Plan::Hangs => {
+        Plan::Hangs(until) => {
             lines.send(init(session, "connected")).await.unwrap();
-            loop {
-                match signals.recv().await {
-                    Some(Stop::Terminate) | None => return None,
-                    Some(Stop::Interrupt) => {}
+            while let Some(how) = signals.recv().await {
+                if Some(how) == until {
+                    break;
                 }
             }
+            None
         }
     }
 }
@@ -361,7 +361,7 @@ async fn asking_ends_the_wake_without_a_last_message() {
 
 #[tokio::test]
 async fn a_wake_past_its_budget_is_interrupted_then_terminated() {
-    let f = Fixture::new(Plan::Hangs, Duration::from_millis(20));
+    let f = Fixture::new(Plan::Hangs(Some(Stop::Terminate)), Duration::from_millis(20));
     let started = f.started(None).await;
     let wake = started.wake;
     run(&f.host, started).await.unwrap();
@@ -371,6 +371,23 @@ async fn a_wake_past_its_budget_is_interrupted_then_terminated() {
     );
     let stops = f.fake.seen.lock().unwrap()[0].stops.lock().unwrap().clone();
     assert_eq!(stops, [Stop::Interrupt, Stop::Terminate]);
+}
+
+#[tokio::test]
+async fn an_agent_that_ignores_its_signals_is_killed_and_its_wake_ends_anyway() {
+    for until in [Some(Stop::Kill), None] {
+        let f = Fixture::new(Plan::Hangs(until), Duration::from_millis(20));
+        let started = f.started(None).await;
+        let wake = started.wake;
+        run(&f.host, started).await.unwrap();
+        assert_eq!(
+            f.wake_row(wake).await,
+            ("finished".into(), "overran its budget".into()),
+            "{until:?}"
+        );
+        let stops = f.fake.seen.lock().unwrap()[0].stops.lock().unwrap().clone();
+        assert_eq!(stops, [Stop::Interrupt, Stop::Terminate, Stop::Kill]);
+    }
 }
 
 #[tokio::test]

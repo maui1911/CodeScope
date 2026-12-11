@@ -377,10 +377,13 @@ search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
 - A wake has a wall-clock budget (`bot.json`, default 15 minutes) and a
   budget of turns (`budgets.turns`, default 40, passed as
   `--max-turns`). On expiry the host sends SIGINT, which ends the turn,
-  then SIGTERM after 30 seconds; the wake is recorded as *overran its
-  budget*, and so is a result of `error_max_turns`.
+  then SIGTERM after 30 seconds and SIGKILL 30 seconds later; the wake
+  is recorded as *overran its budget*, and so is a result of
+  `error_max_turns`. An agent that has not ended 30 seconds after
+  SIGKILL is left behind and its wake recorded all the same, so a hung
+  process never holds a case or a slot.
 - An `ask` that opened ends the wake the same way: SIGINT, then SIGTERM
-  after 30 seconds. The answer starts the next wake.
+  and SIGKILL. The answer starts the next wake.
 - One process per session at a time: two `-p` runs resuming one session
   write to one transcript and can lose messages. The scheduler's *one
   wake per case* rule is what guarantees this.

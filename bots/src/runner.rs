@@ -85,6 +85,8 @@ pub enum Stop {
     Interrupt,
     /// SIGTERM: the agent ends now.
     Terminate,
+    /// SIGKILL: the agent is gone, whatever it does.
+    Kill,
 }
 
 /// How an agent's process ended.
@@ -151,6 +153,7 @@ pub fn signal(pid: u32, how: Stop) {
     let name = match how {
         Stop::Interrupt => "INT",
         Stop::Terminate => "TERM",
+        Stop::Kill => "KILL",
     };
     let sent = std::process::Command::new("kill")
         .args(["-s", name, &pid.to_string()])
@@ -596,23 +599,20 @@ enum Why {
 
 struct Stopping {
     why: Option<Why>,
-    armed: bool,
+    sent: Option<Stop>,
 }
 
 impl Stopping {
-    fn begin(
-        &mut self,
-        reason: Why,
-        stop: &(dyn Fn(Stop) + Send + Sync),
-        grace: std::pin::Pin<&mut tokio::time::Sleep>,
-        after: Duration,
-    ) {
-        if self.why.is_none() {
-            self.why = Some(reason);
-            stop(Stop::Interrupt);
-            grace.reset(tokio::time::Instant::now() + after);
-            self.armed = true;
-        }
+    fn harder(&mut self, stop: &(dyn Fn(Stop) + Send + Sync)) -> bool {
+        let next = match self.sent {
+            None => Stop::Interrupt,
+            Some(Stop::Interrupt) => Stop::Terminate,
+            Some(Stop::Terminate) => Stop::Kill,
+            Some(Stop::Kill) => return false,
+        };
+        stop(next);
+        self.sent = Some(next);
+        true
     }
 }
 
@@ -629,13 +629,13 @@ async fn watch(
     tokio::pin!(deadline, grace);
     let mut stopping = Stopping {
         why: None,
-        armed: false,
+        sent: None,
     };
     let mut ending: Option<Ending> = None;
     let mut retrying_since: Option<tokio::time::Instant> = None;
     loop {
         let calm = stopping.why.is_none();
-        let armed = stopping.armed;
+        let pressing = stopping.sent.is_some();
         let why = tokio::select! {
             line = agent.lines.recv() => {
                 let Some(line) = line else { break };
@@ -669,21 +669,28 @@ async fn watch(
             }
             () = &mut deadline, if calm => Some(Why::Overran),
             () = wake.asked.notified(), if calm => Some(Why::Asked),
-            () = &mut grace, if armed => {
-                (agent.stop)(Stop::Terminate);
-                stopping.armed = false;
+            () = &mut grace, if pressing => {
+                if !stopping.harder(&*agent.stop) {
+                    break;
+                }
+                grace.as_mut().reset(tokio::time::Instant::now() + host.grace());
                 None
             }
         };
-        if let Some(why) = why {
-            stopping.begin(why, &*agent.stop, grace.as_mut(), host.grace());
+        if let Some(why) = why
+            && stopping.why.is_none()
+        {
+            stopping.why = Some(why);
+            stopping.harder(&*agent.stop);
+            grace.as_mut().reset(tokio::time::Instant::now() + host.grace());
         }
     }
-    let exit = match tokio::time::timeout(host.grace(), &mut agent.exit).await {
-        Ok(exit) => exit.unwrap_or_default(),
-        Err(_) => {
-            (agent.stop)(Stop::Terminate);
-            agent.exit.await.unwrap_or_default()
+    let exit = loop {
+        if let Ok(exit) = tokio::time::timeout(host.grace(), &mut agent.exit).await {
+            break exit.unwrap_or_default();
+        }
+        if !stopping.harder(&*agent.stop) {
+            break Exit::default();
         }
     };
     let policy = &wake.policy;
