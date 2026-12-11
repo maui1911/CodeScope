@@ -78,7 +78,7 @@ pub struct Cert {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
     /// Kuma's ID.
-    pub id: String,
+    pub id: u64,
     /// `monitor_status`: 0 down, 1 up, 2 pending, 3 maintenance.
     pub status: f64,
     /// The other labels: `monitor_name`, `monitor_url`, `monitor_type` and so on.
@@ -116,10 +116,10 @@ pub fn cert_event(
     body: &[u8],
     now: Millis,
 ) -> Draft {
-    let mut ids: Vec<&str> = monitors
+    let mut ids: Vec<u64> = monitors
         .iter()
         .filter(|m| m.labels.get("monitor_name") == Some(&cert.monitor))
-        .map(|m| m.id.as_str())
+        .map(|m| m.id)
         .collect();
     ids.dedup();
     let [id] = ids.as_slice() else {
@@ -355,7 +355,7 @@ pub fn parse(text: &str) -> Vec<Monitor> {
             let id = labels.remove("monitor_id")?;
             let digits = !id.is_empty() && id.len() <= ID_DIGITS;
             (digits && id.bytes().all(|b| b.is_ascii_digit())).then_some(Monitor {
-                id,
+                id: id.parse().ok()?,
                 status: value,
                 labels,
             })
@@ -479,8 +479,13 @@ pub fn report(
         if since {
             continue;
         }
-        let label = |key: &str| monitor.labels.get(key).cloned().unwrap_or_default();
-        let shown = one_line(&label("monitor_name"), NAME_MAX);
+        let label = |key: &str| match monitor.labels.get(key).map(String::as_str) {
+            None | Some("" | "null") => Value::Null,
+            Some(text) => json!(text),
+        };
+        let port = monitor.labels.get("monitor_port").and_then(|port| port.parse::<u16>().ok());
+        let named = monitor.labels.get("monitor_name").map(String::as_str).unwrap_or_default();
+        let shown = one_line(named, NAME_MAX);
         let shown = if shown.is_empty() { format!("monitor {}", monitor.id) } else { shown };
         let word = if *kind == DOWN { "down" } else { "up" };
         let status = if *kind == DOWN { 0 } else { 1 };
@@ -500,7 +505,7 @@ pub fn report(
             data: json!({
                 "monitor": {
                     "id": monitor.id, "name": label("monitor_name"), "url": label("monitor_url"),
-                    "hostname": label("monitor_hostname"), "port": label("monitor_port"),
+                    "hostname": label("monitor_hostname"), "port": port,
                     "type": label("monitor_type"),
                 },
                 "synthetic": true,

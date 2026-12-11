@@ -126,11 +126,12 @@ fn a_certificate_warning_finds_its_monitor_by_name_or_stays_a_message() {
     assert_eq!(draft.event.subject, "kuma:monitor/12");
     assert_eq!(draft.event.title, "web-1 https's certificate expires in 7 days");
     assert_eq!(draft.event.data["days"], 7);
+    assert_eq!(draft.event.data["monitor"]["id"], 12, "a number, as in a beat's");
     let unknown = cert_event("kuma", &cert, &[], body.as_bytes(), 0);
     assert_eq!(unknown.event.kind, "kuma.message");
     let mut twice = monitors.clone();
     twice.push(Monitor {
-        id: "99".into(),
+        id: 99,
         ..monitors[0].clone()
     });
     let ambiguous = cert_event("kuma", &cert, &twice, body.as_bytes(), 0);
@@ -149,8 +150,8 @@ fn a_beat_time_reads_as_utc() {
 #[test]
 fn metrics_give_each_monitors_status_and_labels() {
     let monitors = parse(METRICS);
-    let ids: Vec<&str> = monitors.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["12", "13", "14"]);
+    let ids: Vec<u64> = monitors.iter().map(|m| m.id).collect();
+    assert_eq!(ids, [12, 13, 14]);
     assert_eq!(monitors[0].status, 1.0);
     assert_eq!(monitors[0].labels["env"], "prod");
     assert_eq!(monitors[1].labels["monitor_name"], "db \"primary\", eu");
@@ -164,17 +165,17 @@ fn a_monitor_differs_when_down_unheard_or_up_after_down() {
     let monitors = parse(METRICS);
     let ids = |heard: &BTreeMap<String, Last>, settled: Millis| {
         let found = differing("kuma", &monitors, heard, settled);
-        found.iter().map(|(m, k)| (m.id.clone(), *k)).collect::<Vec<_>>()
+        found.iter().map(|(m, k)| (m.id, *k)).collect::<Vec<_>>()
     };
     let mut heard = BTreeMap::new();
     let found = ids(&heard, 0);
-    assert_eq!(found, [("13".to_string(), "monitor.down")], "up and pending need no news");
+    assert_eq!(found, [(13, "monitor.down")], "up and pending need no news");
     let down = |posted_at| Last { kind: "monitor.down".into(), posted_at };
     heard.insert("kuma:monitor/12".to_string(), down(Some(5)));
     heard.insert("kuma:monitor/13".to_string(), down(None));
     heard.insert("kuma:monitor/14".to_string(), down(None));
     let found = ids(&heard, 6);
-    assert_eq!(found, [("12".to_string(), "monitor.up")], "pending is never news");
+    assert_eq!(found, [(12, "monitor.up")], "pending is never news");
     assert_eq!(ids(&heard, 5), [], "Kuma's gauge lags its hook until settled");
 }
 
@@ -287,6 +288,9 @@ async fn the_reconcile_reports_a_monitor_down_the_hook_never_told() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(events[0].starts_with("monitor.down kuma:monitor/13 "), "{events:?}");
     assert!(events[0].contains("\"synthetic\":true"), "{events:?}");
+    let shape = r#""monitor":{"hostname":"db-1","id":13,"#;
+    assert!(events[0].contains(shape), "a beat's shape: {events:?}");
+    assert!(events[0].contains(r#""port":5432,"#), "{events:?}");
     let cases = host.rows("SELECT bot || ' ' || title FROM cases WHERE kind != 'host'").await;
     assert_eq!(cases, ["sentinel db \"primary\", eu is down"]);
     let reconciled = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
@@ -336,6 +340,10 @@ async fn kumas_hook_wins_over_metrics_that_do_not_show_it_yet_until_it_settles()
     host.clock.fetch_add(SETTLE, Ordering::SeqCst);
     host.reconcile().await;
     assert_eq!(host.rows(twelve).await, ["monitor.down", "monitor.up"]);
+    let data = "SELECT data FROM events WHERE subject = 'kuma:monitor/12' ORDER BY id DESC";
+    let data = &host.rows(data).await[0];
+    assert!(data.contains(r#""hostname":null,"id":12,"#), "Kuma's \"null\" is null: {data}");
+    assert!(data.contains(r#""port":null,"#), "{data}");
 }
 
 #[tokio::test]
@@ -396,8 +404,8 @@ async fn a_round_reports_at_most_its_share_and_the_rest_the_next() {
 fn a_monitor_id_past_eighteen_digits_is_no_monitor() {
     let text = "monitor_status{monitor_id=\"1234567890123456789\"} 0\n\
                 monitor_status{monitor_id=\"123456789012345678\"} 0\n";
-    let ids: Vec<String> = parse(text).into_iter().map(|m| m.id).collect();
-    assert_eq!(ids, ["123456789012345678"]);
+    let ids: Vec<u64> = parse(text).into_iter().map(|m| m.id).collect();
+    assert_eq!(ids, [123456789012345678]);
 }
 
 #[tokio::test]
