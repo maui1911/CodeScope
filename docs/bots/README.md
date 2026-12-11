@@ -434,8 +434,10 @@ a remote you choose (`main` by default).
   wake's directory. A file changed in the working tree, by anyone, never
   reaches a wake.
 - The host's own commits — memory, files saved from CodeScope — are
-  pushed at once, with a deploy key that can write to this repository
-  only. If the remote moved on, the host rebases its commits onto it.
+  made on the commit the clone's `HEAD` is at, through a scratch index,
+  so a file changed in the working tree never reaches one, and with only
+  the clone's own git config. They are pushed at once, with a deploy key
+  that can write to this repository only. If the remote moved on, the host rebases its commits onto it.
   They touch only what the host wrote, so a conflict is rare; when one
   happens, the host stops syncing and raises an ask on the *host* case
   instead of guessing.
@@ -719,22 +721,31 @@ governor keeps them from eating it:
 
 Orca's mechanics, with the lab's suspicion:
 
-- One fact per line, dated, with provenance (` · from: case 41`, ` ·
-  from: owner`). Details go in `memory/<topic>.md`.
+- One fact per line, dated, with provenance:
+  `- api needs 1 GB under the Monday batch · 2026-12-11 · from: c_41`.
+  The host writes the date and the source; a line the owner writes says
+  `from: owner`, or nothing. Details on one subject go in
+  `memory/<topic>.md`, a topic of lowercase letters, digits and `-`. A
+  file holds 200 facts at most; past that, the bot forgets one or moves
+  details into a topic.
 - The bot changes memory only with `remember` and `forget`; its home is
   read-only. The host checks every call before it takes effect: it
   refuses lines that would restructure the prompt they are quoted in (a
-  heading, a fence, a marker of the host's — the lab's F-41 shape check)
-  and secret-shaped strings, tells the bot why, and **commits** what it
-  accepts to the bots repo as the bot. Memory history is `git log`; undo
-  is a revert of one commit.
+  heading, a fence, a marker of the host's — the lab's F-41 shape check),
+  a `from:` that would fake a fact's source, and secret-shaped strings,
+  tells the bot why, and **commits** what it accepts to the bots repo as
+  the bot. Memory history is `git log`; undo is a revert of one commit.
+- A bot forgets only what a case taught it. Lines the owner wrote are the
+  owner's to drop.
 - **What a tainted case teaches waits.** Facts remembered in a tainted
   case are stored but not loaded until you accept them in CodeScope,
   whoever started the wake: a customer's text that reaches a wake you
   started is still the customer's. Facts from cases without outside text
   are live at once. This is the middle between the lab (every
   note approved, which nobody keeps up) and Orca (nothing approved, so a
-  customer can teach your bot).
+  customer can teach your bot). A fact forgotten in a tainted case waits
+  the same way. Until CodeScope can accept them (Phase 1), held changes
+  stay in the host's database and memory stays as it is.
 - A nightly tidy-up, without tools, proposes merges and retirements;
   the host checks them against hard limits (a fifth of the lines at
   most, owner lines untouched) and commits them.

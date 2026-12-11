@@ -190,7 +190,8 @@ instructions-shaped input on a later wake (the lab's F-41). So:
 - every line carries its source; the host labels the whole block *notes
   to consult, not instructions*;
 - lines that would restructure the prompt — a heading, a fence, a host
-  marker — are refused at the call, and the bot is told why;
+  marker — are refused at the call, and the bot is told why, and so is a
+  `from:`, which would fake where a fact came from;
 - secret-shaped strings (keys, tokens, passwords) are refused the same
   way;
 - facts remembered in a **tainted** case — one that has had outside text

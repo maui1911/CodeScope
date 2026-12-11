@@ -281,10 +281,10 @@ before gets the earlier result and changes nothing, so a wake resumed
 after a crash cannot send the same reply twice. A tool whose effect lies
 outside the database records its intent first, then the result.
 
-So far the host has `reply`, `case_update`, `ask` and `withdraw`.
-`remember` and `forget` follow in Phase 0 with memory, `propose` and
-`act` in Phase 1 with actions, and `handoff` in Phase 2 with the board;
-`wait` and `history` have no phase yet. What a bot writes through them
+So far the host has `reply`, `case_update`, `ask`, `withdraw`,
+`remember` and `forget`. `propose` and `act` follow in Phase 1 with
+actions, and `handoff` in Phase 2 with the board; `wait` and `history`
+have no phase yet. What a bot writes through them
 passes the checks of
 [security.md R2](security.md#r2--outside-text-is-data) and
 [R6](security.md#r6--memory-is-input): anywhere, no host marker, no
@@ -298,6 +298,12 @@ ask expires after ten minutes at the soonest. `case_update` with
 `resolved` asks the owner while the host has no evidence for it
 ([README §5.9](README.md#59-closing-a-case)); the bot can withdraw that
 question when the case turns out not to be resolved.
+
+`remember` and `forget` commit to the host's clone of the bots repo
+([README §5.7](README.md#57-memory)), so their effect lies outside the
+database. The commit carries the call as a `Host-Call: <wake> <id>`
+line; a call the host committed before it went down finds that line and
+is not committed twice.
 
 ### 2.5 Reading the stream
 

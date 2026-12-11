@@ -146,7 +146,7 @@ The host sends every change as one message:
 | `wake.host_tool` | a host tool ran or was refused: the tool, the call, whether it took effect, and why not |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
-| `memory.changed` | a memory commit, or pending facts |
+| `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`): the bot, `remember` or `forget`, the file, the case and the wake |
 | `bot.changed` | soul, skills, watches, status |
 | `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
@@ -277,7 +277,7 @@ the database file (0600).
 | `devices` | paired devices: scopes, token hash, PIN hash, last use | insert, revoke |
 | `pairing_codes` | the hash of each code, its scopes and expiry, and whether it was used or withdrawn | insert, then used or burned once |
 | `host_meta` | the host's `host_id` | insert once |
-| `memory_pending` | facts waiting for the owner | insert, accept or reject |
+| `memory_pending` | what a wake on a tainted case remembered or forgot, waiting for the owner | insert; accept or reject from Phase 1 |
 
 The bots repo holds what bots *are*; this database holds what *happened*.
 Deleting the database loses history but no bot; deleting the repo loses
