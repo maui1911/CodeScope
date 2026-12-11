@@ -456,8 +456,8 @@ fn check_url(value: &str, reach: &BotReach) -> std::result::Result<(), String> {
         return Err("names a user before the host".into());
     }
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
-        Some(_) => return Err("has a port that is not a number".into()),
+        Some((host, "443")) => host,
+        Some(_) => return Err("names a port other than 443, the one reach.http opens".into()),
         None => authority,
     };
     host_in(host, &reach.http, "reach.http")
@@ -672,13 +672,15 @@ mod tests {
     fn a_url_slot_takes_https_on_a_host_in_reach() {
         let check = |url: &str| Slot::Url.check(url, &reach());
         assert_eq!(check("https://api.example.com/health?x=1"), Ok(()));
-        assert_eq!(check("https://api.example.com:8443"), Ok(()));
+        assert_eq!(check("https://api.example.com:443/health"), Ok(()));
         for bad in [
             "http://api.example.com/",
             "https://example.org/",
             "https://evil.com/.example.com",
             "https://user@api.example.com/",
             "https://api.example.com:x/",
+            "https://api.example.com:8443/",
+            "https://a.b.example.com/",
             "https://api.example.com/{a,b}",
             "https://api.example.com/[1-9]",
             "https://API.example.com/",
