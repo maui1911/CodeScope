@@ -66,7 +66,7 @@ fn main() -> Result<()> {
         ["connect", host, port, "--socket", socket] => {
             sandbox::connect(host, port.parse()?, Path::new(socket))?
         }
-        ["--version"] => println!("codescope-bots {}", env!("CARGO_PKG_VERSION")),
+        ["--version"] => println!("{}", codescope_bots::VERSION),
         _ => bail!("{USAGE}"),
     }
     Ok(())

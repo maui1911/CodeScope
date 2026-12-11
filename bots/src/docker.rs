@@ -154,8 +154,8 @@ impl Docker {
         Ok(args)
     }
 
-    /// Refuses an image whose Claude Code or `codescope-bots` is not the one this host is built
-    /// for.
+    /// Refuses an image whose Claude Code is not the one this host is built for, or whose
+    /// `codescope-bots` was built from other sources than this host.
     pub fn check(&self) -> Result<()> {
         let claude = self.in_image(&["claude", "--version"])?;
         if claude.split_whitespace().next() != Some(claude::VERSION) {
@@ -167,12 +167,12 @@ impl Docker {
             );
         }
         let ours = self.in_image(&[sandbox::BINARY, "--version"])?;
-        let wanted = format!("codescope-bots {}", env!("CARGO_PKG_VERSION"));
-        if ours.trim() != wanted {
+        if ours.trim() != crate::VERSION {
             bail!(
-                "the image {} holds {:?}; this host is {wanted}",
+                "the image {} holds {:?}; this host is {}: build the image from the host's commit",
                 self.image,
-                ours.trim()
+                ours.trim(),
+                crate::VERSION
             );
         }
         Ok(())
@@ -410,6 +410,17 @@ mod tests {
         let ssh = include_str!("../image/ssh_config");
         assert!(ssh.contains(&format!("ProxyCommand {} connect %h %p\n", sandbox::BINARY)));
         assert!(ssh.contains("StrictHostKeyChecking yes\n"));
+    }
+
+    #[test]
+    fn the_version_names_the_sources_it_was_built_from() {
+        let prefix = concat!("codescope-bots ", env!("CARGO_PKG_VERSION"), " (build ");
+        let build = crate::VERSION
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap();
+        assert_eq!(build.len(), 12);
+        assert!(build.bytes().all(|b| b.is_ascii_hexdigit()), "{build}");
     }
 
     #[test]

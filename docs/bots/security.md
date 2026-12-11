@@ -384,8 +384,11 @@ the relay, `curl`, `rg`, `openssl`, and no `git`. The host runs
 `codescope-bots-runtime:<its version>`, or the image `host.json` names
 under `backends.claude.image`, and never pulls one. At start it runs
 `claude --version` and `codescope-bots --version` in the image, and runs
-no wake on an image that holds another version than it is built for; it
-logs why as `host.wakes_off`, and the wakes stay queued.
+no wake on an image whose Claude Code is another version than it is
+built for, or whose `codescope-bots` was built from other sources:
+`--version` carries a hash of the bots crates and `bots/image`. It logs
+why as `host.wakes_off`, the wakes stay queued, and it checks again
+every minute.
 
 The servers' `bot-reader` key is a secret like the others,
 `bot-reader-key` in the host's secret store, and the servers' host keys
