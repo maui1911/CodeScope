@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -408,13 +408,14 @@ fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
 }
 
 fn session_of(conn: &Connection, case: i64, bot: &str) -> Result<Option<String>> {
-    Ok(conn
+    let id: Option<String> = conn
         .query_row(
             "SELECT session_id FROM sessions WHERE case_id = ?1 AND bot = ?2 AND backend = ?3",
             params![case, bot, BACKEND],
             |row| row.get(0),
         )
-        .ok())
+        .optional()?;
+    Ok(id.filter(|id| claude::is_session_id(id)))
 }
 
 fn prepare(
@@ -622,8 +623,10 @@ async fn watch(
                         Said::Started { session: id, host: connected } => {
                             if !connected {
                                 why = Some(Why::NoHostTools);
-                            } else if matches!(session, Session::New(_)) {
-                                keep_session(host, prepared, &id).await;
+                            } else if let Session::New(ours) = session
+                                && id == *ours
+                            {
+                                keep_session(host, prepared, ours).await;
                             }
                         }
                         Said::Text(_) | Said::Call { .. } => retrying_since = None,

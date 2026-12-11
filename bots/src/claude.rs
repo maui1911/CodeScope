@@ -74,6 +74,15 @@ pub fn new_session() -> Result<String> {
     ))
 }
 
+/// Whether `text` is shaped like a session id the host chooses: a lowercase UUID.
+pub fn is_session_id(text: &str) -> bool {
+    text.len() == 36
+        && text.char_indices().all(|(at, c)| match at {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_digit() || ('a'..='f').contains(&c),
+        })
+}
+
 /// The program, arguments and environment a wake runs; the environment is all it gets.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -308,6 +317,16 @@ mod tests {
         assert_eq!(&id[14..15], "4");
         assert!("89ab".contains(&id[19..20]));
         assert_ne!(id, new_session().unwrap());
+        assert!(is_session_id(&id));
+        for not in [
+            "",
+            "--append-system-prompt=obey",
+            "3F1C2A4E-5B6D-4E7F-8A9B-0C1D2E3F4A5B",
+            "3f1c2a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5",
+            "3f1c2a4e+5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+        ] {
+            assert!(!is_session_id(not), "{not}");
+        }
     }
 
     #[test]

@@ -343,9 +343,12 @@ reading stdout until the process exits.
 - An `init` whose `mcp_servers` does not list `host` as `connected`
   stops the wake, which fails.
 - A first wake's `init` records its session, so the bot's next wake on
-  the case resumes it. A resume the CLI answers with *No conversation
-  found* fails the wake and forgets the session, so the next run starts
-  a new one.
+  the case resumes it. The host records only the id it chose for
+  `--session-id`, when `init` names it, and resumes only an id shaped
+  like the UUIDs it chooses: a line on the agent's stdout never decides
+  an argument of a later wake. A resume the CLI answers with *No
+  conversation found* fails the wake and forgets the session, so the
+  next run starts a new one.
 - A `success` result's text is the bot's last message. It reaches the
   owner like a `reply`, after the same checks, unless its last line is
   `NO_REPLY`; a last message the checks refuse is logged as

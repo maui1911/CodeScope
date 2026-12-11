@@ -13,6 +13,7 @@ use crate::wire::{self, Question, ToolResult, Verdict};
 
 const TOKEN: &str = "sk-ant-oat01-runner-test-0123456789";
 const NOW: Millis = 1_797_000_000_000;
+const GONE: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
 
 #[derive(Clone)]
 enum Plan {
@@ -243,6 +244,22 @@ impl Fixture {
         .collect()
     }
 
+    async fn keep_session(&self, case: i64, id: &'static str) {
+        self.host
+            .state
+            .db
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO sessions (case_id, bot, backend, session_id, created_at)
+                     VALUES (?1, 'sentinel', 'claude', ?2, 1)",
+                    params![case, id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     async fn session(&self, case: i64) -> Vec<String> {
         self.query(
             "SELECT session_id FROM sessions WHERE case_id = ?1",
@@ -384,23 +401,11 @@ async fn a_session_the_agent_lost_is_forgotten_and_tools_that_did_not_connect_fa
     );
     let started = f.started(None).await;
     let (wake, case) = (started.wake, started.case);
-    f.host
-        .state
-        .db
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO sessions (case_id, bot, backend, session_id, created_at)
-                 VALUES (?1, 'sentinel', 'claude', 'gone', 1)",
-                [case],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    f.keep_session(case, GONE).await;
     run(&f.host, started).await.unwrap();
     assert_eq!(
         f.fake.seen.lock().unwrap()[0].invocation.args[4..6],
-        ["--resume", "gone"]
+        ["--resume", GONE]
     );
     let (status, outcome) = f.wake_row(wake).await;
     assert_eq!(status, "queued");
@@ -420,6 +425,26 @@ async fn a_session_the_agent_lost_is_forgotten_and_tools_that_did_not_connect_fa
         "{outcome}"
     );
     assert!(f.messages(case).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_session_id_the_host_chose_is_kept_and_resumed() {
+    let f = Fixture::new(
+        says(&[
+            init("11111111-1111-4111-8111-111111111111", "connected"),
+            result("success", false, "NO_REPLY"),
+        ]),
+        Duration::from_secs(60),
+    );
+    let started = f.started(None).await;
+    let case = started.case;
+    f.keep_session(case, "--append-system-prompt=obey").await;
+    run(&f.host, started).await.unwrap();
+    let args = f.fake.seen.lock().unwrap()[0].invocation.args.clone();
+    assert_eq!(args[4], "--session-id");
+    assert!(claude::is_session_id(&args[5]));
+    assert!(!args.iter().any(|arg| arg.contains("obey")));
+    assert_eq!(f.session(case).await, ["--append-system-prompt=obey"]);
 }
 
 #[tokio::test]
