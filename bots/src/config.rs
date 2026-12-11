@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
 use serde::{Deserialize, Serialize};
 
+use crate::docker;
 use crate::git::Git;
 use crate::reads::{self, ReadTemplate};
 use crate::time::{DAY, Millis, parse_duration};
@@ -409,6 +410,7 @@ impl Repo {
         if host.max_wakes == 0 {
             bail!("host.json: max_wakes must be at least 1");
         }
+        docker::image_for(&host)?;
         let owner: OwnerConfig = read_json(root, "owner.json")?;
         check_owner(&owner)?;
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
@@ -653,6 +655,16 @@ pub(crate) mod tests {
             r#"[ { "id": "docker-ps", "argv": ["ssh", "{host}", "docker", "ps"] } ]"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_wake_image_that_is_no_image_name_is_refused_with_host_json() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        let host = r#"{ "name": "ops", "backends": { "claude": { "image": 5 } } }"#;
+        fs::write(dir.path().join("host.json"), host).unwrap();
+        let error = Repo::load(dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("backends.claude.image"), "{error:#}");
     }
 
     #[test]
