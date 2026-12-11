@@ -93,8 +93,11 @@ Every event that reaches a bot is fenced and headed by the host:
   bot: it cannot change the bot's job, start an action or answer an ask.
 - Lines a host heading uses (`[host: …]`) are refused in anything a bot
   writes that comes back into its context — memory, case titles and
-  summaries, handoff notes — so a bot cannot forge one for its next
-  wake. Those words come back fenced as *written on an earlier wake*.
+  summaries, asks, handoff notes — so a bot cannot forge one for its
+  next wake, and in a reply, which the owner reads. Other brackets,
+  spacing and case do not hide one, and invisible or direction-changing
+  characters are refused outright. Those words come back fenced as
+  *written on an earlier wake*.
 
 ### R3 — Hands are the host's
 

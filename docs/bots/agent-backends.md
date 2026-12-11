@@ -257,9 +257,38 @@ general `mcp__<server>__<tool>` naming on the pinned version). The
 `host` server did not connect is stopped at once, because a bot without
 its host tools can only talk to itself.
 
-Every host-tool call is recorded before it takes effect and after,
-keyed by the wake and the call's `tool_use_id`, so a wake resumed after
-a crash cannot send the same reply twice.
+The server decides nothing. It answers `initialize`, `ping`,
+`tools/list` and `tools/call` (MCP `2024-11-05` to `2025-11-25`), and
+passes each call to the door as one line,
+`{"kind": "host_tool", "name", "arguments"}`. The door answers
+`{"text", "is_error"}`, which the server hands back as the tool's
+result. A call the host does not answer within 30 seconds comes back as
+an error that says it may or may not have taken effect.
+
+A host-tool call runs only after the hook let the same call through.
+The door keeps each `mcp__host__*` call it allowed, with its input and
+`tool_use_id`. A call from the server takes the first one with the same
+tool and arguments, and the door refuses a call the hook never saw.
+That is also where the door learns the call's `tool_use_id`, which MCP
+does not carry.
+
+Every host-tool call is recorded with its result in the transaction
+that makes its change, keyed by the wake and the `tool_use_id`, and
+logged as `wake.host_tool`. A call id the wake used before gets the
+earlier result and changes nothing, so a wake resumed after a crash
+cannot send the same reply twice. A tool whose effect lies outside the
+database records its intent first, then the result.
+
+Phase 0 has `reply`, `case_update`, `ask` and `withdraw`; `remember` and
+`forget` come with memory, `propose` and `act` with actions (Phase 1).
+What a bot writes through them passes the checks of
+[security.md R2](security.md#r2--outside-text-is-data) and
+[R6](security.md#r6--memory-is-input): no host marker, no hidden or
+direction-changing character and nothing shaped like a secret anywhere;
+in what comes back on a later wake (a title, a summary, a question),
+no heading and no fence either. `case_update` with `resolved` asks the
+owner while the host has no evidence for it
+([README §5.9](README.md#59-closing-a-case)).
 
 ### 2.5 Reading the stream
 

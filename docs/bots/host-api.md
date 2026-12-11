@@ -143,6 +143,7 @@ The host sends every change as one message:
 | `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen. `wake.queued` comes again when a queued wake's priority rises or a wake goes back in the queue; `wake.finished` says `retrying` when it does, and `dropped` for a wake that never ran |
 | `wake.interrupted` | the host started again and found the wake running; a `wake.queued` follows |
 | `wake.tool` | the hook asked about a tool call: the tool, the command or path, whether it ran, and why not; `undelivered` when an allow did not reach the hook |
+| `wake.host_tool` | a host tool ran or was refused: the tool, the call, whether it took effect, and why not |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit, or pending facts |
@@ -264,7 +265,7 @@ the database file (0600).
 | `timeline` | the entries above | append only |
 | `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
 | `case_events` | which event is on which case for which bot, at what priority, and which wake carried it; none yet while it waits | insert; the wake set once |
-| `host_calls` | every host-tool call: intent, then result, keyed by wake and `tool_use_id` | intent insert, result update once |
+| `host_calls` | every host-tool call and its result, keyed by wake and `tool_use_id`; a refused call's arguments are not kept | insert, in the transaction of the call's change |
 | `asks` | open, answered, expired, withdrawn; the answer | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
 | `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
