@@ -308,7 +308,11 @@ pub async fn monitors(kuma: &Kuma, key: &str) -> Result<Vec<Monitor>> {
         _ => bail!("{url} answers {}", response.status()),
     }
     let text = response.text().await.with_context(|| format!("reading {url}"))?;
-    Ok(parse(&text))
+    let monitors = parse(&text);
+    if monitors.is_empty() && text.lines().any(|line| line.starts_with("monitor_status{")) {
+        bail!("{url} names no monitor_id; the host reads Uptime Kuma 2 or later");
+    }
+    Ok(monitors)
 }
 
 /// The monitors in Prometheus text: each `monitor_status` series with a `monitor_id`.

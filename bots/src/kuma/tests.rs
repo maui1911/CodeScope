@@ -338,6 +338,11 @@ async fn a_kuma_that_cannot_be_read_is_failing_once_until_it_can() {
     let failing = host.rows("SELECT data FROM log WHERE type = 'connector.failing'").await;
     assert!(failing[1].contains("refuses the metrics key"), "{failing:?}");
     std::fs::write(host.hooks.secrets.join("kuma-metrics"), "mk-1").unwrap();
+    host.kuma.answer(200, "monitor_status{monitor_name=\"web\",monitor_type=\"http\"} 1\n");
+    host.reconcile().await;
+    let failing = host.rows("SELECT data FROM log WHERE type = 'connector.failing'").await;
+    assert!(failing[2].contains("Uptime Kuma 2 or later"), "{failing:?}");
+    host.kuma.answer(200, "# no monitors yet\n");
     host.reconcile().await;
     assert_eq!(host.rows("SELECT data FROM log WHERE type = 'connector.ok'").await.len(), 1);
     assert!(host.hooks.state.connectors.of("kuma").problems.is_empty());
