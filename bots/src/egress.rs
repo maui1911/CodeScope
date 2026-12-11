@@ -387,6 +387,44 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn state_in(dir: &std::path::Path) -> crate::api::AppState {
+        let db = crate::db::Db::open(&dir.join("host.db")).unwrap();
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::config::tests::write_repo(&root);
+        let repo = crate::config::Repo::load(&root).unwrap();
+        crate::api::AppState::new(db, repo, std::sync::Arc::new(|| 1_000))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wake_holds_no_more_connections_than_its_share() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_NAME);
+        let _egress = open(&path, Allowed::default(), state_in(dir.path()), 9).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..TUNNELS {
+            held.push(tokio::net::UnixStream::connect(&path).await.unwrap());
+        }
+        let mut over = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), over.read(&mut byte)).await;
+        assert_eq!(read.expect("the connection past the share stayed open").unwrap(), 0);
+
+        drop(held.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut next = tokio::net::UnixStream::connect(&path).await.unwrap();
+        next.write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        next.read_to_string(&mut answer).await.unwrap();
+        assert_eq!(answer, "HTTP/1.1 403 Forbidden\r\n\r\n");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_tunnel_opens_only_where_the_wake_may_go() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -400,12 +438,7 @@ mod tests {
             socket.write_all(&buffer).await.unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::Db::open(&dir.path().join("host.db")).unwrap();
-        let root = dir.path().join("repo");
-        std::fs::create_dir_all(&root).unwrap();
-        crate::config::tests::write_repo(&root);
-        let repo = crate::config::Repo::load(&root).unwrap();
-        let state = crate::api::AppState::new(db, repo, std::sync::Arc::new(|| 1_000));
+        let state = state_in(dir.path());
         let path = dir.path().join(SOCKET_NAME);
         let entries = vec![("localhost".to_string(), port)];
         let allowed = Allowed {
