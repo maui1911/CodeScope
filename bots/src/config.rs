@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
 use serde::{Deserialize, Serialize};
 
+use crate::git::Git;
 use crate::reads::{self, ReadTemplate};
 use crate::time::{DAY, Millis, parse_duration};
 
@@ -376,8 +377,10 @@ pub struct Bot {
 /// Everything the host reads from the bots repo at one commit.
 #[derive(Debug, Clone)]
 pub struct Repo {
-    /// Where it was read from: the host's clone.
+    /// The host's clone.
     pub root: PathBuf,
+    /// The commit it was read from; `None` for a folder read as it lies.
+    pub commit: Option<String>,
     /// `host.json`.
     pub host: HostConfig,
     /// `owner.json`.
@@ -389,21 +392,32 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// Reads and checks the repo exported at `root`; the first problem fails it, naming the file.
+    /// Reads and checks the repo at `commit` of the clone `git`; the working tree plays no part.
+    pub fn at(git: &Git, commit: &str) -> Result<Self> {
+        let tree = git.scratch("tree")?;
+        let loaded = git.export(commit, "", &tree).and_then(|_| Repo::load(&tree));
+        let _ = std::fs::remove_dir_all(&tree);
+        let mut repo = loaded?;
+        repo.root = git.dir().to_path_buf();
+        repo.commit = Some(commit.to_string());
+        Ok(repo)
+    }
+
+    /// Reads and checks the repo laid out at `root`; the first problem fails it, naming the file.
     pub fn load(root: &Path) -> Result<Self> {
-        let host: HostConfig = read_json(&root.join("host.json"))?;
+        let host: HostConfig = read_json(root, "host.json")?;
         if host.max_wakes == 0 {
             bail!("host.json: max_wakes must be at least 1");
         }
-        let owner: OwnerConfig = read_json(&root.join("owner.json"))?;
+        let owner: OwnerConfig = read_json(root, "owner.json")?;
         check_owner(&owner)?;
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
-        let reads = reads::load(&root.join("reads.json"))?;
+        let reads = reads::load(root)?;
         let mut bots = BTreeMap::new();
         let bots_dir = root.join("bots");
         if bots_dir.is_dir() {
             let mut entries: Vec<_> = std::fs::read_dir(&bots_dir)
-                .with_context(|| format!("reading {}", bots_dir.display()))?
+                .context("reading bots")?
                 .collect::<std::io::Result<_>>()?;
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
@@ -411,7 +425,7 @@ impl Repo {
                     continue;
                 }
                 let id = entry.file_name().to_string_lossy().into_owned();
-                let bot = load_bot(&id, &entry.path(), &backends)?;
+                let bot = load_bot(&id, root, &backends)?;
                 if let Some(missing) = bot
                     .config
                     .reach
@@ -442,6 +456,7 @@ impl Repo {
         }
         Ok(Repo {
             root: root.to_path_buf(),
+            commit: None,
             host,
             owner,
             bots,
@@ -450,14 +465,14 @@ impl Repo {
     }
 }
 
-fn load_bot(id: &str, dir: &Path, backends: &[&str]) -> Result<Bot> {
+fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
     if !is_bot_id(id) {
         bail!(
             "bots/{id}: a bot's folder name takes lowercase letters, digits and '-', \
              and is not {HOST:?}"
         );
     }
-    let config: BotConfig = read_json(&dir.join("bot.json"))?;
+    let config: BotConfig = read_json(root, &format!("bots/{id}/bot.json"))?;
     if config.budgets.parallel_wakes == 0 {
         bail!("bots/{id}/bot.json: budgets.parallel_wakes must be at least 1");
     }
@@ -470,9 +485,9 @@ fn load_bot(id: &str, dir: &Path, backends: &[&str]) -> Result<Bot> {
             bail!("bots/{id}/bot.json: backend {backend:?} is not in host.json's backends");
         }
     }
-    let watches_file = dir.join("watches.json");
-    let watches: Vec<Watch> = if watches_file.exists() {
-        read_json(&watches_file)?
+    let watches_file = format!("bots/{id}/watches.json");
+    let watches: Vec<Watch> = if root.join(&watches_file).exists() {
+        read_json(root, &watches_file)?
     } else {
         Vec::new()
     };
@@ -581,10 +596,10 @@ pub fn is_bot_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> Result<T> {
     let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        std::fs::read_to_string(root.join(name)).with_context(|| format!("reading {name}"))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {name}"))
 }
 
 #[cfg(test)]
@@ -638,6 +653,34 @@ pub(crate) mod tests {
             r#"[ { "id": "docker-ps", "argv": ["ssh", "{host}", "docker", "ps"] } ]"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_repo_is_read_from_a_commit_and_the_working_tree_plays_no_part() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        let git = crate::git::tests::commit_all(dir.path());
+        let head = git.head().unwrap();
+        fs::write(dir.path().join("host.json"), "not json").unwrap();
+        let repo = Repo::at(&git, &head).unwrap();
+        assert_eq!(repo.commit.as_deref(), Some(head.as_str()));
+        assert_eq!(repo.root, dir.path());
+        assert_eq!(repo.host.name, "ops");
+        assert!(repo.bots.contains_key("sentinel"));
+        let broken = crate::git::tests::owner_commit(
+            &git,
+            &head,
+            &[("bots/sentinel/bot.json", Some("{ \"name\": 1 }"))],
+        );
+        let error = format!("{:#}", Repo::at(&git, &broken).unwrap_err());
+        assert!(error.starts_with("parsing bots/sentinel/bot.json"), "{error}");
+        let git_dir = git.run(&["rev-parse", "--absolute-git-dir"], None, &[]).unwrap();
+        let left = fs::read_dir(git_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("codescope-bots-"))
+            .count();
+        assert_eq!(left, 0, "the exported tree is removed");
     }
 
     #[test]

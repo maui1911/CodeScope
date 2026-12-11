@@ -218,13 +218,14 @@ impl ReadTemplate {
     }
 }
 
-/// Reads `reads.json`; no file is no templates. An unknown slot, a slot inside a word or as the
-/// program, a word no command can type, or a word after `ssh` that is not plain fails the file.
-pub fn load(path: &Path) -> Result<BTreeMap<String, ReadTemplate>> {
-    if !path.exists() {
+/// Reads `reads.json` at `root`; no file is no templates. An unknown slot, a slot inside a word
+/// or as the program, a word no command can type, or a word after `ssh` that is not plain fails
+/// the file.
+pub fn load(root: &Path) -> Result<BTreeMap<String, ReadTemplate>> {
+    if !root.join("reads.json").exists() {
         return Ok(BTreeMap::new());
     }
-    let raw: Vec<RawTemplate> = crate::config::read_json(path)?;
+    let raw: Vec<RawTemplate> = crate::config::read_json(root, "reads.json")?;
     let mut templates = BTreeMap::new();
     for template in raw {
         let at = format!("reads.json: template {:?}", template.id);
@@ -576,14 +577,14 @@ mod tests {
 
     #[test]
     fn templates_name_known_slots_as_whole_words() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let write = |text: &str| std::fs::write(file.path(), text).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let write = |text: &str| std::fs::write(root.path().join("reads.json"), text).unwrap();
         write(
             r#"[ { "id": "logs",
                    "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}",
                             "{container}"] } ]"#,
         );
-        let loaded = load(file.path()).unwrap();
+        let loaded = load(root.path()).unwrap();
         assert_eq!(
             loaded["logs"].display(),
             "ssh {host} docker logs --tail {lines} {container}"
@@ -612,14 +613,11 @@ mod tests {
             ),
         ] {
             write(bad);
-            let error = format!("{:#}", load(file.path()).unwrap_err());
+            let error = format!("{:#}", load(root.path()).unwrap_err());
             assert!(error.contains(says), "{bad}: {error}");
         }
-        assert!(
-            load(&file.path().with_extension("missing"))
-                .unwrap()
-                .is_empty()
-        );
+        let empty = tempfile::tempdir().unwrap();
+        assert!(load(empty.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -754,13 +752,13 @@ mod tests {
     }
 
     fn load_one(argv: &str) -> std::result::Result<ReadTemplate, String> {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
         std::fs::write(
-            file.path(),
+            root.path().join("reads.json"),
             format!(r#"[ {{ "id": "t", "argv": {argv} }} ]"#),
         )
         .unwrap();
-        load(file.path())
+        load(root.path())
             .map(|mut t| t.remove("t").unwrap())
             .map_err(|e| format!("{e:#}"))
     }
