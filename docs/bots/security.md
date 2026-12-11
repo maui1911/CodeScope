@@ -31,6 +31,7 @@ over before the host starts.
 | Asset | Where it lives | Who may use it |
 |---|---|---|
 | deploy keys, SMTP and ticket credentials | the host's secret store | action runners and connectors only |
+| the bots repo's deploy key | `bots-repo-key` in the host's secret store | the host's git, to fetch and push that one repository |
 | the read-only server account | its key in the host's secret store; a copy in the wake's folder of a bot whose reach names servers, used through the image's `ssh` config | that bot's read templates |
 | customer data (mail, tickets) | the mail and ticket systems; excerpts on cases | the bots handling those cases |
 | the agent subscription token | the host's secret store; in a wake, the agent CLI's own environment only | the agent CLI |

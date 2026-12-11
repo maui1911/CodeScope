@@ -432,30 +432,48 @@ and a backend that `host.json` does not list.
 ### 4.4 The bots repo on the host
 
 The host keeps its own clone of the bots repo and follows one branch of
-a remote you choose (`main` by default).
+a remote you choose: the branch the clone's `HEAD` is on, on the remote
+the clone's own config names for it (`origin` by default), so
+`git clone -b <branch>` chooses it (`main` by default).
 
-- It fetches every minute, or when the remote's push webhook says so,
-  and fast-forwards. A wake uses the commit that was `HEAD` when it
+- It fetches every minute, right after a commit of its own or an answer
+  to an ask, or when the remote's push webhook says so, and
+  fast-forwards. A wake uses the commit that was `HEAD` when it
   started: the host exports the bot's folder at that commit into the
   wake's directory. A file changed in the working tree, by anyone, never
-  reaches a wake.
+  reaches a wake; the working tree follows `HEAD` wherever nobody
+  changed it.
 - The host's own commits — memory, files saved from CodeScope — are
   made on the commit the clone's `HEAD` is at, through a scratch index,
   so a file changed in the working tree never reaches one. Git finds no
   repository but the clone itself and reads only the clone's own config.
   The commits are pushed at once, with a deploy key that can write to
-  this repository only. If the remote moved on, the host rebases its
-  commits onto it. A memory commit appends lines to a file the owner may
-  also have appended to meanwhile; that conflict, lines added at the
-  same place on both sides, the host settles by keeping both sides'
-  lines. Any other conflict stops syncing and raises an ask on the
-  *host* case instead of guessing.
+  this repository only: `bots-repo-key` in the host's secret store.
+  Without that file git reaches the remote as the clone's config says;
+  either way `ssh` never waits for an answer. If the remote moved on,
+  the host rebases its commits onto it. A memory commit appends lines
+  to a file the owner may also have appended to meanwhile; that
+  conflict, lines added at the same place on both sides, the host
+  settles by keeping both sides' lines, the remote's first.
+- Any other conflict stops syncing and raises an ask on the *host* case
+  instead of guessing: lines both sides changed, or a commit in the
+  clone that is not one of the host's memory commits, as after a force
+  push. *Sync again* tries once more after you changed the remote;
+  *Take the remote's* drops the clone's commits the remote lacks, which
+  the ask names one by one. Until you answer, the host neither pulls
+  nor pushes, and its own commits stay in the clone.
+- The host reads its configuration again at each new `HEAD`, from the
+  commit rather than the working tree. A commit it refuses becomes an
+  event on the host case with the first problem it found, and the host
+  keeps the configuration it accepted last, across a restart too. A
+  running wake keeps the configuration it started with.
 - Whoever can push to that branch can change what bots may do, so
   protect it on the Git host the way you protect production. A commit
   that changes `actions.json`, `reads.json`, `owner.json`,
   `connectors.json`, `host.json` or a `bot.json` becomes an event on the
   host case, with its author and diff: a change of policy is never
-  silent.
+  silent. A merge counts with the changes it made itself, and the diff
+  leaves out the host's secrets and any line shaped like one.
 
 ---
 
@@ -949,7 +967,7 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    4. the runner: the instructions that load the bot's memory, Claude
       Code's command line and stream, and the watchdog (#623);
    5. the container per wake: the launcher, the egress proxy and its
-      relay, and the runtime image.
+      relay, and the runtime image (#624).
 4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host)):
    fetching and fast-forwarding, pushing the host's commits, rebasing
    them when the remote moved on, keeping both sides' lines when a
@@ -957,7 +975,8 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    other conflict, and a commit that changes policy as an event on the
    host case. The host reads its configuration again from each new
    commit, and keeps the last one it accepted when a file is refused.
-5. The connectors: the generic webhook, and Uptime Kuma with reconcile.
+5. The connectors: the generic webhook, and Uptime Kuma with reconcile;
+   the bots repo's push webhook as a reason to fetch at once.
 6. CodeScope: pairing, the Bots sidebar, a bot's Chat and Cases, and
    the Control room.
 7. Sentinel.
