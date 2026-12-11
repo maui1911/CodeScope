@@ -45,6 +45,8 @@ pub struct Wake {
     pub bot: String,
     /// What the bot may do in it.
     pub policy: Policy,
+    /// Told when the bot's `ask` opened an ask, which ends the wake.
+    pub asked: tokio::sync::Notify,
     passed: Mutex<Passes>,
 }
 
@@ -72,6 +74,7 @@ impl Wake {
             case,
             bot: bot.into(),
             policy,
+            asked: tokio::sync::Notify::new(),
             passed: Mutex::new(Passes::default()),
         }
     }
@@ -131,7 +134,7 @@ impl Wake {
     }
 
     /// Runs a host tool, once per call, and records it as `wake.host_tool`; a call the hook did
-    /// not let through first is refused.
+    /// not let through first is refused. An ask that opened tells [`Wake::asked`].
     pub async fn call(
         &self,
         state: &AppState,
@@ -142,6 +145,7 @@ impl Wake {
         let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
+        let asking = name == "ask";
         let repo = state.repo.clone();
         let ran = state
             .db
@@ -162,7 +166,7 @@ impl Wake {
                 tools::run(tx, &repo, caller, &name, &arguments, call.as_deref(), now)
             })
             .await;
-        ran.unwrap_or_else(|error| {
+        let result = ran.unwrap_or_else(|error| {
             eprintln!(
                 "codescope-bots: a host tool of {}: {error:#}",
                 wake_ref(self.wake)
@@ -173,7 +177,11 @@ impl Wake {
             } else {
                 "The host could not carry out this call, so nothing was changed. Try again."
             })
-        })
+        });
+        if asking && !result.is_error {
+            self.asked.notify_one();
+        }
+        result
     }
 
     fn take_pass(&self, tool: &str, input: &Value, now: Millis) -> Option<Option<String>> {

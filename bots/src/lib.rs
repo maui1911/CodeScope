@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod cases;
+pub mod claude;
 pub mod config;
 pub mod ctl;
 pub mod db;
@@ -9,6 +10,7 @@ pub mod devices;
 pub mod door;
 pub mod git;
 pub mod hook;
+pub mod instructions;
 pub mod mcp;
 pub mod memory;
 pub mod origin;
@@ -16,6 +18,7 @@ pub mod paths;
 pub mod policy;
 pub mod reads;
 pub mod router;
+pub mod runner;
 pub mod serve;
 pub mod store;
 pub mod stream;

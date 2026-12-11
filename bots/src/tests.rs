@@ -203,6 +203,16 @@ fn a_monitor_going_down_opens_an_urgent_case_and_queues_a_wake() {
     assert_eq!(started.priority, Priority::Urgent);
     assert_eq!(started.events.len(), 1);
     assert!(host.log_kinds().contains(&"case.opened".to_string()));
+    let watch: Option<String> = host
+        .store
+        .conn()
+        .query_row(
+            "SELECT watch FROM case_events WHERE event_id = ?1",
+            [started.events[0]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(watch.as_deref(), Some("monitor-down"));
 }
 
 #[test]
@@ -724,6 +734,10 @@ fn every_change_reaches_the_log_in_order() {
     assert!(position("wake.queued") < position("wake.started"));
     assert!(position("wake.started") < position("wake.finished"));
     assert_eq!(entries[position("case.opened")].data["case"], "c_1");
+    assert_eq!(
+        entries[position("wake.started")].data["house_rules"],
+        crate::instructions::house_rules_version()
+    );
 }
 
 #[test]

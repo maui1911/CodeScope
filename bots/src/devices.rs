@@ -363,7 +363,7 @@ pub(crate) fn random_hex(count: usize) -> Result<String> {
     Ok(hex(&random_bytes(count)?))
 }
 
-fn random_bytes(count: usize) -> Result<Vec<u8>> {
+pub(crate) fn random_bytes(count: usize) -> Result<Vec<u8>> {
     let mut bytes = vec![0; count];
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("the system gave no randomness: {e}"))?;
     Ok(bytes)

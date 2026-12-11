@@ -140,8 +140,9 @@ The host sends every change as one message:
 |---|---|
 | `case.opened`, `case.updated`, `case.resolved` | a case starts, changes status, title or summary, or ends |
 | `timeline.appended` | anything new on a case: an event, a message, evidence, an action |
-| `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen. `wake.queued` comes again when a queued wake's priority rises or a wake goes back in the queue; `wake.finished` says `retrying` when it does, and `dropped` for a wake that never ran |
+| `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen. `wake.queued` comes again when a queued wake's priority rises or a wake goes back in the queue; `wake.finished` says `retrying` when it does, and `dropped` for a wake that never ran; `wake.started` names the version of the house rules the wake got |
 | `wake.interrupted` | the host started again and found the wake running; a `wake.queued` follows |
+| `wake.message_refused` | a wake's last message failed the checks a `reply` passes, so it was not sent: the wake, the case, the bot and why |
 | `wake.tool` | the hook asked about a tool call: the tool, the command or path, whether it ran, and why not; `undelivered` when an allow did not reach the hook |
 | `wake.host_tool` | a host tool ran or was refused: the tool, the call, whether it took effect, and why not |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
@@ -261,10 +262,10 @@ the database file (0600).
 | `events` | connector events as received, deduplicated on `(connector, external_id)` | insert |
 | `cases` | one per case; status, summary, tainted | update by the host |
 | `case_subjects` | which subjects a case holds, from when until when | insert; closed, never deleted, when the case resolves |
-| `sessions` | a case's agent sessions, per bot and backend | insert |
+| `sessions` | a case's agent sessions, per bot and backend | insert on a bot's first wake on the case; replaced by a new session, deleted when the CLI lost it |
 | `timeline` | the entries above | append only |
 | `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
-| `case_events` | which event is on which case for which bot, at what priority, and which wake carried it; none yet while it waits | insert; the wake set once |
+| `case_events` | which event is on which case for which bot, at what priority, through which of its watches, and which wake carried it; none yet while it waits | insert; the wake set once |
 | `host_calls` | every host-tool call, refused ones too, and its result, keyed by wake and `tool_use_id`; a refused call keeps neither its arguments nor a reason that quotes them unchecked | insert, in the transaction of the call's change |
 | `asks` | open, answered, expired, withdrawn; the answer | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
