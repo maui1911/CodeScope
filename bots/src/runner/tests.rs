@@ -321,6 +321,19 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
         launched.invocation.args[5].clone()
     };
     assert_eq!(f.session(case).await, std::slice::from_ref(&first));
+    let view = f
+        .host
+        .state
+        .db
+        .read(move |conn| crate::views::case(conn, case))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.sessions.len(), 1);
+    assert_eq!(
+        (view.sessions[0].backend.as_str(), &view.sessions[0].id),
+        (BACKEND, &first)
+    );
     assert!(!f.host.paths.wake_dir(&wake_ref(wake)).exists());
     assert!(f.host.paths.work_dir(&case_ref(case)).is_dir());
     let settings = f

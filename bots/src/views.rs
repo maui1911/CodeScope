@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 use codescope_bots_proto::api::{
-    AskList, AskView, BotDetail, BotView, CasePage, CaseView, Change, LogPage, TimelineEntry,
-    WakeView,
+    AskList, AskView, BotDetail, BotView, CasePage, CaseSession, CaseView, Change, LogPage,
+    TimelineEntry, WakeView,
 };
 use codescope_bots_proto::{AskStatus, CaseKind, CaseStatus, Priority};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -151,6 +151,20 @@ pub fn case(conn: &Connection, id: i64) -> Result<Option<CaseView>> {
         let rows = stmt.query_map([id], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    let sessions: Vec<CaseSession> = {
+        let mut stmt = conn.prepare(
+            "SELECT bot, backend, session_id FROM sessions WHERE case_id = ?1
+             ORDER BY created_at, bot, backend",
+        )?;
+        let rows = stmt.query_map([id], |row| {
+            Ok(CaseSession {
+                bot: row.get(0)?,
+                backend: row.get(1)?,
+                id: row.get(2)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     Ok(Some(CaseView {
         id: case_ref(id),
         bot,
@@ -165,6 +179,7 @@ pub fn case(conn: &Connection, id: i64) -> Result<Option<CaseView>> {
         opened_at: rfc3339(opened),
         updated_at: rfc3339(updated),
         resolved_at: resolved.map(rfc3339),
+        sessions,
         open_asks: cases::open_asks(conn, id)?
             .into_iter()
             .map(ask_ref)
