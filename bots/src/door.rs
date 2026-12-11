@@ -141,6 +141,7 @@ impl Wake {
     ) -> ToolResult {
         let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
+        let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
         let repo = state.repo.clone();
         let ran = state
             .db
@@ -166,9 +167,12 @@ impl Wake {
                 "codescope-bots: a host tool of {}: {error:#}",
                 wake_ref(self.wake)
             );
-            ToolResult::refused(
-                "The host could not carry out this call, so nothing was changed. Try again.",
-            )
+            ToolResult::refused(if outside {
+                "The host could not finish this call, and it may or may not have taken effect. \
+                 A repeat is safe: memory that changed already stays as it is."
+            } else {
+                "The host could not carry out this call, so nothing was changed. Try again."
+            })
         })
     }
 

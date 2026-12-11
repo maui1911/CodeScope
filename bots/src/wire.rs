@@ -143,6 +143,15 @@ pub fn exchange<A: DeserializeOwned>(
     anyhow::bail!("a wake's socket exists only inside a Linux wake")
 }
 
+/// Whether `id` is a tool call id the host keeps and quotes: 1 to 100 ASCII letters, digits, `_`
+/// and `-`, as Claude Code's `toolu_…` ids are.
+pub fn is_call_id(id: &str) -> bool {
+    (1..=100).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

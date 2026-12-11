@@ -16,8 +16,12 @@ use crate::memory::{self, Outcome};
 use crate::reads::clip;
 use crate::store::{self, ask_ref, case_ref, wake_ref};
 use crate::time::Millis;
-use crate::wire::ToolResult;
+use crate::wire::{self, ToolResult};
 use crate::written;
+
+/// The tools whose change lies outside the database, in the bots repo; a failure after the change
+/// cannot undo it.
+pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
 pub const NAMES: [&str; 6] = ["reply", "case_update", "ask", "withdraw", "remember", "forget"];
@@ -202,6 +206,15 @@ pub fn run(
     call: Option<&str>,
     now: Millis,
 ) -> Result<ToolResult> {
+    if let Some(id) = call.filter(|id| !wire::is_call_id(id)) {
+        let refused = ToolResult::refused(format!(
+            "The call's id ({} characters) is not one the host can record, so it refuses the \
+             call. Nothing was changed.",
+            id.chars().count()
+        ));
+        record(conn, caller, name, arguments, None, &refused, now)?;
+        return Ok(refused);
+    }
     if let Some(call) = call
         && let Some(earlier) = earlier(conn, caller.wake, call)?
     {
@@ -656,7 +669,6 @@ pub fn record(
     } else {
         (arguments.to_string(), result.text.as_str())
     };
-    let call = call.map(|c| clip(c, 100));
     conn.execute(
         "INSERT INTO host_calls (wake_id, call_id, tool, arguments, result, is_error, at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1166,6 +1178,26 @@ pub(crate) mod tests {
         let forgot = f.call("forget", fact, "toolu_3");
         assert!(forgot.text.starts_with("Forgot it in MEMORY.md"), "{}", forgot.text);
         assert_eq!(f.memory(), "");
+    }
+
+    #[test]
+    fn a_call_id_the_host_cannot_record_changes_nothing() {
+        let f = Fixture::new();
+        let head = f.head();
+        let long = "t".repeat(101);
+        for _ in 0..2 {
+            let reason = refused(f.call("remember", json!({ "fact": "x is y" }), &long));
+            assert!(reason.contains("101 characters"), "{reason}");
+        }
+        assert_eq!(f.head(), head);
+        let rows: i64 = f
+            .store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM host_calls WHERE call_id IS NULL", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]
