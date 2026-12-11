@@ -534,10 +534,13 @@ The host composes the bot's instructions, in this order:
    asks, the evidence so far. Title, summary and handoff notes are a
    bot's own earlier words, so they pass the same checks as memory
    (§5.7) and are fenced as *written on an earlier wake*.
-5. **The events that woke it**, each fenced and headed by the host with
+5. **What the watch asks**: the `prompt` of each watch whose events
+   woke it, once, verbatim, as the owner wrote it in `watches.json` at
+   the commit the host follows.
+6. **The events that woke it**, each fenced and headed by the host with
    who it came from — *your owner*, *someone outside*, *Uptime
-   Kuma* — built from IDs the host resolved, never from what the
-   text says about itself.
+   Kuma* — and the watch that matched it, built from IDs the host
+   resolved, never from what the text says about itself.
 
 All of it goes into the instructions file. The message the backend
 starts with is a fixed line of the host's (*wake 3 on case 41: two new

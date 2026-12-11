@@ -823,7 +823,7 @@ fn follow_answer(
         json!({ "ask": ask_ref(id), "answer": answer }),
         now,
     )?;
-    wakes::enqueue(conn, ask.case, &case.bot, event, priority, false, now)?;
+    wakes::enqueue(conn, ask.case, &case.bot, event, None, priority, false, now)?;
     Ok(())
 }
 

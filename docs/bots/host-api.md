@@ -265,7 +265,7 @@ the database file (0600).
 | `sessions` | a case's agent sessions, per bot and backend | insert |
 | `timeline` | the entries above | append only |
 | `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
-| `case_events` | which event is on which case for which bot, at what priority, and which wake carried it; none yet while it waits | insert; the wake set once |
+| `case_events` | which event is on which case for which bot, at what priority, through which of its watches, and which wake carried it; none yet while it waits | insert; the wake set once |
 | `host_calls` | every host-tool call, refused ones too, and its result, keyed by wake and `tool_use_id`; a refused call keeps neither its arguments nor a reason that quotes them unchecked | insert, in the transaction of the call's change |
 | `asks` | open, answered, expired, withdrawn; the answer | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |

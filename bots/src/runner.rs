@@ -476,6 +476,7 @@ fn prepare(
             nonce,
             soul: &soul,
             memory: &memory,
+            watches: &bot.watches,
         },
         facts,
     );

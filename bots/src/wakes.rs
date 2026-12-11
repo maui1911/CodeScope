@@ -15,21 +15,24 @@ use crate::time::{HOUR, Millis};
 /// does not count.
 pub const TRIES: u32 = 2;
 
-/// Puts an event on a case for a bot. Unless `held`, a wake is queued for it, or the queued one
-/// takes it at the higher of both priorities; a held event waits for the next wake.
+/// Puts an event on a case for a bot, with the id of the `watch` that matched it. Unless `held`,
+/// a wake is queued for it, or the queued one takes it at the higher of both priorities; a held
+/// event waits for the next wake.
+#[expect(clippy::too_many_arguments)]
 pub fn enqueue(
     conn: &Connection,
     case: i64,
     bot: &str,
     event: i64,
+    watch: Option<&str>,
     priority: Priority,
     held: bool,
     now: Millis,
 ) -> Result<Option<i64>> {
     conn.execute(
-        "INSERT OR IGNORE INTO case_events (case_id, bot, event_id, priority)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![case, bot, event, priority.as_str()],
+        "INSERT OR IGNORE INTO case_events (case_id, bot, event_id, priority, watch)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![case, bot, event, priority.as_str(), watch],
     )?;
     if held {
         return Ok(None);
