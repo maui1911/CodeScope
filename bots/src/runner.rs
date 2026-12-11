@@ -251,13 +251,18 @@ impl Host {
     }
 }
 
-/// Starts the wakes the scheduler lets run, each in a task of its own, until the task is
-/// dropped, which drops every wake it started.
-pub async fn serve_wakes(host: Host) {
+/// Starts the wakes the scheduler lets run, each in a task of its own, until `until` is done;
+/// then it drops every wake it started, waits until each has let go, and returns.
+pub async fn serve_wakes(host: Host, until: impl Future<Output = ()>) {
     let mut tick = tokio::time::interval(TICK);
     let mut running = tokio::task::JoinSet::new();
+    tokio::pin!(until);
     loop {
         tokio::select! {
+            () = &mut until => {
+                running.shutdown().await;
+                return;
+            }
             _ = tick.tick() => {}
             Some(_) = running.join_next(), if !running.is_empty() => continue,
         }

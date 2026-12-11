@@ -716,7 +716,7 @@ async fn the_runner_starts_what_the_scheduler_lets_run() {
         })
         .await
         .unwrap();
-    let runner = tokio::spawn(serve_wakes(f.host.clone()));
+    let runner = tokio::spawn(serve_wakes(f.host.clone(), std::future::pending()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while f.wake_row(wake).await.0 != "finished" {
         assert!(
@@ -727,4 +727,39 @@ async fn the_runner_starts_what_the_scheduler_lets_run() {
     }
     runner.abort();
     assert_eq!(f.fake.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stopped_runner_lets_go_of_its_wakes_and_leaves_them_for_the_next_start() {
+    let f = Fixture::new(Plan::Hangs(None), Duration::from_secs(60));
+    let wake = f
+        .host
+        .state
+        .db
+        .write(|tx| {
+            let (_, wake) = crate::tools::tests::case_and_wake(tx);
+            tx.execute(
+                "UPDATE wakes SET status = 'queued', started_at = NULL WHERE id = ?1",
+                [wake],
+            )?;
+            Ok(wake)
+        })
+        .await
+        .unwrap();
+    let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(serve_wakes(f.host.clone(), async move {
+        let _ = stopping.await;
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while f.fake.seen.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "no wake started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("the runner kept going")
+        .unwrap();
+    assert_eq!(f.wake_row(wake).await.0, "running");
+    assert!(f.fake.ended.lock().unwrap().is_empty());
 }

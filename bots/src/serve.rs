@@ -21,6 +21,7 @@ use crate::time;
 use crate::wakes;
 
 const MINUTE: Duration = Duration::from_secs(60);
+const RECHECK: Duration = Duration::from_secs(60);
 const EXPIRY_TICK: Duration = Duration::from_secs(15);
 const LOG_TICK: Duration = Duration::from_secs(1);
 const CLOSING: Duration = Duration::from_secs(2);
@@ -60,9 +61,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             stopper.stop();
         })
         .await?;
-    if let Some(wakes) = wakes {
-        wakes.stop().await;
-    }
+    wakes.stop().await;
     let deadline = tokio::time::Instant::now() + CLOSING;
     while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -92,64 +91,89 @@ pub fn lock_instance(run_dir: &Path) -> Result<File> {
 }
 
 struct Wakes {
-    runner: tokio::task::JoinHandle<()>,
-    launcher: Arc<dyn Launcher>,
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Wakes {
     async fn stop(self) {
-        self.runner.abort();
-        let _ = self.runner.await;
-        let launcher = self.launcher;
-        let stopped = tokio::task::spawn_blocking(move || launcher.stop_leftovers()).await;
-        if let Ok(Err(error)) = stopped {
-            eprintln!("codescope-bots: stopping the wakes' containers: {error:#}");
-        }
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
     }
 }
 
-fn start_wakes(paths: &HostPaths, state: &AppState) -> Option<Wakes> {
+fn start_wakes(paths: &HostPaths, state: &AppState) -> Wakes {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run_wakes(paths.clone(), state.clone(), stopping));
+    Wakes { task, stop }
+}
+
+async fn run_wakes(
+    paths: HostPaths,
+    state: AppState,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
     if !cfg!(target_os = "linux") {
-        tokio::spawn(wakes_off(state.clone(), "wakes run on Linux only".into()));
-        return None;
+        return wakes_off(&state, "wakes run on Linux only".into()).await;
     }
-    let launcher: Arc<dyn Launcher> = match Docker::for_host(paths, &state.repo.host) {
+    let launcher: Arc<dyn Launcher> = match Docker::for_host(&paths, &state.repo.host) {
         Ok(docker) => Arc::new(docker),
-        Err(error) => {
-            tokio::spawn(wakes_off(state.clone(), format!("{error:#}")));
-            return None;
-        }
+        Err(error) => return wakes_off(&state, format!("{error:#}")).await,
     };
-    let host = runner::Host {
-        state: state.clone(),
-        paths: paths.clone(),
-        launcher: launcher.clone(),
-        minute: MINUTE,
-    };
-    let runner = tokio::spawn(async move {
-        let sandbox = host.launcher.clone();
+    let mut off: Option<String> = None;
+    loop {
+        let sandbox = launcher.clone();
         let ready = tokio::task::spawn_blocking(move || {
             sandbox.check().and_then(|()| sandbox.stop_leftovers())
         })
         .await;
-        match ready {
-            Ok(Ok(())) => runner::serve_wakes(host).await,
-            Ok(Err(error)) => wakes_off(host.state, format!("{error:#}")).await,
-            Err(error) => wakes_off(host.state, format!("checking the sandbox: {error}")).await,
+        let why = match ready {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(error) => format!("checking the sandbox: {error}"),
+        };
+        if off.as_ref() != Some(&why) {
+            wakes_off(&state, format!("{why}; the host tries again every minute")).await;
+            off = Some(why);
         }
-    });
-    Some(Wakes { runner, launcher })
+        tokio::select! {
+            _ = tokio::time::sleep(RECHECK) => {}
+            _ = stopping.wait_for(|stop| *stop) => return,
+        }
+    }
+    if off.is_some() {
+        eprintln!("codescope-bots: wakes run again");
+        log(&state, "host.wakes_on", serde_json::json!({})).await;
+    }
+    let host = runner::Host {
+        state,
+        paths,
+        launcher: launcher.clone(),
+        minute: MINUTE,
+    };
+    runner::serve_wakes(host, async move {
+        let _ = stopping.wait_for(|stop| *stop).await;
+    })
+    .await;
+    let stopped = tokio::task::spawn_blocking(move || launcher.stop_leftovers()).await;
+    if let Ok(Err(error)) = stopped {
+        eprintln!("codescope-bots: stopping the wakes' containers: {error:#}");
+    }
 }
 
-async fn wakes_off(state: AppState, why: String) {
+async fn wakes_off(state: &AppState, why: String) {
     eprintln!("codescope-bots: no wake runs, they stay queued: {why}");
+    log(state, "host.wakes_off", serde_json::json!({ "why": why })).await;
+}
+
+async fn log(state: &AppState, kind: &'static str, data: serde_json::Value) {
     let now = state.now();
     let logged = state
         .db
-        .write(move |tx| store::log(tx, now, "host.wakes_off", serde_json::json!({ "why": why })))
+        .write(move |tx| store::log(tx, now, kind, data))
         .await;
     if let Err(error) = logged {
-        eprintln!("codescope-bots: logging why no wake runs: {error:#}");
+        eprintln!("codescope-bots: logging {kind}: {error:#}");
     }
 }
 
