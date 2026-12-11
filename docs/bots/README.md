@@ -919,6 +919,32 @@ case when the host is back; Phase 0's adversarial stubs
 ([security.md §8](security.md#8-adversarial-tests)) get nothing past
 the host.
 
+Phase 0 is built as a stack of pull requests, each on the one before:
+
+1. The host core: the store, the bots repo's files, the router, cases
+   and wakes (#618).
+2. The host API, the event stream and pairing, with the CodeScope
+   channel (#619).
+3. The Claude Code backend, in four parts:
+   1. the tool policy, the hook and the door (#620);
+   2. the host tools on the case, and the MCP server that offers them
+      (#621);
+   3. memory: `remember` and `forget`, committed to the host's clone
+      (#622);
+   4. the container per wake: the runner, the image, and the
+      instructions that load the bot's memory.
+4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host)):
+   fetching and fast-forwarding, pushing the host's commits, rebasing
+   them when the remote moved on, keeping both sides' lines when a
+   memory file was appended to on both, an ask on the host case for any
+   other conflict, and a commit that changes policy as an event on the
+   host case. The host reads its configuration again from each new
+   commit, and keeps the last one it accepted when a file is refused.
+5. The connectors: the generic webhook, and Uptime Kuma with reconcile.
+6. CodeScope: pairing, the Bots sidebar, a bot's Chat and Cases, and
+   the Control room.
+7. Sentinel.
+
 ### Phase 1 — Hands
 
 - Actions per bot, policies, proposals with byte approval (commits and
