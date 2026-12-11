@@ -118,9 +118,10 @@ it can read:
 
 - the read key is used by `ssh` through the image's config, from a copy
   in the wake's folder that no tool the bot has can open;
-- the agent's subscription token is in the CLI's environment and
-  scrubbed from every command the agent runs; an API key never enters
-  the sandbox ([agent-backends.md §2.2](agent-backends.md#22-environment));
+- the agent's subscription token is in the CLI's environment, and so in
+  the commands the agent runs, none of which prints the environment or
+  reads `/proc`; an API key never enters the sandbox
+  ([agent-backends.md §2.2](agent-backends.md#22-environment));
 - the hook refuses any tool call whose input contains a secret the host
   holds, so a secret that leaked into a wake cannot leave it through a
   tool.

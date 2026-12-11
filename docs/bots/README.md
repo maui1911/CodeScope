@@ -1056,12 +1056,10 @@ trust.
 5. **WhatsApp** needs a business account, a public webhook, and is
    billed per message; its terms on AI assistants are unsettled. It may
    stay out ([connectors.md §12](connectors.md#12-whatsapp)).
-6. **A hook's `allow` under `dontAsk`.** The design lists only the host
-   tools in `--allowedTools` and lets the hook allow the rest
-   ([agent-backends.md §2.3](agent-backends.md#23-the-veto)). If a
-   hook's `allow` does not run a tool that `dontAsk` would deny, the
-   read tools go back on the list and the hook, failing closed, guards
-   them alone.
+6. **A hook's `allow` under `dontAsk`.** Answered: on 2.1.341 a hook's
+   `allow` runs a tool that `dontAsk` would deny, so only the host tools
+   stay in `--allowedTools`
+   ([agent-backends.md §2.3](agent-backends.md#23-the-veto)).
 7. **Host releases next to desktop releases.** A `bots-v…` release in
    this repository must not become `releases/latest` or reach the tag
    parsing of the desktop's update check

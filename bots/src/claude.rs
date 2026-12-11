@@ -164,7 +164,6 @@ pub fn invocation(
     args.push(line.to_string());
     let env = [
         ("CLAUDE_CODE_OAUTH_TOKEN", token),
-        ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1"),
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("CLAUDE_CONFIG_DIR", CONFIG_DIR),
@@ -342,7 +341,6 @@ mod tests {
             names,
             [
                 "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
                 "CLAUDE_CONFIG_DIR",
