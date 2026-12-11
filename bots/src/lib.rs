@@ -25,6 +25,7 @@ pub mod git;
 pub mod hook;
 pub mod hooks;
 pub mod instructions;
+pub mod kuma;
 pub mod mcp;
 pub mod memory;
 pub mod origin;

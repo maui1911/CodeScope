@@ -21,7 +21,7 @@ use crate::api::{AppState, Failure, Segment};
 use crate::config::{HostConfig, Repo};
 use crate::connectors::{Auth, Connector, Part};
 use crate::router::{self, Routed};
-use crate::store;
+use crate::{kuma, store};
 use crate::time::{DAY, Millis};
 use crate::webhook::{self, Draft, Once};
 
@@ -93,7 +93,7 @@ pub async fn listen(address: SocketAddr, hooks: Hooks) {
                 let why = format!("listening on {address}: {error}");
                 if off.as_ref() != Some(&why) {
                     eprintln!("codescope-bots: no hook is heard on {address}: {why}");
-                    log(&state, "hooks.off", json!({ "address": address, "why": why })).await;
+                    note(&state, "hooks.off", json!({ "address": address, "why": why })).await;
                     off = Some(why);
                 }
             }
@@ -104,7 +104,7 @@ pub async fn listen(address: SocketAddr, hooks: Hooks) {
         }
     };
     eprintln!("codescope-bots: hooks are heard on http://{address}");
-    log(&state, "hooks.on", json!({ "address": address })).await;
+    note(&state, "hooks.on", json!({ "address": address })).await;
     let app = router(hooks).fallback(|| async { Failure::not_found("that path") });
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -152,12 +152,8 @@ async fn receive(
             return Ok(StatusCode::ACCEPTED.into_response());
         }
         Connector::Webhook(hook) => webhook::event(&name, hook, &body, now),
-        Connector::Kuma(_) => {
-            return Err(Failure::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                "This host cannot read Uptime Kuma's hook yet.",
-            ));
+        Connector::Kuma(kuma) => {
+            kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
         }
     };
     let draft = draft.map_err(|why| {
@@ -225,7 +221,8 @@ fn keys(dir: &Path, auth: Auth<'_>) -> Result<Keys, String> {
     Ok(Keys { token, signature })
 }
 
-fn secret(dir: &Path, name: &str) -> Result<String, String> {
+/// The secret `name` from the store at `dir`, trimmed; why it cannot be had otherwise.
+pub(crate) fn secret(dir: &Path, name: &str) -> Result<String, String> {
     let path = dir.join(name);
     match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
@@ -275,10 +272,11 @@ async fn health(state: &AppState, name: &str, problem: Option<String>) {
         }
         _ => return,
     };
-    log(state, kind, data).await;
+    note(state, kind, data).await;
 }
 
-async fn log(state: &AppState, kind: &'static str, data: serde_json::Value) {
+/// Writes `kind` with `data` to the host's log, and says on stderr when that fails.
+pub(crate) async fn note(state: &AppState, kind: &'static str, data: serde_json::Value) {
     let now = state.now();
     let logged = state
         .db

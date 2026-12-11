@@ -15,6 +15,7 @@ use crate::db::Db;
 use crate::devices;
 use crate::docker::Docker;
 use crate::git::Git;
+use crate::kuma;
 use crate::hooks::{self, Hooks};
 use crate::paths::HostPaths;
 use crate::runner::{self, Launcher};
@@ -84,6 +85,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     if let Some(address) = hooks_address {
         tokio::spawn(hooks::listen(address, hooks.clone()));
     }
+    tokio::spawn(kuma::run(state.clone(), paths.secrets_dir(), state.stopping()));
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
     let (stop_syncing, syncing) = tokio::sync::watch::channel(false);
