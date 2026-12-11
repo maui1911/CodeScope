@@ -376,8 +376,10 @@ fn series(line: &str) -> Option<(String, BTreeMap<String, String>, f64)> {
 }
 
 /// What the host last heard of each monitor of connector `name`: the subject's last
-/// `monitor.down` or `monitor.up`, and the newest event ID of all when it looked.
+/// `monitor.down` or `monitor.up`, and an event ID no later than any of them, so an event
+/// stored while it looked counts as heard after.
 pub fn heard(conn: &Connection, name: &str) -> Result<(BTreeMap<String, String>, i64)> {
+    let newest: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?;
     let mut query = conn.prepare(
         "SELECT subject, kind FROM events WHERE connector = ?1 AND kind IN (?2, ?3) ORDER BY id",
     )?;
@@ -389,7 +391,6 @@ pub fn heard(conn: &Connection, name: &str) -> Result<(BTreeMap<String, String>,
         let (subject, kind) = row?;
         last.insert(subject, kind);
     }
-    let newest: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?;
     Ok((last, newest))
 }
 
