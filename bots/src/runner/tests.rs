@@ -300,6 +300,8 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
         let seen = f.fake.seen.lock().unwrap();
         let launched = &seen[0];
         assert_eq!(launched.invocation.args[4], "--session-id");
+        let args = launched.invocation.args.join(" ");
+        assert!(args.contains("--max-turns 40 --effort high "), "{args}");
         assert!(
             launched
                 .invocation

@@ -347,6 +347,7 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
             bot.config.backend.agent
         );
     }
+    let effort = claude::checked_effort(bot.config.backend.effort.as_deref())?;
     let secrets = read_secrets(&host.paths.secrets_dir())?;
     let Some(token) = secrets
         .iter()
@@ -386,7 +387,8 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let policy = Policy::new(&bot, &repo, &values);
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
     let _door = open_door(host, &prepared, door_wake.clone())?;
-    let invocation = claude::invocation(&session, bot.config.budgets.turns, &line, &token);
+    let turns = bot.config.budgets.turns;
+    let invocation = claude::invocation(&session, turns, effort, &line, &token);
     let agent = host.launcher.launch(&prepared, &invocation)?;
     let budget = host.minute * bot.config.budgets.wake_minutes;
     Ok(watch(host, agent, &door_wake, budget, &session, &prepared).await)

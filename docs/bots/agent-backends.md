@@ -96,6 +96,7 @@ claude -p
   --permission-mode dontAsk
   --allowedTools "mcp__host__*"
   --max-turns <limit>
+  --effort <level>                     # when bot.json names one
   "<the host's wake line>"
 ```
 
@@ -112,6 +113,7 @@ Why each one:
 | `--permission-mode dontAsk` | anything that would prompt is denied, so nothing depends on a person at a prompt |
 | `--allowedTools "mcp__host__*"` | only the host tools are pre-approved. Every other call runs only if the hook answers `allow` (§2.3) |
 | `--max-turns` | a ceiling on agentic turns per wake; wall-clock is the host's own watchdog (§2.6) |
+| `--effort` | `backend.effort` from `bot.json`, one of `low`, `medium`, `high`, `xhigh` and `max`; a wake of a bot that names another value fails, naming it |
 | the wake line | a fixed line of the host's (*wake 3 on case 41: two new events*). Outside text never goes here, so nothing in it can be read as an argument or an `@file` mention |
 
 `--bare` is deliberately **not** used, although the docs recommend it

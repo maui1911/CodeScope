@@ -1,11 +1,14 @@
 //! The Claude Code backend: how a wake starts `claude -p`, with which flags and which environment,
 //! and what its stream-json lines say. See `docs/bots/agent-backends.md` §2.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde_json::Value;
 
 /// The backend's name in `host.json`, in the sessions table and in the agent folders.
 pub const BACKEND: &str = "claude";
+
+/// The values `bot.json`'s `backend.effort` takes, passed as `--effort`.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The secret, in the host's secret store, that holds the token `claude setup-token` printed.
 pub const TOKEN_SECRET: &str = "claude-oauth-token";
@@ -105,9 +108,26 @@ impl std::fmt::Debug for Invocation {
     }
 }
 
-/// How a wake on `session` starts: at most `turns` turns, `line` as its one message, `token` as
-/// the subscription it runs on.
-pub fn invocation(session: &Session, turns: u32, line: &str, token: &str) -> Invocation {
+/// `effort` when it is one of [`EFFORTS`] or none; any other value is refused.
+pub fn checked_effort(effort: Option<&str>) -> Result<Option<&str>> {
+    match effort {
+        Some(value) if !EFFORTS.contains(&value) => bail!(
+            "bot.json: backend.effort takes one of {}, not {value:?}",
+            EFFORTS.join(", ")
+        ),
+        _ => Ok(effort),
+    }
+}
+
+/// How a wake on `session` starts: at most `turns` turns, at `effort` when the bot names one,
+/// `line` as its one message, `token` as the subscription it runs on.
+pub fn invocation(
+    session: &Session,
+    turns: u32,
+    effort: Option<&str>,
+    line: &str,
+    token: &str,
+) -> Invocation {
     let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
         .into();
@@ -135,6 +155,9 @@ pub fn invocation(session: &Session, turns: u32, line: &str, token: &str) -> Inv
         .map(String::from),
     );
     args.push(turns.to_string());
+    if let Some(effort) = effort {
+        args.extend(["--effort".into(), effort.to_string()]);
+    }
     args.push(line.to_string());
     let env = [
         ("CLAUDE_CODE_OAUTH_TOKEN", token),
@@ -277,7 +300,7 @@ mod tests {
 
     #[test]
     fn a_wake_passes_every_flag_again_and_no_outside_word() {
-        let first = invocation(&Session::New("s-1".into()), 40, "w_3 on case c_41", "tok");
+        let first = invocation(&Session::New("s-1".into()), 40, None, "w_3 on case c_41", "tok");
         assert_eq!(first.program, "claude");
         let args = first.args.join(" ");
         assert!(args.starts_with("-p --output-format stream-json --verbose --session-id s-1 "));
@@ -293,14 +316,24 @@ mod tests {
             assert!(args.contains(flag), "{flag}: {args}");
         }
         assert_eq!(first.args.last().unwrap(), "w_3 on case c_41");
-        let later = invocation(&Session::Resume("s-1".into()), 40, "w_4", "tok");
+        assert!(!args.contains("--effort"));
+        let later = invocation(&Session::Resume("s-1".into()), 40, Some("max"), "w_4", "tok");
         assert_eq!(later.args[4..6], ["--resume", "s-1"]);
         assert!(!later.args.contains(&"--session-id".to_string()));
+        assert!(later.args.join(" ").ends_with("--max-turns 40 --effort max w_4"));
+    }
+
+    #[test]
+    fn an_effort_is_one_claude_code_takes_or_none() {
+        assert_eq!(checked_effort(None).unwrap(), None);
+        assert_eq!(checked_effort(Some("xhigh")).unwrap(), Some("xhigh"));
+        let refused = checked_effort(Some("--dangerously-skip-permissions")).unwrap_err();
+        assert!(refused.to_string().contains("low, medium, high, xhigh, max"));
     }
 
     #[test]
     fn the_environment_holds_one_credential_and_shows_no_value() {
-        let run = invocation(&Session::New("s".into()), 1, "w_1", "sk-ant-oat01-secret");
+        let run = invocation(&Session::New("s".into()), 1, None, "w_1", "sk-ant-oat01-secret");
         let names: Vec<&str> = run.env.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
