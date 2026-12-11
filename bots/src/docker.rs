@@ -1,0 +1,442 @@
+//! The container per wake: `docker run` starts a wake's agent in the bot runtime image, `docker
+//! kill` stops it, and a host that starts or stops removes every container of its own it finds.
+//! See `security.md` §5.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+use crate::claude::{self, Invocation};
+use crate::config::HostConfig;
+use crate::paths::HostPaths;
+use crate::runner::{Agent, Launcher, Prepared, Stop};
+use crate::sandbox;
+use crate::store::wake_ref;
+
+/// The image a host runs wakes in when `host.json` names none.
+pub const IMAGE: &str = concat!("codescope-bots-runtime:", env!("CARGO_PKG_VERSION"));
+
+/// The user and group a sandbox runs as when the host runs as root; otherwise the host's own.
+pub const SANDBOX_USER: (u32, u32) = (10001, 10001);
+
+/// The label that names the host a container belongs to.
+pub const HOST_LABEL: &str = "codescope-bots.host";
+
+/// The label that names the wake a container runs.
+pub const WAKE_LABEL: &str = "codescope-bots.wake";
+
+/// The most processes one sandbox may hold.
+pub const PIDS: u32 = 512;
+
+/// The memory one sandbox may use.
+pub const MEMORY: &str = "2g";
+
+/// The sandbox's `/tmp`, also its `HOME`; it goes with the container.
+pub const TMP: &str = "/tmp:rw,nosuid,nodev,size=256m";
+
+/// Runs each wake in a container of its own, through the `docker` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Docker {
+    image: String,
+    host: String,
+}
+
+impl Docker {
+    /// A launcher for the host at `paths`, on the image `host.json` names for `claude`.
+    pub fn for_host(paths: &HostPaths, host: &HostConfig) -> Result<Self> {
+        let named = host
+            .backends
+            .get(claude::BACKEND)
+            .and_then(|backend| backend.get("image"));
+        let image = match named {
+            None => IMAGE.to_string(),
+            Some(serde_json::Value::String(image)) if is_image(image) => image.clone(),
+            Some(other) => bail!(
+                "host.json: backends.{}.image takes an image name such as {IMAGE:?}, not {other}",
+                claude::BACKEND
+            ),
+        };
+        let hash = Sha256::digest(paths.run_dir.to_string_lossy().as_bytes());
+        let host = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Docker { image, host })
+    }
+
+    /// The image wakes run in.
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    /// The name of the container that runs `wake`; unique among this machine's hosts.
+    pub fn name(&self, wake: i64) -> String {
+        format!("codescope-bots-{}-{}", self.host, wake_ref(wake))
+    }
+
+    /// The arguments of `docker run` for `wake`, its agent run as `user`; secrets stay out, as
+    /// names whose values `docker` takes from its own environment.
+    pub fn run_args(
+        &self,
+        wake: &Prepared,
+        invocation: &Invocation,
+        (uid, gid): (u32, u32),
+    ) -> Result<Vec<String>> {
+        let mut args: Vec<String> = [
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--init",
+            "--log-driver",
+            "none",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--tmpfs",
+            TMP,
+            "--workdir",
+            "/work",
+        ]
+        .map(String::from)
+        .into();
+        args.extend([
+            "--name".into(),
+            self.name(wake.wake),
+            "--label".into(),
+            format!("{HOST_LABEL}={}", self.host),
+            "--label".into(),
+            format!("{WAKE_LABEL}={}", wake_ref(wake.wake)),
+            "--user".into(),
+            format!("{uid}:{gid}"),
+            "--pids-limit".into(),
+            PIDS.to_string(),
+            "--memory".into(),
+            MEMORY.into(),
+        ]);
+        for (source, target, writable) in [
+            (&wake.home, "/bot", false),
+            (&wake.work, "/work", true),
+            (&wake.agent, claude::CONFIG_DIR, true),
+            (&wake.dir, "/wake", false),
+        ] {
+            args.push("--mount".into());
+            args.push(bind(source, target, writable)?);
+        }
+        for (name, _) in &invocation.env {
+            args.extend(["--env".into(), name.clone()]);
+        }
+        for fixed in [
+            "HOME=/tmp".to_string(),
+            format!("HTTPS_PROXY={}", sandbox::PROXY_URL),
+            format!("https_proxy={}", sandbox::PROXY_URL),
+        ] {
+            args.extend(["--env".into(), fixed]);
+        }
+        args.extend([
+            self.image.clone(),
+            sandbox::BINARY.into(),
+            "sandbox".into(),
+            "--".into(),
+            invocation.program.clone(),
+        ]);
+        args.extend(invocation.args.iter().cloned());
+        Ok(args)
+    }
+
+    /// Refuses an image whose Claude Code or `codescope-bots` is not the one this host is built
+    /// for.
+    pub fn check(&self) -> Result<()> {
+        let claude = self.in_image(&["claude", "--version"])?;
+        if claude.split_whitespace().next() != Some(claude::VERSION) {
+            bail!(
+                "the image {} runs Claude Code {:?}; this host is built for {}",
+                self.image,
+                claude.trim(),
+                claude::VERSION
+            );
+        }
+        let ours = self.in_image(&[sandbox::BINARY, "--version"])?;
+        let wanted = format!("codescope-bots {}", env!("CARGO_PKG_VERSION"));
+        if ours.trim() != wanted {
+            bail!(
+                "the image {} holds {:?}; this host is {wanted}",
+                self.image,
+                ours.trim()
+            );
+        }
+        Ok(())
+    }
+
+    fn in_image(&self, command: &[&str]) -> Result<String> {
+        let mut args = vec!["run", "--rm", "--pull", "never", "--network", "none"];
+        args.push(&self.image);
+        args.extend(command);
+        docker(&args)
+    }
+}
+
+impl Launcher for Docker {
+    fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent> {
+        let user = hand_over(wake)?;
+        let mut command = tokio::process::Command::new("docker");
+        command
+            .args(self.run_args(wake, invocation, user)?)
+            .envs(invocation.env.iter().map(|(name, value)| (name, value)));
+        let name = self.name(wake.wake);
+        Agent::spawn(command, move |_, how| kill(&name, how))
+    }
+
+    fn check(&self) -> Result<()> {
+        Docker::check(self)
+    }
+
+    fn ended(&self, wake: &Prepared) {
+        let _ = docker(&["rm", "--force", &self.name(wake.wake)]);
+    }
+
+    fn stop_leftovers(&self) -> Result<()> {
+        let filter = format!("label={HOST_LABEL}={}", self.host);
+        let found = docker(&["ps", "--all", "--quiet", "--filter", &filter])?;
+        let ids: Vec<&str> = found.split_whitespace().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["rm", "--force"];
+        args.extend(&ids);
+        docker(&args)?;
+        eprintln!(
+            "codescope-bots: removed {} wake containers of this host's",
+            ids.len()
+        );
+        Ok(())
+    }
+}
+
+/// Whether `name` can only be read as an image: no option, no space, nothing a shell reads.
+pub fn is_image(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:@".contains(&b))
+}
+
+fn bind(source: &Path, target: &str, writable: bool) -> Result<String> {
+    let Some(source) = source.to_str().filter(|s| !s.contains([',', '"', '\n'])) else {
+        bail!(
+            "{} cannot be mounted: its name holds a comma, a quote or a newline",
+            source.display()
+        );
+    };
+    let mode = if writable { "" } else { ",readonly" };
+    Ok(format!("type=bind,source={source},target={target}{mode}"))
+}
+
+fn docker(args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("docker")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("running docker; is it installed and is its daemon up?")?;
+    if !output.status.success() {
+        bail!(
+            "docker {}: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn kill(name: &str, how: Stop) {
+    let signal = match how {
+        Stop::Interrupt => "INT",
+        Stop::Terminate => "TERM",
+        Stop::Kill => "KILL",
+    };
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        if let Err(error) = docker(&["kill", "--signal", signal, &name]) {
+            eprintln!("codescope-bots: SIG{signal} to {name}: {error:#}");
+        }
+    });
+}
+
+/// Gives the sandbox's user the wake's folders: the user is the host's own, or, for a host that
+/// runs as root, [`SANDBOX_USER`], to whom the host hands what it made for the wake.
+#[cfg(unix)]
+fn hand_over(wake: &Prepared) -> Result<(u32, u32)> {
+    use std::os::unix::fs::{MetadataExt, lchown};
+
+    let made = std::fs::metadata(&wake.dir)?;
+    if made.uid() != 0 {
+        return Ok((made.uid(), made.gid()));
+    }
+    let (uid, gid) = SANDBOX_USER;
+    let mut folders = vec![wake.dir.clone()];
+    while let Some(path) = folders.pop() {
+        lchown(&path, Some(uid), Some(gid))
+            .with_context(|| format!("handing {} to the sandbox", path.display()))?;
+        if std::fs::symlink_metadata(&path)?.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                folders.push(entry?.path());
+            }
+        }
+    }
+    for path in [&wake.work, &wake.agent] {
+        lchown(path, Some(uid), Some(gid))
+            .with_context(|| format!("handing {} to the sandbox", path.display()))?;
+    }
+    Ok(SANDBOX_USER)
+}
+
+#[cfg(not(unix))]
+fn hand_over(_wake: &Prepared) -> Result<(u32, u32)> {
+    bail!("a wake's sandbox is a Linux container, so wakes run on Linux only")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Roots;
+    use std::path::PathBuf;
+
+    fn docker_in(dir: &Path) -> Docker {
+        let paths = HostPaths::resolve(Some("test"), &Roots::under(dir));
+        let host: HostConfig = serde_json::from_str(r#"{ "name": "ops" }"#).unwrap();
+        Docker::for_host(&paths, &host).unwrap()
+    }
+
+    fn prepared() -> Prepared {
+        Prepared {
+            wake: 7,
+            case: 3,
+            bot: "sentinel".into(),
+            dir: PathBuf::from("/run/codescope-bots/wakes/w_7"),
+            home: PathBuf::from("/run/codescope-bots/wakes/w_7/bot"),
+            work: PathBuf::from("/var/lib/codescope-bots/work/c_3"),
+            agent: PathBuf::from("/var/lib/codescope-bots/agents/claude/sentinel"),
+        }
+    }
+
+    #[test]
+    fn a_wake_runs_without_network_rights_or_secrets_on_its_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = docker_in(dir.path());
+        let invocation = claude::invocation(
+            &claude::Session::Resume("0a1b2c3d-0000-4000-8000-000000000000".into()),
+            40,
+            Some("high"),
+            "wake 7 on case 3",
+            "sk-ant-oat01-secret",
+        );
+        let args = docker
+            .run_args(&prepared(), &invocation, (10001, 10001))
+            .unwrap();
+        let joined = args.join(" ");
+        assert!(!joined.contains("sk-ant-oat01-secret"));
+        for expected in [
+            "--rm --pull never --init",
+            "--network none --read-only --cap-drop ALL --security-opt no-new-privileges",
+            "--user 10001:10001",
+            "--mount type=bind,source=/run/codescope-bots/wakes/w_7/bot,target=/bot,readonly",
+            "--mount type=bind,source=/var/lib/codescope-bots/work/c_3,target=/work --mount",
+            "target=/agent --mount",
+            "--mount type=bind,source=/run/codescope-bots/wakes/w_7,target=/wake,readonly",
+            "--env CLAUDE_CODE_OAUTH_TOKEN --env",
+            "--env HTTPS_PROXY=http://127.0.0.1:8080",
+            "/usr/local/bin/codescope-bots sandbox -- claude -p",
+            "--effort high",
+        ] {
+            assert!(joined.contains(expected), "{expected:?} is not in {joined}");
+        }
+        assert!(args.contains(&format!("{WAKE_LABEL}=w_7")));
+        assert_eq!(args.last().unwrap(), "wake 7 on case 3");
+        let image = args.iter().position(|a| a == IMAGE).unwrap();
+        assert_eq!(args[image + 1], sandbox::BINARY);
+    }
+
+    #[test]
+    fn two_hosts_on_one_machine_name_their_containers_apart() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (one, two) = (docker_in(one.path()), docker_in(two.path()));
+        assert_ne!(one.name(7), two.name(7));
+        assert!(one.name(7).starts_with("codescope-bots-") && one.name(7).ends_with("-w_7"));
+    }
+
+    #[test]
+    fn host_json_names_the_image_or_the_host_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HostPaths::resolve(Some("test"), &Roots::under(dir.path()));
+        let named = |image: &str| {
+            let host: HostConfig = serde_json::from_str(&format!(
+                r#"{{ "name": "ops", "backends": {{ "claude": {{ "image": {image} }} }} }}"#
+            ))
+            .unwrap();
+            Docker::for_host(&paths, &host).map(|docker| docker.image().to_string())
+        };
+        assert_eq!(
+            named(r#""registry.example.com/bots/runtime:2.1.341""#).unwrap(),
+            "registry.example.com/bots/runtime:2.1.341"
+        );
+        for refused in [r#""--privileged""#, r#""a b""#, r#""""#, "3", r#""x;rm""#] {
+            assert!(named(refused).is_err(), "{refused} was taken");
+        }
+    }
+
+    #[test]
+    fn a_folder_whose_name_would_split_the_mount_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = docker_in(dir.path());
+        let mut wake = prepared();
+        wake.work = PathBuf::from("/var/lib/work/c_3,target=/etc");
+        let invocation = claude::invocation(&claude::Session::New("x".into()), 1, None, "w", "t");
+        assert!(docker.run_args(&wake, &invocation, (1, 1)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_host_hands_the_wake_over_without_following_links() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wake = Prepared {
+            wake: 1,
+            case: 1,
+            bot: "sentinel".into(),
+            dir: root.join("wake"),
+            home: root.join("wake/bot"),
+            work: root.join("work"),
+            agent: root.join("agent"),
+        };
+        for folder in [&wake.home, &wake.work, &wake.agent] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(wake.dir.join("instructions.md"), "x").unwrap();
+        let outside = root.join("outside");
+        std::fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, wake.work.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, wake.home.join("link")).unwrap();
+        let ours = std::fs::metadata(root).unwrap().uid();
+        let user = hand_over(&wake).unwrap();
+        let uid = |path: &Path| std::fs::symlink_metadata(path).unwrap().uid();
+        if ours != 0 {
+            assert_eq!(user.0, ours);
+            assert_eq!(uid(&wake.dir), ours);
+            return;
+        }
+        assert_eq!(user, SANDBOX_USER);
+        for handed in [&wake.dir, &wake.home, &wake.dir.join("instructions.md")] {
+            assert_eq!(uid(handed), SANDBOX_USER.0, "{}", handed.display());
+        }
+        assert_eq!(uid(&wake.home.join("link")), SANDBOX_USER.0);
+        assert_eq!(uid(&wake.work), SANDBOX_USER.0);
+        assert_eq!(uid(&wake.work.join("link")), 0);
+        assert_eq!(uid(&outside), 0);
+    }
+}

@@ -121,8 +121,18 @@ impl HostPaths {
         self.config_dir.join("secrets")
     }
 
-    /// The folder of one wake: its socket, its instructions, its MCP configuration and its
-    /// exported bot folder. It goes when the wake ends.
+    /// The private key of the servers' `bot-reader` account, a secret like the others.
+    pub fn reader_key_file(&self) -> PathBuf {
+        self.secrets_dir().join("bot-reader-key")
+    }
+
+    /// The host keys of the servers bots may read, as `ssh` takes them.
+    pub fn known_hosts_file(&self) -> PathBuf {
+        self.config_dir.join("known_hosts")
+    }
+
+    /// The folder of one wake: its sockets, its instructions, its MCP configuration, its SSH
+    /// files and its exported bot folder. It goes when the wake ends.
     pub fn wake_dir(&self, wake: &str) -> PathBuf {
         self.run_dir.join("wakes").join(wake)
     }

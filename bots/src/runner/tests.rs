@@ -15,6 +15,8 @@ const TOKEN: &str = "sk-ant-oat01-runner-test-0123456789";
 const NOW: Millis = 1_797_000_000_000;
 const GONE: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
 const PASSWORD: &str = "Tr0ub4dor-and-3-horses";
+const READER_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END";
+const KNOWN_HOSTS: &str = "web-1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\n";
 
 #[derive(Clone)]
 enum Plan {
@@ -27,22 +29,32 @@ struct Launched {
     invocation: Invocation,
     instructions: String,
     stops: Arc<Mutex<Vec<Stop>>>,
+    ssh_key: Option<(String, u32)>,
     egress: bool,
 }
 
 struct Fake {
     plan: Plan,
     seen: Mutex<Vec<Launched>>,
+    ended: Mutex<Vec<i64>>,
 }
 
 impl Launcher for Fake {
     fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent> {
+        use std::os::unix::fs::PermissionsExt;
+
         let instructions = std::fs::read_to_string(wake.dir.join("instructions.md"))?;
+        let key = wake.dir.join("ssh/key");
+        let ssh_key = std::fs::read_to_string(&key).ok().map(|text| {
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            (text, mode)
+        });
         let stops = Arc::new(Mutex::new(Vec::new()));
         self.seen.lock().unwrap().push(Launched {
             invocation: invocation.clone(),
             instructions,
             stops: stops.clone(),
+            ssh_key,
             egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
         });
         let (lines_to, lines) = mpsc::channel(16);
@@ -62,6 +74,10 @@ impl Launcher for Fake {
             stops.lock().unwrap().push(how);
             let _ = stop_to.send(how);
         }))
+    }
+
+    fn ended(&self, wake: &Prepared) {
+        self.ended.lock().unwrap().push(wake.wake);
     }
 }
 
@@ -161,11 +177,14 @@ impl Fixture {
         std::fs::create_dir_all(paths.secrets_dir()).unwrap();
         std::fs::write(paths.secrets_dir().join(claude::TOKEN_SECRET), TOKEN).unwrap();
         std::fs::write(paths.secrets_dir().join("smtp-password"), PASSWORD).unwrap();
+        std::fs::write(paths.reader_key_file(), READER_KEY).unwrap();
+        std::fs::write(paths.known_hosts_file(), KNOWN_HOSTS).unwrap();
         let db = Db::open(&paths.database_file()).unwrap();
         let state = AppState::new(db, repo, Arc::new(|| NOW));
         let fake = Arc::new(Fake {
             plan,
             seen: Mutex::new(Vec::new()),
+            ended: Mutex::new(Vec::new()),
         });
         let host = Host {
             state,
@@ -443,6 +462,34 @@ async fn a_bot_folder_with_a_file_an_agent_loads_starts_nothing() {
         outcome.contains("/bot/skills/disk/CLAUDE.md is there"),
         "{outcome}"
     );
+    assert!(f.fake.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_wake_gets_the_ssh_files_its_reach_needs_and_leaves_no_folder_behind() {
+    let f = Fixture::new(
+        says(&[result("success", false, "NO_REPLY")]),
+        Duration::from_secs(60),
+    );
+    let started = f.started(None).await;
+    let wake = started.wake;
+    run(&f.host, started).await.unwrap();
+    let seen = f.fake.seen.lock().unwrap();
+    assert_eq!(seen[0].ssh_key, Some((READER_KEY.to_string(), 0o600)));
+    assert_eq!(*f.fake.ended.lock().unwrap(), [wake]);
+    assert!(!f.host.paths.wake_dir(&wake_ref(wake)).exists());
+}
+
+#[tokio::test]
+async fn a_bot_whose_reach_names_servers_starts_nothing_without_the_reader_key() {
+    let f = Fixture::new(says(&[]), Duration::from_secs(60));
+    std::fs::remove_file(f.host.paths.reader_key_file()).unwrap();
+    let started = f.started(None).await;
+    let wake = started.wake;
+    run(&f.host, started).await.unwrap();
+    let (status, outcome) = f.wake_row(wake).await;
+    assert_eq!(status, "queued");
+    assert!(outcome.contains("bot-reader-key"), "{outcome}");
     assert!(f.fake.seen.lock().unwrap().is_empty());
 }
 

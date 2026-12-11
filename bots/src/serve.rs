@@ -13,17 +13,20 @@ use crate::api::{self, AppState};
 use crate::cases;
 use crate::config::Repo;
 use crate::db::Db;
+use crate::docker::Docker;
 use crate::paths::HostPaths;
+use crate::runner::{self, Launcher};
 use crate::store;
 use crate::time;
 use crate::wakes;
 
+const MINUTE: Duration = Duration::from_secs(60);
 const EXPIRY_TICK: Duration = Duration::from_secs(15);
 const LOG_TICK: Duration = Duration::from_secs(1);
 const CLOSING: Duration = Duration::from_secs(2);
 
-/// Reads the bots repo, picks up the wakes a stop interrupted, and serves the API on loopback
-/// until Ctrl-C or SIGTERM.
+/// Reads the bots repo, picks up the wakes a stop interrupted, runs wakes, and serves the API on
+/// loopback until Ctrl-C or SIGTERM, which stops the running wakes for the next start to resume.
 pub async fn serve(paths: &HostPaths) -> Result<()> {
     paths.ensure_dirs().context("creating the host's folders")?;
     let _lock = lock_instance(&paths.run_dir)?;
@@ -45,6 +48,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let state = AppState::new(db, repo, Arc::new(time::now));
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
+    let wakes = start_wakes(paths, &state);
     eprintln!(
         "codescope-bots: {name} serves on http://{address}; {} interrupted wakes queued again",
         recovered.len()
@@ -56,6 +60,9 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             stopper.stop();
         })
         .await?;
+    if let Some(wakes) = wakes {
+        wakes.stop().await;
+    }
     let deadline = tokio::time::Instant::now() + CLOSING;
     while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -81,6 +88,68 @@ pub fn lock_instance(run_dir: &Path) -> Result<File> {
         Err(TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("locking {}", path.display()))
         }
+    }
+}
+
+struct Wakes {
+    runner: tokio::task::JoinHandle<()>,
+    launcher: Arc<dyn Launcher>,
+}
+
+impl Wakes {
+    async fn stop(self) {
+        self.runner.abort();
+        let _ = self.runner.await;
+        let launcher = self.launcher;
+        let stopped = tokio::task::spawn_blocking(move || launcher.stop_leftovers()).await;
+        if let Ok(Err(error)) = stopped {
+            eprintln!("codescope-bots: stopping the wakes' containers: {error:#}");
+        }
+    }
+}
+
+fn start_wakes(paths: &HostPaths, state: &AppState) -> Option<Wakes> {
+    if !cfg!(target_os = "linux") {
+        tokio::spawn(wakes_off(state.clone(), "wakes run on Linux only".into()));
+        return None;
+    }
+    let launcher: Arc<dyn Launcher> = match Docker::for_host(paths, &state.repo.host) {
+        Ok(docker) => Arc::new(docker),
+        Err(error) => {
+            tokio::spawn(wakes_off(state.clone(), format!("{error:#}")));
+            return None;
+        }
+    };
+    let host = runner::Host {
+        state: state.clone(),
+        paths: paths.clone(),
+        launcher: launcher.clone(),
+        minute: MINUTE,
+    };
+    let runner = tokio::spawn(async move {
+        let sandbox = host.launcher.clone();
+        let ready = tokio::task::spawn_blocking(move || {
+            sandbox.check().and_then(|()| sandbox.stop_leftovers())
+        })
+        .await;
+        match ready {
+            Ok(Ok(())) => runner::serve_wakes(host).await,
+            Ok(Err(error)) => wakes_off(host.state, format!("{error:#}")).await,
+            Err(error) => wakes_off(host.state, format!("checking the sandbox: {error}")).await,
+        }
+    });
+    Some(Wakes { runner, launcher })
+}
+
+async fn wakes_off(state: AppState, why: String) {
+    eprintln!("codescope-bots: no wake runs, they stay queued: {why}");
+    let now = state.now();
+    let logged = state
+        .db
+        .write(move |tx| store::log(tx, now, "host.wakes_off", serde_json::json!({ "why": why })))
+        .await;
+    if let Err(error) = logged {
+        eprintln!("codescope-bots: logging why no wake runs: {error:#}");
     }
 }
 

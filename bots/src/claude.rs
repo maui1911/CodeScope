@@ -7,6 +7,9 @@ use serde_json::Value;
 /// The backend's name in `host.json`, in the sessions table and in the agent folders.
 pub const BACKEND: &str = "claude";
 
+/// The Claude Code version the host is built for; the runtime image pins it.
+pub const VERSION: &str = "2.1.341";
+
 /// The values `bot.json`'s `backend.effort` takes, passed as `--effort`.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -180,7 +183,7 @@ pub fn mcp_config() -> String {
     let config = serde_json::json!({
         "mcpServers": {
             "host": {
-                "command": "/usr/local/bin/codescope-bots",
+                "command": crate::sandbox::BINARY,
                 "args": ["mcp", "--socket", crate::wire::SOCKET],
             }
         }

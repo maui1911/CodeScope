@@ -54,7 +54,15 @@ pub trait Launcher: Send + Sync {
     /// Starts the agent of `wake` with `invocation`; the sandbox mounts the wake's folders.
     fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent>;
 
-    /// Stops every sandbox a host that stopped left running.
+    /// Refuses to run wakes on a sandbox the host is not built for.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Removes what is left of the sandbox of `wake` once its agent has ended.
+    fn ended(&self, _wake: &Prepared) {}
+
+    /// Stops every sandbox of this host's that is still there.
     fn stop_leftovers(&self) -> Result<()> {
         Ok(())
     }
@@ -244,11 +252,15 @@ impl Host {
 }
 
 /// Starts the wakes the scheduler lets run, each in a task of its own, until the task is
-/// dropped.
+/// dropped, which drops every wake it started.
 pub async fn serve_wakes(host: Host) {
     let mut tick = tokio::time::interval(TICK);
+    let mut running = tokio::task::JoinSet::new();
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            Some(_) = running.join_next(), if !running.is_empty() => continue,
+        }
         loop {
             let repo = host.state.repo.clone();
             let now = host.state.now();
@@ -260,7 +272,7 @@ pub async fn serve_wakes(host: Host) {
             match next {
                 Ok(Some(started)) => {
                     let host = host.clone();
-                    tokio::spawn(async move {
+                    running.spawn(async move {
                         let wake = started.wake;
                         if let Err(error) = run(&host, started).await {
                             eprintln!("codescope-bots: {}: {error:#}", wake_ref(wake));
@@ -394,7 +406,10 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let invocation = claude::invocation(&session, turns, effort, &line, &token);
     let agent = host.launcher.launch(&prepared, &invocation)?;
     let budget = host.minute * bot.config.budgets.wake_minutes;
-    Ok(watch(host, agent, &door_wake, budget, &session, &prepared).await)
+    let ended = watch(host, agent, &door_wake, budget, &session, &prepared).await;
+    let (launcher, gone) = (host.launcher.clone(), prepared.clone());
+    tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
+    Ok(ended)
 }
 
 #[cfg(unix)]
@@ -502,6 +517,9 @@ fn prepare(
     );
     std::fs::write(dir.join("instructions.md"), text)?;
     std::fs::write(dir.join("mcp.json"), claude::mcp_config())?;
+    if !bot.config.reach.ssh.is_empty() {
+        copy_ssh_files(paths, &dir.join("ssh"))?;
+    }
     let work = paths.work_dir(&case_ref(facts.case.id));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     check_work(&work)?;
@@ -517,6 +535,41 @@ fn prepare(
         work,
         agent,
     })
+}
+
+fn copy_ssh_files(paths: &HostPaths, into: &Path) -> Result<()> {
+    std::fs::create_dir(into).with_context(|| format!("creating {}", into.display()))?;
+    for (from, name) in [
+        (paths.reader_key_file(), "key"),
+        (paths.known_hosts_file(), "known_hosts"),
+    ] {
+        let bytes = std::fs::read(&from).with_context(|| {
+            format!(
+                "reading {}, which a bot whose reach names servers needs",
+                from.display()
+            )
+        })?;
+        owner_only_file(&into.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn owner_only_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn owner_only_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 fn read_if_there(path: &Path) -> Result<String> {
