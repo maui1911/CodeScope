@@ -1,6 +1,6 @@
-//! The host's git calls on its clone of the bots repo. It shells out to `git`, reads only the
-//! clone's own config, and commits through a scratch index, so a change in the working tree never
-//! reaches a commit. See `docs/bots/README.md` §4.4.
+//! The host's git calls on its clone of the bots repo. It shells out to `git`, finds no repository
+//! but the clone itself, reads only the clone's own config, and commits through a scratch index, so
+//! a change in the working tree never reaches a commit. See `docs/bots/README.md` §4.4.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,6 +11,9 @@ use anyhow::{Context, Result, bail};
 use crate::time::{Millis, SECOND};
 
 const DEVICE_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// The address the host commits under; `find` looks only at commits made with it.
+pub const COMMITTER_EMAIL: &str = "host@codescope-bots.invalid";
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
@@ -83,8 +86,8 @@ impl Git {
             .map(Some)
     }
 
-    /// Commits `change` and moves `HEAD` to it, unless `HEAD` left `change.parent`; then brings
-    /// the working tree's copy of the file in line. Returns the new commit.
+    /// Commits `change` and moves `HEAD` to it, unless `HEAD` left `change.parent`. The working
+    /// tree's copy of the file follows, unless it holds a change of its own. Returns the commit.
     pub fn commit(&self, change: &Change) -> Result<String> {
         let blob = self.run(
             &["hash-object", "-w", "--stdin"],
@@ -95,7 +98,14 @@ impl Git {
         let committed = self.commit_through(&index, &blob, change);
         let _ = std::fs::remove_file(&index);
         let commit = committed?;
-        if let Err(error) = self.run(&["checkout", &commit, "--", change.path], None, &[]) {
+        let on_disk = std::fs::read_to_string(self.dir.join(change.path)).ok();
+        if on_disk != self.read(change.parent, change.path)? {
+            eprintln!(
+                "codescope-bots: committed {} and left the working tree's copy, which holds a \
+                 change of its own",
+                change.path
+            );
+        } else if let Err(error) = self.run(&["checkout", &commit, "--", change.path], None, &[]) {
             eprintln!(
                 "codescope-bots: committed {} but could not update the working tree: {error:#}",
                 change.path
@@ -132,7 +142,7 @@ impl Git {
                 ("GIT_AUTHOR_EMAIL", change.author.email),
                 ("GIT_AUTHOR_DATE", &date),
                 ("GIT_COMMITTER_NAME", "codescope-bots"),
-                ("GIT_COMMITTER_EMAIL", "host@codescope-bots.invalid"),
+                ("GIT_COMMITTER_EMAIL", COMMITTER_EMAIL),
                 ("GIT_COMMITTER_DATE", &date),
             ],
         )?;
@@ -161,9 +171,10 @@ impl Git {
         )))
     }
 
-    /// The newest commit before `HEAD` whose message holds the line `line`, if any.
+    /// The newest commit the host made up to `HEAD` whose message holds the line `line`, if any.
     pub fn find(&self, line: &str) -> Result<Option<String>> {
         let pattern = format!("--grep=^{}$", escape_pattern(line));
+        let committer = format!("--committer=<{}>", escape_pattern(COMMITTER_EMAIL));
         let found = self.run(
             &[
                 "log",
@@ -171,6 +182,7 @@ impl Git {
                 "1",
                 "--format=%H",
                 "--basic-regexp",
+                &committer,
                 &pattern,
                 "HEAD",
             ],
@@ -203,6 +215,9 @@ impl Git {
             if name.to_string_lossy().starts_with("GIT_") {
                 command.env_remove(name);
             }
+        }
+        if let Some(above) = std::path::absolute(&self.dir)?.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", above);
         }
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -344,6 +359,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_change_of_the_owners_in_the_working_tree_stays() {
+        let memory = "bots/sentinel/MEMORY.md";
+        let (dir, git) = clone_with(&[(memory, "- a\n")]);
+        let edited = "- a\n- the owner's edit, not yet committed\n";
+        std::fs::write(dir.path().join(memory), edited).unwrap();
+        let parent = git.head().unwrap();
+        let commit = git.commit(&change(&parent, "- a\n- b\n", "b")).unwrap();
+        assert_eq!(
+            git.read(&commit, memory).unwrap().as_deref(),
+            Some("- a\n- b\n")
+        );
+        let on_disk = std::fs::read_to_string(dir.path().join(memory)).unwrap();
+        assert_eq!(on_disk, edited);
+    }
+
+    #[test]
+    fn a_folder_that_is_no_clone_reaches_no_repository_around_it() {
+        let (outer, _git) = clone_with(&[("bots/sentinel/MEMORY.md", "- a\n")]);
+        let inner = outer.path().join("exported");
+        std::fs::create_dir_all(&inner).unwrap();
+        let error = Git::new(&inner).head().unwrap_err();
+        assert!(format!("{error:#}").contains("no commit"), "{error:#}");
+    }
+
+    #[test]
     fn a_commit_on_a_parent_head_has_left_fails_and_moves_nothing() {
         let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
         let parent = git.head().unwrap();
@@ -354,7 +394,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn find_matches_a_whole_line_of_a_message() {
+    fn find_matches_a_whole_line_of_a_message_the_host_committed() {
         let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
         let parent = git.head().unwrap();
         let commit = git
@@ -367,6 +407,20 @@ pub(crate) mod tests {
         assert_eq!(git.find("Host-Call: w_1 toolu_1.*").unwrap(), Some(commit));
         assert_eq!(git.find("Host-Call: w_1 toolu_1").unwrap(), None);
         assert_eq!(git.find("Host-Call: w_1 toolu_1xx").unwrap(), None);
+        let owner = [
+            ("GIT_AUTHOR_NAME", "owner"),
+            ("GIT_AUTHOR_EMAIL", "owner@example.invalid"),
+            ("GIT_COMMITTER_NAME", "owner"),
+            ("GIT_COMMITTER_EMAIL", "owner@example.invalid"),
+        ];
+        let message = "planted\n\nHost-Call: w_1 toolu_2";
+        git.run(
+            &["commit", "-q", "--allow-empty", "-m", message],
+            None,
+            &owner,
+        )
+        .unwrap();
+        assert_eq!(git.find("Host-Call: w_1 toolu_2").unwrap(), None);
     }
 
     #[test]
