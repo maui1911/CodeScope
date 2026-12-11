@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::cases::{self, Answer};
 use crate::config::Repo;
@@ -53,6 +53,7 @@ pub struct Shared {
     pub clock: Clock,
     stopping: watch::Sender<bool>,
     streams: AtomicUsize,
+    sync: Notify,
 }
 
 impl AppState {
@@ -64,6 +65,7 @@ impl AppState {
             clock,
             stopping: watch::Sender::new(false),
             streams: AtomicUsize::new(0),
+            sync: Notify::new(),
         }))
     }
 
@@ -75,6 +77,15 @@ impl AppState {
     /// Serves `repo` from now on, in place of the one accepted before.
     pub fn accept(&self, repo: Repo) {
         *self.0.repo.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(repo);
+    }
+
+    /// Has the bots repo's sync run a round now rather than at its next minute.
+    pub fn sync_now(&self) {
+        self.0.sync.notify_one();
+    }
+
+    pub(crate) async fn sync_asked(&self) {
+        self.0.sync.notified().await;
     }
 
     /// The time now, by the state's clock.
@@ -747,7 +758,10 @@ async fn answer(
         })
         .await?;
     match outcome {
-        Answering::Done => Ok(StatusCode::NO_CONTENT),
+        Answering::Done => {
+            state.sync_now();
+            Ok(StatusCode::NO_CONTENT)
+        }
         Answering::Missing => Err(Failure::not_found(&format!("ask {text}"))),
         Answering::Closed(status) => Err(Failure::conflict(
             "ask_closed",

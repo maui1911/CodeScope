@@ -1,0 +1,1164 @@
+//! The bots repo's sync with the remote it follows: fetching and fast-forwarding, pushing the
+//! host's commits, rebasing them when the remote moved on, and reading the configuration again at
+//! each new commit. See `docs/bots/README.md` §4.4.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use codescope_bots_proto::{AskOption, AskStatus, Event};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::api::AppState;
+use crate::cases::{self, Asker, HostPurpose, NewAsk};
+use crate::config::Repo;
+use crate::git::{Author, COMMITTER_EMAIL, Change, Git, Merged};
+use crate::router;
+use crate::runner::read_secrets;
+use crate::store::{self, ask_ref};
+use crate::time::{Millis, rfc3339};
+use crate::written;
+
+const ROUND: Duration = Duration::from_secs(60);
+const DIFF_MAX: usize = 64 * 1024;
+const POLICY_FILES: [&str; 5] = [
+    "actions.json",
+    "reads.json",
+    "owner.json",
+    "connectors.json",
+    "host.json",
+];
+const STOP_ASK: &str = "sync_ask";
+const ACCEPTED: &str = "repo_accepted";
+
+/// Whether a change of `path` is a change of policy: what bots may do, and for whom.
+pub fn is_policy(path: &str) -> bool {
+    POLICY_FILES.contains(&path)
+        || path
+            .strip_prefix("bots/")
+            .and_then(|rest| rest.strip_suffix("/bot.json"))
+            .is_some_and(|bot| !bot.is_empty() && !bot.contains('/'))
+}
+
+fn is_memory(path: &str) -> bool {
+    let Some((bot, file)) = path.strip_prefix("bots/").and_then(|p| p.split_once('/')) else {
+        return false;
+    };
+    !bot.is_empty()
+        && (file == "MEMORY.md"
+            || file
+                .strip_prefix("memory/")
+                .is_some_and(|topic| topic.ends_with(".md") && !topic.contains('/')))
+}
+
+/// The branch of a remote the clone follows, and the way to reach it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    /// The remote's name in the clone's config.
+    pub remote: String,
+    /// The branch on the remote.
+    pub branch: String,
+    ssh: Option<String>,
+}
+
+impl Upstream {
+    /// What the branch `HEAD` is on follows, as the clone's own config says: its remote, or
+    /// `origin`, and its branch there, or the same name. With a file at `key`, git reaches the
+    /// remote with that SSH key; `ssh` never waits for an answer. `Err` says why there is
+    /// nothing to follow.
+    pub fn of(git: &Git, key: &Path) -> Result<std::result::Result<Self, String>> {
+        let Some(branch) = git.branch()? else {
+            return Ok(Err("the clone's HEAD is on no branch".into()));
+        };
+        let remote = git
+            .config(&format!("branch.{branch}.remote"))?
+            .unwrap_or_else(|| "origin".into());
+        if git.config(&format!("remote.{remote}.url"))?.is_none() {
+            return Ok(Err(format!("the clone has no remote {remote:?} to follow")));
+        }
+        let merge = git.config(&format!("branch.{branch}.merge"))?;
+        let theirs = merge
+            .as_deref()
+            .and_then(|merge| merge.strip_prefix("refs/heads/"))
+            .map_or(branch.clone(), str::to_string);
+        let ssh = if key.is_file() {
+            Some(ssh_command(Some(key)))
+        } else {
+            git.config("core.sshCommand")?
+                .is_none()
+                .then(|| ssh_command(None))
+        };
+        Ok(Ok(Upstream {
+            remote,
+            branch: theirs,
+            ssh,
+        }))
+    }
+
+    fn env(&self) -> Vec<(&str, &str)> {
+        self.ssh
+            .as_deref()
+            .map(|ssh| ("GIT_SSH_COMMAND", ssh))
+            .into_iter()
+            .collect()
+    }
+
+    fn tracking(&self) -> String {
+        format!("refs/remotes/{}/{}", self.remote, self.branch)
+    }
+}
+
+fn ssh_command(key: Option<&Path>) -> String {
+    let Some(key) = key else {
+        return "ssh -o BatchMode=yes".into();
+    };
+    let path = key.to_string_lossy().replace('\'', r"'\''");
+    format!("ssh -i '{path}' -o IdentitiesOnly=yes -o BatchMode=yes")
+}
+
+/// What one round of the sync did to the clone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Round {
+    /// `HEAD` before the round.
+    pub from: String,
+    /// `HEAD` after it.
+    pub head: String,
+    /// The remote's commits `HEAD` took in, oldest first.
+    pub arrived: Vec<String>,
+    /// How many of the host's commits went on top of them again.
+    pub rebased: usize,
+    /// The clone's commits it left out on the owner's word, oldest first.
+    pub dropped: Vec<String>,
+    /// The commit it pushed.
+    pub pushed: Option<String>,
+    /// Why the push failed; the next round tries again.
+    pub push_failed: Option<String>,
+    /// Why syncing stopped until the owner answers; `HEAD` stays where it was.
+    pub stopped: Option<Stop>,
+}
+
+/// A commit of the clone's that the sync cannot put on top of the remote's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    /// That commit and its first line.
+    pub commit: String,
+    /// Why, as a clause.
+    pub why: String,
+    /// The commits the clone holds and the remote lacks, oldest first, each with its first line:
+    /// what taking the remote's drops.
+    pub local: Vec<String>,
+}
+
+/// Fetches the remote's branch, then fast-forwards to it, puts the host's commits on top of it,
+/// or pushes them. `take_theirs` drops the clone's commits the remote lacks instead.
+pub fn exchange(git: &Git, upstream: &Upstream, take_theirs: bool) -> Result<Round> {
+    let env = upstream.env();
+    git.fetch(&upstream.remote, &upstream.branch, &env)?;
+    let theirs = git.resolve(&upstream.tracking())?;
+    let mut round = {
+        let _writing = git.writing();
+        settle_head(git, theirs.as_deref(), take_theirs)?
+    };
+    if round.stopped.is_some() || theirs.as_deref() == Some(round.head.as_str()) {
+        return Ok(round);
+    }
+    match git.push(&upstream.remote, &upstream.branch, &round.head, &env) {
+        Ok(()) => round.pushed = Some(round.head.clone()),
+        Err(error) => round.push_failed = Some(format!("{error:#}")),
+    }
+    Ok(round)
+}
+
+fn settle_head(git: &Git, theirs: Option<&str>, take_theirs: bool) -> Result<Round> {
+    let head = git.head()?;
+    let mut round = Round {
+        from: head.clone(),
+        head: head.clone(),
+        ..Round::default()
+    };
+    let Some(theirs) = theirs else {
+        return Ok(round);
+    };
+    if git.is_ancestor(theirs, &head)? {
+        return Ok(round);
+    }
+    let local = git.between(&[theirs], &head)?;
+    let tip = if take_theirs {
+        round.dropped = local;
+        theirs.to_string()
+    } else {
+        match rebase(git, &local, theirs)? {
+            Ok((tip, rebased)) => {
+                round.rebased = rebased;
+                tip
+            }
+            Err(stop) => {
+                round.stopped = Some(stop);
+                return Ok(round);
+            }
+        }
+    };
+    round.arrived = git.between(&[&head], theirs)?;
+    git.move_head(&head, &tip)?;
+    round.head = tip;
+    Ok(round)
+}
+
+fn rebase(
+    git: &Git,
+    local: &[String],
+    onto: &str,
+) -> Result<std::result::Result<(String, usize), Stop>> {
+    let mut tip = onto.to_string();
+    let mut rebased = 0;
+    for commit in local {
+        let info = git.info(commit)?;
+        let changed = git.changed(commit)?;
+        let memory = match changed.as_slice() {
+            [path] if info.committer_email == COMMITTER_EMAIL && is_memory(path) => Some(path),
+            _ => None,
+        };
+        let stop = |why: String| -> Result<std::result::Result<(String, usize), Stop>> {
+            Ok(Err(Stop {
+                commit: titled(git, commit)?,
+                why,
+                local: local.iter().map(|c| titled(git, c)).collect::<Result<_>>()?,
+            }))
+        };
+        let Some(path) = memory else {
+            return stop("it is no memory commit of the host's, and the remote lacks it".into());
+        };
+        let Some(mine) = git.read(commit, path)? else {
+            return stop(format!("it removes {path}"));
+        };
+        let base = git.read(&format!("{commit}^"), path)?.unwrap_or_default();
+        let theirs = git.read(&tip, path)?;
+        let content = match git.merge3(&base, theirs.as_deref().unwrap_or_default(), &mine)? {
+            Merged::Clean(content) => content,
+            Merged::Conflict => {
+                return stop(format!("it and the remote changed the same lines of {path}"));
+            }
+        };
+        if theirs.as_deref() == Some(content.as_str()) {
+            continue;
+        }
+        tip = git.commit_tree(&Change {
+            parent: &tip,
+            path,
+            content: &content,
+            author: Author {
+                name: &info.author_name,
+                email: &info.author_email,
+            },
+            message: &info.message,
+            at: info.at,
+        })?;
+        rebased += 1;
+    }
+    Ok(Ok((tip, rebased)))
+}
+
+fn titled(git: &Git, commit: &str) -> Result<String> {
+    let info = git.info(commit)?;
+    let first = info.message.lines().next().unwrap_or_default();
+    Ok(format!("{} \"{first}\"", short(commit)))
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(12)]
+}
+
+/// An event for each commit in `arrived` that changes policy: its author, the policy files it
+/// changes, and their diff with the host's secrets and secret-shaped lines left out.
+pub fn policy_events(git: &Git, arrived: &[String], secrets: &[String]) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    for commit in arrived {
+        let files: Vec<String> = git
+            .changed(commit)?
+            .into_iter()
+            .filter(|f| is_policy(f))
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        let info = git.info(commit)?;
+        let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+        let diff = clip(&redact(&git.patch(commit, &paths)?, secrets), DIFF_MAX);
+        let message = redact(info.message.trim_end(), secrets);
+        let author = redact(&info.author_name, secrets);
+        events.push(Event {
+            id: format!("repo/policy/{commit}"),
+            connector: String::new(),
+            kind: "repo.policy_changed".into(),
+            subject: "host:repo".into(),
+            actor: Some(json!({ "name": author, "email": redact(&info.author_email, secrets) })),
+            to: None,
+            occurred_at: rfc3339(info.at),
+            title: format!("{author} changed {} in {}", files.join(", "), short(commit)),
+            body: format!("{message}\n\n{diff}"),
+            data: json!({ "commit": commit, "files": files }),
+        });
+    }
+    Ok(events)
+}
+
+fn redact(text: &str, secrets: &[String]) -> String {
+    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
+        return "[left out: it holds a private key]".into();
+    }
+    let held: Vec<&str> = secrets
+        .iter()
+        .flat_map(|secret| secret.lines())
+        .map(str::trim)
+        .filter(|line| line.len() >= 8)
+        .collect();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let line = held
+                .iter()
+                .fold(line.to_string(), |line, secret| line.replace(secret, "[secret]"));
+            match written::secret_shape(&line) {
+                Some(kind) => {
+                    let side = line.chars().next().filter(|c| matches!(c, '+' | '-' | ' '));
+                    format!(
+                        "{}[left out: it looks like {kind}]",
+                        side.map(String::from).unwrap_or_default()
+                    )
+                }
+                None => line,
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[the diff goes on; git has the rest]", &text[..end])
+}
+
+/// Where the sync stands with the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Sync as usual.
+    Free,
+    /// The ask about a stop is open: no round runs until it is answered.
+    Waiting,
+    /// The owner said to take the remote's: the next round drops the clone's own commits.
+    TakeTheirs,
+}
+
+/// Reads whether an ask about a stop holds the sync back, and how the owner answered it.
+pub fn held(conn: &Connection) -> Result<Hold> {
+    let marked = store::optional_i64(
+        conn,
+        "SELECT CAST(value AS INTEGER) FROM host_meta WHERE key = ?1",
+        [STOP_ASK],
+    )?;
+    let Some(ask) = marked else {
+        return Ok(Hold::Free);
+    };
+    let Some(state) = cases::ask_state(conn, ask)? else {
+        return Ok(Hold::Free);
+    };
+    let took_theirs = state.answer.as_ref().is_some_and(|answer| answer["option"] == "B");
+    Ok(match state.status {
+        AskStatus::Open => Hold::Waiting,
+        AskStatus::Answered if took_theirs => Hold::TakeTheirs,
+        _ => Hold::Free,
+    })
+}
+
+/// Writes down what a round did: the log, an event on the host case for each change of policy,
+/// and an ask there when syncing stopped, which holds the sync back until it is answered.
+pub fn record(conn: &Connection, round: &Round, events: &[Event], now: Millis) -> Result<()> {
+    if round.head != round.from || round.pushed.is_some() {
+        store::log(
+            conn,
+            now,
+            "repo.synced",
+            json!({ "from": round.from, "head": round.head, "arrived": round.arrived.len(),
+                    "rebased": round.rebased, "dropped": round.dropped, "pushed": round.pushed }),
+        )?;
+    }
+    for event in events {
+        router::record_on_host_case(conn, event, now)?;
+    }
+    let Some(stop) = &round.stopped else {
+        conn.execute("DELETE FROM host_meta WHERE key = ?1", [STOP_ASK])?;
+        return Ok(());
+    };
+    let case = cases::host_case(conn, now)?;
+    if cases::open_host_ask(conn, case, HostPurpose::SyncStopped)?.is_some() {
+        return Ok(());
+    }
+    let option = |key: &str, label: &str, detail: String| AskOption {
+        key: key.into(),
+        label: label.into(),
+        detail,
+        recommended: false,
+    };
+    let ask = cases::open_ask(
+        conn,
+        &NewAsk {
+            case,
+            asker: Asker::Host(HostPurpose::SyncStopped),
+            question: &format!(
+                "Syncing the bots repo stopped at the commit {}, as {}. The host keeps its \
+                 commits and neither pulls nor pushes until you answer.",
+                stop.commit, stop.why
+            ),
+            options: vec![
+                option(
+                    "A",
+                    "Sync again",
+                    "Once the remote holds what you want: the host puts its commits on top of \
+                     the remote's again."
+                        .into(),
+                ),
+                option(
+                    "B",
+                    "Take the remote's",
+                    format!(
+                        "The host drops the commits it holds that the remote lacks: {}.",
+                        stop.local.join("; ")
+                    ),
+                ),
+            ],
+            expires_at: None,
+            on_expiry: None,
+        },
+        now,
+    )?;
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![STOP_ASK, ask.to_string()],
+    )?;
+    store::log(
+        conn,
+        now,
+        "repo.sync_stopped",
+        json!({ "commit": stop.commit, "why": stop.why, "ask": ask_ref(ask) }),
+    )?;
+    Ok(())
+}
+
+/// The commit the host last accepted the configuration of, for the next start.
+pub fn accepted(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM host_meta WHERE key = ?1",
+            [ACCEPTED],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Writes down that the host serves the configuration at `commit` from now on.
+pub fn accept(conn: &Connection, commit: &str, now: Millis) -> Result<()> {
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![ACCEPTED, commit],
+    )?;
+    store::log(conn, now, "repo.loaded", json!({ "commit": commit }))?;
+    Ok(())
+}
+
+/// Writes down that the configuration at `commit` was refused and the host keeps `kept`: in the
+/// log, and as an event on the host case.
+pub fn refuse(conn: &Connection, commit: &str, kept: &str, why: &str, now: Millis) -> Result<()> {
+    store::log(
+        conn,
+        now,
+        "repo.refused",
+        json!({ "commit": commit, "kept": kept, "why": why }),
+    )?;
+    let event = Event {
+        id: format!("repo/refused/{commit}"),
+        connector: String::new(),
+        kind: "repo.refused".into(),
+        subject: "host:repo".into(),
+        actor: None,
+        to: None,
+        occurred_at: rfc3339(now),
+        title: format!(
+            "The host keeps the configuration of {}: {} is refused",
+            short(kept),
+            short(commit)
+        ),
+        body: why.to_string(),
+        data: json!({ "commit": commit, "kept": kept }),
+    };
+    router::record_on_host_case(conn, &event, now)?;
+    Ok(())
+}
+
+/// The configuration at `HEAD`, unless `HEAD` is one of `known`.
+pub enum Reloaded {
+    /// `HEAD` is a commit the host read before.
+    Known,
+    /// The configuration checked out.
+    Accepted(Box<Repo>),
+    /// The configuration at `commit` is refused, for `why`.
+    Refused {
+        /// `HEAD`.
+        commit: String,
+        /// The first problem found.
+        why: String,
+    },
+}
+
+/// Reads the configuration at `HEAD`, unless `HEAD` is `serving` or `refused`, or, with no
+/// refusal standing, differs from `serving` in memory files alone.
+pub fn reload(git: &Git, serving: Option<&str>, refused: Option<&str>) -> Result<Reloaded> {
+    let head = git.head()?;
+    if [serving, refused].contains(&Some(head.as_str())) {
+        return Ok(Reloaded::Known);
+    }
+    if let Some(serving) = serving
+        && refused.is_none()
+        && git.differ(serving, &head)?.iter().all(|path| is_memory(path))
+    {
+        return Ok(Reloaded::Known);
+    }
+    Ok(match Repo::at(git, &head) {
+        Ok(repo) => Reloaded::Accepted(Box::new(repo)),
+        Err(error) => Reloaded::Refused {
+            commit: head,
+            why: format!("{error:#}"),
+        },
+    })
+}
+
+/// The configuration a starting host serves: `HEAD`'s, or when that is refused, that of
+/// `accepted`, with the refusal to write down. Fails when neither checks out.
+pub fn load_at_start(
+    git: &Git,
+    accepted: Option<&str>,
+) -> Result<(Repo, Option<(String, String)>)> {
+    let head = git.head()?;
+    let error = match Repo::at(git, &head) {
+        Ok(repo) => return Ok((repo, None)),
+        Err(error) => error,
+    };
+    let Some(kept) = accepted.filter(|kept| *kept != head) else {
+        return Err(error);
+    };
+    let repo = Repo::at(git, kept)
+        .with_context(|| format!("{error:#}; and the commit it accepted last, {kept}"))?;
+    Ok((repo, Some((head, format!("{error:#}")))))
+}
+
+/// The folders the sync reads from.
+#[derive(Debug, Clone)]
+pub struct Places {
+    /// The SSH key git reaches the remote with, when the file is there.
+    pub key: PathBuf,
+    /// The host's secrets, left out of the diffs it shows.
+    pub secrets: PathBuf,
+}
+
+/// Runs a round a minute, and one at once when asked, until `stopping` turns true; reads the
+/// configuration again after each.
+/// `refused` is a refusal of `HEAD` the host wrote down at its start: `(commit, why)`.
+pub async fn run(
+    state: AppState,
+    places: Places,
+    refused: Option<(String, String)>,
+    mut stopping: watch::Receiver<bool>,
+) {
+    let git = Git::new(&state.repo().root);
+    let mut syncing = Syncing {
+        failed: None,
+        refused,
+    };
+    loop {
+        if let Err(error) = syncing.round(&state, &git, &places).await {
+            eprintln!("codescope-bots: syncing the bots repo: {error:#}");
+        }
+        if let Err(error) = syncing.reload(&state, &git).await {
+            eprintln!("codescope-bots: reading the bots repo: {error:#}");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(ROUND) => {}
+            _ = state.sync_asked() => {}
+            _ = stopping.wait_for(|stop| *stop) => return,
+        }
+    }
+}
+
+struct Syncing {
+    failed: Option<String>,
+    refused: Option<(String, String)>,
+}
+
+impl Syncing {
+    async fn round(&mut self, state: &AppState, git: &Git, places: &Places) -> Result<()> {
+        let hold = state.db.read(held).await?;
+        if hold == Hold::Waiting {
+            return Ok(());
+        }
+        let (git, places) = (git.clone(), places.clone());
+        let exchanged = tokio::task::spawn_blocking(move || {
+            let upstream = match Upstream::of(&git, &places.key)? {
+                Ok(upstream) => upstream,
+                Err(why) => return Ok(Err(why)),
+            };
+            let secrets: Vec<String> = read_secrets(&places.secrets)?
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect();
+            let round = exchange(&git, &upstream, hold == Hold::TakeTheirs)?;
+            let events = policy_events(&git, &round.arrived, &secrets)
+                .map_err(|error| format!("describing the commits that arrived: {error:#}"));
+            anyhow::Ok(Ok((round, events)))
+        })
+        .await?;
+        let (round, events) = match exchanged {
+            Ok(Ok(done)) => done,
+            Ok(Err(why)) => return self.failed(state, "repo.sync_off", why).await,
+            Err(error) => return self.failed(state, "repo.sync_failed", format!("{error:#}")).await,
+        };
+        let failed = round.push_failed.clone().or(events.as_ref().err().cloned());
+        let events = events.unwrap_or_default();
+        let now = state.now();
+        state.db.write(move |tx| record(tx, &round, &events, now)).await?;
+        match failed {
+            Some(why) => self.failed(state, "repo.sync_failed", why).await,
+            None => self.resumed(state).await,
+        }
+    }
+
+    async fn failed(&mut self, state: &AppState, kind: &'static str, why: String) -> Result<()> {
+        if self.failed.as_ref() == Some(&why) {
+            return Ok(());
+        }
+        eprintln!("codescope-bots: the bots repo does not sync, and tries every minute: {why}");
+        self.failed = Some(why.clone());
+        let now = state.now();
+        state
+            .db
+            .write(move |tx| store::log(tx, now, kind, json!({ "why": why })))
+            .await?;
+        Ok(())
+    }
+
+    async fn resumed(&mut self, state: &AppState) -> Result<()> {
+        if self.failed.take().is_none() {
+            return Ok(());
+        }
+        eprintln!("codescope-bots: the bots repo syncs again");
+        let now = state.now();
+        state
+            .db
+            .write(move |tx| store::log(tx, now, "repo.sync_resumed", json!({})))
+            .await?;
+        Ok(())
+    }
+
+    async fn reload(&mut self, state: &AppState, git: &Git) -> Result<()> {
+        let serving = state.repo().commit.clone();
+        let refused = self.refused.as_ref().map(|(commit, _)| commit.clone());
+        let (git, current) = (git.clone(), serving.clone());
+        let reloaded = tokio::task::spawn_blocking(move || {
+            reload(&git, current.as_deref(), refused.as_deref())
+        })
+        .await??;
+        let now = state.now();
+        match reloaded {
+            Reloaded::Known => {}
+            Reloaded::Accepted(repo) => {
+                let commit = repo.commit.clone().unwrap_or_default();
+                state.accept(*repo);
+                self.refused = None;
+                state.db.write(move |tx| accept(tx, &commit, now)).await?;
+            }
+            Reloaded::Refused { commit, why } => {
+                let again = self.refused.as_ref().is_some_and(|(_, before)| *before == why);
+                self.refused = Some((commit.clone(), why.clone()));
+                if !again {
+                    let kept = serving.unwrap_or_default();
+                    state
+                        .db
+                        .write(move |tx| refuse(tx, &commit, &kept, &why, now))
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::write_repo;
+    use crate::git::tests::{commit_all, owner_commit};
+    use crate::store::Store;
+
+    const MEMORY: &str = "bots/sentinel/MEMORY.md";
+
+    struct Sides {
+        _dirs: [tempfile::TempDir; 3],
+        remote: Git,
+        owner: Git,
+        host: Git,
+    }
+
+    impl Sides {
+        fn new() -> Self {
+            let (remote_dir, owner_dir, host_dir) = (dir(), dir(), dir());
+            let remote = Git::new(remote_dir.path());
+            remote.run(&["init", "-q", "--bare", "-b", "main"], None, &[]).unwrap();
+            write_repo(owner_dir.path());
+            std::fs::write(owner_dir.path().join(MEMORY), "- a\n").unwrap();
+            let owner = commit_all(owner_dir.path());
+            let url = remote_dir.path().to_string_lossy().into_owned();
+            owner.run(&["remote", "add", "origin", &url], None, &[]).unwrap();
+            owner.push("origin", "main", &owner.head().unwrap(), &[]).unwrap();
+            let host = Git::new(host_dir.path());
+            host.run(&["clone", "-q", &url, "."], None, &[]).unwrap();
+            Sides {
+                _dirs: [remote_dir, owner_dir, host_dir],
+                remote,
+                owner,
+                host,
+            }
+        }
+
+        fn upstream(&self) -> Upstream {
+            Upstream::of(&self.host, Path::new("no-key")).unwrap().unwrap()
+        }
+
+        fn owner_pushes(&self, files: &[(&str, Option<&str>)]) -> String {
+            self.owner.fetch("origin", "main", &[]).unwrap();
+            let parent = self.owner.resolve("refs/remotes/origin/main").unwrap().unwrap();
+            let commit = owner_commit(&self.owner, &parent, files);
+            self.owner.push("origin", "main", &commit, &[]).unwrap();
+            commit
+        }
+
+        fn host_remembers(&self, content: &str) -> String {
+            let head = self.host.head().unwrap();
+            self.host
+                .commit(&Change {
+                    parent: &head,
+                    path: MEMORY,
+                    content,
+                    author: Author {
+                        name: "Sentinel",
+                        email: "sentinel@codescope-bots.invalid",
+                    },
+                    message: "memory(sentinel): remember in MEMORY.md\n\n    b\n",
+                    at: 1_800_000_000_000,
+                })
+                .unwrap()
+        }
+
+        fn remote_main(&self) -> String {
+            self.remote.resolve("main").unwrap().unwrap()
+        }
+    }
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn a_clone_follows_the_branch_its_config_names_and_a_key_makes_git_use_it_alone() {
+        let sides = Sides::new();
+        let upstream = sides.upstream();
+        assert_eq!((upstream.remote.as_str(), upstream.branch.as_str()), ("origin", "main"));
+        assert_eq!(upstream.env(), [("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")]);
+        let own = ["config", "core.sshCommand", "ssh -i /keys/mine"];
+        sides.host.run(&own, None, &[]).unwrap();
+        assert!(sides.upstream().env().is_empty());
+        let key = dir();
+        let file = key.path().join("it's-a-key");
+        std::fs::write(&file, "key").unwrap();
+        let keyed = Upstream::of(&sides.host, &file).unwrap().unwrap();
+        let [(name, ssh)] = keyed.env()[..] else {
+            panic!("{:?}", keyed.env());
+        };
+        assert_eq!(name, "GIT_SSH_COMMAND");
+        assert!(ssh.contains("-o IdentitiesOnly=yes -o BatchMode=yes"), "{ssh}");
+        assert!(ssh.contains(r"it'\''s-a-key'"), "{ssh}");
+        sides.host.run(&["remote", "remove", "origin"], None, &[]).unwrap();
+        let none = Upstream::of(&sides.host, &file).unwrap().unwrap_err();
+        assert!(none.contains("no remote \"origin\""), "{none}");
+        let head = sides.host.head().unwrap();
+        sides.host.run(&["checkout", "-q", "--detach", &head], None, &[]).unwrap();
+        let detached = Upstream::of(&sides.host, &file).unwrap().unwrap_err();
+        assert!(detached.contains("no branch"), "{detached}");
+    }
+
+    #[test]
+    fn a_round_fast_forwards_to_the_remote_and_names_what_arrived() {
+        let sides = Sides::new();
+        let commit = sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel\n"))]);
+        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        assert_eq!(round.head, commit);
+        assert_eq!(round.arrived, std::slice::from_ref(&commit));
+        assert_eq!((round.rebased, round.pushed.as_ref()), (0, None));
+        assert_eq!(sides.host.head().unwrap(), commit);
+        let soul = sides.host.dir().join("bots/sentinel/SOUL.md");
+        assert_eq!(std::fs::read_to_string(soul).unwrap(), "# Sentinel\n");
+        let again = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        assert_eq!(again.from, again.head);
+        assert!(again.arrived.is_empty() && again.pushed.is_none());
+    }
+
+    #[test]
+    fn the_hosts_commit_reaches_the_remote_in_the_next_round() {
+        let sides = Sides::new();
+        let commit = sides.host_remembers("- a\n- b\n");
+        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        assert_eq!(round.pushed, Some(commit.clone()));
+        assert_eq!(sides.remote_main(), commit);
+    }
+
+    #[test]
+    fn lines_both_sides_added_are_kept_and_the_hosts_commit_goes_on_top() {
+        let sides = Sides::new();
+        let owners = sides.owner_pushes(&[
+            (MEMORY, Some("- a\n- the owner's\n")),
+            ("host.json", Some("{ \"name\": \"ops\", \"backends\": {} }")),
+        ]);
+        let mine = sides.host_remembers("- a\n- b\n");
+        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        assert_eq!(round.arrived, std::slice::from_ref(&owners));
+        assert_eq!(round.rebased, 1);
+        assert_eq!(round.pushed.as_ref(), Some(&round.head));
+        assert_eq!(sides.remote_main(), round.head);
+        let memory = sides.host.read(&round.head, MEMORY).unwrap().unwrap();
+        assert_eq!(memory, "- a\n- the owner's\n- b\n");
+        let parent = sides.host.resolve(&format!("{}^", round.head)).unwrap();
+        assert_eq!(parent, Some(owners));
+        let before = sides.host.info(&mine).unwrap();
+        assert_eq!(sides.host.info(&round.head).unwrap(), before);
+        let on_disk = std::fs::read_to_string(sides.host.dir().join(MEMORY)).unwrap();
+        assert_eq!(on_disk, memory);
+    }
+
+    #[test]
+    fn a_line_both_sides_changed_stops_the_sync_and_moves_nothing() {
+        let sides = Sides::new();
+        let before = sides.owner_pushes(&[(MEMORY, Some("- a, said the owner\n"))]);
+        let mine = sides.host_remembers("- a, said the host\n");
+        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let stop = round.stopped.clone().unwrap();
+        assert!(stop.commit.starts_with(short(&mine)), "{stop:?}");
+        let title = "\"memory(sentinel): remember in MEMORY.md\"";
+        assert!(stop.commit.ends_with(title), "{stop:?}");
+        assert!(stop.why.contains("same lines of bots/sentinel/MEMORY.md"), "{stop:?}");
+        assert_eq!(stop.local, std::slice::from_ref(&stop.commit));
+        assert_eq!((round.head.as_str(), round.pushed.as_ref()), (mine.as_str(), None));
+        assert!(round.arrived.is_empty());
+        assert_eq!(sides.host.head().unwrap(), mine);
+        assert_eq!(sides.remote_main(), before);
+        let taken = exchange(&sides.host, &sides.upstream(), true).unwrap();
+        assert_eq!(taken.head, before);
+        assert_eq!(taken.dropped, [mine]);
+        assert_eq!(taken.arrived, std::slice::from_ref(&before));
+        assert_eq!(taken.pushed, None);
+        assert_eq!(sides.host.head().unwrap(), before);
+    }
+
+    #[test]
+    fn a_commit_the_host_did_not_make_is_never_rebased() {
+        let sides = Sides::new();
+        sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel\n"))]);
+        let head = sides.host.head().unwrap();
+        let theirs = owner_commit(&sides.host, &head, &[(MEMORY, Some("- a\n- c\n"))]);
+        sides.host.move_head(&head, &theirs).unwrap();
+        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let stop = round.stopped.unwrap();
+        assert!(stop.why.contains("no memory commit of the host's"), "{stop:?}");
+        assert_eq!(sides.host.head().unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_remote_that_lost_the_branch_fails_the_round_and_moves_nothing() {
+        let sides = Sides::new();
+        sides.remote.run(&["update-ref", "-d", "refs/heads/main"], None, &[]).unwrap();
+        let head = sides.host_remembers("- a\n- b\n");
+        let round = exchange(&sides.host, &sides.upstream(), false);
+        assert!(round.is_err(), "{round:?}");
+        assert_eq!(sides.host.head().unwrap(), head);
+        assert_eq!(sides.remote.resolve("main").unwrap(), None);
+    }
+
+    #[test]
+    fn a_push_the_remote_refuses_is_reported_and_tried_again_next_round() {
+        let sides = Sides::new();
+        let hook = sides.remote.dir().join("hooks").join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho no thanks >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mine = sides.host_remembers("- a\n- b\n");
+        let round = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        assert_eq!(round.pushed, None);
+        assert!(round.push_failed.unwrap().contains("no thanks"));
+        std::fs::remove_file(&hook).unwrap();
+        let again = exchange(&sides.host, &sides.upstream(), false).unwrap();
+        assert_eq!(again.pushed, Some(mine));
+    }
+
+    #[test]
+    fn policy_files_are_the_named_ones_and_each_bots_bot_json() {
+        for path in ["host.json", "actions.json", "reads.json", "bots/sentinel/bot.json"] {
+            assert!(is_policy(path), "{path}");
+        }
+        for path in ["bots/sentinel/SOUL.md", "bots/bot.json", "bots//bot.json", "x/host.json"] {
+            assert!(!is_policy(path), "{path}");
+        }
+        for path in [MEMORY, "bots/sentinel/memory/disks.md"] {
+            assert!(is_memory(path), "{path}");
+        }
+        for path in ["bots/sentinel/SOUL.md", "bots/sentinel/memory/a/b.md", "MEMORY.md"] {
+            assert!(!is_memory(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_commit_that_changes_policy_is_an_event_with_its_author_and_diff_without_secrets() {
+        let sides = Sides::new();
+        let held = "hunter2-held-by-the-host";
+        let commit = sides.owner_pushes(&[
+            ("bots/sentinel/SOUL.md", Some("# Sentinel\n")),
+            (
+                "host.json",
+                Some(&format!(
+                    "{{ \"name\": \"ops\", \"note\": \"{held}\",\n  \
+                     \"token\": \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\" }}\n"
+                )),
+            ),
+        ]);
+        let quiet = sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel 2\n"))]);
+        let events = policy_events(&sides.owner, &[commit.clone(), quiet], &[held.into()]).unwrap();
+        let [event] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(event.id, format!("repo/policy/{commit}"));
+        assert_eq!(event.kind, "repo.policy_changed");
+        assert_eq!(event.actor, Some(json!({ "name": "owner", "email": "owner@example.invalid" })));
+        assert_eq!(event.title, format!("owner changed host.json in {}", short(&commit)));
+        assert_eq!(event.data, json!({ "commit": commit, "files": ["host.json"] }));
+        assert!(event.body.starts_with("owner\n\ndiff --git a/host.json"), "{}", event.body);
+        assert!(event.body.contains("\"note\": \"[secret]\""), "{}", event.body);
+        assert!(event.body.contains("+[left out: it looks like a GitHub token]"), "{}", event.body);
+        assert!(!event.body.contains("ghp_") && !event.body.contains(held), "{}", event.body);
+        assert!(!event.body.contains("SOUL"), "{}", event.body);
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----";
+        assert_eq!(redact(key, &[]), "[left out: it holds a private key]");
+        let long = "é".repeat(10);
+        assert!(clip(&long, 5).starts_with("éé\n[the diff goes on"));
+    }
+
+    fn round(stopped: Option<Stop>) -> Round {
+        Round {
+            from: "a".repeat(40),
+            head: "b".repeat(40),
+            arrived: vec!["b".repeat(40)],
+            stopped,
+            ..Round::default()
+        }
+    }
+
+    #[test]
+    fn a_stop_asks_the_owner_on_the_host_case_and_holds_the_sync_until_answered() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(held(conn).unwrap(), Hold::Free);
+        let stop = Stop {
+            commit: "1234567890ab memory(sentinel): remember in MEMORY.md".into(),
+            why: "it and the remote changed the same lines of bots/sentinel/MEMORY.md".into(),
+            local: vec!["1234567890ab memory(sentinel): remember in MEMORY.md".into()],
+        };
+        let mut stopped = round(Some(stop));
+        stopped.head = stopped.from.clone();
+        stopped.arrived.clear();
+        record(conn, &stopped, &[], 1_000).unwrap();
+        record(conn, &stopped, &[], 2_000).unwrap();
+        let case = cases::host_case(conn, 3_000).unwrap();
+        let ask = cases::open_host_ask(conn, case, HostPurpose::SyncStopped)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cases::open_asks(conn, case).unwrap(), [ask]);
+        assert_eq!(held(conn).unwrap(), Hold::Waiting);
+        let question: String = conn
+            .query_row("SELECT question FROM asks WHERE id = ?1", [ask], |row| row.get(0))
+            .unwrap();
+        let stopped_at = "Syncing the bots repo stopped at the commit 1234567890ab";
+        assert!(question.starts_with(stopped_at), "{question}");
+        let answer = cases::Answer::Option("B".into());
+        cases::answer_ask(conn, ask, &answer, "device:d_1", 4_000).unwrap();
+        assert_eq!(held(conn).unwrap(), Hold::TakeTheirs);
+        let mut taken = round(None);
+        taken.dropped = vec!["1234567890ab".into()];
+        record(conn, &taken, &[], 5_000).unwrap();
+        assert_eq!(held(conn).unwrap(), Hold::Free);
+        let logged: Vec<String> = conn
+            .prepare("SELECT type FROM log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|kind: &String| kind.starts_with("repo."))
+            .collect();
+        assert_eq!(logged, ["repo.sync_stopped", "repo.synced"]);
+    }
+
+    #[test]
+    fn an_answer_to_sync_again_frees_the_sync() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let stop = Stop {
+            commit: "c".into(),
+            why: "w".into(),
+            local: vec!["c".into()],
+        };
+        record(conn, &round(Some(stop)), &[], 1_000).unwrap();
+        let case = cases::host_case(conn, 1_000).unwrap();
+        let ask = cases::open_host_ask(conn, case, HostPurpose::SyncStopped)
+            .unwrap()
+            .unwrap();
+        let answer = cases::Answer::Option("A".into());
+        cases::answer_ask(conn, ask, &answer, "device:d_1", 2_000).unwrap();
+        assert_eq!(held(conn).unwrap(), Hold::Free);
+    }
+
+    #[test]
+    fn a_change_of_policy_lands_on_the_host_case_once() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let event = Event {
+            id: "repo/policy/abc".into(),
+            connector: String::new(),
+            kind: "repo.policy_changed".into(),
+            subject: "host:repo".into(),
+            actor: Some(json!({ "name": "owner", "email": "owner@example.invalid" })),
+            to: None,
+            occurred_at: rfc3339(0),
+            title: "owner changed host.json in abc".into(),
+            body: "diff".into(),
+            data: json!({ "commit": "abc", "files": ["host.json"] }),
+        };
+        record(conn, &round(None), std::slice::from_ref(&event), 1_000).unwrap();
+        record(conn, &round(None), &[event], 2_000).unwrap();
+        let case = cases::host_case(conn, 3_000).unwrap();
+        let entries: Vec<(String, String)> = conn
+            .prepare("SELECT kind, data FROM timeline WHERE case_id = ?1")
+            .unwrap()
+            .query_map([case], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let [(kind, data)] = &entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(kind, "event");
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(data["connector"], "host");
+        assert_eq!(data["kind"], "repo.policy_changed");
+        assert_eq!(data["origin"], "machine");
+    }
+
+    #[test]
+    fn a_commit_that_changes_memory_alone_needs_no_new_reading() {
+        let sides = Sides::new();
+        let serving = sides.host.head().unwrap();
+        sides.host_remembers("- a\n- b\n");
+        let reloaded = reload(&sides.host, Some(&serving), None).unwrap();
+        assert!(matches!(reloaded, Reloaded::Known));
+        sides.owner_pushes(&[("bots/sentinel/SOUL.md", Some("# Sentinel\n"))]);
+        exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let Reloaded::Accepted(repo) = reload(&sides.host, Some(&serving), None).unwrap() else {
+            panic!("a SOUL.md is more than memory");
+        };
+        assert_eq!(repo.commit, Some(sides.host.head().unwrap()));
+        let Reloaded::Accepted(_) = reload(&sides.host, None, None).unwrap() else {
+            panic!("with nothing served, HEAD is read");
+        };
+    }
+
+    #[test]
+    fn a_fix_that_puts_back_the_served_files_ends_the_refusal() {
+        let sides = Sides::new();
+        let good = sides.host.head().unwrap();
+        let bot = sides.host.read(&good, "bots/sentinel/bot.json").unwrap().unwrap();
+        sides.owner_pushes(&[("bots/sentinel/bot.json", Some("{ \"priorty\": 1 }"))]);
+        exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let Reloaded::Refused { commit: bad, .. } = reload(&sides.host, Some(&good), None).unwrap()
+        else {
+            panic!("the typo is refused");
+        };
+        sides.owner_pushes(&[("bots/sentinel/bot.json", Some(&bot))]);
+        exchange(&sides.host, &sides.upstream(), false).unwrap();
+        let Reloaded::Accepted(repo) = reload(&sides.host, Some(&good), Some(&bad)).unwrap() else {
+            panic!("the fix is read, though it matches what the host serves");
+        };
+        assert_eq!(repo.commit, Some(sides.host.head().unwrap()));
+    }
+
+    #[test]
+    fn a_refused_head_keeps_the_last_accepted_configuration_at_start() {
+        let sides = Sides::new();
+        let good = sides.host.head().unwrap();
+        let bad = owner_commit(&sides.host, &good, &[("host.json", Some("not json"))]);
+        sides.host.move_head(&good, &bad).unwrap();
+        let (repo, refused) = load_at_start(&sides.host, Some(&good)).unwrap();
+        assert_eq!(repo.commit.as_deref(), Some(good.as_str()));
+        let (commit, why) = refused.unwrap();
+        assert_eq!(commit, bad);
+        assert!(why.starts_with("parsing host.json"), "{why}");
+        assert!(load_at_start(&sides.host, None).is_err());
+        assert!(load_at_start(&sides.host, Some(&bad)).is_err());
+        let reloaded = reload(&sides.host, Some(&good), None).unwrap();
+        let Reloaded::Refused { commit, .. } = reloaded else {
+            panic!("HEAD is refused");
+        };
+        assert_eq!(commit, bad);
+        assert!(matches!(
+            reload(&sides.host, Some(&good), Some(&bad)).unwrap(),
+            Reloaded::Known
+        ));
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(accepted(conn).unwrap(), None);
+        accept(conn, &good, 1_000).unwrap();
+        assert_eq!(accepted(conn).unwrap(), Some(good.clone()));
+        refuse(conn, &bad, &good, "parsing host.json", 2_000).unwrap();
+        let case = cases::host_case(conn, 3_000).unwrap();
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM events WHERE external_id = ?1",
+                [format!("repo/refused/{bad}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(title.starts_with("The host keeps the configuration of"), "{title}");
+        let on_case: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM timeline WHERE case_id = ?1 AND kind = 'event'",
+                [case],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(on_case, 1);
+    }
+}

@@ -445,7 +445,8 @@ fn open_egress(_host: &Host, _prepared: &Prepared, _allowed: egress::Allowed) ->
     bail!("a wake's egress is a Unix socket, so wakes run on Linux only")
 }
 
-fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
+/// The host's secrets by name, from `dir`; no folder is no secrets.
+pub(crate) fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),

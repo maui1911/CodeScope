@@ -344,6 +344,22 @@ pub fn record_host_event(
     existing.ok_or_else(|| anyhow::anyhow!("host event {external_id} vanished"))
 }
 
+/// Stores an event the host reports about itself, such as a change of policy in the bots repo,
+/// and puts it on the host case; returns its id, or `None` when its `id` came before.
+pub fn record_on_host_case(conn: &Connection, event: &Event, now: Millis) -> Result<Option<i64>> {
+    let event = Event {
+        connector: HOST_CONNECTOR.to_string(),
+        ..event.clone()
+    };
+    let Some(id) = insert_event(conn, &event, Origin::Machine, now)? else {
+        return Ok(None);
+    };
+    let case = cases::host_case(conn, now)?;
+    let entry = timeline_entry(id, &event, Origin::Machine, false);
+    cases::timeline(conn, case, "event", entry, now)?;
+    Ok(Some(id))
+}
+
 /// The subject the CodeScope channel uses for messages on a case.
 pub fn codescope_subject(case: i64) -> String {
     format!("codescope:case/{}", case_ref(case))
