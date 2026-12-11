@@ -1,19 +1,23 @@
 //! A wake's door: the socket the host opens for one wake and mounts into that wake's sandbox only,
-//! where the hook asks about tool calls. Which door a question comes through says which wake asks;
-//! nothing in the question can claim another. See `docs/bots/agent-backends.md` §2.3.
+//! where the hook asks about tool calls and the MCP server runs host tools. Which door a question
+//! comes through says which wake asks; nothing in the question can claim another. See
+//! `docs/bots/agent-backends.md` §2.3 and §2.4.
 
+use std::collections::VecDeque;
 #[cfg(unix)]
 use std::sync::Arc;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::db::Db;
-use crate::hook::{Question, Verdict};
 use crate::policy::{Decision, HOST_TOOLS, Policy};
 use crate::reads::clip;
 use crate::store::{self, case_ref, wake_ref};
 use crate::time::Millis;
+use crate::tools::{self, Caller};
+use crate::wire::{Question, ToolResult, Verdict};
 
 /// How long the door may take to answer once it has the question; a later answer is a refusal,
 /// so the hook, which waits eight seconds from its start, never misses an `allow` it was sent.
@@ -26,9 +30,10 @@ const SUMMARY: usize = 300;
 const LOGGED_REASON: usize = 1_000;
 const LOGGED_NAME: usize = 100;
 const VERDICT_REASON: usize = 8_000;
+const PASSES_KEPT: usize = 16;
 
 /// The wake behind a door.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Wake {
     /// Row id; `w_<id>` outside.
     pub wake: i64,
@@ -38,17 +43,39 @@ pub struct Wake {
     pub bot: String,
     /// What the bot may do in it.
     pub policy: Policy,
+    passed: Mutex<VecDeque<Passed>>,
+}
+
+#[derive(Debug)]
+struct Passed {
+    tool: String,
+    input: Value,
+    call: Option<String>,
 }
 
 impl Wake {
-    /// Decides a question and records it in the log as `wake.tool`; a call the host cannot
-    /// record is refused.
+    /// A wake whose door has let no host tool through yet.
+    pub fn new(wake: i64, case: i64, bot: impl Into<String>, policy: Policy) -> Self {
+        Wake {
+            wake,
+            case,
+            bot: bot.into(),
+            policy,
+            passed: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Decides a hook's question and records it in the log as `wake.tool`; a call the host
+    /// cannot record is refused.
     pub async fn answer(&self, db: &Db, question: Question, now: Millis) -> Verdict {
         let Question::PreToolUse {
             tool_name,
             tool_input,
             tool_use_id,
-        } = question;
+        } = question
+        else {
+            return Verdict::deny("The hook asks only whether a tool call may run.");
+        };
         let mut verdict = match self.policy.decide(&tool_name, &tool_input) {
             Decision::Allow => Verdict {
                 allow: true,
@@ -65,10 +92,72 @@ impl Wake {
         if !verdict.allow {
             entry["reason"] = json!(clip(&self.policy.redact(&verdict.reason), LOGGED_REASON));
         }
-        if !self.record(db, entry, now).await {
+        if !self.record(db, "wake.tool", entry, now).await {
             verdict = Verdict::deny("The host could not record this call, so it is refused.");
         }
+        if verdict.allow && tool_name.starts_with(HOST_TOOLS) {
+            let mut passed = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
+            if passed.len() == PASSES_KEPT {
+                passed.pop_front();
+            }
+            passed.push_back(Passed {
+                tool: tool_name,
+                input: tool_input,
+                call: tool_use_id,
+            });
+        }
         verdict
+    }
+
+    /// Runs a host tool, once per call, and records it as `wake.host_tool`; a call the hook did
+    /// not let through first is refused.
+    pub async fn call(&self, db: &Db, name: String, arguments: Value, now: Millis) -> ToolResult {
+        let Some(call) = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments) else {
+            let refused = ToolResult::refused(
+                "This call did not pass the hook, so the host refuses it. Nothing was changed.",
+            );
+            let mut entry = self.entry(None);
+            entry["tool"] = json!(clip(&name, LOGGED_NAME));
+            entry["done"] = json!(false);
+            entry["reason"] = json!(refused.text);
+            self.record(db, "wake.host_tool", entry, now).await;
+            return refused;
+        };
+        let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
+        let ran = db
+            .write(move |tx| {
+                let caller = Caller {
+                    wake,
+                    case,
+                    bot: &bot,
+                };
+                tools::run(tx, caller, &name, &arguments, call.as_deref(), now)
+            })
+            .await;
+        ran.unwrap_or_else(|error| {
+            eprintln!(
+                "codescope-bots: a host tool of {}: {error:#}",
+                wake_ref(self.wake)
+            );
+            ToolResult::refused(
+                "The host could not carry out this call, so nothing was changed. Try again.",
+            )
+        })
+    }
+
+    fn take_pass(&self, tool: &str, input: &Value) -> Option<Option<String>> {
+        let mut passed = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = passed
+            .iter()
+            .position(|pass| pass.tool == tool && pass.input == *input)?;
+        passed.remove(at).map(|pass| pass.call)
+    }
+
+    #[cfg(unix)]
+    fn drop_pass(&self, call: Option<&str>) {
+        let Some(call) = call else { return };
+        let mut passed = self.passed.lock().unwrap_or_else(PoisonError::into_inner);
+        passed.retain(|pass| pass.call.as_deref() != Some(call));
     }
 
     /// Refuses a question the door could not read, and records the refusal.
@@ -77,7 +166,7 @@ impl Wake {
         let mut entry = self.entry(None);
         entry["allowed"] = json!(false);
         entry["reason"] = json!(reason);
-        self.record(db, entry, now).await;
+        self.record(db, "wake.tool", entry, now).await;
         Verdict::deny(reason)
     }
 
@@ -87,7 +176,7 @@ impl Wake {
         entry["allowed"] = json!(false);
         entry["undelivered"] = json!(true);
         entry["reason"] = json!(why);
-        self.record(db, entry, now).await;
+        self.record(db, "wake.tool", entry, now).await;
     }
 
     fn entry(&self, call: Option<&str>) -> Value {
@@ -97,11 +186,8 @@ impl Wake {
         })
     }
 
-    async fn record(&self, db: &Db, entry: Value, now: Millis) -> bool {
-        match db
-            .write(move |tx| store::log(tx, now, "wake.tool", entry))
-            .await
-        {
+    async fn record(&self, db: &Db, kind: &'static str, entry: Value, now: Millis) -> bool {
+        match db.write(move |tx| store::log(tx, now, kind, entry)).await {
             Ok(_) => true,
             Err(error) => {
                 eprintln!(
@@ -216,37 +302,38 @@ async fn serve_one(
 
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    let mut reader = BufReader::new(read.take(crate::hook::MAX_QUESTION + 1));
+    let mut reader = BufReader::new(read.take(crate::wire::MAX_QUESTION + 1));
     let arrived = tokio::time::timeout(QUESTION_WITHIN, reader.read_line(&mut line)).await;
     let started = tokio::time::Instant::now();
+    let question = match arrived {
+        Err(_) => Err("it did not arrive in time"),
+        Ok(Err(_)) => Err("it is not text"),
+        Ok(Ok(_)) if !line.ends_with('\n') => Err("it is cut off or too large"),
+        Ok(Ok(_)) => {
+            serde_json::from_str::<Question>(line.trim_end()).map_err(|_| "it is not a question")
+        }
+    };
     let mut call = None;
-    let mut verdict = match arrived {
-        Err(_) => {
-            wake.refuse_unread(&state.db, "it did not arrive in time", state.now())
-                .await
+    let mut verdict = match question {
+        Ok(Question::HostTool { name, arguments }) => {
+            let result = wake.call(&state.db, name, arguments, state.now()).await;
+            let mut answer = serde_json::to_vec(&result)?;
+            answer.push(b'\n');
+            write.write_all(&answer).await?;
+            write.shutdown().await?;
+            return Ok(());
         }
-        Ok(Err(_)) => {
-            wake.refuse_unread(&state.db, "it is not text", state.now())
-                .await
-        }
-        Ok(Ok(_)) if !line.ends_with('\n') => {
-            let why = "it is cut off or too large";
-            wake.refuse_unread(&state.db, why, state.now()).await
-        }
-        Ok(Ok(_)) => match serde_json::from_str::<Question>(line.trim_end()) {
-            Ok(question) => {
-                let Question::PreToolUse { tool_use_id, .. } = &question;
+        Ok(question @ Question::PreToolUse { .. }) => {
+            if let Question::PreToolUse { tool_use_id, .. } = &question {
                 call = tool_use_id.clone();
-                wake.answer(&state.db, question, state.now()).await
             }
-            Err(_) => {
-                wake.refuse_unread(&state.db, "it is not a question", state.now())
-                    .await
-            }
-        },
+            wake.answer(&state.db, question, state.now()).await
+        }
+        Err(why) => wake.refuse_unread(&state.db, why, state.now()).await,
     };
     if verdict.allow && started.elapsed() > ANSWER_WITHIN {
         let why = "the host decided too late, so the call is refused";
+        wake.drop_pass(call.as_deref());
         wake.record_undelivered(&state.db, call.as_deref(), why, state.now())
             .await;
         verdict = Verdict::deny(format!("{}. Try again.", capitalized(why)));
@@ -256,6 +343,7 @@ async fn serve_one(
     let sent = write.write_all(&answer).await;
     if verdict.allow && sent.is_err() {
         let why = "the hook was gone before the answer reached it";
+        wake.drop_pass(call.as_deref());
         wake.record_undelivered(&state.db, call.as_deref(), why, state.now())
             .await;
     }
@@ -291,12 +379,12 @@ mod tests {
         write_repo(&repo_dir);
         let repo = Repo::load(&repo_dir).unwrap();
         let db = Db::open(&dir.path().join("host.db")).unwrap();
-        let wake = Arc::new(Wake {
-            wake: 7,
-            case: 41,
-            bot: "sentinel".into(),
-            policy: Policy::new(&repo.bots["sentinel"], &repo, &[TOKEN.to_string()]),
-        });
+        let (case, wake) = db
+            .write(|tx| Ok(crate::tools::tests::case_and_wake(tx)))
+            .await
+            .unwrap();
+        let policy = Policy::new(&repo.bots["sentinel"], &repo, &[TOKEN.to_string()]);
+        let wake = Arc::new(Wake::new(wake, case, "sentinel", policy));
         let state = AppState::new(db, repo, Arc::new(|| 1_000));
         (dir, state, wake)
     }
@@ -330,14 +418,82 @@ mod tests {
         assert!(!refused.allow);
         let log = logged(&state.db).await;
         assert_eq!(log.len(), 2);
-        assert_eq!(log[0]["wake"], "w_7");
-        assert_eq!(log[0]["case"], "c_41");
+        assert_eq!(log[0]["wake"], wake_ref(wake.wake));
+        assert_eq!(log[0]["case"], case_ref(wake.case));
         assert_eq!(log[0]["what"], "ssh web-1 docker ps");
         assert_eq!(log[0]["allowed"], true);
         assert_eq!(log[1]["allowed"], false);
         assert_eq!(log[1]["what"], "rg -n -- [secret] /work");
         assert!(!log[1].to_string().contains(TOKEN));
         assert!(log[1]["reason"].as_str().unwrap().contains("secret"));
+    }
+
+    fn hook_asks(tool: &str, input: Value, call: &str) -> Question {
+        Question::PreToolUse {
+            tool_name: tool.into(),
+            tool_input: input,
+            tool_use_id: Some(call.into()),
+        }
+    }
+
+    async fn messages(db: &Db) -> i64 {
+        db.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM timeline WHERE kind = 'message'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_host_tool_runs_once_and_only_after_the_hook_let_it_through() {
+        let (_dir, state, wake) = setup().await;
+        let text = json!({ "text": "web-1 is out of memory" });
+        let early = wake.call(&state.db, "reply".into(), text.clone(), 1).await;
+        assert!(
+            early.is_error && early.text.contains("did not pass the hook"),
+            "{early:?}"
+        );
+        let pass = hook_asks("mcp__host__reply", text.clone(), "toolu_9");
+        assert!(wake.answer(&state.db, pass, 2).await.allow);
+        let other = json!({ "text": "something else" });
+        let swapped = wake.call(&state.db, "reply".into(), other, 3).await;
+        assert!(swapped.is_error, "{swapped:?}");
+        let done = wake.call(&state.db, "reply".into(), text.clone(), 4).await;
+        assert!(!done.is_error, "{done:?}");
+        let again = wake.call(&state.db, "reply".into(), text, 5).await;
+        assert!(again.is_error, "one pass is one call: {again:?}");
+        assert_eq!(messages(&state.db).await, 1);
+        let refused = hook_asks(
+            "mcp__host__reply",
+            json!({ "text": format!("token {TOKEN}") }),
+            "toolu_10",
+        );
+        assert!(!wake.answer(&state.db, refused, 6).await.allow);
+        let leaked = wake
+            .call(
+                &state.db,
+                "reply".into(),
+                json!({ "text": format!("token {TOKEN}") }),
+                7,
+            )
+            .await;
+        assert!(leaked.is_error, "a refused call leaves no pass: {leaked:?}");
+        let host_calls: Vec<Value> = state
+            .db
+            .read(|conn| store::log_after(conn, 0, 100))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "wake.host_tool")
+            .map(|e| e.data)
+            .collect();
+        let done: Vec<bool> = host_calls.iter().map(|e| e["done"] == true).collect();
+        assert_eq!(done, [false, false, true, false, false]);
+        assert_eq!(host_calls[2]["call"], "toolu_9");
     }
 
     #[tokio::test]
@@ -394,7 +550,7 @@ mod tests {
             tokio::task::spawn_blocking(move || {
                 let call = json!({ "tool_name": "Bash", "tool_input": { "command": command } });
                 crate::hook::pre_tool_use(&call.to_string(), |q| {
-                    crate::hook::ask_socket(&socket, q, crate::hook::DEADLINE)
+                    crate::wire::exchange(&socket, q, crate::hook::DEADLINE)
                 })
             })
         };
@@ -439,6 +595,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_mcp_server_runs_host_tools_through_the_door() {
+        let (dir, state, wake) = setup().await;
+        let socket = dir.path().join("host.sock");
+        let _door = open(&socket, state.clone(), wake).unwrap();
+        let text = json!({ "text": "web-1 is out of memory" });
+        let ask = |question: Question| {
+            let socket = socket.clone();
+            tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Duration::from_secs(5);
+                match &question {
+                    Question::PreToolUse { .. } => {
+                        let verdict: Verdict =
+                            crate::wire::exchange(&socket, &question, deadline).unwrap();
+                        ToolResult {
+                            text: verdict.reason,
+                            is_error: !verdict.allow,
+                        }
+                    }
+                    Question::HostTool { .. } => {
+                        crate::wire::exchange(&socket, &question, deadline).unwrap()
+                    }
+                }
+            })
+        };
+        let pass = hook_asks("mcp__host__reply", text.clone(), "toolu_1");
+        assert!(!ask(pass).await.unwrap().is_error);
+        let call = Question::HostTool {
+            name: "reply".into(),
+            arguments: text,
+        };
+        let result = ask(call).await.unwrap();
+        assert_eq!(
+            result,
+            ToolResult::done("Sent to the owner, on the case's timeline.")
+        );
+        assert_eq!(messages(&state.db).await, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     async fn closing_an_old_door_leaves_a_newer_one_at_the_same_path() {
         let (dir, state, wake) = setup().await;
         let socket = dir.path().join("host.sock");
@@ -461,7 +657,7 @@ mod tests {
             let call =
                 r#"{ "tool_name": "Bash", "tool_input": { "command": "ssh web-1 docker ps" } }"#;
             crate::hook::pre_tool_use(call, |q| {
-                crate::hook::ask_socket(&socket, q, std::time::Duration::from_millis(300))
+                crate::wire::exchange(&socket, q, std::time::Duration::from_millis(300))
             })
         })
         .await
@@ -495,7 +691,7 @@ mod tests {
         let started = Instant::now();
         let call = r#"{ "tool_name": "Bash", "tool_input": { "command": "ssh web-1 docker ps" } }"#;
         let printed = crate::hook::pre_tool_use(call, |q| {
-            crate::hook::ask_socket(&socket, q, Duration::from_millis(500))
+            crate::wire::exchange(&socket, q, Duration::from_millis(500))
         });
         assert!(
             printed.contains(r#""permissionDecision":"deny""#),

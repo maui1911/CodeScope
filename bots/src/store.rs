@@ -139,6 +139,19 @@ CREATE TABLE devices (
     revoked_at   INTEGER
 );
 "#,
+    r#"
+CREATE TABLE host_calls (
+    id        INTEGER PRIMARY KEY,
+    wake_id   INTEGER NOT NULL REFERENCES wakes (id),
+    call_id   TEXT,
+    tool      TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    result    TEXT NOT NULL,
+    is_error  INTEGER NOT NULL,
+    at        INTEGER NOT NULL,
+    UNIQUE (wake_id, call_id)
+);
+"#,
 ];
 
 /// The host's open database.
