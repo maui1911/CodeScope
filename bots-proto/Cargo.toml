@@ -1,0 +1,10 @@
+[package]
+name = "codescope-bots-proto"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "Types the bot host and CodeScope share: cases, asks, priorities. No runtime."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

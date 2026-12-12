@@ -1,0 +1,20 @@
+[package]
+name = "codescope-bots"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "The bot host: keeps bots, their connectors, cases and wakes. See docs/bots/."
+
+[[bin]]
+name = "codescope-bots"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+codescope-bots-proto = { path = "../bots-proto" }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

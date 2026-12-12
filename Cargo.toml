@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "terminal"]
+members = ["core", "terminal", "bots-proto", "bots"]
 exclude = ["vendor/gpui-terminal"]
 
 # Workspace dependencies — versions are pinned once here so the three

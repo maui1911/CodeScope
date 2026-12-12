@@ -1,0 +1,349 @@
+//! From event to case: who sent it, which bots it is for, which case takes it, and whether it
+//! wakes the bot. See `docs/bots/README.md` §5.1.
+
+use anyhow::{Result, bail};
+use codescope_bots_proto::{CaseKind, Event, Priority};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+use crate::cases::{self, NewCase};
+use crate::config::{CaseMode, Repo, Watch};
+use crate::origin::{self, Origin};
+use crate::store::{self, case_ref};
+use crate::time::{DAY, Millis};
+use crate::wakes;
+
+/// The connector name of events the host makes itself.
+const HOST_CONNECTOR: &str = "host";
+
+/// What became of an event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Routed {
+    /// The connector delivered it before; nothing changed.
+    Duplicate,
+    /// No bot took it; it is on the host case.
+    Unmatched {
+        /// The stored event.
+        event: i64,
+        /// The host case it was put on.
+        case: i64,
+    },
+    /// One or more bots took it.
+    Delivered {
+        /// The stored event.
+        event: i64,
+        /// What each bot did with it.
+        deliveries: Vec<Delivery>,
+    },
+}
+
+/// What one bot did with an event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivery {
+    /// The bot.
+    pub bot: String,
+    /// What happened to its case.
+    pub how: How,
+    /// The case that took the event; `None` when it was dropped.
+    pub case: Option<i64>,
+    /// The wake queued for it; `None` when dropped or held by an open ask.
+    pub wake: Option<i64>,
+}
+
+/// How an event found its case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// A new case.
+    Opened,
+    /// A case of the subject resolved within the watch's `reopen_within`.
+    Reopened,
+    /// The open case of the subject.
+    Joined,
+    /// An `attach` watch with no open case: the event is logged and goes no further.
+    Dropped,
+}
+
+struct Target<'a> {
+    bot: &'a str,
+    watch: Option<&'a Watch>,
+}
+
+/// Stores an event and routes it. `identity` is the kind of identity its connector reports
+/// (`None` for a connector without people). Refuses a subject that is not the connector's own.
+pub fn route(
+    conn: &Connection,
+    repo: &Repo,
+    event: &Event,
+    identity: Option<&str>,
+    now: Millis,
+) -> Result<Routed> {
+    let own = event
+        .subject
+        .strip_prefix(&event.connector)
+        .and_then(|s| s.strip_prefix(':'));
+    if event.connector.is_empty() || own.is_none_or(str::is_empty) {
+        bail!(
+            "subject {:?} does not belong to connector {:?}",
+            event.subject,
+            event.connector
+        );
+    }
+    if event.connector == HOST_CONNECTOR {
+        bail!("no connector may call itself {HOST_CONNECTOR:?}");
+    }
+    let origin = origin::resolve(&repo.owner, identity, event.actor.as_ref());
+    let Some(id) = insert_event(conn, event, origin, now)? else {
+        return Ok(Routed::Duplicate);
+    };
+    let targets = targets(conn, repo, event, origin)?;
+    if targets.is_empty() {
+        let case = cases::host_case(conn, now)?;
+        cases::timeline(
+            conn,
+            case,
+            "event",
+            timeline_entry(id, event, origin, true),
+            now,
+        )?;
+        return Ok(Routed::Unmatched { event: id, case });
+    }
+    let mut deliveries = Vec::new();
+    for target in targets {
+        deliveries.push(deliver(conn, repo, id, event, origin, &target, now)?);
+    }
+    Ok(Routed::Delivered {
+        event: id,
+        deliveries,
+    })
+}
+
+fn targets<'a>(
+    conn: &Connection,
+    repo: &'a Repo,
+    event: &Event,
+    origin: Origin,
+) -> Result<Vec<Target<'a>>> {
+    let bot = |name: &str| {
+        repo.bots
+            .get_key_value(name)
+            .map(|(bot, _)| Target { bot, watch: None })
+    };
+    if origin == Origin::Owner {
+        if let Some(to) = event.to.as_deref() {
+            return Ok(bot(to).into_iter().collect());
+        }
+        if let Some(holder) = cases::holder(conn, &event.subject)? {
+            return Ok(bot(&holder).into_iter().collect());
+        }
+    }
+    let watched: Vec<Target> = repo
+        .bots
+        .iter()
+        .filter_map(|(bot, config)| {
+            let watch = config
+                .watches
+                .iter()
+                .find(|w| w.matches(&event.connector, &event.kind))?;
+            Some(Target {
+                bot,
+                watch: Some(watch),
+            })
+        })
+        .collect();
+    if watched.is_empty()
+        && origin == Origin::Owner
+        && let Some(default) = repo.owner.default_bot.as_deref()
+    {
+        return Ok(bot(default).into_iter().collect());
+    }
+    Ok(watched)
+}
+
+fn deliver(
+    conn: &Connection,
+    repo: &Repo,
+    event_id: i64,
+    event: &Event,
+    origin: Origin,
+    target: &Target,
+    now: Millis,
+) -> Result<Delivery> {
+    let bot = target.bot;
+    let priority = match target.watch {
+        None => Priority::Urgent,
+        Some(watch) => watch.priority.unwrap_or(repo.bots[bot].config.priority),
+    };
+    let (mode, kind, window) = match target.watch {
+        None => (CaseMode::Open, CaseKind::Chat, DAY),
+        Some(watch) => (watch.case, watch.kind, watch.reopen_window()),
+    };
+    let (case, how) = if let Some(case) = cases::find_open(conn, bot, &event.subject)? {
+        (case, How::Joined)
+    } else {
+        let last = cases::last_resolved(conn, bot, &event.subject)?;
+        match (last, mode) {
+            (Some((case, at)), CaseMode::Open) if now - at < window => {
+                cases::reopen(conn, case, "router", now)?;
+                (case, How::Reopened)
+            }
+            (_, CaseMode::Attach) => {
+                store::log(
+                    conn,
+                    now,
+                    "event.dropped",
+                    json!({ "event": event_id, "bot": bot,
+                            "watch": target.watch.map(|w| w.id.as_str()),
+                            "subject": event.subject }),
+                )?;
+                return Ok(Delivery {
+                    bot: bot.to_string(),
+                    how: How::Dropped,
+                    case: None,
+                    wake: None,
+                });
+            }
+            (last, CaseMode::Open) => {
+                let title = case_title(event);
+                let case = cases::open(
+                    conn,
+                    &NewCase {
+                        bot,
+                        kind,
+                        title: &title,
+                        priority,
+                        subject: &event.subject,
+                        follows: last.map(|(case, _)| case),
+                    },
+                    now,
+                )?;
+                (case, How::Opened)
+            }
+        }
+    };
+    if origin == Origin::Outsider {
+        cases::taint(conn, case, now)?;
+    }
+    cases::raise_priority(conn, case, priority, now)?;
+    cases::timeline(
+        conn,
+        case,
+        "event",
+        timeline_entry(event_id, event, origin, false),
+        now,
+    )?;
+    let held = origin != Origin::Owner
+        && priority < Priority::Urgent
+        && !cases::open_asks(conn, case)?.is_empty();
+    let wake = wakes::enqueue(conn, case, bot, event_id, priority, held, now)?;
+    Ok(Delivery {
+        bot: bot.to_string(),
+        how,
+        case: Some(case),
+        wake,
+    })
+}
+
+fn case_title(event: &Event) -> String {
+    let source = if event.title.trim().is_empty() {
+        event
+            .body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(&event.kind)
+    } else {
+        event.title.trim()
+    };
+    let mut title: String = source.chars().take(100).collect();
+    if source.chars().count() > 100 {
+        title.push('…');
+    }
+    title
+}
+
+fn timeline_entry(id: i64, event: &Event, origin: Origin, unmatched: bool) -> Value {
+    json!({
+        "event": id, "connector": event.connector, "kind": event.kind,
+        "subject": event.subject, "title": event.title, "origin": origin.as_str(),
+        "unmatched": unmatched,
+    })
+}
+
+fn insert_event(
+    conn: &Connection,
+    event: &Event,
+    origin: Origin,
+    now: Millis,
+) -> Result<Option<i64>> {
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO events
+             (connector, external_id, kind, subject, origin, actor, to_bot, occurred_at,
+              received_at, title, body, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            event.connector,
+            event.id,
+            event.kind,
+            event.subject,
+            origin.as_str(),
+            event.actor.as_ref().map(Value::to_string),
+            event.to,
+            event.occurred_at,
+            now,
+            event.title,
+            event.body,
+            event.data.to_string(),
+        ],
+    )?;
+    if inserted == 0 {
+        return Ok(None);
+    }
+    let id = conn.last_insert_rowid();
+    store::log(
+        conn,
+        now,
+        "event.received",
+        json!({ "event": id, "connector": event.connector, "kind": event.kind,
+                "subject": event.subject, "origin": origin.as_str() }),
+    )?;
+    Ok(Some(id))
+}
+
+/// Stores an event the host makes itself, such as an answer to an ask; returns its id, the same
+/// one again for the same `external_id`.
+pub fn record_host_event(
+    conn: &Connection,
+    external_id: &str,
+    kind: &str,
+    subject: &str,
+    origin: Origin,
+    data: Value,
+    now: Millis,
+) -> Result<i64> {
+    let event = Event {
+        id: external_id.to_string(),
+        connector: HOST_CONNECTOR.to_string(),
+        kind: kind.to_string(),
+        subject: subject.to_string(),
+        actor: None,
+        to: None,
+        occurred_at: String::new(),
+        title: String::new(),
+        body: String::new(),
+        data,
+    };
+    if let Some(id) = insert_event(conn, &event, origin, now)? {
+        return Ok(id);
+    }
+    let existing = store::optional_i64(
+        conn,
+        "SELECT id FROM events WHERE connector = ?1 AND external_id = ?2",
+        params![HOST_CONNECTOR, external_id],
+    )?;
+    existing.ok_or_else(|| anyhow::anyhow!("host event {external_id} vanished"))
+}
+
+/// The subject the CodeScope channel uses for messages on a case.
+pub fn codescope_subject(case: i64) -> String {
+    format!("codescope:case/{}", case_ref(case))
+}
