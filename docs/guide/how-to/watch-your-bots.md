@@ -18,8 +18,8 @@ place of *OPS*. Each bot has a row with its initials, its name and a dot:
 | Blue | A wake of it runs now. |
 | Green | Nothing runs. |
 
-The first that holds wins: a paused bot with an open ask shows red. Click a bot to open the
-Control room.
+The first that holds wins: a paused bot with an open ask shows red. Click a bot to open its page;
+see [Chat with a bot and follow its cases](chat-with-a-bot.md).
 
 A line under the heading says when the bots aren't current:
 
@@ -37,8 +37,8 @@ Click *Control room* in the sidebar's footer, above *Board*. Its count is the op
 host. `Ctrl+Shift+I` and *Toggle Control room* in the command palette open and close it too, and
 a bell entry for an ask opens it. *← Back to workspace* goes back to your tabs.
 
-The Control room takes the place of the tabs, like the board and the Overview; opening one closes
-the others. The footer button shows once a host is paired. Without a host, the Control room
+The Control room takes the place of the tabs, like the board, the Overview and a bot's page;
+opening one closes the others. The footer button shows once a host is paired. Without a host, the Control room
 offers *Open Settings → Bot hosts*.
 
 While it shows, CodeScope reads a host's lists again once they are a minute old, so ages and
