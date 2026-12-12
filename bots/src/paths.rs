@@ -121,8 +121,18 @@ impl HostPaths {
         self.config_dir.join("secrets")
     }
 
-    /// The folder of one wake: its socket, its instructions, its MCP configuration and its
-    /// exported bot folder. It goes when the wake ends.
+    /// The private key of the servers' `bot-reader` account, a secret like the others.
+    pub fn reader_key_file(&self) -> PathBuf {
+        self.secrets_dir().join("bot-reader-key")
+    }
+
+    /// The host keys of the servers bots may read, as `ssh` takes them.
+    pub fn known_hosts_file(&self) -> PathBuf {
+        self.config_dir.join("known_hosts")
+    }
+
+    /// The folder of one wake: its sockets, its instructions, its MCP configuration, its SSH
+    /// files and its exported bot folder. It goes when the wake ends.
     pub fn wake_dir(&self, wake: &str) -> PathBuf {
         self.run_dir.join("wakes").join(wake)
     }
@@ -132,9 +142,10 @@ impl HostPaths {
         self.state_dir.join("work").join(case)
     }
 
-    /// The agent CLI's own folder for one bot: its sessions and transcripts.
-    pub fn agent_dir(&self, backend: &str, bot: &str) -> PathBuf {
-        self.state_dir.join("agents").join(backend).join(bot)
+    /// The agent CLI's own folder for one bot on one case: its session and transcript, which
+    /// no wake on another case sees.
+    pub fn agent_dir(&self, backend: &str, bot: &str, case: &str) -> PathBuf {
+        self.state_dir.join("agents").join(backend).join(bot).join(case)
     }
 
     /// Creates the folders the host writes to; on Unix only their owner may open them.
@@ -249,6 +260,17 @@ mod tests {
         for bad in ["0", "65536", "-1", "", "port"] {
             assert_eq!(parse_port(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn two_cases_of_a_bot_keep_their_agent_folders_apart() {
+        let paths = HostPaths::resolve(None, &roots());
+        let (one, two) = (
+            paths.agent_dir("claude", "sentinel", "c_1"),
+            paths.agent_dir("claude", "sentinel", "c_2"),
+        );
+        assert_ne!(one, two);
+        assert!(!one.starts_with(&two) && !two.starts_with(&one));
     }
 
     #[test]

@@ -419,14 +419,14 @@ fn host_in(value: &str, patterns: &[String], field: &str) -> std::result::Result
     if !is_host_name(value) {
         return Err("is not a host name in lower case".into());
     }
-    if patterns.iter().any(|pattern| glob(pattern, value)) {
+    if patterns.iter().any(|pattern| host_matches(pattern, value)) {
         Ok(())
     } else {
         Err(format!("is not in your {field}"))
     }
 }
 
-fn is_host_name(value: &str) -> bool {
+pub(crate) fn is_host_name(value: &str) -> bool {
     value.len() <= 253
         && value.split('.').all(|label| {
             let bytes = label.as_bytes();
@@ -456,15 +456,32 @@ fn check_url(value: &str, reach: &BotReach) -> std::result::Result<(), String> {
         return Err("names a user before the host".into());
     }
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
-        Some(_) => return Err("has a port that is not a number".into()),
+        Some((host, "443")) => host,
+        Some(_) => return Err("names a port other than 443, the one reach.http opens".into()),
         None => authority,
     };
     host_in(host, &reach.http, "reach.http")
 }
 
-/// `*` for any run of characters, `?` for one; the rest must be equal.
-pub fn glob(pattern: &str, text: &str) -> bool {
+/// Whether `host` matches `pattern` label by label, so a pattern names as many labels as the
+/// host: `*` stands for any run of characters within one label, `?` for one character.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let (pattern, host): (Vec<&str>, Vec<&str>) =
+        (pattern.split('.').collect(), host.split('.').collect());
+    pattern.len() == host.len() && pattern.iter().zip(&host).all(|(p, h)| glob(p, h))
+}
+
+/// Whether a bot's reach may hold `pattern`: a host name in lower case whose first label alone
+/// may hold `*` and `?`.
+pub fn is_host_pattern(pattern: &str) -> bool {
+    let (first, rest) = match pattern.split_once('.') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (pattern, None),
+    };
+    is_host_name(&first.replace(['*', '?'], "a")) && rest.is_none_or(is_host_name)
+}
+
+fn glob(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -655,13 +672,15 @@ mod tests {
     fn a_url_slot_takes_https_on_a_host_in_reach() {
         let check = |url: &str| Slot::Url.check(url, &reach());
         assert_eq!(check("https://api.example.com/health?x=1"), Ok(()));
-        assert_eq!(check("https://api.example.com:8443"), Ok(()));
+        assert_eq!(check("https://api.example.com:443/health"), Ok(()));
         for bad in [
             "http://api.example.com/",
             "https://example.org/",
             "https://evil.com/.example.com",
             "https://user@api.example.com/",
             "https://api.example.com:x/",
+            "https://api.example.com:8443/",
+            "https://a.b.example.com/",
             "https://api.example.com/{a,b}",
             "https://api.example.com/[1-9]",
             "https://API.example.com/",
@@ -708,17 +727,30 @@ mod tests {
     }
 
     #[test]
-    fn globs_match_a_whole_name() {
-        assert!(glob("web-*", "web-1"));
-        assert!(glob("web-*", "web-1.internal"));
-        assert!(glob("*.example.com", "a.b.example.com"));
-        assert!(glob("db-?", "db-1"));
-        assert!(!glob("web-*", "xweb-1"));
-        assert!(!glob("*.example.com", "example.com"));
-        assert!(!glob("db-?", "db-10"));
+    fn a_host_pattern_matches_a_whole_name_one_label_at_a_time() {
+        assert!(host_matches("web-*", "web-1"));
+        assert!(host_matches("web-*.internal", "web-1.internal"));
+        assert!(host_matches("*.example.com", "status.example.com"));
+        assert!(host_matches("db-?", "db-1"));
+        assert!(!host_matches("web-*", "web-1.internal"));
+        assert!(!host_matches("web-*", "web-x.attacker.example"));
+        assert!(!host_matches("*.example.com", "a.b.example.com"));
+        assert!(!host_matches("*.example.com", "example.com"));
+        assert!(!host_matches("web-*", "xweb-1"));
+        assert!(!host_matches("db-?", "db-10"));
         assert!(glob("*", "*a"));
         assert!(glob("a*", "a*b"));
         assert!(glob("*b", "?b"));
+    }
+
+    #[test]
+    fn a_reach_holds_wildcards_in_the_first_label_only() {
+        for good in ["web-*", "db-1", "*.example.com", "web-?.internal", "*"] {
+            assert!(is_host_pattern(good), "{good}");
+        }
+        for bad in ["web.*", "*.*", "a.*.example.com", "Web-*", "-*", "web-*.", "", "a b"] {
+            assert!(!is_host_pattern(bad), "{bad}");
+        }
     }
 
     fn load_one(argv: &str) -> std::result::Result<ReadTemplate, String> {

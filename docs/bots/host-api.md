@@ -145,6 +145,10 @@ The host sends every change as one message:
 | `wake.message_refused` | a wake's last message failed the checks a `reply` passes, so it was not sent: the wake, the case, the bot and why |
 | `wake.tool` | the hook asked about a tool call: the tool, the command or path, whether it ran, and why not; `undelivered` when an allow did not reach the hook |
 | `wake.host_tool` | a host tool ran or was refused: the tool, the call, whether it took effect, and why not |
+| `wake.egress_refused` | a wake's sandbox asked for a connection its bot may not make: the wake, the host name, the port and why (not in reach, or a name for this machine or its link); the first 20 of a wake |
+| `wake.egress_refused_more` | a wake's egress closed after refusing more than 20 connections: the wake and how many more |
+| `host.wakes_off` | the host runs no wake, and says why: not on Linux, an image it cannot use, or a docker it cannot reach; the wakes stay queued, and the host checks again every minute |
+| `host.wakes_on` | the host runs wakes again after a `host.wakes_off` |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |

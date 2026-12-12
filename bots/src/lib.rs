@@ -1,5 +1,15 @@
 //! The bot host: keeps bots, their connectors, cases and wakes. See `docs/bots/README.md`.
 
+/// What `--version` prints: the crate's version and a hash of the sources it was built from, so
+/// two builds of one commit say the same and builds of two commits do not.
+pub const VERSION: &str = concat!(
+    "codescope-bots ",
+    env!("CARGO_PKG_VERSION"),
+    " (build ",
+    env!("CODESCOPE_BOTS_BUILD"),
+    ")"
+);
+
 pub mod api;
 pub mod cases;
 pub mod claude;
@@ -7,7 +17,9 @@ pub mod config;
 pub mod ctl;
 pub mod db;
 pub mod devices;
+pub mod docker;
 pub mod door;
+pub mod egress;
 pub mod git;
 pub mod hook;
 pub mod instructions;
@@ -19,6 +31,7 @@ pub mod policy;
 pub mod reads;
 pub mod router;
 pub mod runner;
+pub mod sandbox;
 pub mod serve;
 pub mod store;
 pub mod stream;

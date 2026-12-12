@@ -20,6 +20,9 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"

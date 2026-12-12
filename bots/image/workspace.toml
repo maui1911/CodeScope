@@ -1,0 +1,10 @@
+[workspace]
+members = ["bots-proto", "bots"]
+resolver = "3"
+
+[workspace.dependencies]
+anyhow = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -52,14 +52,16 @@ pub enum WakeOutcome {
 ```
 
 `wake_dir` holds the instructions file, the MCP configuration and the
-wake's own socket; `wake_line` is the fixed line the backend starts
+wake's own sockets; `wake_line` is the fixed line the backend starts
 with. Outside text is only ever in the instructions file.
 
 As built, Phase 0 has one backend and no trait yet. `claude.rs` builds
 Claude Code's command line and environment and reads its stream;
 `runner.rs` prepares the wake's folders, opens its door, and starts the
-agent through a `Launcher`, the part that knows the sandbox. The trait
-above takes its shape when a second backend needs it.
+agent through a `Launcher`, the part that knows the sandbox: `docker.rs`
+runs it in a container per wake
+([security.md §5](security.md#5-the-sandbox)). The trait above takes its
+shape when a second backend needs it.
 
 What a backend must offer to be allowed to run bots:
 
@@ -96,6 +98,7 @@ claude -p
   --permission-mode dontAsk
   --allowedTools "mcp__host__*"
   --max-turns <limit>
+  --effort <level>                     # when bot.json names one
   "<the host's wake line>"
 ```
 
@@ -112,6 +115,7 @@ Why each one:
 | `--permission-mode dontAsk` | anything that would prompt is denied, so nothing depends on a person at a prompt |
 | `--allowedTools "mcp__host__*"` | only the host tools are pre-approved. Every other call runs only if the hook answers `allow` (§2.3) |
 | `--max-turns` | a ceiling on agentic turns per wake; wall-clock is the host's own watchdog (§2.6) |
+| `--effort` | `backend.effort` from `bot.json`, one of `low`, `medium`, `high`, `xhigh` and `max`; a wake of a bot that names another value fails, naming it |
 | the wake line | a fixed line of the host's (*wake 3 on case 41: two new events*). Outside text never goes here, so nothing in it can be read as an argument or an `@file` mention |
 
 `--bare` is deliberately **not** used, although the docs recommend it
@@ -129,40 +133,53 @@ every wake
 
 ```
 CLAUDE_CODE_OAUTH_TOKEN=<from the host's secret store>    # subscription mode
-ANTHROPIC_BASE_URL=http://egress:8080                      # api-key mode: the host's proxy
+ANTHROPIC_BASE_URL=<a gateway of the host's>             # api-key mode, not built
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
-CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>, mounted
-HTTPS_PROXY=http://egress:8080
+CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>/<case>
+HOME=/tmp                         # the sandbox's tmpfs
+HTTPS_PROXY=http://127.0.0.1:8080 # the relay to the wake's egress socket
+https_proxy=http://127.0.0.1:8080
 ```
 
 In `-p` mode an `ANTHROPIC_API_KEY` that is set always wins over the
 OAuth token, and `ANTHROPIC_AUTH_TOKEN` outranks both. The host builds
 the environment from nothing — it does not inherit its own — and sets
-exactly one credential.
+exactly one credential. The container adds only what the image sets,
+such as `PATH`, and its host name ([security.md §5](security.md#5-the-sandbox)).
 
 - **Subscription mode.** The token has to be in the CLI's environment:
   the terms forbid putting anything between a Claude.ai sign-in and
-  Anthropic (§3), so the host does not proxy it.
-  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips it from every command the
-  agent runs (**verify** that it covers `CLAUDE_CODE_OAUTH_TOKEN` on the
-  pinned version); the tool policy has no template that prints the
-  environment and no read of `/proc`; and the hook refuses any tool call
-  whose input contains the token.
+  Anthropic (§3), so the host does not proxy it; the egress carries the
+  CLI's TLS to the API as a tunnel and sees none of what it holds. The
+  commands the agent may run see the token too. Claude Code's
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` would strip it from them, but on
+  2.1.341 it does that by starting every command in a bubblewrap
+  sandbox of its own, which needs user namespaces a hardened container
+  does not have: with it set, no command runs, under Docker's seccomp
+  profile or without one, and the permission mode falls back to
+  `default`. The host leaves it unset. What keeps the token in is the
+  policy: the commands are the read templates, none of which prints the
+  environment; the file tools reach only `/bot` and `/work`, so nothing
+  reads `/proc`; and the hook refuses any tool call whose input contains
+  the token.
 - **API-key mode.** The key never enters the sandbox. The CLI talks to
-  the host's egress proxy as its gateway, with a token that is good for
-  this wake only, and the proxy adds the key on the way out — the
-  gateway setup Claude Code documents for organisations that keep their
-  keys central.
+  a gateway of the host's, with a token that is good for this wake
+  only, and the gateway adds the key on the way out — the gateway setup
+  Claude Code documents for organisations that keep their keys central.
+  The relay on `127.0.0.1:8080` only tunnels `CONNECT`, end to end, so
+  that gateway needs a way into the sandbox of its own that speaks
+  plain HTTP; Phase 0 builds subscription mode only.
 - **Auto memory off.** The bot's memory is the host's; the CLI's own
   auto memory would load notes the host never checked.
 - **Nonessential traffic off.** No telemetry, error reports or update
   checks, so the egress proxy has only the API to allow.
 
-`CLAUDE_CONFIG_DIR` is per bot, so sessions, transcripts and any
-user-level settings are the bot's alone. The bot cannot write there —
+`CLAUDE_CONFIG_DIR` is per bot and case, so a session, its transcript
+and any user-level settings are that case's alone: a wake on one case
+cannot read or rewrite what another case's session will load, even
+past the hook. The bot cannot write there —
 its writes are limited to `/work` — but the CLI loads more from it than
 settings: `CLAUDE.md`, `rules/`, agents, commands, skills, output
 styles, plugins, `settings.local.json`. Before every wake the host
@@ -231,9 +248,9 @@ default. Failing closed takes three things:
 - `--allowedTools` pre-approves only the host tools, so a call the hook
   did not allow is not let through by a rule. `dontAsk` alone would not
   be enough: it still runs file reads and read-only Bash commands.
-  **Verify** that a hook's `allow` runs a tool that `dontAsk` would
-  otherwise deny; if it does not, `Read`, `Write`, `Edit` and `Bash` go
-  back on the list and the hook, failing closed, guards them alone
+  A hook's `allow` does run a tool that `dontAsk` would otherwise deny:
+  in the runtime image, 2.1.341 ran a `Bash` call the hook allowed,
+  with only `mcp__host__*` on the list
   ([README §10](README.md#10-open-questions), question 6).
 
 The staller stub ([security.md §8](security.md#8-adversarial-tests))
@@ -242,8 +259,10 @@ tests all three.
 A call a `PreToolUse` hook blocked stays blocked even where a permission
 rule would allow it — the documentation guarantees that for hooks from
 managed settings, which is the other reason the hook lives there.
-`allowManagedHooksOnly` keeps every other hook out of a wake (**verify**
-the key's name on the pinned version).
+In the runtime image, a `Bash` call that `--allowedTools Bash`
+pre-approved was refused when the managed hook could not reach the
+host. `allowManagedHooksOnly` keeps every other hook out of a wake; the
+key is in 2.1.341, though no test has yet put a second hook next to it.
 
 Asking a person is **not** done through the hook. The ways for a host
 to pause a `-p` run at a tool call — a `defer` decision, or
@@ -394,11 +413,13 @@ search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
 
 ### 2.7 Versions
 
-The bot runtime image pins one Claude Code version, 2.1.295 or later
-(§2.3). The host checks `claude --version` and the `init` event's
-capabilities at start and refuses to run wakes on a version it was not
-built for. Upgrading is a change to the image tag in the bots repo, so
-it is reviewed like any other change to what bots are.
+The bot runtime image pins one Claude Code version, 2.1.341, which is
+2.1.295 or later (§2.3). The host runs `claude --version` in the image
+at start and runs no wake on a version it was not built for; a wake
+whose `init` does not list the host's MCP server as connected fails
+(§2.5). Upgrading is a new host version and a new image, and a change to
+the image in `host.json` when the bots repo names one, so it is
+reviewed like any other change to what bots are.
 
 ## 3. Authentication and the subscription
 

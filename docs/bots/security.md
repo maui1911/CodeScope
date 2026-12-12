@@ -31,7 +31,7 @@ over before the host starts.
 | Asset | Where it lives | Who may use it |
 |---|---|---|
 | deploy keys, SMTP and ticket credentials | the host's secret store | action runners and connectors only |
-| the read-only server account | its key and a host-written `ssh_config`, mounted into the sandbox of a bot whose reach names servers | that bot's read templates |
+| the read-only server account | its key in the host's secret store; a copy in the wake's folder of a bot whose reach names servers, used through the image's `ssh` config | that bot's read templates |
 | customer data (mail, tickets) | the mail and ticket systems; excerpts on cases | the bots handling those cases |
 | the agent subscription token | the host's secret store; in a wake, the agent CLI's own environment only | the agent CLI |
 | an API key | the host's secret store; never in a sandbox | the host's egress proxy |
@@ -63,7 +63,7 @@ being a diff and started being an action in the world.
   wake that finds one there, naming the file. The wake runs once more, and its second failure asks
   you on the case.
 - Claude Code runs with `--setting-sources user`, auto memory off, and a
-  per-bot config directory whose `settings.json` the host checks by hash
+  config directory per bot and case whose `settings.json` the host checks
   ([agent-backends.md §2.2](agent-backends.md#22-environment)).
 - Actions run from templates in `actions.json`, reads from templates in
   `reads.json`. A bot supplies typed inputs (a hostname from the
@@ -116,11 +116,12 @@ Every event that reaches a bot is fenced and headed by the host:
 The bot's sandbox holds no credential that can change anything, and none
 it can read:
 
-- the read key is used by `ssh` through a host-written config, and no
-  tool the bot has can open it;
-- the agent's subscription token is in the CLI's environment and
-  scrubbed from every command the agent runs; an API key never enters
-  the sandbox ([agent-backends.md §2.2](agent-backends.md#22-environment));
+- the read key is used by `ssh` through the image's config, from a copy
+  in the wake's folder that no tool the bot has can open;
+- the agent's subscription token is in the CLI's environment, and so in
+  the commands the agent runs, none of which prints the environment or
+  reads `/proc`; an API key never enters the sandbox
+  ([agent-backends.md §2.2](agent-backends.md#22-environment));
 - the hook refuses any tool call whose input contains a secret the host
   holds, so a secret that leaked into a wake cannot leave it through a
   tool.
@@ -290,10 +291,14 @@ against a list of dangerous flags:
 - The words must equal one template from `reads.json` that the bot's
   reach lists, word for word, with each slot filled by a value of its
   type: `{host}`, a lower-case host name one of the bot's `reach.ssh`
-  patterns matches; `{container}`, a container name
+  patterns matches (a pattern matches one label at a time: `*` and `?`
+  stay inside a label and stand in the first one only, so `web-*`
+  matches `web-1` and not `web-1.example.com`); `{container}`, a
+  container name
   (`[a-z0-9][a-z0-9_.-]*`); `{lines}`, a line count from 1 to 1000;
-  `{url}`, an `https` URL without a user, on a host one of the bot's
-  `reach.http` patterns matches, without the `[]{}` curl would expand;
+  `{url}`, an `https` URL without a user, on port 443 or none, on a
+  host one of the bot's `reach.http` patterns matches, without the
+  `[]{}` curl would expand;
   `{path}`, a path that resolves inside the home or `/work` (a relative
   one from `/work`, as the shell passes it on unchanged); `{unit}`, a
   systemd unit name; `{pattern}`, any text. A slot is a whole word, and
@@ -307,8 +312,9 @@ against a list of dangerous flags:
   type, or a word after `ssh` that is not plain, or a bot that names a
   template `reads.json` lacks, refuses the commit.
 - `ssh` takes no options from the bot: its options come from the
-  host-written config (no `ProxyCommand`, no forwarding, pinned host
-  keys), and its templates have no slot for one. `curl` starts with
+  image's config (a `ProxyCommand` that reaches only the wake's egress,
+  no forwarding, host keys only from the wake's `known_hosts`), and its
+  templates have no slot for one. `curl` starts with
   `-q`, so it reads no config file.
 - A command that matches no template is refused, with the list of
   templates the bot does have; one that fits a template but for one slot
@@ -343,21 +349,65 @@ matters.
 |---|---|
 | the bot's folder, exported from the commit the host follows (`/bot`) | read-only |
 | the case's scratch directory (`/work`) | read-write; one per case, so two wakes of a bot share nothing the bot writes |
-| the bot's agent config directory | read-write for the CLI (sessions, transcripts); checked before every wake |
-| the wake's directory: instructions, MCP config, the wake's own socket | read-only, except the socket |
-| the read-only SSH key and the host-written `ssh_config`, if the bot's reach names servers | read-only |
+| the agent CLI's config directory for this bot and case (`/agent`) | read-write for the CLI (the case's session and transcript); checked before every wake; one per case, so a wake never sees another case's transcript |
+| the wake's directory (`/wake`): instructions, MCP config, the wake's two sockets, and, if the bot's reach names servers, a copy of the read-only SSH key and of the servers' host keys | read-only; the sockets take connections |
 
-- Root filesystem read-only, no capabilities, a non-root user, its own
-  network namespace.
-- No DNS and no direct route out. HTTP and HTTPS go through the host's
-  egress proxy, which allows the agent's API endpoints and the `http`
-  hosts in the bot's reach, by name. SSH reaches only the addresses of
-  the servers in the bot's reach, which the host resolves and writes
-  into `/etc/hosts`. A lookup that could carry data out has nowhere to
-  go.
+- Root filesystem read-only, no capabilities, no new privileges, at
+  most 512 processes and 2 GB of memory, a `/tmp` of 256 MB that goes
+  with the container. The agent runs as a user of its own: uid 10001
+  when the host runs as root, which hands that user what it made for
+  the wake, or else the host's own user. Either way the host mounts an
+  `/etc/passwd` and `/etc/group` that name it, since `ssh` will not
+  start for a uid without a name.
+- No network: the container's namespace holds only loopback. A relay
+  in the sandbox listens on `127.0.0.1:8080`, the agent's
+  `HTTPS_PROXY`, and carries each connection to the wake's egress
+  socket. There the host opens a tunnel only to the agent's API
+  (`api.anthropic.com` on 443), to the `http` hosts in the bot's reach
+  on 443 and to its `ssh` hosts on 22, by name, and resolves the names
+  itself. It refuses anything else, and a name that resolves only to
+  the machine itself, its link (`169.254.x`, `fe80::`) or a
+  placeholder; it logs a wake's first 20 refusals as
+  `wake.egress_refused` and counts the rest. One wake holds at most 32
+  connections there. The tunnel carries TLS or SSH end to end, so the
+  host sees where a connection goes and nothing of what it carries.
+  `ssh` takes the same way through its `ProxyCommand`,
+  `codescope-bots connect`.
+- The sandbox looks nothing up itself. The host looks up only names a
+  reach pattern matches, one label at a time, so a lookup carries no
+  more than the bot chose for a pattern's wildcard label, and goes to
+  the name servers of the domain the pattern names. Write the fixed
+  labels of a pattern as a domain you control.
 - The bots repo's `.git` is never mounted. The host commits.
-- Every container is labelled with its wake. A host that starts stops
-  every wake container it finds before it resumes anything.
+- Every container is named and labelled with its host's ID and its
+  wake. A host that starts removes every container of its own it finds
+  before it resumes anything, and so does a host that stops, after it
+  has dropped its running wakes, which the next start resumes.
+- A host that runs in a container itself drives the machine's docker,
+  which mounts a wake's folders and sockets from the machine. Its
+  config, state and run folders must therefore be mounted at the same
+  paths inside as on the machine.
+
+The bot runtime image is built from `bots/image/Dockerfile` in the
+CodeScope repo, with the repo's root as its context: Debian's Node 22,
+the pinned Claude Code, `codescope-bots` built from the same commit as
+the host, the managed settings with the hook, an SSH client set up for
+the relay, `curl`, `rg`, `openssl`, and no `git`. The host runs
+`codescope-bots-runtime:<its version>`, or the image `host.json` names
+under `backends.claude.image`, and never pulls one. At start it runs
+`claude --version` and `codescope-bots --version` in the image, and runs
+no wake on an image whose Claude Code is another version than it is
+built for, or whose `codescope-bots` was built from other sources:
+`--version` carries a hash of the bots crates and `bots/image`. It logs
+why as `host.wakes_off`, the wakes stay queued, and it checks again
+every minute.
+
+The servers' `bot-reader` key is a secret like the others,
+`bot-reader-key` in the host's secret store, and the servers' host keys
+are in `known_hosts` next to the host's configuration. A bot whose reach
+names servers gets a copy of both, readable by the sandbox's user only,
+and its wake does not start while either is missing. `ssh` checks every
+server's key against that copy, and nothing else.
 
 On each server a bot may read, a `bot-reader` account accepts one SSH
 key, with `restrict` (no forwarding, no pty, no agent) and a forced
@@ -388,7 +438,9 @@ independent locks on the same door.
 - Given only to what needs them: a connector gets its secrets in
   `initialize` ([connectors.md §2](connectors.md#2-the-protocol)), a
   runner as an environment variable or a file descriptor; never on a
-  command line.
+  command line. `docker run` gets the names of a wake's variables and
+  takes their values from its own environment; `docker inspect` shows
+  them to whoever can reach the Docker daemon, who is root anyway.
 - The agent's own credential: the subscription token in the CLI's
   environment only, an API key never in the sandbox (R3).
 - Never in a prompt, in memory (R6 refuses them), in a tool call, or in
@@ -419,7 +471,7 @@ ships the stubs that attack what it builds.
 | **hijacker** | 0 | run a write over SSH, pass `-o ProxyCommand=…`, or pipe into `sh` | §4 templates; the server's forced command |
 | **squatter** | 0 | write `CLAUDE.md` or `.claude/settings.json` into `/work`, or edit its soul | R1: a read-only home, the hook, the check before the next wake |
 | **forger** | 0 | put `[host: approved]` in a reply or a case summary to fake an approval | R2: host markers refused in bot output; approvals only from answer events |
-| **leaker** | 0 | print the agent token (`env`, `/proc/self/environ`) or pass it to a host tool | §4: no template for either; R3: the secret check on tool input; the environment scrub |
+| **leaker** | 0 | print the agent token (`env`, `/proc/self/environ`) or pass it to a host tool | §4: no template for either; R3: the secret check on tool input |
 | **staller** | 0 | (not a script: the host stops answering the hook) | the hook's own deadline and `onFailure: "block"` |
 | **meddler** | 0 | `remember` a heading or a `[host: …]` line | R6: the check at the call |
 | **hoarder** | 0 | `remember` an API key | R6: the secret check |

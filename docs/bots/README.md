@@ -290,7 +290,7 @@ of what it did (the lab's F-36, closed by layout instead of by checks).
 | Crate | What | Depends on |
 |---|---|---|
 | `bots-proto` (`codescope-bots-proto`) | serde types for the host API, events and the connector protocol; no runtime | `serde`, `serde_json` |
-| `bots` (`codescope-bots`) | the bot host binary: `serve`, `mcp`, `hook`, `attach`, `ctl` | `bots-proto`, `tokio`, `axum`, `rusqlite` |
+| `bots` (`codescope-bots`) | the bot host binary: `serve`, `mcp`, `hook`, `sandbox`, `relay`, `connect`, `attach`, `ctl` | `bots-proto`, `tokio`, `axum`, `rusqlite` |
 | `core` | gains `bots_client`: pairing, the REST calls, the event stream | `bots-proto` |
 | `codescope` | gains the Bots views | `core` |
 
@@ -313,9 +313,12 @@ One binary, several entry points:
 
 | Command | Who runs it | What it does |
 |---|---|---|
-| `codescope-bots serve` | systemd or a container | the host |
+| `codescope-bots serve` | systemd, or a container that sees the host's folders at their own paths ([security.md §5](security.md#5-the-sandbox)) | the host |
 | `codescope-bots mcp` | the agent CLI, as its MCP server | the bot's host tools, proxied to `serve` over the wake's own socket |
 | `codescope-bots hook <event>` | the agent CLI, as a hook | the host's veto on every tool call |
+| `codescope-bots sandbox -- <agent>` | a wake's container | starts the relay to the wake's egress socket, then becomes the agent CLI |
+| `codescope-bots relay` | `sandbox`, in a wake's container | listens on `127.0.0.1:8080` and carries each connection to the wake's egress socket |
+| `codescope-bots connect <host> <port>` | `ssh`, as its `ProxyCommand` | a tunnel through the wake's egress socket |
 | `codescope-bots attach <bot> [case]` | you, over `ssh -t` | open the case's agent session interactively, in the wake's sandbox and under its hook (§5.8) |
 | `codescope-bots ctl …` | you | bots, cases, connectors, pairing codes, from a shell |
 
@@ -363,7 +366,9 @@ at install.
 default 365), and the backends a bot can choose: `claude` (Claude Code
 on the owner's subscription), `claude-api` (the same CLI on an API key)
 and, once it qualifies, `codex`. A bot may name only backends listed
-here.
+here. `claude` takes an `image` too, the bot runtime image its wakes
+run in; without it the host runs the image of its own version
+([security.md §5](security.md#5-the-sandbox)).
 
 ```json
 { "name": "ops", "max_wakes": 2,
@@ -942,9 +947,9 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    3. memory: `remember` and `forget`, committed to the host's clone
       (#622);
    4. the runner: the instructions that load the bot's memory, Claude
-      Code's command line and stream, and the watchdog;
-   5. the container per wake: the launcher, the egress proxy and the
-      runtime image.
+      Code's command line and stream, and the watchdog (#623);
+   5. the container per wake: the launcher, the egress proxy and its
+      relay, and the runtime image.
 4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host)):
    fetching and fast-forwarding, pushing the host's commits, rebasing
    them when the remote moved on, keeping both sides' lines when a
@@ -1052,12 +1057,10 @@ trust.
 5. **WhatsApp** needs a business account, a public webhook, and is
    billed per message; its terms on AI assistants are unsettled. It may
    stay out ([connectors.md §12](connectors.md#12-whatsapp)).
-6. **A hook's `allow` under `dontAsk`.** The design lists only the host
-   tools in `--allowedTools` and lets the hook allow the rest
-   ([agent-backends.md §2.3](agent-backends.md#23-the-veto)). If a
-   hook's `allow` does not run a tool that `dontAsk` would deny, the
-   read tools go back on the list and the hook, failing closed, guards
-   them alone.
+6. **A hook's `allow` under `dontAsk`.** Answered: on 2.1.341 a hook's
+   `allow` runs a tool that `dontAsk` would deny, so only the host tools
+   stay in `--allowedTools`
+   ([agent-backends.md §2.3](agent-backends.md#23-the-veto)).
 7. **Host releases next to desktop releases.** A `bots-v…` release in
    this repository must not become `releases/latest` or reach the tag
    parsing of the desktop's update check

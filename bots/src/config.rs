@@ -423,6 +423,15 @@ impl Repo {
                         "bots/{id}/bot.json: reach.reads names {missing:?}, which reads.json lacks"
                     );
                 }
+                let reach = &bot.config.reach;
+                for (field, patterns) in [("ssh", &reach.ssh), ("http", &reach.http)] {
+                    if let Some(bad) = patterns.iter().find(|p| !reads::is_host_pattern(p)) {
+                        bail!(
+                            "bots/{id}/bot.json: reach.{field} holds {bad:?}; a host pattern is a \
+                             lowercase name whose first label alone may hold * or ?"
+                        );
+                    }
+                }
                 bots.insert(id, bot);
             }
         }
@@ -752,6 +761,18 @@ pub(crate) mod tests {
             .unwrap()
         });
         assert!(error.contains("starts with a slot"), "{error}");
+    }
+
+    #[test]
+    fn a_reach_pattern_holds_wildcards_in_its_first_label_only() {
+        let error = load_error(|root| {
+            let bot = root.join("bots/sentinel/bot.json");
+            let text = fs::read_to_string(&bot)
+                .unwrap()
+                .replace(r#""web-*""#, r#""web.*""#);
+            fs::write(bot, text).unwrap();
+        });
+        assert!(error.contains(r#"reach.ssh holds "web.*""#), "{error}");
     }
 
     #[test]
