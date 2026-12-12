@@ -12,7 +12,7 @@ use codescope_core::bot_stream;
 use codescope_core::time::parse_iso8601_secs;
 use gpui::{AppContext as _, Context};
 
-use crate::app::AppShell;
+use crate::app::{AppShell, ToastKind};
 use crate::notifications::{NotificationKind, NotificationTarget};
 use crate::sidebar::{BotDot, BotsSidebar, SidebarBot, SidebarHost};
 
@@ -425,6 +425,7 @@ impl AppShell {
         live.reading = false;
         live.read_at = Some(Instant::now());
         let mut asked = Vec::new();
+        let mut refused = Vec::new();
         match read {
             Ok(lists) => {
                 let before = live.lists.as_ref().map(|before| before.asks.as_slice());
@@ -432,7 +433,16 @@ impl AppShell {
                     .into_iter()
                     .map(|ask| (ask.asker.clone(), ask.question.clone()))
                     .collect();
-                live.answering.retain(|ask, _| lists.asks.iter().any(|open| open.id == *ask));
+                let open = |ask: &String| lists.asks.iter().any(|open| open.id == *ask);
+                refused = live
+                    .answering
+                    .iter()
+                    .filter_map(|(ask, state)| match state {
+                        Answering::Failed(why) if !open(ask) => Some(why.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                live.answering.retain(|ask, _| open(ask));
                 live.read_while_down = matches!(live.link, Link::Down(_));
                 live.lists = Some(lists);
                 live.error = None;
@@ -454,6 +464,9 @@ impl AppShell {
         }
         let again = std::mem::take(&mut live.read_again);
         self.ring_asks(entries, toast, cx);
+        for why in refused {
+            self.push_toast(ToastKind::Err, "The answer didn't go through", Some(why.into()), cx);
+        }
         if again {
             self.read_lists(follow, cx);
         }
