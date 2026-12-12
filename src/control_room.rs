@@ -1,0 +1,631 @@
+//! The Control room (`docs/bots/README.md` §6): what needs you across the bots of every paired
+//! host, their open cases, and how each host and its connectors stand. It takes the work-area
+//! slot, like the Overview and the board.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use codescope_bots_proto::api::{AskView, CaseView, ConnectorView};
+use codescope_bots_proto::{CaseKind, CaseStatus, Priority};
+use codescope_core::Theme;
+use codescope_core::time::{secs_since, span};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
+};
+
+use crate::app::AppShell;
+use crate::bots::{Answering, Link, LiveHost, initials, needs_you};
+use crate::dialogs::settings::SettingsSection;
+use crate::theme;
+
+fn open_cases(hosts: &[LiveHost]) -> Vec<(&LiveHost, &CaseView)> {
+    let mut cases: Vec<(&LiveHost, &CaseView)> = hosts
+        .iter()
+        .filter_map(|live| live.lists.as_ref().map(|lists| (live, lists)))
+        .flat_map(|(live, lists)| lists.cases.iter().map(move |case| (live, case)))
+        .filter(|(_, case)| case.kind != CaseKind::Host || case.status == CaseStatus::NeedsYou)
+        .collect();
+    cases.sort_by(|(_, a), (_, b)| {
+        let needs = |case: &CaseView| case.status == CaseStatus::NeedsYou;
+        needs(b)
+            .cmp(&needs(a))
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    cases
+}
+
+fn age(at: &str, now: f64) -> String {
+    match secs_since(at, now) {
+        Some(secs) if secs < 60.0 => "now".to_string(),
+        Some(secs) => span(secs),
+        None => String::new(),
+    }
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
+}
+
+fn label(text: impl Into<SharedString>, count: Option<usize>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(6.0))
+        .pb(px(8.0))
+        .text_size(px(10.0))
+        .font(theme::font_mono())
+        .text_color(theme::text_faint())
+        .child(text.into())
+        .children(count.map(|count| SharedString::from(count.to_string())))
+}
+
+fn badge(name: &str, theme: &Arc<Theme>) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px(px(3.0))
+        .rounded(px(3.0))
+        .bg(theme::frost_10(theme))
+        .text_size(px(9.0))
+        .font(theme::font_mono())
+        .text_color(theme::ink_dim(theme))
+        .child(SharedString::from(initials(name)))
+}
+
+fn chip(text: &'static str, color: Hsla) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(1.0))
+        .border_1()
+        .border_color(color)
+        .rounded(px(3.0))
+        .text_size(px(9.0))
+        .font(theme::font_mono())
+        .text_color(color)
+        .child(text)
+}
+
+fn quiet_line(text: impl Into<SharedString>, color: Hsla) -> gpui::Div {
+    div().text_size(px(12.0)).text_color(color).font(theme::font_sans()).child(text.into())
+}
+
+fn column(id: &'static str, theme: &Arc<Theme>) -> gpui::Stateful<gpui::Div> {
+    let mut column = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(16.0))
+        .min_w(px(0.0))
+        .overflow_y_scroll()
+        .border_r_1()
+        .border_color(theme::divider(theme));
+    column.style().min_size.height = Some(gpui::Length::Definite(px(0.0).into()));
+    column
+}
+
+impl AppShell {
+    /// The Control room, in the work-area slot while it is open.
+    pub(crate) fn render_control_room(
+        &self,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hosts = &self.bots.hosts;
+        let asks = needs_you(hosts);
+        let cases = open_cases(hosts);
+        let header = self.control_room_header(theme, &asks, &cases, cx);
+        let room = div()
+            .flex()
+            .flex_col()
+            .flex_grow()
+            .size_full()
+            .min_w(px(0.0))
+            .bg(theme::canvas(theme))
+            .text_color(theme::ink(theme))
+            .child(header);
+        if hosts.is_empty() {
+            return room.child(self.no_hosts(theme, cx)).into_any_element();
+        }
+        let now = now_secs();
+        let many = hosts.len() > 1;
+
+        let mut needs = column("control-room-needs", theme)
+            .flex_1()
+            .child(label("NEEDS YOU", Some(asks.len())));
+        if asks.is_empty() {
+            needs = needs.child(quiet_line("Nothing needs you.", theme::ink_dim(theme)));
+        }
+        for (live, ask) in &asks {
+            needs = needs.child(self.ask_card(live, ask, now, many, theme, cx));
+        }
+
+        let mut open = column("control-room-cases", theme)
+            .flex_1()
+            .child(label("OPEN CASES", Some(cases.len())));
+        if cases.is_empty() {
+            open = open.child(quiet_line("No open cases.", theme::ink_dim(theme)));
+        }
+        for (live, case) in &cases {
+            open = open.child(case_card(live, case, now, many, theme));
+        }
+
+        let mut side = column("control-room-hosts", theme).w(px(300.0)).flex_shrink_0();
+        for live in hosts {
+            side = side.child(host_block(live, now, theme));
+        }
+
+        let mut body = div().flex().flex_row().flex_grow().child(needs).child(open).child(side);
+        body.style().min_size.height = Some(gpui::Length::Definite(px(0.0).into()));
+        room.child(body).into_any_element()
+    }
+
+    fn control_room_header(
+        &self,
+        theme: &Arc<Theme>,
+        asks: &[(&LiveHost, &AskView)],
+        cases: &[(&LiveHost, &CaseView)],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let accent = theme::accent(theme);
+        let hosts = &self.bots.hosts;
+        let place = match hosts.as_slice() {
+            [] => String::new(),
+            [live] => format!("host {}", live.name()),
+            many => format!("{} hosts", many.len()),
+        };
+        let open = match (hosts.is_empty(), cases.len()) {
+            (true, _) => None,
+            (false, 1) => Some("1 open case".to_string()),
+            (false, n) => Some(format!("{n} open cases")),
+        };
+        div()
+            .h(px(56.0))
+            .px(px(24.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(theme::divider(theme))
+            .child(
+                div()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .border_1()
+                    .border_color(accent)
+                    .rounded(px(3.0))
+                    .text_size(px(10.0))
+                    .text_color(accent)
+                    .font(theme::font_mono())
+                    .child("CONTROL ROOM"),
+            )
+            .child(
+                div()
+                    .ml(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .text_size(px(13.0))
+                    .font(theme::font_sans())
+                    .when(!asks.is_empty(), |s| {
+                        let need = if asks.len() == 1 { "needs" } else { "need" };
+                        s.child(
+                            div()
+                                .text_color(theme::signal_warn())
+                                .child(SharedString::from(format!("{} {need} you", asks.len()))),
+                        )
+                        .child(div().text_color(theme::text_faint()).child("·"))
+                    })
+                    .children(open.map(|open| div().text_color(theme::ink(theme)).child(open)))
+                    .when(!place.is_empty(), |s| {
+                        s.child(div().text_color(theme::text_faint()).child("·"))
+                            .child(div().text_color(theme::ink_dim(theme)).child(place))
+                    }),
+            )
+            .child(div().flex_grow())
+            .child(
+                div()
+                    .id("control-room-back")
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .text_size(px(13.0))
+                    .text_color(accent)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme::frost_10(theme)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.set_show_control_room(false, cx)),
+                    )
+                    .child("← Back to workspace"),
+            )
+    }
+
+    fn no_hosts(&self, theme: &Arc<Theme>, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = theme::accent(theme);
+        div()
+            .flex()
+            .flex_col()
+            .flex_grow()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .text_color(theme::ink_dim(theme))
+                    .font(theme::font_sans())
+                    .child("No bot hosts yet"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::text_faint())
+                    .font(theme::font_sans())
+                    .child("Pair CodeScope with a host to see its bots here."),
+            )
+            .child(
+                div()
+                    .id("control-room-pair")
+                    .mt(px(6.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_1()
+                    .border_color(accent)
+                    .rounded(px(4.0))
+                    .text_size(px(12.5))
+                    .text_color(accent)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme::frost_10(theme)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings_dialog(window, cx);
+                            this.settings_show_section(SettingsSection::BotHosts, cx);
+                        }),
+                    )
+                    .child("Open Settings → Bot hosts"),
+            )
+    }
+
+    fn ask_card(
+        &self,
+        live: &LiveHost,
+        ask: &AskView,
+        now: f64,
+        many: bool,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let bot = live.bot_name(&ask.asker);
+        let lists = live.lists.as_ref();
+        let case = lists.and_then(|lists| lists.cases.iter().find(|case| case.id == ask.case));
+        let urgent = case.is_some_and(|case| case.priority == Priority::Urgent);
+        let answering = live.answering.get(&ask.id);
+        let can_answer = live.can_answer();
+        let enabled = can_answer
+            && !matches!(answering, Some(Answering::Sending | Answering::Sent));
+        let mut when = age(&ask.opened_at, now);
+        if many {
+            when = format!("{when} · {}", live.name());
+        }
+        let case_line = match case {
+            Some(case) => format!("case {} · {}", case.id, case.title),
+            None => format!("case {}", ask.case),
+        };
+        let details: Vec<AnyElement> = ask
+            .options
+            .iter()
+            .filter(|option| !option.detail.is_empty())
+            .map(|option| {
+                quiet_line(format!("{} · {}", option.key, option.detail), theme::ink_dim(theme))
+                    .into_any_element()
+            })
+            .collect();
+        let buttons: Vec<AnyElement> = ask
+            .options
+            .iter()
+            .map(|option| {
+                let (follow, id, key) = (live.follow, ask.id.clone(), option.key.clone());
+                let listener = cx.listener(move |this, _, _, cx| {
+                    this.answer_ask(follow, id.clone(), key.clone(), cx);
+                });
+                let accent = theme::accent(theme);
+                let hover = theme::frost_10(theme);
+                let id = format!("ask-{}-{}-{}", live.follow, ask.id, option.key);
+                div()
+                    .id(SharedString::from(id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.5))
+                    .when(option.recommended, |s| s.bg(accent).text_color(theme::canvas(theme)))
+                    .when(!option.recommended, |s| {
+                        s.border_1()
+                            .border_color(theme::divider(theme))
+                            .text_color(theme::ink(theme))
+                    })
+                    .when(enabled, move |s| {
+                        s.cursor_pointer().on_mouse_down(MouseButton::Left, listener)
+                    })
+                    .when(enabled && option.recommended, |s| s.hover(|s| s.opacity(0.85)))
+                    .when(enabled && !option.recommended, move |s| {
+                        s.hover(move |s| s.bg(hover))
+                    })
+                    .when(!enabled, |s| s.opacity(0.45))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font(theme::font_mono())
+                            .child(option.key.clone()),
+                    )
+                    .child(option.label.clone())
+                    .into_any_element()
+            })
+            .collect();
+        let state = match answering {
+            Some(Answering::Sending) => Some(("Answering…".to_string(), theme::ink_dim(theme))),
+            Some(Answering::Sent) => Some(("Answered.".to_string(), theme::signal_ok())),
+            Some(Answering::Failed(why)) => {
+                Some((format!("The answer didn't go through: {why}"), theme::danger()))
+            }
+            None if ask.options.is_empty() => Some((
+                "It takes a written answer, which CodeScope can't give yet.".to_string(),
+                theme::ink_dim(theme),
+            )),
+            None if !can_answer => Some((
+                "This pairing may only read: pair again with chat to answer.".to_string(),
+                theme::ink_dim(theme),
+            )),
+            None => None,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(14.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if urgent { theme::signal_warn() } else { theme::divider(theme) })
+            .bg(theme::elevated(theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .child(badge(bot, theme))
+                    .child(
+                        div()
+                            .text_color(theme::ink(theme))
+                            .child(SharedString::from(bot.to_string())),
+                    )
+                    .child(div().text_color(theme::text_faint()).child("asks"))
+                    .child(div().flex_grow())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font(theme::font_mono())
+                            .text_color(if urgent {
+                                theme::signal_warn()
+                            } else {
+                                theme::text_faint()
+                            })
+                            .child(when),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::ink(theme))
+                    .child(ask.question.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font(theme::font_mono())
+                    .text_color(theme::text_faint())
+                    .truncate()
+                    .child(case_line),
+            )
+            .children(details)
+            .when(!buttons.is_empty(), |s| {
+                s.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(buttons))
+            })
+            .children(state.map(|(text, color)| quiet_line(text, color)))
+    }
+}
+
+fn case_card(
+    live: &LiveHost,
+    case: &CaseView,
+    now: f64,
+    many: bool,
+    theme: &Arc<Theme>,
+) -> impl IntoElement {
+    let bot = live.bot_name(&case.bot);
+    let mut when = age(&case.updated_at, now);
+    if many {
+        when = format!("{when} · {}", live.name());
+    }
+    let chip = match (case.status, case.priority) {
+        (CaseStatus::NeedsYou, _) => Some(chip("NEEDS YOU", theme::signal_warn())),
+        (_, Priority::Urgent) => Some(chip("URGENT", theme::signal_review())),
+        _ => None,
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme::divider(theme))
+        .bg(theme::elevated(theme))
+        .child(badge(bot, theme))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_grow()
+                .min_w(px(0.0))
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::ink(theme))
+                        .child(case.title.clone()),
+                )
+                .when(!case.summary.is_empty(), |s| {
+                    s.child(quiet_line(case.summary.clone(), theme::ink_dim(theme)))
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font(theme::font_mono())
+                        .text_color(theme::text_faint())
+                        .child(SharedString::from(format!("{} · {}", case.id, bot))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .items_end()
+                .gap(px(4.0))
+                .children(chip)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font(theme::font_mono())
+                        .text_color(theme::text_faint())
+                        .child(when),
+                ),
+        )
+}
+
+fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement {
+    let (dot, state) = match &live.link {
+        Link::Live => (theme::signal_ok(), "live".to_string()),
+        Link::Connecting => (theme::text_faint(), "connecting…".to_string()),
+        Link::Down(why) => (theme::signal_warn(), why.to_string()),
+    };
+    let version = live.lists.as_ref().map(|lists| format!("v{}", lists.host.version));
+    let scopes: Vec<&str> = live.host.scopes.iter().map(|scope| scope.as_str()).collect();
+    let connectors = live.lists.as_ref().map(|lists| lists.connectors.as_slice()).unwrap_or(&[]);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .pb(px(12.0))
+        .child(label(format!("HOST {}", live.name().to_uppercase()), None))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .text_color(theme::ink(theme))
+                        .child(SharedString::from(state)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font(theme::font_mono())
+                .text_color(theme::text_faint())
+                .child(SharedString::from(format!(
+                    "{}may {}",
+                    version.map(|version| format!("{version} · ")).unwrap_or_default(),
+                    scopes.join(", ")
+                ))),
+        )
+        .children(live.error.as_ref().map(|why| {
+            quiet_line(format!("Its lists can't be read: {why}"), theme::danger())
+        }))
+        .child(label("CONNECTORS", Some(connectors.len())).pt(px(8.0)))
+        .when(live.lists.is_some() && connectors.is_empty(), |s| {
+            s.child(quiet_line("It has no connectors.", theme::ink_dim(theme)))
+        })
+        .children(connectors.iter().map(|connector| connector_row(connector, now, theme)))
+}
+
+fn connector_row(connector: &ConnectorView, now: f64, theme: &Arc<Theme>) -> impl IntoElement {
+    let dot = if connector.ok { theme::signal_ok() } else { theme::signal_warn() };
+    let mut about = connector.kind.clone();
+    if let Some(at) = &connector.reconciled_at {
+        about = format!("{about} · reconciled {} ago", age(at, now));
+    }
+    let last = connector.last_event_at.as_deref().map_or_else(String::new, |at| age(at, now));
+    let problems: Vec<AnyElement> = connector
+        .problems
+        .iter()
+        .map(|(part, why)| quiet_line(format!("{part}: {why}"), theme::danger()).into_any_element())
+        .collect();
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(8.0))
+        .child(div().flex_shrink_0().mt(px(5.0)).size(px(6.0)).rounded_full().bg(dot))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_grow()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::ink(theme))
+                        .child(connector.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font(theme::font_mono())
+                        .text_color(theme::text_faint())
+                        .child(SharedString::from(about)),
+                )
+                .children(problems),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .font(theme::font_mono())
+                .text_color(theme::text_faint())
+                .child(SharedString::from(last)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_age_reads_now_under_a_minute_and_nothing_for_a_bad_time() {
+        let now = codescope_core::time::parse_iso8601_secs("2026-12-12T10:06:30Z").unwrap();
+        assert_eq!(age("2026-12-12T10:06:00Z", now), "now");
+        assert_eq!(age("2026-12-12T10:00:00Z", now), "6 min");
+        assert_eq!(age("soon", now), "");
+    }
+}

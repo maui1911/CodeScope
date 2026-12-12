@@ -342,15 +342,52 @@ enum PrLookup {
 /// (e.g. "New worktree…") can focus the dialog inline.
 type MenuItemAction = Box<dyn Fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>) + 'static>;
 
-/// What the footer "Bots" button shows. See [`crate::bots_inbox`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BotsFooter {
-    /// The selected project has a bot control plane; hidden otherwise.
-    pub available: bool,
-    /// The bots inbox is on stage.
-    pub visible: bool,
-    /// Tasks that are blocked or waiting for review.
-    pub attention: usize,
+/// What the sidebar shows of the paired bot hosts. See [`crate::bots`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotsSidebar {
+    /// One section per paired host, in pairing order; none hides the *Control room* button too.
+    pub hosts: Vec<SidebarHost>,
+    /// The Control room is on stage.
+    pub control_room_open: bool,
+    /// The open asks of every host.
+    pub needs_you: usize,
+}
+
+/// A paired host's section under the projects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarHost {
+    /// The host's name.
+    pub name: String,
+    /// What keeps its bots from being current: connecting, signed out, unreachable.
+    pub note: Option<String>,
+    /// In id order; empty until its lists are read.
+    pub bots: Vec<SidebarBot>,
+}
+
+/// A bot's row in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarBot {
+    /// Its display name.
+    pub name: String,
+    /// Two letters for its badge.
+    pub initials: String,
+    /// What its dot says.
+    pub dot: BotDot,
+    /// The asks it has open.
+    pub asks: usize,
+}
+
+/// A bot's state as its dot shows it, the first that holds in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotDot {
+    /// It asks you something: red, pulsing.
+    NeedsYou,
+    /// Its wakes are paused: grey.
+    Paused,
+    /// A wake of it runs: blue.
+    Working,
+    /// Nothing runs: green.
+    Quiet,
 }
 
 /// Events the sidebar emits up to its host (`AppShell`). Today there
@@ -432,9 +469,10 @@ pub enum SidebarEvent {
     /// a "coming soon" toast — so this event is a placeholder hook
     /// the host can wire up to the real Overview once it lands.
     OpenOverview,
-    /// User clicked the footer "Bots" button. The host toggles the
-    /// bots inbox panel.
-    OpenBots,
+    /// User clicked the footer *Control room* button; the host toggles the Control room.
+    ToggleControlRoom,
+    /// User clicked a bot; the host shows the Control room.
+    ShowControlRoom,
     /// User clicked the footer "Board" button; the host toggles the board panel.
     OpenBoard,
     /// User clicked the item chip of a worktree a board dispatch made; the host opens the item's
@@ -507,7 +545,8 @@ impl SidebarEvent {
             | Self::FocusTab { .. } => true,
             Self::Toast { .. }
             | Self::OpenOverview
-            | Self::OpenBots
+            | Self::ToggleControlRoom
+            | Self::ShowControlRoom
             | Self::OpenBoard
             | Self::OpenBoardItem { .. }
             | Self::OpenDiff { .. }
@@ -852,11 +891,7 @@ pub struct Sidebar {
     board_visible: bool,
     /// Items on the boards that need the user, pushed by `AppShell`'s board poll.
     board_needs_you: usize,
-    /// Footer "Bots" button state, pushed by `AppShell`'s bots poll:
-    /// whether the selected project has a bot control plane (the
-    /// button is hidden otherwise), whether the inbox is on stage, and
-    /// how many tasks need a human.
-    bots_footer: BotsFooter,
+    bots: BotsSidebar,
     /// Registry of agent profiles (claude / codex / opencode / copilot
     /// / pi by default, plus any `settings.agents` overrides). Threaded
     /// in from `AppShell` so the worktree + project context menus can
@@ -958,7 +993,7 @@ impl Sidebar {
             overview_visible: false,
             board_visible: false,
             board_needs_you: 0,
-            bots_footer: BotsFooter::default(),
+            bots: BotsSidebar::default(),
             agent_registry,
             filter: String::new(),
             filter_focus,
@@ -1042,13 +1077,12 @@ impl Sidebar {
         }
     }
 
-    /// Push the footer "Bots" button state. No-op when unchanged, so
-    /// the bots poll does not re-render the sidebar every tick.
-    pub fn set_bots_footer(&mut self, value: BotsFooter, cx: &mut Context<Self>) {
-        if self.bots_footer == value {
+    /// Show the bots of the paired hosts; a value equal to the shown one re-renders nothing.
+    pub fn set_bots(&mut self, value: BotsSidebar, cx: &mut Context<Self>) {
+        if self.bots == value {
             return;
         }
-        self.bots_footer = value;
+        self.bots = value;
         cx.notify();
     }
 
@@ -4520,6 +4554,7 @@ impl Render for Sidebar {
         if let Some(es) = empty_state {
             body = body.child(es);
         }
+        body = body.children(self.render_bots(&theme, cx));
 
         // ── Footer: Overview + New Project, stacked, separated from
         //    the tree by a 1 px divider. Mirrors the bottom block in
@@ -4682,13 +4717,10 @@ impl Render for Sidebar {
                     )
                 });
 
-            // Bots — same shape as Overview, shown only when the
-            // selected project has a bot control plane. The count pill
-            // is the number of tasks blocked or waiting for review.
-            let bots = self.bots_footer;
-            let bots_btn = bots.available.then(|| {
+            let bots = &self.bots;
+            let control_room_btn = (!bots.hosts.is_empty()).then(|| {
                 div()
-                    .id("sidebar-footer-bots")
+                    .id("sidebar-footer-control-room")
                     .mt(px(4.0))
                     .h(px(36.0))
                     .px_3()
@@ -4699,32 +4731,23 @@ impl Render for Sidebar {
                     .rounded(px(6.0))
                     .bg(elev)
                     .text_size(px(12.0))
-                    .when(bots.visible, |s| {
+                    .when(bots.control_room_open, |s| {
                         s.border_l_2()
                             .border_color(accent)
                             .text_color(accent)
                     })
-                    .when(!bots.visible, |s| s.text_color(ink_dim))
+                    .when(!bots.control_room_open, |s| s.text_color(ink_dim))
                     .cursor_pointer()
                     .hover(move |s| s.bg(frost_hover).text_color(ink_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _, _, cx| {
-                            cx.emit(SidebarEvent::OpenBots);
+                            cx.emit(SidebarEvent::ToggleControlRoom);
                         }),
                     )
-                    .child(div().flex_grow().child("Bots"))
-                    .when(bots.attention > 0, |s| {
-                        s.child(
-                            div()
-                                .px(px(6.0))
-                                .rounded_full()
-                                .bg(theme::signal_warn())
-                                .text_size(px(10.0))
-                                .text_color(theme::canvas(&theme))
-                                .font(theme::font_mono())
-                                .child(SharedString::from(bots.attention.to_string())),
-                        )
+                    .child(div().flex_grow().child("Control room"))
+                    .when(bots.needs_you > 0, |s| {
+                        s.child(count_pill(bots.needs_you, &theme))
                     })
                     .child(
                         div()
@@ -4747,8 +4770,8 @@ impl Render for Sidebar {
                 .border_color(divider)
                 .p_2()
                 .child(overview_btn)
+                .children(control_room_btn)
                 .child(board_btn)
-                .children(bots_btn)
                 .child(new_project_btn)
         };
 
@@ -7470,6 +7493,133 @@ impl Sidebar {
 /// the busy-session halo on worktree rows, in `color` instead of
 /// `signal_warn`. `id` must be unique per visible pulse so each
 /// animates on its own clock.
+impl Sidebar {
+    fn render_bots(&self, theme: &Arc<Theme>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut rows = Vec::new();
+        for host in &self.bots.hosts {
+            rows.push(
+                div()
+                    .h(px(40.0))
+                    .px_3()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .text_color(theme::text_faint())
+                    .child("BOTS")
+                    .child("·")
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(theme::accent(theme))
+                            .child(SharedString::from(host.name.to_uppercase())),
+                    )
+                    .into_any_element(),
+            );
+            if let Some(note) = &host.note {
+                rows.push(
+                    div()
+                        .px_3()
+                        .pb(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_faint())
+                        .font(theme::font_mono())
+                        .child(SharedString::from(note.clone()))
+                        .into_any_element(),
+                );
+            }
+            for bot in &host.bots {
+                let id = id_hash(&format!("{}/{}", host.name, bot.name));
+                rows.push(self.render_bot(id, bot, theme, cx));
+            }
+        }
+        rows
+    }
+
+    fn render_bot(
+        &self,
+        id: u64,
+        bot: &SidebarBot,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let frost_hover = theme::frost_10(theme);
+        let ink_hover = theme::ink(theme);
+        let color = match bot.dot {
+            BotDot::NeedsYou => theme::signal_warn(),
+            BotDot::Paused => theme::text_faint(),
+            BotDot::Working => theme::accent(theme),
+            BotDot::Quiet => theme::signal_ok(),
+        };
+        let dot = if bot.dot == BotDot::NeedsYou {
+            creating_pulse(("sidebar-bot-pulse", id), color)
+        } else {
+            div()
+                .flex_shrink_0()
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+        };
+        let paused = bot.dot == BotDot::Paused;
+        div()
+            .id(("sidebar-bot", id))
+            .h(px(30.0))
+            .px_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(13.0))
+            .text_color(if paused { theme::ink_dim(theme) } else { theme::ink(theme) })
+            .cursor_pointer()
+            .hover(move |s| s.bg(frost_hover).text_color(ink_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowControlRoom)),
+            )
+            .child(dot)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(theme::frost_10(theme))
+                    .text_size(px(9.0))
+                    .font(theme::font_mono())
+                    .text_color(theme::ink_dim(theme))
+                    .child(SharedString::from(bot.initials.clone())),
+            )
+            .child(
+                div()
+                    .flex_grow()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(SharedString::from(bot.name.clone())),
+            )
+            .when(bot.asks > 0, |s| s.child(count_pill(bot.asks, theme)))
+            .when(paused, |s| {
+                s.child(div().text_size(px(11.0)).text_color(theme::text_faint()).child("paused"))
+            })
+            .into_any_element()
+    }
+}
+
+fn count_pill(count: usize, theme: &Arc<Theme>) -> gpui::Div {
+    div()
+        .px(px(6.0))
+        .rounded_full()
+        .bg(theme::signal_warn())
+        .text_size(px(10.0))
+        .text_color(theme::canvas(theme))
+        .font(theme::font_mono())
+        .child(SharedString::from(count.to_string()))
+}
+
 pub(crate) fn creating_pulse(id: impl Into<gpui::ElementId>, color: gpui::Hsla) -> gpui::Div {
     let halo = div()
         .absolute()
@@ -7545,7 +7695,8 @@ mod tests {
         for event in [
             SidebarEvent::Toast { kind: ToastSeverity::Ok, title: "t".into(), detail: None },
             SidebarEvent::OpenOverview,
-            SidebarEvent::OpenBots,
+            SidebarEvent::ToggleControlRoom,
+            SidebarEvent::ShowControlRoom,
             SidebarEvent::OpenBoard,
             SidebarEvent::OpenBoardItem { board_url: "u".into(), item_id: "i".into() },
             SidebarEvent::OpenDiff { worktree_path: PathBuf::from("C:/repo") },

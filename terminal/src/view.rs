@@ -1084,7 +1084,7 @@ pub(crate) fn is_app_level_shortcut(key: &str, mods: &gpui::Modifiers) -> bool {
     if key == "d" && mods.shift {
         return true;
     }
-    // Ctrl+Shift+I — bots inbox. Plain Ctrl+I is Tab in a terminal
+    // Ctrl+Shift+I — Control room. Plain Ctrl+I is Tab in a terminal
     // and stays there.
     if key == "i" && mods.shift {
         return true;
@@ -1469,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_i_bubbles_for_bots_inbox() {
+    fn ctrl_shift_i_bubbles_for_the_control_room() {
         // Plain Ctrl+I is Tab to the shell and stays with the terminal.
         assert!(is_app_level_shortcut("i", &ctrl_shift()));
         assert!(!is_app_level_shortcut("i", &ctrl()));

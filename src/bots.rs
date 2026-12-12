@@ -1,0 +1,641 @@
+//! The bots of every paired host, live (`docs/bots/README.md` §6): a thread per host follows its
+//! change stream, and each change that touches the lists has them read again. The sidebar and the
+//! Control room show what was read.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use codescope_bots_proto::Priority;
+use codescope_bots_proto::api::{AskView, BotView, Change, Scope};
+use codescope_core::bot_hosts::{self, BotHost, HostError, HostLists};
+use codescope_core::bot_stream;
+use gpui::{AppContext as _, Context};
+
+use crate::app::AppShell;
+use crate::sidebar::{BotDot, BotsSidebar, SidebarBot, SidebarHost};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+const LAST_WAIT: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_secs(30);
+
+/// How the change stream of a host stands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Link {
+    Connecting,
+    Live,
+    /// Tried again after a while, unless the host signed this device out.
+    Down(HostError),
+}
+
+/// Where an answer the user gave stands, until the lists no longer hold its ask.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Answering {
+    Sending,
+    Sent,
+    Failed(String),
+}
+
+/// A paired host, as the sidebar and the Control room show it.
+pub(crate) struct LiveHost {
+    pub host: BotHost,
+    pub link: Link,
+    /// The last lists read; kept while a later read fails.
+    pub lists: Option<HostLists>,
+    /// Why the last read of the lists failed.
+    pub error: Option<HostError>,
+    /// By ask id.
+    pub answering: HashMap<String, Answering>,
+    /// Tells this host's news from a stopped follower's.
+    pub follow: u64,
+    reading: bool,
+    read_again: bool,
+    _stop: flume::Sender<()>,
+}
+
+impl LiveHost {
+    /// The name the host gives itself, or the one it had at pairing before its lists are read.
+    pub fn name(&self) -> &str {
+        self.lists.as_ref().map_or(&self.host.host_name, |lists| &lists.host.name)
+    }
+
+    /// Whether this pairing may answer asks.
+    pub fn can_answer(&self) -> bool {
+        self.host.scopes.contains(&Scope::Chat)
+    }
+
+    /// The display name of bot `id`; the id itself for `host` and for a bot the lists lack.
+    pub fn bot_name<'a>(&'a self, id: &'a str) -> &'a str {
+        let lists = self.lists.as_ref();
+        lists.and_then(|l| l.bots.iter().find(|bot| bot.id == id)).map_or(id, |bot| &bot.name)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BotsState {
+    /// In the order of `bot_hosts.json`.
+    pub hosts: Vec<LiveHost>,
+    news: Option<flume::Sender<Heard>>,
+    next_follow: u64,
+}
+
+impl BotsState {
+    fn live_mut(&mut self, follow: u64) -> Option<&mut LiveHost> {
+        self.hosts.iter_mut().find(|live| live.follow == follow)
+    }
+}
+
+struct Heard {
+    follow: u64,
+    news: News,
+}
+
+#[derive(Debug, PartialEq)]
+enum News {
+    Live,
+    Changed,
+    Down(HostError),
+}
+
+fn touches_lists(kind: &str) -> bool {
+    let lists = ["case.", "ask.", "connector."];
+    matches!(
+        kind,
+        "resync"
+            | "bot.changed"
+            | "repo.loaded"
+            | "wake.started"
+            | "wake.finished"
+            | "wake.interrupted"
+    ) || lists.iter().any(|prefix| kind.starts_with(prefix))
+}
+
+fn follow_stream<S>(
+    mut open: impl FnMut() -> Result<S, HostError>,
+    stop: &flume::Receiver<()>,
+    mut tell: impl FnMut(News) -> bool,
+    first_wait: Duration,
+) where
+    S: FnMut() -> Result<Change, HostError>,
+{
+    let mut wait = first_wait;
+    loop {
+        let why = match open() {
+            Ok(mut next) => {
+                if stop.is_disconnected() || !tell(News::Live) {
+                    return;
+                }
+                wait = first_wait;
+                loop {
+                    let change = next();
+                    if stop.is_disconnected() {
+                        return;
+                    }
+                    match change {
+                        Ok(change) if touches_lists(&change.kind) => {
+                            if !tell(News::Changed) {
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(why) => break why,
+                    }
+                }
+            }
+            Err(why) => why,
+        };
+        if stop.is_disconnected() {
+            return;
+        }
+        let signed_out = why == HostError::SignedOut;
+        if !tell(News::Down(why)) || signed_out {
+            return;
+        }
+        if !matches!(stop.recv_timeout(wait), Err(flume::RecvTimeoutError::Timeout)) {
+            return;
+        }
+        wait = (wait * 2).min(LAST_WAIT);
+    }
+}
+
+fn start_follower(host: BotHost, follow: u64, news: flume::Sender<Heard>) -> flume::Sender<()> {
+    let (stop_sender, stop) = flume::bounded(0);
+    let failed = news.clone();
+    let spawned = std::thread::Builder::new().name("bot-host-stream".into()).spawn(move || {
+        let open = || bot_stream::open(&host, VERSION).map(|mut stream| move || stream.read());
+        let tell = |said| news.send(Heard { follow, news: said }).is_ok();
+        follow_stream(open, &stop, tell, FIRST_WAIT);
+    });
+    if let Err(err) = spawned {
+        let news = News::Down(HostError::Failed(format!("CodeScope can't follow it: {err}")));
+        let _ = failed.send(Heard { follow, news });
+    }
+    stop_sender
+}
+
+/// The open asks of every host: those on an urgent case first, then the oldest.
+pub(crate) fn needs_you(hosts: &[LiveHost]) -> Vec<(&LiveHost, &AskView)> {
+    let mut asks: Vec<(&LiveHost, &AskView)> = hosts
+        .iter()
+        .filter_map(|live| live.lists.as_ref().map(|lists| (live, lists)))
+        .flat_map(|(live, lists)| lists.asks.iter().map(move |ask| (live, ask)))
+        .collect();
+    asks.sort_by(|(a_host, a), (b_host, b)| {
+        priority(b_host, b).cmp(&priority(a_host, a)).then_with(|| a.opened_at.cmp(&b.opened_at))
+    });
+    asks
+}
+
+fn priority(live: &LiveHost, ask: &AskView) -> Priority {
+    let lists = live.lists.as_ref();
+    let case = lists.and_then(|lists| lists.cases.iter().find(|case| case.id == ask.case));
+    case.map_or(Priority::Normal, |case| case.priority)
+}
+
+/// Two letters for a bot's badge: "Sentinel" is "Se".
+pub(crate) fn initials(name: &str) -> String {
+    let mut letters = name.chars().filter(|c| c.is_alphanumeric());
+    let first = letters.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    let second = letters.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
+    first + &second
+}
+
+fn bot_dot(bot: &BotView, asks: usize) -> BotDot {
+    if asks > 0 {
+        BotDot::NeedsYou
+    } else if bot.paused {
+        BotDot::Paused
+    } else if bot.working {
+        BotDot::Working
+    } else {
+        BotDot::Quiet
+    }
+}
+
+fn bots_sidebar(hosts: &[LiveHost], control_room_open: bool) -> BotsSidebar {
+    BotsSidebar {
+        hosts: hosts.iter().map(sidebar_host).collect(),
+        control_room_open,
+        needs_you: hosts.iter().filter_map(|live| live.lists.as_ref()).map(|l| l.asks.len()).sum(),
+    }
+}
+
+fn sidebar_host(live: &LiveHost) -> SidebarHost {
+    let bots = live.lists.as_ref().map(|lists| {
+        let bot = |bot: &BotView| {
+            let asks = lists.asks.iter().filter(|ask| ask.asker == bot.id).count();
+            SidebarBot {
+                name: bot.name.clone(),
+                initials: initials(&bot.name),
+                dot: bot_dot(bot, asks),
+                asks,
+            }
+        };
+        lists.bots.iter().map(bot).collect()
+    });
+    SidebarHost { name: live.name().to_string(), note: note(live), bots: bots.unwrap_or_default() }
+}
+
+fn note(live: &LiveHost) -> Option<String> {
+    let note = match (&live.link, &live.lists, &live.error) {
+        (Link::Down(HostError::SignedOut), _, _) => "signed out · pair again",
+        (Link::Down(_), _, _) => "unreachable · trying again",
+        (_, _, Some(_)) => "its lists can't be read",
+        (_, None, _) => "connecting…",
+        _ => return None,
+    };
+    Some(note.to_string())
+}
+
+impl AppShell {
+    /// Follow every paired host, and keep the Control room's ages current while it shows. Called
+    /// once from the constructor.
+    pub(crate) fn start_bots(&mut self, cx: &mut Context<Self>) {
+        let (news, heard) = flume::unbounded();
+        self.bots.news = Some(news);
+        cx.spawn(async move |this, cx| {
+            while let Ok(heard) = heard.recv_async().await {
+                if this.update(cx, |this, cx| this.hear(heard, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let ticked = this.update(cx, |this, cx| {
+                    if this.show_control_room {
+                        cx.notify();
+                    }
+                });
+                if ticked.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.follow_bot_hosts(cx);
+    }
+
+    /// Follow the hosts `bot_hosts.json` holds now: one no longer there stops, a new one starts.
+    pub(crate) fn follow_bot_hosts(&mut self, cx: &mut Context<Self>) {
+        let Some(news) = self.bots.news.clone() else {
+            return;
+        };
+        let mut followed = std::mem::take(&mut self.bots.hosts);
+        for host in &self.bot_hosts.hosts.hosts {
+            let at = followed.iter().position(|live| live.host.device_id == host.device_id);
+            let live = match at {
+                Some(at) => followed.remove(at),
+                None => {
+                    self.bots.next_follow += 1;
+                    let follow = self.bots.next_follow;
+                    LiveHost {
+                        host: host.clone(),
+                        link: Link::Connecting,
+                        lists: None,
+                        error: None,
+                        answering: HashMap::new(),
+                        follow,
+                        reading: false,
+                        read_again: false,
+                        _stop: start_follower(host.clone(), follow, news.clone()),
+                    }
+                }
+            };
+            self.bots.hosts.push(live);
+        }
+        self.push_bots_sidebar(cx);
+        cx.notify();
+    }
+
+    fn hear(&mut self, heard: Heard, cx: &mut Context<Self>) {
+        let Some(live) = self.bots.live_mut(heard.follow) else {
+            return;
+        };
+        match heard.news {
+            News::Live => live.link = Link::Live,
+            News::Down(why) => live.link = Link::Down(why),
+            News::Changed => return self.read_lists(heard.follow, cx),
+        }
+        self.push_bots_sidebar(cx);
+        cx.notify();
+    }
+
+    fn read_lists(&mut self, follow: u64, cx: &mut Context<Self>) {
+        let Some(live) = self.bots.live_mut(follow) else {
+            return;
+        };
+        if live.reading {
+            live.read_again = true;
+            return;
+        }
+        live.reading = true;
+        let host = live.host.clone();
+        cx.spawn(async move |this, cx| {
+            let read = cx.background_spawn(async move { bot_hosts::lists(&host, VERSION) }).await;
+            let _ = this.update(cx, |this, cx| this.take_lists(follow, read, cx));
+        })
+        .detach();
+    }
+
+    fn take_lists(
+        &mut self,
+        follow: u64,
+        read: Result<HostLists, HostError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.bots.live_mut(follow) else {
+            return;
+        };
+        live.reading = false;
+        match read {
+            Ok(lists) => {
+                live.answering.retain(|ask, _| lists.asks.iter().any(|open| open.id == *ask));
+                live.lists = Some(lists);
+                live.error = None;
+            }
+            Err(why) => live.error = Some(why),
+        }
+        let again = std::mem::take(&mut live.read_again);
+        if again {
+            self.read_lists(follow, cx);
+        }
+        self.push_bots_sidebar(cx);
+        cx.notify();
+    }
+
+    /// Answer ask `ask` of the host followed as `follow` with option `key`, one answer at a time,
+    /// then read the lists again, whatever the host said.
+    pub(crate) fn answer_ask(
+        &mut self,
+        follow: u64,
+        ask: String,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.bots.live_mut(follow) else {
+            return;
+        };
+        let busy = matches!(live.answering.get(&ask), Some(Answering::Sending | Answering::Sent));
+        if busy || !live.can_answer() {
+            return;
+        }
+        live.answering.insert(ask.clone(), Answering::Sending);
+        let host = live.host.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let asked = ask.clone();
+            let sent = cx
+                .background_spawn(async move { bot_hosts::answer(&host, VERSION, &asked, &key) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(live) = this.bots.live_mut(follow) else {
+                    return;
+                };
+                let state = sent.map_or_else(|why| Answering::Failed(why.to_string()), |()| {
+                    Answering::Sent
+                });
+                live.answering.insert(ask, state);
+                this.read_lists(follow, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Show or hide the Control room; showing it closes the Overview, the board and the diff
+    /// viewer.
+    pub(crate) fn set_show_control_room(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.show_control_room == value {
+            return;
+        }
+        if value {
+            self.close_diff_viewer(cx);
+            self.set_show_overview(false, cx);
+            self.set_show_board(false, cx);
+        }
+        self.show_control_room = value;
+        self.push_bots_sidebar(cx);
+        cx.notify();
+    }
+
+    fn push_bots_sidebar(&mut self, cx: &mut Context<Self>) {
+        let sidebar = bots_sidebar(&self.bots.hosts, self.show_control_room);
+        self.set_sidebar_bots(sidebar, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    fn change(kind: &str) -> Change {
+        serde_json::from_value(serde_json::json!({
+            "seq": 1, "at": "2026-12-12T03:12:41Z", "type": kind, "data": {}
+        }))
+        .unwrap()
+    }
+
+    fn host() -> BotHost {
+        serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:8231", "host_id": "h_1", "host_name": "ops",
+            "device_id": "d_1", "token": "csb_a", "scopes": ["read", "chat"],
+            "paired_at": "2026-12-12T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn bot(id: &str, paused: bool, working: bool) -> BotView {
+        BotView {
+            id: id.to_string(),
+            name: format!("{}{}", id[..1].to_uppercase(), &id[1..]),
+            purpose: String::new(),
+            paused,
+            working,
+            open_cases: 0,
+            needs_you: 0,
+        }
+    }
+
+    fn ask(id: &str, asker: &str, case: &str, opened_at: &str) -> AskView {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "case": case, "asker": asker, "question": format!("{id}?"),
+            "options": [], "status": "open", "opened_at": opened_at
+        }))
+        .unwrap()
+    }
+
+    fn case(id: &str, priority: &str) -> codescope_bots_proto::api::CaseView {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "bot": "sentinel", "kind": "incident", "title": id, "status": "needs_you",
+            "priority": priority, "tainted": false, "subjects": [], "summary": "",
+            "opened_at": "2026-12-12T00:00:00Z", "updated_at": "2026-12-12T00:00:00Z",
+            "open_asks": []
+        }))
+        .unwrap()
+    }
+
+    fn live(lists: Option<HostLists>, link: Link) -> LiveHost {
+        LiveHost {
+            host: host(),
+            link,
+            lists,
+            error: None,
+            answering: HashMap::new(),
+            follow: 1,
+            reading: false,
+            read_again: false,
+            _stop: flume::bounded(0).0,
+        }
+    }
+
+    fn lists(bots: Vec<BotView>, asks: Vec<AskView>) -> HostLists {
+        HostLists {
+            host: serde_json::from_value(serde_json::json!({
+                "name": "ops-1", "version": "0.1.0", "api_version": 1, "features": [],
+                "backends": ["claude"]
+            }))
+            .unwrap(),
+            bots,
+            cases: vec![case("c_1", "normal"), case("c_2", "urgent")],
+            asks,
+            connectors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_lists_are_read_again_for_the_changes_that_touch_them() {
+        for kind in [
+            "resync", "case.opened", "case.resolved", "ask.opened", "ask.answered",
+            "connector.failing", "connector.ok", "bot.changed", "repo.loaded", "wake.started",
+            "wake.finished", "wake.interrupted",
+        ] {
+            assert!(touches_lists(kind), "{kind}");
+        }
+        for kind in [
+            "wake.delta", "wake.queued", "wake.tool", "timeline.appended", "event.received",
+            "usage.updated", "memory.changed", "device.paired",
+        ] {
+            assert!(!touches_lists(kind), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_follower_tells_what_the_stream_did_and_tries_again_until_the_host_signs_it_out() {
+        let unreachable = |why: &str| HostError::Unreachable(why.to_string());
+        let mut opens: VecDeque<Result<Vec<Result<Change, HostError>>, HostError>> =
+            VecDeque::from([
+                Err(unreachable("refused")),
+                Ok(vec![
+                    Ok(change("resync")),
+                    Ok(change("wake.delta")),
+                    Ok(change("ask.opened")),
+                    Err(unreachable("closed")),
+                ]),
+                Ok(vec![Err(HostError::SignedOut)]),
+            ]);
+        let open = || {
+            let changes = opens.pop_front().expect("no try after a sign-out");
+            changes.map(|changes| {
+                let mut changes = VecDeque::from(changes);
+                move || changes.pop_front().unwrap()
+            })
+        };
+        let (_keep, stop) = flume::bounded(0);
+        let mut told = Vec::new();
+        let tell = |news| {
+            told.push(news);
+            true
+        };
+        follow_stream(open, &stop, tell, Duration::from_millis(1));
+        assert_eq!(
+            told,
+            [
+                News::Down(unreachable("refused")),
+                News::Live,
+                News::Changed,
+                News::Changed,
+                News::Down(unreachable("closed")),
+                News::Live,
+                News::Down(HostError::SignedOut),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_follower_of_a_forgotten_host_stops_without_a_word() {
+        let (keep, stop) = flume::bounded::<()>(0);
+        drop(keep);
+        let mut told = Vec::new();
+        let open = || Ok(|| Ok(change("resync")));
+        let tell = |news| {
+            told.push(news);
+            true
+        };
+        follow_stream(open, &stop, tell, Duration::from_millis(1));
+        assert!(told.is_empty());
+    }
+
+    #[test]
+    fn asks_on_an_urgent_case_come_first_then_the_oldest() {
+        let asks = vec![
+            ask("a_new", "sentinel", "c_1", "2026-12-12T03:00:00Z"),
+            ask("a_urgent", "sentinel", "c_2", "2026-12-12T04:00:00Z"),
+            ask("a_old", "sentinel", "c_1", "2026-12-12T01:00:00Z"),
+        ];
+        let hosts = [live(Some(lists(Vec::new(), asks)), Link::Live)];
+        let order: Vec<&str> = needs_you(&hosts).iter().map(|(_, ask)| ask.id.as_str()).collect();
+        assert_eq!(order, ["a_urgent", "a_old", "a_new"]);
+    }
+
+    #[test]
+    fn a_dot_says_needs_you_before_paused_before_working() {
+        assert_eq!(bot_dot(&bot("a", true, true), 1), BotDot::NeedsYou);
+        assert_eq!(bot_dot(&bot("a", true, true), 0), BotDot::Paused);
+        assert_eq!(bot_dot(&bot("a", false, true), 0), BotDot::Working);
+        assert_eq!(bot_dot(&bot("a", false, false), 0), BotDot::Quiet);
+    }
+
+    #[test]
+    fn a_badge_takes_the_first_two_letters() {
+        assert_eq!(initials("Sentinel"), "Se");
+        assert_eq!(initials("ops bot"), "Op");
+        assert_eq!(initials("X"), "X");
+        assert_eq!(initials(""), "");
+    }
+
+    #[test]
+    fn the_sidebar_counts_each_bots_own_asks_and_every_ask_for_the_button() {
+        let bots = vec![bot("sentinel", false, true), bot("herald", false, false)];
+        let asks = vec![
+            ask("a_1", "sentinel", "c_1", "2026-12-12T01:00:00Z"),
+            ask("a_2", "host", "c_1", "2026-12-12T02:00:00Z"),
+        ];
+        let shown = bots_sidebar(&[live(Some(lists(bots, asks)), Link::Live)], true);
+        assert_eq!(shown.needs_you, 2);
+        assert!(shown.control_room_open);
+        let host = &shown.hosts[0];
+        assert_eq!((host.name.as_str(), host.note.as_deref()), ("ops-1", None));
+        let rows: Vec<(&str, BotDot, usize)> =
+            host.bots.iter().map(|bot| (bot.name.as_str(), bot.dot, bot.asks)).collect();
+        assert_eq!(rows, [("Sentinel", BotDot::NeedsYou, 1), ("Herald", BotDot::Quiet, 0)]);
+    }
+
+    #[test]
+    fn a_host_says_what_keeps_its_bots_from_being_current() {
+        let said = |live: LiveHost| sidebar_host(&live).note;
+        assert_eq!(said(live(None, Link::Connecting)).as_deref(), Some("connecting…"));
+        let down = Link::Down(HostError::Unreachable("refused".into()));
+        let shown = lists(Vec::new(), Vec::new());
+        assert_eq!(said(live(Some(shown), down)).as_deref(), Some("unreachable · trying again"));
+        let signed_out = Link::Down(HostError::SignedOut);
+        assert_eq!(said(live(None, signed_out)).as_deref(), Some("signed out · pair again"));
+        let mut failed = live(Some(lists(Vec::new(), Vec::new())), Link::Live);
+        failed.error = Some(HostError::Failed("no".into()));
+        assert_eq!(said(failed).as_deref(), Some("its lists can't be read"));
+        assert_eq!(sidebar_host(&live(None, Link::Connecting)).name, "ops");
+    }
+}

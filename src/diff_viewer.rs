@@ -108,7 +108,7 @@ impl AppShell {
         // The diff viewer and the Overview occupy the same work-area
         // slot; opening one dismisses the other.
         self.set_show_overview(false, cx);
-        self.set_show_bots(false, cx);
+        self.set_show_control_room(false, cx);
         self.set_show_board(false, cx);
 
         self.diff_request_seq += 1;

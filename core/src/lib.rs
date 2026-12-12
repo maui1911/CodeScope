@@ -21,7 +21,6 @@ pub mod attachments;
 pub mod board;
 pub mod bot_hosts;
 pub mod bot_stream;
-pub mod bots;
 pub mod command_palette;
 pub mod crash_log;
 pub mod diff;
