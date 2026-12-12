@@ -19,6 +19,7 @@ use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
 use crate::config::Bot;
 use crate::door;
 use crate::egress;
+use crate::evidence;
 use crate::git::Git;
 use crate::instructions::{self, Facts};
 use crate::paths::HostPaths;
@@ -774,6 +775,9 @@ async fn watch(
                             }
                         }
                         Said::Text(_) | Said::Call { .. } => retrying_since = None,
+                        Said::Returned { id, text, failed } => {
+                            keep_output(host, wake, id, &text, failed).await;
+                        }
                         Said::Retrying { category } if category == "authentication_failed" => {
                             why = Some(Why::SignedOut);
                         }
@@ -828,6 +832,21 @@ async fn watch(
         ..exit
     };
     decide(stopping.why, ending, &exit).screened(leaked)
+}
+
+/// Keeps what a read of the wake returned, without the host's secrets, for its evidence. A
+/// failure to keep it costs only that evidence, so the wake goes on.
+async fn keep_output(host: &Host, wake: &door::Wake, call: String, text: &str, failed: bool) {
+    let output = wake.policy.redact(text);
+    let (id, now) = (wake.wake, host.state.now());
+    let kept = host
+        .state
+        .db
+        .write(move |tx| evidence::returned(tx, id, &call, &output, failed, now))
+        .await;
+    if let Err(error) = kept {
+        eprintln!("codescope-bots: keeping a read's output of {}: {error:#}", wake_ref(id));
+    }
 }
 
 async fn keep_session(host: &Host, prepared: &Prepared, id: &str) {

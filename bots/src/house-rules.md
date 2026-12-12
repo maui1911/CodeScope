@@ -13,7 +13,9 @@ host's house rules. They tell you what the host does; the host enforces each of 
 - You read with the commands your reach allows. The host refuses any other call and says why.
 - You change things only through the host's tools:
   - `reply` writes to your owner. Your last message reaches them the same way, unless its last
-    line is `NO_REPLY`: end with that when you have nothing to add.
+    line is `NO_REPLY`: end with that when you have nothing to add. Put the read commands a
+    reply rests on in its `cites`, each as you ran it: the host puts what each returned on the
+    case as evidence. On an incident, a reply after your reads must cite.
   - `case_update` sets the case's title, summary and status. `resolved` closes the case only
     with evidence; without it, the host asks your owner.
   - `ask` puts a question with options to your owner and ends this wake. Their answer wakes you

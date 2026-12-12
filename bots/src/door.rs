@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::api::AppState;
 use crate::db::Db;
+use crate::evidence;
 use crate::policy::{Decision, HOST_TOOLS, Policy};
 use crate::reads::clip;
 use crate::store::{self, case_ref, wake_ref};
@@ -111,7 +112,17 @@ impl Wake {
         if !verdict.allow {
             entry["reason"] = json!(clip(&self.policy.redact(&verdict.reason), LOGGED_REASON));
         }
-        if !self.record(db, "wake.tool", entry, now).await {
+        // A read the hook lets run is kept with its call, so its output can become evidence.
+        let read = match (&tool_use_id, verdict.allow && tool_name == "Bash") {
+            (Some(call), true) => self.policy.read_of(&tool_input).map(|read| {
+                let command = tool_input["command"].as_str().unwrap_or_default().to_string();
+                (call.clone(), read.to_string(), command)
+            }),
+            _ => None,
+        };
+        if !self.record(db, "wake.tool", entry, now).await
+            || !self.record_read(db, read, now).await
+        {
             verdict = Verdict::deny("The host could not record this call, so it is refused.");
         }
         if !verdict.allow || !tool_name.starts_with(HOST_TOOLS) {
@@ -229,6 +240,25 @@ impl Wake {
             "wake": wake_ref(self.wake), "case": case_ref(self.case), "bot": self.bot,
             "call": call.map(|c| clip(c, LOGGED_NAME)),
         })
+    }
+
+    async fn record_read(
+        &self,
+        db: &Db,
+        read: Option<(String, String, String)>,
+        now: Millis,
+    ) -> bool {
+        let Some((call, read, command)) = read else {
+            return true;
+        };
+        let (wake, case) = (self.wake, self.case);
+        let kept = db
+            .write(move |tx| evidence::ran(tx, wake, case, &call, &read, &command, now))
+            .await;
+        if let Err(error) = &kept {
+            eprintln!("codescope-bots: recording a read of {}: {error:#}", wake_ref(self.wake));
+        }
+        kept.is_ok()
     }
 
     async fn record(&self, db: &Db, kind: &'static str, entry: Value, now: Millis) -> bool {
@@ -451,6 +481,29 @@ mod tests {
             .filter(|e| e.kind == "wake.tool")
             .map(|e| e.data)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_read_the_hook_lets_run_is_kept_for_evidence_and_a_refused_one_is_not() {
+        let (_dir, state, wake) = setup().await;
+        assert!(wake.answer(&state.db, bash("ssh web-1  docker ps"), 1).await.allow);
+        let other = Question::PreToolUse {
+            tool_name: "Bash".into(),
+            tool_input: json!({ "command": "ssh web-1 reboot" }),
+            tool_use_id: Some("toolu_2".into()),
+        };
+        assert!(!wake.answer(&state.db, other, 2).await.allow);
+        let kept: Vec<(String, String, String)> = state
+            .db
+            .read(|conn| {
+                let mut rows = conn.prepare("SELECT call_id, read, command FROM reads")?;
+                let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        let docker_ps = ("toolu_1".into(), "docker-ps".into(), "ssh web-1 docker ps".into());
+        assert_eq!(kept, [docker_ps]);
     }
 
     #[tokio::test]

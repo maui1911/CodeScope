@@ -22,6 +22,8 @@ const KNOWN_HOSTS: &str = "web-1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\n";
 enum Plan {
     Says(Vec<String>),
     Asks,
+    /// Runs a read through the hook, returns `output` for it on the stream, and replies citing it.
+    Reads(String),
     Hangs(Option<Stop>),
 }
 
@@ -138,6 +140,46 @@ async fn play(
                 Some(Stop::Interrupt) => Some(130),
                 _ => None,
             }
+        }
+        Plan::Reads(output) => {
+            lines.send(init(session, "connected")).await.unwrap();
+            let command = "ssh web-1 docker ps";
+            let hook = socket.clone();
+            let ran = tokio::task::spawn_blocking(move || {
+                let question = Question::PreToolUse {
+                    tool_name: "Bash".into(),
+                    tool_input: json!({ "command": command }),
+                    tool_use_id: Some("toolu_read".into()),
+                };
+                wire::exchange::<Verdict>(&hook, &question, Duration::from_secs(5)).unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(ran.allow, "{ran:?}");
+            let returned = json!({ "type": "user", "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_read", "content": output } ] } });
+            lines.send(returned.to_string()).await.unwrap();
+            let replied = tokio::task::spawn_blocking(move || {
+                let input = json!({ "text": "The api container restarts.", "cites": [command] });
+                let question = Question::PreToolUse {
+                    tool_name: "mcp__host__reply".into(),
+                    tool_input: input.clone(),
+                    tool_use_id: Some("toolu_reply".into()),
+                };
+                let verdict: Verdict =
+                    wire::exchange(&socket, &question, Duration::from_secs(5)).unwrap();
+                assert!(verdict.allow, "{verdict:?}");
+                let call = Question::HostTool {
+                    name: "reply".into(),
+                    arguments: input,
+                };
+                wire::exchange::<ToolResult>(&socket, &call, Duration::from_secs(5)).unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(!replied.is_error, "{replied:?}");
+            lines.send(result("success", false, "Reported.")).await.unwrap();
+            Some(0)
         }
         Plan::Hangs(until) => {
             lines.send(init(session, "connected")).await.unwrap();
@@ -295,6 +337,31 @@ impl Fixture {
 
 fn says(lines: &[String]) -> Plan {
     Plan::Says(lines.to_vec())
+}
+
+#[tokio::test]
+async fn a_cited_read_goes_on_the_case_with_what_the_stream_returned_and_no_secret() {
+    let output = format!("api  Restarting (137)  {TOKEN}");
+    let f = Fixture::new(Plan::Reads(output), Duration::from_secs(60));
+    let started = f.started(None).await;
+    let case = started.case;
+    run(&f.host, started).await.unwrap();
+    let evidence: Vec<Value> = f
+        .query(
+            "SELECT data FROM timeline WHERE case_id = ?1 AND kind = 'evidence'",
+            case,
+            |r| r.get::<_, String>(0),
+        )
+        .await
+        .into_iter()
+        .map(|d| serde_json::from_str(&d).unwrap())
+        .collect();
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    assert_eq!(evidence[0]["read"], "docker-ps");
+    assert_eq!(evidence[0]["command"], "ssh web-1 docker ps");
+    assert_eq!(evidence[0]["output"], "api  Restarting (137)  [secret]");
+    let messages = f.messages(case).await;
+    assert_eq!(messages[0]["text"], "The api container restarts.");
 }
 
 #[tokio::test]
