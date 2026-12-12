@@ -75,6 +75,22 @@ async fn the_binary_asks_the_wakes_door_and_fails_closed_without_it() {
         Policy::new(&repo.bots["sentinel"], &repo, &[]),
     ));
     let db = Db::open(&dir.path().join("host.db")).unwrap();
+    // A door opens for a wake the host started, on its case: a read it lets run is kept with both.
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO cases (id, bot, kind, title, status, priority, opened_at, updated_at)
+             VALUES (2, 'sentinel', 'incident', 'api down', 'open', 'urgent', 0, 0)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO wakes (id, case_id, bot, priority, status, queued_at)
+             VALUES (1, 2, 'sentinel', 'urgent', 'running', 0)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let state = AppState::new(db, repo, Arc::new(|| 0));
     let socket = dir.path().join("host.sock");
     let opened = door::open(&socket, state, wake).unwrap();
