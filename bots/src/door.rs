@@ -226,13 +226,21 @@ impl Wake {
         Verdict::deny(reason)
     }
 
-    /// Records that the answer to `call` did not reach the hook in time, so the call did not run.
+    /// Records that the answer to `call` did not reach the hook in time, so the call did not run,
+    /// and forgets it as a read: what comes back for it is a refusal, not evidence.
     pub async fn record_undelivered(&self, db: &Db, call: Option<&str>, why: &str, now: Millis) {
         let mut entry = self.entry(call);
         entry["allowed"] = json!(false);
         entry["undelivered"] = json!(true);
         entry["reason"] = json!(why);
         self.record(db, "wake.tool", entry, now).await;
+        let Some(call) = call.map(str::to_string) else {
+            return;
+        };
+        let wake = self.wake;
+        if let Err(error) = db.write(move |tx| evidence::unran(tx, wake, &call)).await {
+            eprintln!("codescope-bots: forgetting a read of {}: {error:#}", wake_ref(wake));
+        }
     }
 
     fn entry(&self, call: Option<&str>) -> Value {

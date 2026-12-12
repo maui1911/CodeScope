@@ -21,11 +21,15 @@ pub const OUTPUT_MAX: usize = 16_000;
 /// The most reads one reply cites.
 pub const CITES_MAX: usize = 10;
 
-/// `command` in the one spelling the host keeps and matches cites on: its words, each once,
-/// with one space between; `None` when it is not one command.
-pub fn spelled(command: &str) -> Option<String> {
+/// `command` as the host shows it, its words with one space between, and as it matches cites
+/// on: its words as a JSON array, so `'a b' c` and `a 'b c'` stay apart. `None` when it is not
+/// one command.
+pub fn spelled(command: &str) -> Option<(String, String)> {
     let words = reads::split(command).ok()?;
-    (!words.is_empty()).then(|| words.join(" "))
+    if words.is_empty() {
+        return None;
+    }
+    Some((words.join(" "), serde_json::to_string(&words).ok()?))
 }
 
 /// Records that the hook let `command`, read template `read`, run as call `call` of `wake` on
@@ -39,13 +43,23 @@ pub fn ran(
     command: &str,
     now: Millis,
 ) -> Result<()> {
-    let Some(command) = spelled(command) else {
+    let Some((command, argv)) = spelled(command) else {
         return Ok(());
     };
     conn.execute(
-        "INSERT OR IGNORE INTO reads (wake_id, case_id, call_id, read, command, ran_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![wake, case, call, read, command, now],
+        "INSERT OR IGNORE INTO reads (wake_id, case_id, call_id, read, command, argv, ran_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![wake, case, call, read, command, argv, now],
+    )?;
+    Ok(())
+}
+
+/// Forgets call `call` of `wake` as a read, unless it is on its case already: the hook never
+/// got the host's allow, so the call did not run.
+pub fn unran(conn: &Connection, wake: i64, call: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM reads WHERE wake_id = ?1 AND call_id = ?2 AND evidence IS NULL",
+        params![wake, call],
     )?;
     Ok(())
 }
@@ -97,14 +111,14 @@ pub fn find(
 ) -> Result<std::result::Result<Vec<i64>, String>> {
     let mut found = Vec::new();
     for command in commands {
-        let Some(spelled) = spelled(command) else {
+        let Some((_, argv)) = spelled(command) else {
             return Ok(Err(command.clone()));
         };
         let id: Option<i64> = conn
             .query_row(
-                "SELECT id FROM reads WHERE case_id = ?1 AND command = ?2
+                "SELECT id FROM reads WHERE case_id = ?1 AND argv = ?2
                  ORDER BY id DESC LIMIT 1",
-                params![case, spelled],
+                params![case, argv],
                 |row| row.get(0),
             )
             .optional()?;
@@ -256,6 +270,31 @@ mod tests {
         // An answer for a call that is no read, such as a host tool's, is not kept.
         returned(conn, wake, "toolu_9", "Sent to the owner.", false, 2_200).unwrap();
         assert_eq!(made(conn, wake).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_cite_matches_the_words_of_a_command_not_its_text() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let (case, wake) = case_and_wake(conn);
+        ran(conn, wake, case, "toolu_1", "search", "rg -n 'foo bar' /work/log", 2_000).unwrap();
+        let other = find(conn, case, &["rg -n foo 'bar /work/log'".into()]).unwrap();
+        assert!(other.is_err());
+        let same = find(conn, case, &["rg  -n \"foo bar\" /work/log".into()]).unwrap();
+        assert_eq!(same.map(|ids| ids.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_read_whose_allow_never_reached_the_hook_is_forgotten() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let (case, wake) = case_and_wake(conn);
+        ran(conn, wake, case, "toolu_1", "free", "free -m", 2_000).unwrap();
+        unran(conn, wake, "toolu_1").unwrap();
+        // Claude Code still returns the refusal for the call; it is no read's output.
+        returned(conn, wake, "toolu_1", "The host decided too late", true, 2_100).unwrap();
+        assert_eq!(made(conn, wake).unwrap(), 0);
+        assert!(find(conn, case, &["free -m".into()]).unwrap().is_err());
     }
 
     #[test]

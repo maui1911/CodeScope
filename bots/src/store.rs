@@ -177,6 +177,7 @@ CREATE TABLE reads (
     call_id    TEXT NOT NULL,
     read       TEXT NOT NULL,
     command    TEXT NOT NULL,
+    argv       TEXT NOT NULL,
     ran_at     INTEGER NOT NULL,
     output     TEXT,
     clipped    INTEGER NOT NULL DEFAULT 0,
@@ -185,7 +186,7 @@ CREATE TABLE reads (
     evidence   INTEGER REFERENCES timeline (id),
     UNIQUE (wake_id, call_id)
 );
-CREATE INDEX reads_by_case ON reads (case_id, command);
+CREATE INDEX reads_by_case ON reads (case_id, argv);
 "#,
 ];
 
