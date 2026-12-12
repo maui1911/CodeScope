@@ -522,6 +522,9 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
     let (dot, state) = match &live.link {
         Link::Live => (theme::signal_ok(), "live".to_string()),
         Link::Connecting => (theme::text_faint(), "connecting…".to_string()),
+        Link::Down(why) if live.read_while_down => {
+            (theme::signal_warn(), format!("no live updates: {why}"))
+        }
         Link::Down(why) => (theme::signal_warn(), why.to_string()),
     };
     let version = live.lists.as_ref().map(|lists| format!("v{}", lists.host.version));

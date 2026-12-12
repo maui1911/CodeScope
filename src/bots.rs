@@ -3,7 +3,7 @@
 //! Control room show what was read; an ask that appears rings the bell.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codescope_bots_proto::Priority;
 use codescope_bots_proto::api::{AskView, BotView, Change, Scope};
@@ -19,6 +19,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FIRST_WAIT: Duration = Duration::from_secs(2);
 const LAST_WAIT: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(30);
+const STALE: Duration = Duration::from_secs(60);
 
 /// How the change stream of a host stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +50,9 @@ pub(crate) struct LiveHost {
     pub answering: HashMap<String, Answering>,
     /// Tells this host's news from a stopped follower's.
     pub follow: u64,
+    /// The host answered a read of its lists since its stream went down.
+    pub read_while_down: bool,
+    read_at: Option<Instant>,
     reading: bool,
     read_again: bool,
     _stop: flume::Sender<()>,
@@ -175,6 +179,10 @@ fn keeps(live: &LiveHost, host: &BotHost) -> bool {
     live.host == *host && live.link != Link::Down(HostError::SignedOut)
 }
 
+fn stale(live: &LiveHost, now: Instant) -> bool {
+    live.link == Link::Live && live.read_at.is_none_or(|at| now.duration_since(at) >= STALE)
+}
+
 fn new_asks<'a>(before: &[AskView], now: &'a [AskView]) -> Vec<&'a AskView> {
     now.iter().filter(|ask| before.iter().all(|old| old.id != ask.id)).collect()
 }
@@ -251,6 +259,7 @@ fn sidebar_host(live: &LiveHost) -> SidebarHost {
 fn note(live: &LiveHost) -> Option<String> {
     let note = match (&live.link, &live.lists, &live.error) {
         (Link::Down(HostError::SignedOut), _, _) => "signed out · pair again",
+        (Link::Down(_), _, _) if live.read_while_down => "no live updates · trying again",
         (Link::Down(_), _, _) => "unreachable · trying again",
         (_, _, Some(_)) => "its lists can't be read",
         (_, None, _) => "connecting…",
@@ -260,8 +269,8 @@ fn note(live: &LiveHost) -> Option<String> {
 }
 
 impl AppShell {
-    /// Follow every paired host, and keep the Control room's ages current while it shows. Called
-    /// once from the constructor.
+    /// Follow every paired host, and keep the Control room current while it shows. Called once
+    /// from the constructor.
     pub(crate) fn start_bots(&mut self, cx: &mut Context<Self>) {
         let (news, heard) = flume::unbounded();
         self.bots.news = Some(news);
@@ -278,6 +287,7 @@ impl AppShell {
                 cx.background_executor().timer(TICK).await;
                 let ticked = this.update(cx, |this, cx| {
                     if this.show_control_room {
+                        this.read_stale_lists(cx);
                         cx.notify();
                     }
                 });
@@ -310,6 +320,8 @@ impl AppShell {
                         error: None,
                         answering: HashMap::new(),
                         follow,
+                        read_while_down: false,
+                        read_at: None,
                         reading: false,
                         read_again: false,
                         _stop: start_follower(host.clone(), follow, news.clone()),
@@ -328,11 +340,27 @@ impl AppShell {
         };
         match heard.news {
             News::Live => live.link = Link::Live,
-            News::Down(why) => live.link = Link::Down(why),
             News::Changed => return self.read_lists(heard.follow, cx),
+            News::Down(why) => {
+                let signed_out = why == HostError::SignedOut;
+                live.link = Link::Down(why);
+                live.read_while_down = false;
+                if !signed_out {
+                    self.read_lists(heard.follow, cx);
+                }
+            }
         }
         self.push_bots_sidebar(cx);
         cx.notify();
+    }
+
+    fn read_stale_lists(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let stale = self.bots.hosts.iter().filter(|live| stale(live, now));
+        let follows: Vec<u64> = stale.map(|live| live.follow).collect();
+        for follow in follows {
+            self.read_lists(follow, cx);
+        }
     }
 
     fn read_lists(&mut self, follow: u64, cx: &mut Context<Self>) {
@@ -362,6 +390,7 @@ impl AppShell {
             return;
         };
         live.reading = false;
+        live.read_at = Some(Instant::now());
         let mut rings = Vec::new();
         match read {
             Ok(lists) => {
@@ -372,10 +401,14 @@ impl AppShell {
                         .collect();
                 }
                 live.answering.retain(|ask, _| lists.asks.iter().any(|open| open.id == *ask));
+                live.read_while_down = matches!(live.link, Link::Down(_));
                 live.lists = Some(lists);
                 live.error = None;
             }
-            Err(why) => live.error = Some(why),
+            Err(why) => {
+                live.error = Some(why);
+                live.read_while_down = false;
+            }
         }
         let rings: Vec<(String, String)> = rings
             .into_iter()
@@ -445,7 +478,7 @@ impl AppShell {
     }
 
     /// Show or hide the Control room; showing it closes the Overview, the board and the diff
-    /// viewer.
+    /// viewer, and reads again the lists last read over a minute ago.
     pub(crate) fn set_show_control_room(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.show_control_room == value {
             return;
@@ -454,6 +487,7 @@ impl AppShell {
             self.close_diff_viewer(cx);
             self.set_show_overview(false, cx);
             self.set_show_board(false, cx);
+            self.read_stale_lists(cx);
         }
         self.show_control_room = value;
         self.push_bots_sidebar(cx);
@@ -525,6 +559,8 @@ mod tests {
             error: None,
             answering: HashMap::new(),
             follow: 1,
+            read_while_down: false,
+            read_at: None,
             reading: false,
             read_again: false,
             _stop: flume::bounded(0).0,
@@ -654,6 +690,19 @@ mod tests {
     }
 
     #[test]
+    fn the_lists_of_a_live_host_are_stale_a_minute_after_their_last_read() {
+        let now = Instant::now();
+        let mut followed = live(None, Link::Live);
+        assert!(stale(&followed, now));
+        followed.read_at = Some(now);
+        assert!(!stale(&followed, now + STALE / 2));
+        assert!(stale(&followed, now + STALE));
+        let mut down = live(None, Link::Down(HostError::Unreachable("refused".into())));
+        down.read_at = Some(now);
+        assert!(!stale(&down, now + STALE * 2));
+    }
+
+    #[test]
     fn only_asks_the_last_read_lacked_ring() {
         let before = [ask("a_1", "sentinel", "c_1", "2026-12-12T01:00:00Z")];
         let now = [
@@ -723,9 +772,12 @@ mod tests {
     fn a_host_says_what_keeps_its_bots_from_being_current() {
         let said = |live: LiveHost| sidebar_host(&live).note;
         assert_eq!(said(live(None, Link::Connecting)).as_deref(), Some("connecting…"));
-        let down = Link::Down(HostError::Unreachable("refused".into()));
+        let down = || Link::Down(HostError::Unreachable("refused".into()));
         let shown = lists(Vec::new(), Vec::new());
-        assert_eq!(said(live(Some(shown), down)).as_deref(), Some("unreachable · trying again"));
+        assert_eq!(said(live(Some(shown), down())).as_deref(), Some("unreachable · trying again"));
+        let mut answering = live(Some(lists(Vec::new(), Vec::new())), down());
+        answering.read_while_down = true;
+        assert_eq!(said(answering).as_deref(), Some("no live updates · trying again"));
         let signed_out = Link::Down(HostError::SignedOut);
         assert_eq!(said(live(None, signed_out)).as_deref(), Some("signed out · pair again"));
         let mut failed = live(Some(lists(Vec::new(), Vec::new())), Link::Live);
