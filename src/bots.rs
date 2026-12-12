@@ -230,6 +230,7 @@ fn sidebar_host(live: &LiveHost) -> SidebarHost {
         let bot = |bot: &BotView| {
             let asks = lists.asks.iter().filter(|ask| ask.asker == bot.id).count();
             SidebarBot {
+                id: bot.id.clone(),
                 name: bot.name.clone(),
                 initials: initials(&bot.name),
                 dot: bot_dot(bot, asks),
@@ -238,7 +239,12 @@ fn sidebar_host(live: &LiveHost) -> SidebarHost {
         };
         lists.bots.iter().map(bot).collect()
     });
-    SidebarHost { name: live.name().to_string(), note: note(live), bots: bots.unwrap_or_default() }
+    SidebarHost {
+        key: live.host.device_id.clone(),
+        name: live.name().to_string(),
+        note: note(live),
+        bots: bots.unwrap_or_default(),
+    }
 }
 
 fn note(live: &LiveHost) -> Option<String> {
@@ -662,9 +668,19 @@ mod tests {
         assert!(shown.control_room_open);
         let host = &shown.hosts[0];
         assert_eq!((host.name.as_str(), host.note.as_deref()), ("ops-1", None));
-        let rows: Vec<(&str, BotDot, usize)> =
-            host.bots.iter().map(|bot| (bot.name.as_str(), bot.dot, bot.asks)).collect();
-        assert_eq!(rows, [("Sentinel", BotDot::NeedsYou, 1), ("Herald", BotDot::Quiet, 0)]);
+        assert_eq!(host.key, "d_1");
+        let rows: Vec<(&str, &str, BotDot, usize)> = host
+            .bots
+            .iter()
+            .map(|bot| (bot.id.as_str(), bot.name.as_str(), bot.dot, bot.asks))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("sentinel", "Sentinel", BotDot::NeedsYou, 1),
+                ("herald", "Herald", BotDot::Quiet, 0)
+            ]
+        );
     }
 
     #[test]

@@ -356,6 +356,8 @@ pub struct BotsSidebar {
 /// A paired host's section under the projects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarHost {
+    /// This device's id on the host, unique per paired host.
+    pub key: String,
     /// The host's name.
     pub name: String,
     /// What keeps its bots from being current: connecting, signed out, unreachable.
@@ -367,6 +369,8 @@ pub struct SidebarHost {
 /// A bot's row in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarBot {
+    /// Its id on the host, unique among the host's bots.
+    pub id: String,
     /// Its display name.
     pub name: String,
     /// Two letters for its badge.
@@ -7487,12 +7491,6 @@ impl Sidebar {
     }
 }
 
-/// 14 px dot slot with a pulsing halo: the "something is running"
-/// marker for a worktree still being created (#342), in the sidebar
-/// row and the dialog footer. Same geometry and 1.4 s keyframes as
-/// the busy-session halo on worktree rows, in `color` instead of
-/// `signal_warn`. `id` must be unique per visible pulse so each
-/// animates on its own clock.
 impl Sidebar {
     fn render_bots(&self, theme: &Arc<Theme>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mut rows = Vec::new();
@@ -7531,7 +7529,7 @@ impl Sidebar {
                 );
             }
             for bot in &host.bots {
-                let id = id_hash(&format!("{}/{}", host.name, bot.name));
+                let id = id_hash(&format!("{}/{}", host.key, bot.id));
                 rows.push(self.render_bot(id, bot, theme, cx));
             }
         }
@@ -7620,6 +7618,12 @@ fn count_pill(count: usize, theme: &Arc<Theme>) -> gpui::Div {
         .child(SharedString::from(count.to_string()))
 }
 
+/// 14 px dot slot with a pulsing halo: the "something is running"
+/// marker for a worktree still being created (#342), in the sidebar
+/// row and the dialog footer. Same geometry and 1.4 s keyframes as
+/// the busy-session halo on worktree rows, in `color` instead of
+/// `signal_warn`. `id` must be unique per visible pulse so each
+/// animates on its own clock.
 pub(crate) fn creating_pulse(id: impl Into<gpui::ElementId>, color: gpui::Hsla) -> gpui::Div {
     let halo = div()
         .absolute()
