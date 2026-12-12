@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
 use serde::{Deserialize, Serialize};
 
+use crate::reads::{self, ReadTemplate};
 use crate::time::{DAY, Millis, parse_duration};
 
 /// The name no bot may take: the host's own case and log entries use it.
@@ -373,6 +374,8 @@ pub struct Repo {
     pub owner: OwnerConfig,
     /// Bots by id.
     pub bots: BTreeMap<String, Bot>,
+    /// `reads.json`: the read commands, by id; a bot runs those its `reach.reads` names.
+    pub reads: BTreeMap<String, ReadTemplate>,
 }
 
 impl Repo {
@@ -385,6 +388,7 @@ impl Repo {
         let owner: OwnerConfig = read_json(&root.join("owner.json"))?;
         check_owner(&owner)?;
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
+        let reads = reads::load(&root.join("reads.json"))?;
         let mut bots = BTreeMap::new();
         let bots_dir = root.join("bots");
         if bots_dir.is_dir() {
@@ -398,6 +402,17 @@ impl Repo {
                 }
                 let id = entry.file_name().to_string_lossy().into_owned();
                 let bot = load_bot(&id, &entry.path(), &backends)?;
+                if let Some(missing) = bot
+                    .config
+                    .reach
+                    .reads
+                    .iter()
+                    .find(|r| !reads.contains_key(*r))
+                {
+                    bail!(
+                        "bots/{id}/bot.json: reach.reads names {missing:?}, which reads.json lacks"
+                    );
+                }
                 bots.insert(id, bot);
             }
         }
@@ -406,7 +421,12 @@ impl Repo {
         {
             bail!("owner.json: default_bot {default:?} is not a bot");
         }
-        Ok(Repo { host, owner, bots })
+        Ok(Repo {
+            host,
+            owner,
+            bots,
+            reads,
+        })
     }
 }
 
@@ -538,7 +558,7 @@ pub fn is_bot_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
@@ -590,6 +610,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(bot.join("watches.json"), SENTINEL_WATCHES).unwrap();
+        fs::write(
+            root.join("reads.json"),
+            r#"[ { "id": "docker-ps", "argv": ["ssh", "{host}", "docker", "ps"] } ]"#,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -607,6 +632,29 @@ pub(crate) mod tests {
         assert_eq!(sentinel.watches[1].case, CaseMode::Attach);
         assert_eq!(sentinel.watches[0].reopen_window(), DAY);
         assert!(repo.owner.ids["email"].contains("ME@example.com", true));
+    }
+
+    fn documented_json(doc: &str, after: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../docs/bots")
+            .join(doc);
+        let text = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let from = text.find(after).unwrap();
+        let start = text[..from].rfind("```json\n").unwrap() + "```json\n".len();
+        let end = start + text[start..].find("```").unwrap();
+        text[start..end].to_string()
+    }
+
+    #[test]
+    fn the_documented_reads_fit_the_documented_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        let reads = documented_json("security.md", r#"{ "id": "docker-ps""#);
+        fs::write(dir.path().join("reads.json"), reads).unwrap();
+        let bot = documented_json("README.md", r#""name": "Sentinel","#);
+        fs::write(dir.path().join("bots/sentinel/bot.json"), bot).unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        assert_eq!(repo.bots["sentinel"].config.reach.reads.len(), 7);
     }
 
     fn load_with_watches(watches: &str) -> Result<Repo> {
@@ -673,6 +721,23 @@ pub(crate) mod tests {
         write_repo(dir.path());
         change(dir.path());
         format!("{:#}", Repo::load(dir.path()).unwrap_err())
+    }
+
+    #[test]
+    fn a_bot_runs_only_read_commands_reads_json_has() {
+        let error = load_error(|root| fs::remove_file(root.join("reads.json")).unwrap());
+        assert!(
+            error.contains("\"docker-ps\", which reads.json lacks"),
+            "{error}"
+        );
+        let error = load_error(|root| {
+            fs::write(
+                root.join("reads.json"),
+                r#"[ { "id": "docker-ps", "argv": ["{host}"] } ]"#,
+            )
+            .unwrap()
+        });
+        assert!(error.contains("starts with a slot"), "{error}");
     }
 
     #[test]
