@@ -349,6 +349,8 @@ pub struct BotsSidebar {
     pub hosts: Vec<SidebarHost>,
     /// The Control room is on stage.
     pub control_room_open: bool,
+    /// The bot whose page is on stage: its host's key and its id.
+    pub open_bot: Option<(String, String)>,
     /// The open asks of every host.
     pub needs_you: usize,
 }
@@ -475,8 +477,9 @@ pub enum SidebarEvent {
     OpenOverview,
     /// User clicked the footer *Control room* button; the host toggles the Control room.
     ToggleControlRoom,
-    /// User clicked a bot; the host shows the Control room.
-    ShowControlRoom,
+    /// User clicked a bot; the host shows its page. `host` is this device's id on the bot's
+    /// host, `bot` the bot's id.
+    OpenBot { host: String, bot: String },
     /// User clicked the footer "Board" button; the host toggles the board panel.
     OpenBoard,
     /// User clicked the item chip of a worktree a board dispatch made; the host opens the item's
@@ -550,7 +553,7 @@ impl SidebarEvent {
             Self::Toast { .. }
             | Self::OpenOverview
             | Self::ToggleControlRoom
-            | Self::ShowControlRoom
+            | Self::OpenBot { .. }
             | Self::OpenBoard
             | Self::OpenBoardItem { .. }
             | Self::OpenDiff { .. }
@@ -7530,7 +7533,7 @@ impl Sidebar {
             }
             for bot in &host.bots {
                 let id = id_hash(&format!("{}/{}", host.key, bot.id));
-                rows.push(self.render_bot(id, bot, theme, cx));
+                rows.push(self.render_bot(id, &host.key, bot, theme, cx));
             }
         }
         rows
@@ -7539,10 +7542,14 @@ impl Sidebar {
     fn render_bot(
         &self,
         id: u64,
+        host: &str,
         bot: &SidebarBot,
         theme: &Arc<Theme>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let open_bot = self.bots.open_bot.as_ref();
+        let open = open_bot.is_some_and(|(on, open)| on == host && *open == bot.id);
+        let (host, bot_id) = (host.to_string(), bot.id.clone());
         let frost_hover = theme::frost_10(theme);
         let ink_hover = theme::ink(theme);
         let color = match bot.dot {
@@ -7575,10 +7582,14 @@ impl Sidebar {
             .text_size(px(13.0))
             .text_color(if paused { theme::ink_dim(theme) } else { theme::ink(theme) })
             .cursor_pointer()
+            .when(open, |s| s.bg(frost_hover))
             .hover(move |s| s.bg(frost_hover).text_color(ink_hover))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowControlRoom)),
+                cx.listener(move |_, _, _, cx| {
+                    let (host, bot) = (host.clone(), bot_id.clone());
+                    cx.emit(SidebarEvent::OpenBot { host, bot });
+                }),
             )
             .child(dot)
             .child(
@@ -7700,7 +7711,7 @@ mod tests {
             SidebarEvent::Toast { kind: ToastSeverity::Ok, title: "t".into(), detail: None },
             SidebarEvent::OpenOverview,
             SidebarEvent::ToggleControlRoom,
-            SidebarEvent::ShowControlRoom,
+            SidebarEvent::OpenBot { host: "d_1".into(), bot: "sentinel".into() },
             SidebarEvent::OpenBoard,
             SidebarEvent::OpenBoardItem { board_url: "u".into(), item_id: "i".into() },
             SidebarEvent::OpenDiff { worktree_path: PathBuf::from("C:/repo") },

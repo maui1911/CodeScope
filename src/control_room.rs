@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use codescope_bots_proto::api::{AskView, CaseView, ConnectorView};
-use codescope_bots_proto::{CaseKind, CaseStatus, Priority};
+use codescope_bots_proto::{AskOption, CaseKind, CaseStatus, Priority};
 use codescope_core::Theme;
 use codescope_core::time::{secs_since, span};
 use gpui::prelude::FluentBuilder as _;
@@ -36,7 +36,7 @@ fn open_cases(hosts: &[LiveHost]) -> Vec<(&LiveHost, &CaseView)> {
     cases
 }
 
-fn age(at: &str, now: f64) -> String {
+pub(crate) fn age(at: &str, now: f64) -> String {
     match secs_since(at, now) {
         Some(secs) if secs < 60.0 => "now".to_string(),
         Some(secs) => span(secs),
@@ -56,7 +56,7 @@ fn not_read(hosts: &[LiveHost]) -> Vec<&LiveHost> {
     hosts.iter().filter(|live| live.lists.is_none()).collect()
 }
 
-fn label(text: impl Into<SharedString>, count: Option<usize>) -> gpui::Div {
+pub(crate) fn label(text: impl Into<SharedString>, count: Option<usize>) -> gpui::Div {
     div()
         .flex()
         .flex_row()
@@ -69,7 +69,7 @@ fn label(text: impl Into<SharedString>, count: Option<usize>) -> gpui::Div {
         .children(count.map(|count| SharedString::from(count.to_string())))
 }
 
-fn badge(name: &str, theme: &Arc<Theme>) -> gpui::Div {
+pub(crate) fn badge(name: &str, theme: &Arc<Theme>) -> gpui::Div {
     div()
         .flex_shrink_0()
         .px(px(3.0))
@@ -81,7 +81,7 @@ fn badge(name: &str, theme: &Arc<Theme>) -> gpui::Div {
         .child(SharedString::from(initials(name)))
 }
 
-fn chip(text: &'static str, color: Hsla) -> gpui::Div {
+pub(crate) fn chip(text: &'static str, color: Hsla) -> gpui::Div {
     div()
         .flex_shrink_0()
         .px(px(5.0))
@@ -95,11 +95,11 @@ fn chip(text: &'static str, color: Hsla) -> gpui::Div {
         .child(text)
 }
 
-fn quiet_line(text: impl Into<SharedString>, color: Hsla) -> gpui::Div {
+pub(crate) fn quiet_line(text: impl Into<SharedString>, color: Hsla) -> gpui::Div {
     div().text_size(px(12.0)).text_color(color).font(theme::font_sans()).child(text.into())
 }
 
-fn column(id: &'static str, theme: &Arc<Theme>) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn column(id: &'static str, theme: &Arc<Theme>) -> gpui::Stateful<gpui::Div> {
     let mut column = div()
         .id(id)
         .flex()
@@ -328,10 +328,6 @@ impl AppShell {
         let lists = live.lists.as_ref();
         let case = lists.and_then(|lists| lists.cases.iter().find(|case| case.id == ask.case));
         let urgent = case.is_some_and(|case| case.priority == Priority::Urgent);
-        let answering = live.answering.get(&ask.id);
-        let can_answer = live.can_answer();
-        let enabled = can_answer
-            && !matches!(answering, Some(Answering::Sending | Answering::Sent));
         let mut when = age(&ask.opened_at, now);
         if many {
             when = format!("{when} · {}", live.name());
@@ -340,78 +336,7 @@ impl AppShell {
             Some(case) => format!("case {} · {}", case.id, case.title),
             None => format!("case {}", ask.case),
         };
-        let details: Vec<AnyElement> = ask
-            .options
-            .iter()
-            .filter(|option| !option.detail.is_empty())
-            .map(|option| {
-                quiet_line(format!("{} · {}", option.key, option.detail), theme::ink_dim(theme))
-                    .into_any_element()
-            })
-            .collect();
-        let buttons: Vec<AnyElement> = ask
-            .options
-            .iter()
-            .map(|option| {
-                let (follow, id, key) = (live.follow, ask.id.clone(), option.key.clone());
-                let listener = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if event.click_count == 1 {
-                        this.answer_ask(follow, id.clone(), key.clone(), cx);
-                    }
-                });
-                let accent = theme::accent(theme);
-                let hover = theme::frost_10(theme);
-                let id = format!("ask-{}-{}-{}", live.follow, ask.id, option.key);
-                div()
-                    .id(SharedString::from(id))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(4.0))
-                    .text_size(px(12.5))
-                    .when(option.recommended, |s| s.bg(accent).text_color(theme::canvas(theme)))
-                    .when(!option.recommended, |s| {
-                        s.border_1()
-                            .border_color(theme::divider(theme))
-                            .text_color(theme::ink(theme))
-                    })
-                    .when(enabled, move |s| {
-                        s.cursor_pointer().on_mouse_down(MouseButton::Left, listener)
-                    })
-                    .when(enabled && option.recommended, |s| s.hover(|s| s.opacity(0.85)))
-                    .when(enabled && !option.recommended, move |s| {
-                        s.hover(move |s| s.bg(hover))
-                    })
-                    .when(!enabled, |s| s.opacity(0.45))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font(theme::font_mono())
-                            .child(option.key.clone()),
-                    )
-                    .child(option.label.clone())
-                    .into_any_element()
-            })
-            .collect();
-        let state = match answering {
-            Some(Answering::Sending) => Some(("Answering…".to_string(), theme::ink_dim(theme))),
-            Some(Answering::Sent) => Some(("Answered.".to_string(), theme::signal_ok())),
-            Some(Answering::Failed(why)) => {
-                Some((format!("The answer didn't go through: {why}"), theme::danger()))
-            }
-            None if ask.options.is_empty() => Some((
-                "It takes a written answer, which CodeScope can't give yet.".to_string(),
-                theme::ink_dim(theme),
-            )),
-            None if !can_answer => Some((
-                "This pairing may only read: pair again with chat to answer.".to_string(),
-                theme::ink_dim(theme),
-            )),
-            None => None,
-        };
+        let (details, buttons, state) = self.ask_parts(live, &ask.id, &ask.options, theme, cx);
         div()
             .flex()
             .flex_col()
@@ -468,6 +393,93 @@ impl AppShell {
                 s.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(buttons))
             })
             .children(state.map(|(text, color)| quiet_line(text, color)))
+    }
+
+    /// An open ask's option details, its buttons, which answer it on a single click, and a line on
+    /// where its answer stands or why it can't be given here.
+    pub(crate) fn ask_parts(
+        &self,
+        live: &LiveHost,
+        ask: &str,
+        options: &[AskOption],
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>, Option<(String, Hsla)>) {
+        let answering = live.answering.get(ask);
+        let can_answer = live.can_answer();
+        let enabled = can_answer
+            && !matches!(answering, Some(Answering::Sending | Answering::Sent));
+        let details: Vec<AnyElement> = options
+            .iter()
+            .filter(|option| !option.detail.is_empty())
+            .map(|option| {
+                quiet_line(format!("{} · {}", option.key, option.detail), theme::ink_dim(theme))
+                    .into_any_element()
+            })
+            .collect();
+        let buttons: Vec<AnyElement> = options
+            .iter()
+            .map(|option| {
+                let (follow, id, key) = (live.follow, ask.to_string(), option.key.clone());
+                let listener = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count == 1 {
+                        this.answer_ask(follow, id.clone(), key.clone(), cx);
+                    }
+                });
+                let accent = theme::accent(theme);
+                let hover = theme::frost_10(theme);
+                let id = format!("ask-{}-{}-{}", live.follow, ask, option.key);
+                div()
+                    .id(SharedString::from(id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.5))
+                    .when(option.recommended, |s| s.bg(accent).text_color(theme::canvas(theme)))
+                    .when(!option.recommended, |s| {
+                        s.border_1()
+                            .border_color(theme::divider(theme))
+                            .text_color(theme::ink(theme))
+                    })
+                    .when(enabled, move |s| {
+                        s.cursor_pointer().on_mouse_down(MouseButton::Left, listener)
+                    })
+                    .when(enabled && option.recommended, |s| s.hover(|s| s.opacity(0.85)))
+                    .when(enabled && !option.recommended, move |s| {
+                        s.hover(move |s| s.bg(hover))
+                    })
+                    .when(!enabled, |s| s.opacity(0.45))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font(theme::font_mono())
+                            .child(option.key.clone()),
+                    )
+                    .child(option.label.clone())
+                    .into_any_element()
+            })
+            .collect();
+        let state = match answering {
+            Some(Answering::Sending) => Some(("Answering…".to_string(), theme::ink_dim(theme))),
+            Some(Answering::Sent) => Some(("Answered.".to_string(), theme::signal_ok())),
+            Some(Answering::Failed(why)) => {
+                Some((format!("The answer didn't go through: {why}"), theme::danger()))
+            }
+            None if options.is_empty() => Some((
+                "It takes a written answer, which CodeScope can't give yet.".to_string(),
+                theme::ink_dim(theme),
+            )),
+            None if !can_answer => Some((
+                "This pairing may only read: pair again with chat to answer.".to_string(),
+                theme::ink_dim(theme),
+            )),
+            None => None,
+        };
+        (details, buttons, state)
     }
 }
 

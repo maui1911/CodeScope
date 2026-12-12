@@ -331,6 +331,9 @@ pub struct LogPage {
     pub next: Option<i64>,
 }
 
+/// The most characters a message, or a written answer, may hold once trimmed.
+pub const MESSAGE_MAX: usize = 20_000;
+
 /// `POST /v1/cases`: start a conversation with a bot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

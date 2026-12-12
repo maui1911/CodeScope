@@ -27,6 +27,8 @@ mod dialogs;
 mod board_panel;
 mod board_drawer;
 mod bot_hosts;
+mod bot_page;
+mod bot_view;
 mod bots;
 mod control_room;
 mod diff_viewer;

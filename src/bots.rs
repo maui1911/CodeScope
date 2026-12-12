@@ -110,6 +110,8 @@ struct Heard {
 enum News {
     Live,
     Changed,
+    /// Something new on a case's timeline, which only a bot's page shows.
+    Timeline,
     Down(HostError),
 }
 
@@ -187,7 +189,12 @@ fn follow_stream<S>(
                     match change {
                         Ok(change) => {
                             wait = FIRST_WAIT;
-                            if touches_lists(&change.kind) && !tell(News::Changed) {
+                            let news = if touches_lists(&change.kind) {
+                                Some(News::Changed)
+                            } else {
+                                (change.kind == "timeline.appended").then_some(News::Timeline)
+                            };
+                            if news.is_some_and(|news| !tell(news)) {
                                 return;
                             }
                         }
@@ -295,10 +302,15 @@ fn bot_dot(bot: &BotView, asks: usize) -> BotDot {
     }
 }
 
-fn bots_sidebar(hosts: &[LiveHost], control_room_open: bool) -> BotsSidebar {
+fn bots_sidebar(
+    hosts: &[LiveHost],
+    control_room_open: bool,
+    open_bot: Option<(String, String)>,
+) -> BotsSidebar {
     BotsSidebar {
         hosts: hosts.iter().map(sidebar_host).collect(),
         control_room_open,
+        open_bot,
         needs_you: hosts.iter().filter_map(|live| live.lists.as_ref()).map(|l| l.asks.len()).sum(),
     }
 }
@@ -411,7 +423,18 @@ impl AppShell {
         };
         match heard.news {
             News::Live => live.link = Link::Live,
-            News::Changed => return self.read_lists(heard.follow, cx),
+            News::Changed => {
+                if self.bot_page_on(heard.follow) {
+                    self.read_bot_page(cx);
+                }
+                return self.read_lists(heard.follow, cx);
+            }
+            News::Timeline => {
+                if self.bot_page_on(heard.follow) {
+                    self.read_bot_page(cx);
+                }
+                return;
+            }
             News::Down(why) => {
                 let signed_out = why == HostError::SignedOut;
                 live.link = Link::Down(why);
@@ -578,6 +601,7 @@ impl AppShell {
             self.close_diff_viewer(cx);
             self.set_show_overview(false, cx);
             self.set_show_board(false, cx);
+            self.close_bot_page(cx);
             self.read_stale_lists(cx);
         }
         self.show_control_room = value;
@@ -585,8 +609,9 @@ impl AppShell {
         cx.notify();
     }
 
-    fn push_bots_sidebar(&mut self, cx: &mut Context<Self>) {
-        let sidebar = bots_sidebar(&self.bots.hosts, self.show_control_room);
+    pub(crate) fn push_bots_sidebar(&mut self, cx: &mut Context<Self>) {
+        let open = self.bot_page.as_ref().map(|page| (page.device.clone(), page.bot.clone()));
+        let sidebar = bots_sidebar(&self.bots.hosts, self.show_control_room, open);
         self.set_sidebar_bots(sidebar, cx);
     }
 }
@@ -724,6 +749,7 @@ mod tests {
                 Ok(change("resync")),
                 Ok(change("wake.delta")),
                 Ok(change("ask.opened")),
+                Ok(change("timeline.appended")),
                 Err(unreachable("closed")),
             ]),
             Ok(vec![Err(HostError::SignedOut)]),
@@ -735,6 +761,7 @@ mod tests {
                 News::Live,
                 News::Changed,
                 News::Changed,
+                News::Timeline,
                 News::Down(unreachable("closed")),
                 News::Live,
                 News::Down(HostError::SignedOut),
@@ -882,7 +909,9 @@ mod tests {
             ask("a_1", "sentinel", "c_1", "2026-12-12T01:00:00Z"),
             ask("a_2", "host", "c_1", "2026-12-12T02:00:00Z"),
         ];
-        let shown = bots_sidebar(&[live(Some(lists(bots, asks)), Link::Live)], true);
+        let open = Some(("d_1".to_string(), "herald".to_string()));
+        let shown = bots_sidebar(&[live(Some(lists(bots, asks)), Link::Live)], true, open.clone());
+        assert_eq!(shown.open_bot, open);
         assert_eq!(shown.needs_you, 2);
         assert!(shown.control_room_open);
         let host = &shown.hosts[0];

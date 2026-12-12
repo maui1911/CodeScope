@@ -74,6 +74,7 @@ open = "5"
 # override toast. codescope-core uses its own copy; we pin the same
 # major here so both resolve to a single compiled crate.
 semver = "1"
+serde_json = "1"
 # Streaming download for the updater's byte-progress. self_update's
 # Download type has no programmatic progress callback in 0.41, so we
 # stream the GitHub asset ourselves to drive the Downloading{received,

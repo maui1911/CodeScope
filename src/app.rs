@@ -1227,6 +1227,8 @@ pub struct AppShell {
     pub(crate) show_control_room: bool,
     /// The paired hosts, followed live. See [`crate::bots`].
     pub(crate) bots: crate::bots::BotsState,
+    /// A bot's page, on stage in the work-area slot while it is set. See [`crate::bot_page`].
+    pub(crate) bot_page: Option<crate::bot_page::BotPage>,
     pub(crate) show_board: bool,
     pub(crate) board: crate::board_panel::BoardPanelState,
     pub(crate) add_board_dialog: Option<crate::dialogs::add_board::AddBoardDialogState>,
@@ -1503,7 +1505,9 @@ impl AppShell {
                     let next = !this.show_control_room;
                     this.set_show_control_room(next, cx);
                 }
-                SidebarEvent::ShowControlRoom => this.set_show_control_room(true, cx),
+                SidebarEvent::OpenBot { host, bot } => {
+                    this.open_bot_page(host.clone(), bot.clone(), cx);
+                }
                 SidebarEvent::OpenBoard => {
                     let next = !this.show_board;
                     this.set_show_board(next, cx);
@@ -1941,6 +1945,7 @@ impl AppShell {
             show_overview: false,
             show_control_room: false,
             bots: crate::bots::BotsState::default(),
+            bot_page: None,
             show_board: false,
             board: crate::board_panel::BoardPanelState::default(),
             add_board_dialog: None,
@@ -3941,6 +3946,7 @@ impl AppShell {
     fn show_workspace(&mut self, cx: &mut Context<Self>) {
         self.set_show_board(false, cx);
         self.set_show_control_room(false, cx);
+        self.close_bot_page(cx);
         self.set_show_overview(false, cx);
     }
 
@@ -4207,6 +4213,7 @@ impl AppShell {
             self.close_diff_viewer(cx);
             self.set_show_control_room(false, cx);
             self.set_show_board(false, cx);
+            self.close_bot_page(cx);
         }
         self.show_overview = value;
         // Push the new state into the sidebar so its footer
@@ -8919,6 +8926,7 @@ impl Render for AppShell {
         // footprint but doesn't surface stale tab affordances.
         let tab_strip_inline = if self.show_overview
             || self.show_control_room
+            || self.bot_page.is_some()
             || self.show_board
             || self.diff_viewer.is_some()
         {
@@ -8999,6 +9007,8 @@ impl Render for AppShell {
             self.render_overview(&theme, cx).into_any_element()
         } else if self.show_control_room {
             self.render_control_room(&theme, cx)
+        } else if self.bot_page.is_some() {
+            self.render_bot_page(&theme, window, cx)
         } else if self.show_board {
             self.render_board_panel(&theme, cx)
         } else if projects_empty {

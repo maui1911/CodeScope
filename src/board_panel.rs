@@ -390,6 +390,7 @@ impl AppShell {
             self.close_diff_viewer(cx);
             self.set_show_overview(false, cx);
             self.set_show_control_room(false, cx);
+            self.close_bot_page(cx);
         }
         self.show_board = value;
         self.sidebar_entity()
