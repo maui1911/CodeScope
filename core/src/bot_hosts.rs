@@ -10,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{
-    AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CasePage, CaseView,
-    ConnectorList, ConnectorView, HostInfo, PairRequest, Paired, Scope,
+    AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
+    ConnectorList, ConnectorView, HostInfo, NewChat, NewMessage, PairRequest, Paired, Posted,
+    Scope,
 };
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
@@ -310,6 +311,93 @@ pub fn answer(host: &BotHost, app_version: &str, ask: &str, key: &str) -> Result
     let endpoint = endpoint(host, &["v1", "asks", ask, "answer"])?;
     send(signed(client.post(endpoint), host).header(CONTENT_TYPE, "application/json").body(body))?;
     Ok(())
+}
+
+/// The cases of bot `bot`, newest first and whatever their status, at most 200.
+pub fn cases(host: &BotHost, app_version: &str, bot: &str) -> Result<Vec<CaseView>, HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let mut url = endpoint(host, &["v1", "cases"])?;
+    url.query_pairs_mut().append_pair("bot", bot).append_pair("limit", "200");
+    let page: CasePage = read(&send(signed(client.get(url), host))?)?;
+    Ok(page.cases)
+}
+
+/// Case `case` with its timeline.
+pub fn case(host: &BotHost, app_version: &str, case: &str) -> Result<CaseDetail, HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let url = endpoint(host, &["v1", "cases", case])?;
+    read(&send(signed(client.get(url), host))?)
+}
+
+/// Starts a conversation with bot `bot`: a new case of kind `chat`, which wakes it. Sending again
+/// with the same `client_id` changes nothing.
+pub fn start_chat(
+    host: &BotHost,
+    app_version: &str,
+    bot: &str,
+    text: &str,
+    client_id: &str,
+) -> Result<Posted, HostError> {
+    let request = NewChat {
+        bot: bot.to_string(),
+        text: text.to_string(),
+        client_id: Some(client_id.to_string()),
+    };
+    post(host, app_version, &["v1", "cases"], &request)
+}
+
+/// Writes `text` on case `case`, which wakes its bot. The case that took it may be a new one that
+/// follows a case resolved long ago. Sending again with the same `client_id` changes nothing.
+pub fn write(
+    host: &BotHost,
+    app_version: &str,
+    case: &str,
+    text: &str,
+    client_id: &str,
+) -> Result<Posted, HostError> {
+    let request = NewMessage {
+        text: text.to_string(),
+        client_id: Some(client_id.to_string()),
+    };
+    post(host, app_version, &["v1", "cases", case, "messages"], &request)
+}
+
+/// One of the owner's own moves on a case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseMove {
+    Resolve,
+    Reopen,
+}
+
+/// Resolves or reopens case `case`.
+pub fn move_case(
+    host: &BotHost,
+    app_version: &str,
+    case: &str,
+    to: CaseMove,
+) -> Result<(), HostError> {
+    let verb = match to {
+        CaseMove::Resolve => "resolve",
+        CaseMove::Reopen => "reopen",
+    };
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let url = endpoint(host, &["v1", "cases", case, verb])?;
+    send(signed(client.post(url), host))?;
+    Ok(())
+}
+
+fn post<T: DeserializeOwned>(
+    host: &BotHost,
+    app_version: &str,
+    segments: &[&str],
+    request: &impl Serialize,
+) -> Result<T, HostError> {
+    let body = serde_json::to_vec(request).map_err(|err| HostError::Failed(err.to_string()))?;
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let url = endpoint(host, segments)?;
+    let answer =
+        send(signed(client.post(url), host).header(CONTENT_TYPE, "application/json").body(body))?;
+    read(&answer)
 }
 
 pub(crate) fn endpoint(host: &BotHost, segments: &[&str]) -> Result<Url, HostError> {
@@ -805,6 +893,89 @@ mod tests {
         answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7/../x?y", "B").unwrap();
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "POST /v1/asks/a_7%2F..%2Fx%3Fy/answer HTTP/1.1");
+    }
+
+    const CASE: &str = r#"{"id":"c_4","bot":"sentinel","kind":"chat","title":"disk?",
+        "status":"open","priority":"normal","tainted":false,"subjects":[],"summary":"",
+        "opened_at":"2026-12-12T03:12:41Z","updated_at":"2026-12-12T03:14:05Z","open_asks":[]}"#;
+
+    #[test]
+    fn a_bots_cases_are_read_newest_first_whatever_their_status() {
+        let (url, heard) = answer_once(json("200 OK", &format!(r#"{{"cases":[{CASE}]}}"#)));
+        let cases = cases(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "sen tinel&x").unwrap();
+        assert_eq!(cases[0].id, "c_4");
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "GET /v1/cases?bot=sen+tinel%26x&limit=200 HTTP/1.1");
+        assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
+    }
+
+    #[test]
+    fn a_case_is_read_with_its_timeline() {
+        let detail = CASE.replace(
+            r#""open_asks":[]}"#,
+            r#""open_asks":[],"timeline":[{"id":1,"at":"2026-12-12T03:12:41Z","kind":"event",
+                "data":{"body":"disk?"}}]}"#,
+        );
+        let (url, heard) = answer_once(json("200 OK", &detail));
+        let detail = case(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "c_4").unwrap();
+        assert_eq!(detail.case.title, "disk?");
+        assert_eq!(detail.timeline[0].data["body"], "disk?");
+        assert_eq!(heard.recv().unwrap().request_line, "GET /v1/cases/c_4 HTTP/1.1");
+    }
+
+    #[test]
+    fn a_new_conversation_posts_the_bot_the_text_and_its_id() {
+        let (url, heard) = answer_once(json("201 Created", r#"{"case":"c_5","wake":"w_9"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let posted = start_chat(&host, "0.9.5", "sentinel", "Is disk ok?", "m_1").unwrap();
+        assert_eq!((posted.case.as_str(), posted.wake.as_deref()), ("c_5", Some("w_9")));
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/cases HTTP/1.1");
+        assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
+        let sent: NewChat = serde_json::from_str(&heard.body).unwrap();
+        assert_eq!(
+            (sent.bot.as_str(), sent.text.as_str(), sent.client_id.as_deref()),
+            ("sentinel", "Is disk ok?", Some("m_1"))
+        );
+    }
+
+    #[test]
+    fn a_message_posts_to_its_case_and_says_which_case_took_it() {
+        let (url, heard) = answer_once(json("202 Accepted", r#"{"case":"c_6"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let posted = write(&host, "0.9.5", "c_4", "And now?", "m_2").unwrap();
+        assert_eq!((posted.case.as_str(), posted.wake), ("c_6", None));
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/cases/c_4/messages HTTP/1.1");
+        let sent: NewMessage = serde_json::from_str(&heard.body).unwrap();
+        assert_eq!((sent.text.as_str(), sent.client_id.as_deref()), ("And now?", Some("m_2")));
+    }
+
+    #[test]
+    fn a_case_is_resolved_and_reopened_by_the_owner() {
+        let (url, heard) = answer_in_turn(vec![
+            reply("204 No Content", "", ""),
+            reply("204 No Content", "", ""),
+        ]);
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        move_case(&host, "0.9.5", "c_4", CaseMove::Resolve).unwrap();
+        move_case(&host, "0.9.5", "c_4", CaseMove::Reopen).unwrap();
+        let lines: Vec<String> = heard.iter().take(2).map(|h| h.request_line).collect();
+        assert_eq!(
+            lines,
+            ["POST /v1/cases/c_4/resolve HTTP/1.1", "POST /v1/cases/c_4/reopen HTTP/1.1"]
+        );
+    }
+
+    #[test]
+    fn the_hosts_own_case_refuses_to_resolve_in_its_words() {
+        let (url, _) = answer_once(json(
+            "409 Conflict",
+            r#"{"error":{"code":"host_case","message":"The host's own case never closes."}}"#,
+        ));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let err = move_case(&host, "0.9.5", "c_1", CaseMove::Resolve).unwrap_err();
+        assert_eq!(err, HostError::Failed("The host's own case never closes.".into()));
     }
 
     #[test]
