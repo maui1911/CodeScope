@@ -453,7 +453,15 @@ fn open_egress(_host: &Host, _prepared: &Prepared, _allowed: egress::Allowed) ->
 pub(crate) fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        // No folder, or a file where it would be, is no skills; it fails no wake.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(vec![]);
+        }
         Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
     };
     let mut secrets = Vec::new();
@@ -563,7 +571,15 @@ fn prepare(
 fn skills_of(folder: &Path) -> Result<Vec<(String, String)>> {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        // No folder, or a file where it would be, is no skills; it fails no wake.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(vec![]);
+        }
         Err(error) => return Err(error).with_context(|| format!("reading {}", folder.display())),
     };
     let mut skills = Vec::new();
@@ -990,3 +1006,30 @@ fn record_end(
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod skills_tests {
+    use super::skills_of;
+
+    #[test]
+    fn skills_are_folders_with_a_skill_md_and_a_file_named_skills_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("skills");
+        assert!(skills_of(&folder).unwrap().is_empty());
+        std::fs::write(&folder, "not a folder").unwrap();
+        assert!(skills_of(&folder).unwrap().is_empty());
+        std::fs::remove_file(&folder).unwrap();
+        let skills = [("b-disk", "# Check the disk"), ("a-api", "---\ndescription: x\n---")];
+        for (name, text) in skills {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+            std::fs::write(folder.join(name).join("SKILL.md"), text).unwrap();
+        }
+        std::fs::create_dir_all(folder.join("notes")).unwrap();
+        std::fs::write(folder.join("stray.md"), "x").unwrap();
+        let names = skills_of(&folder).unwrap();
+        assert_eq!(
+            names,
+            [("a-api".to_string(), "x".to_string()), ("b-disk".into(), "Check the disk".into())]
+        );
+    }
+}
