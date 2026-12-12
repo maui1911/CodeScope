@@ -281,21 +281,30 @@ impl Host {
     }
 }
 
+/// Stored JSON, read as a value: a `--workspace` build turns on serde_json's
+/// `preserve_order` (GPUI asks for it), so its text's key order differs by build.
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
 #[tokio::test]
 async fn the_reconcile_reports_a_monitor_down_the_hook_never_told() {
     let host = Host::new().await;
     host.reconcile().await;
-    let events = host.rows("SELECT kind || ' ' || subject || ' ' || data FROM events").await;
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert!(events[0].starts_with("monitor.down kuma:monitor/13 "), "{events:?}");
-    assert!(events[0].contains("\"synthetic\":true"), "{events:?}");
-    let shape = r#""monitor":{"hostname":"db-1","id":13,"#;
-    assert!(events[0].contains(shape), "a beat's shape: {events:?}");
-    assert!(events[0].contains(r#""port":5432,"#), "{events:?}");
+    let events = host.rows("SELECT kind || ' ' || subject FROM events").await;
+    assert_eq!(events, ["monitor.down kuma:monitor/13"]);
+    let data = json(&host.rows("SELECT data FROM events").await[0]);
+    assert_eq!(data["synthetic"], true, "{data}");
+    let monitor = &data["monitor"];
+    assert_eq!(monitor["hostname"], "db-1", "a beat's shape: {data}");
+    assert_eq!(monitor["id"], 13, "a number, as in a beat's: {data}");
+    assert_eq!(monitor["port"], 5432, "{data}");
     let cases = host.rows("SELECT bot || ' ' || title FROM cases WHERE kind != 'host'").await;
     assert_eq!(cases, ["sentinel db \"primary\", eu is down"]);
     let reconciled = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
-    assert_eq!(reconciled, [r#"{"connector":"kuma","reported":["kuma:monitor/13"]}"#]);
+    let reconciled: Vec<Value> = reconciled.iter().map(|data| json(data)).collect();
+    let expected = serde_json::json!({ "connector": "kuma", "reported": ["kuma:monitor/13"] });
+    assert_eq!(reconciled, [expected]);
     assert!(host.hooks.state.connectors.of("kuma").reconciled_at.is_some());
     host.reconcile().await;
     assert_eq!(host.rows("SELECT CAST(id AS TEXT) FROM events").await.len(), 1, "no news twice");
@@ -342,9 +351,11 @@ async fn kumas_hook_wins_over_metrics_that_do_not_show_it_yet_until_it_settles()
     host.reconcile().await;
     assert_eq!(host.rows(twelve).await, ["monitor.down", "monitor.up"]);
     let data = "SELECT data FROM events WHERE subject = 'kuma:monitor/12' ORDER BY id DESC";
-    let data = &host.rows(data).await[0];
-    assert!(data.contains(r#""hostname":null,"id":12,"#), "Kuma's \"null\" is null: {data}");
-    assert!(data.contains(r#""port":null,"#), "{data}");
+    let data = json(&host.rows(data).await[0]);
+    let monitor = &data["monitor"];
+    assert!(monitor["hostname"].is_null(), "Kuma's \"null\" is null: {data}");
+    assert_eq!(monitor["id"], 12, "{data}");
+    assert!(monitor["port"].is_null(), "{data}");
 }
 
 #[tokio::test]
@@ -394,11 +405,11 @@ async fn a_round_reports_at_most_its_share_and_the_rest_the_next() {
     host.reconcile().await;
     assert_eq!(host.rows("SELECT CAST(id AS TEXT) FROM events").await.len(), REPORT_MAX);
     let reconciled = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
-    assert!(reconciled[0].contains(r#""held":10,"#), "{reconciled:?}");
+    assert_eq!(json(&reconciled[0])["held"], 10, "{reconciled:?}");
     host.reconcile().await;
     assert_eq!(host.rows("SELECT CAST(id AS TEXT) FROM events").await.len(), REPORT_MAX + 10);
     let reconciled = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
-    assert!(!reconciled[1].contains("held"), "{reconciled:?}");
+    assert!(json(&reconciled[1]).get("held").is_none(), "{reconciled:?}");
 }
 
 #[test]
