@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::api::AppState;
 use crate::cases;
 use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
-use crate::config::Bot;
+use crate::config::{Bot, Repo};
 use crate::door;
 use crate::egress;
 use crate::evidence;
@@ -400,9 +400,9 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let line = instructions::wake_line(wake, &facts);
     let nonce = instructions::nonce()?;
     let (paths, of_bot) = (host.paths.clone(), bot.clone());
-    let (root, served) = (repo.root.clone(), repo.commit.clone());
+    let of_repo = repo.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&paths, &root, served.as_deref(), &facts, &of_bot, wake, &nonce)
+        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce)
     })
     .await??;
     let values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
@@ -489,8 +489,7 @@ fn session_of(conn: &Connection, case: i64, bot: &str) -> Result<Option<String>>
 
 fn prepare(
     paths: &HostPaths,
-    repo_root: &Path,
-    served: Option<&str>,
+    repo: &Repo,
     facts: &Facts,
     bot: &Bot,
     wake: i64,
@@ -504,10 +503,10 @@ fn prepare(
         _ => {}
     }
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let git = Git::new(repo_root);
+    let git = Git::new(&repo.root);
     let head = git.head()?;
     let home = dir.join("bot");
-    export_bot(&git, served.unwrap_or(&head), &head, &bot.id, &home)?;
+    export_bot(&git, repo.commit.as_deref().unwrap_or(&head), &head, &bot.id, &home)?;
     check_tree(
         &home,
         "/bot",
@@ -515,6 +514,14 @@ fn prepare(
     )?;
     let soul = read_if_there(&home.join("SOUL.md"))?;
     let memory = read_if_there(&home.join("MEMORY.md"))?;
+    let skills = skills_of(&home.join("skills"))?;
+    let reads: Vec<(String, String)> = bot
+        .config
+        .reach
+        .reads
+        .iter()
+        .filter_map(|id| Some((id.clone(), repo.reads.get(id)?.display())))
+        .collect();
     let text = instructions::compose(
         &instructions::Wake {
             wake,
@@ -523,6 +530,9 @@ fn prepare(
             soul: &soul,
             memory: &memory,
             watches: &bot.watches,
+            reads: &reads,
+            reach: &bot.config.reach,
+            skills: &skills,
         },
         facts,
     );
@@ -546,6 +556,28 @@ fn prepare(
         work,
         agent,
     })
+}
+
+/// The skills in a bot's exported `skills` folder, by name: each folder with a `SKILL.md`, and
+/// what it says it is for.
+fn skills_of(folder: &Path) -> Result<Vec<(String, String)>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", folder.display())),
+    };
+    let mut skills = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.path().join("SKILL.md");
+        if !entry.file_type()?.is_dir() || !file.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        skills.push((name, instructions::skill_description(&read_if_there(&file)?)));
+    }
+    skills.sort();
+    Ok(skills)
 }
 
 fn export_bot(git: &Git, served: &str, head: &str, bot: &str, home: &Path) -> Result<()> {

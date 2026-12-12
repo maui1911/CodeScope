@@ -1,7 +1,8 @@
-//! The instructions a wake starts with: the house rules, the bot's soul, its memory, its case and
-//! the events that woke it, each under a heading of the host's that carries the wake's own nonce,
-//! and everything but the house rules and the soul fenced. See `docs/bots/README.md` §5.3 and
-//! `security.md` R2 and R6.
+//! The instructions a wake starts with: the house rules, the bot's soul, its memory, its read
+//! commands and skills, its case and the events that woke it, each under a heading of the host's
+//! that carries the wake's own nonce. What the owner wrote (the house rules aside: the soul, the
+//! read commands, what each skill is for) stands as written; everything else is fenced. See
+//! `docs/bots/README.md` §5.3 and `security.md` R2 and R6.
 
 use anyhow::Result;
 use codescope_bots_proto::AskOption;
@@ -10,7 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::cases::{self, Case};
-use crate::config::Watch;
+use crate::config::{BotReach, Watch};
 use crate::memory::LINES_PER_FILE;
 use crate::origin::{IDENTITY_KINDS, Origin};
 use crate::reads::clip;
@@ -22,6 +23,7 @@ pub const HOUSE_RULES: &str = include_str!("house-rules.md");
 const SHORTEST_FENCE: usize = 4;
 const ACTOR_MAX: usize = 100;
 const NAME_MAX: usize = 100;
+const DESCRIPTION_MAX: usize = 200;
 
 /// One event that woke the wake, as stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +200,80 @@ pub struct Wake<'a> {
     pub memory: &'a str,
     /// The bot's watches as committed, whose prompts go with the events they matched.
     pub watches: &'a [Watch],
+    /// The read commands its reach names, each with its template as the owner wrote it.
+    pub reads: &'a [(String, String)],
+    /// Its reach: where `{host}` and `{url}` may point.
+    pub reach: &'a BotReach,
+    /// Its skills: each folder's name and what its `SKILL.md` says it is for.
+    pub skills: &'a [(String, String)],
+}
+
+/// The most skills the instructions list.
+pub const SKILLS_LISTED: usize = 50;
+
+/// What a `SKILL.md` says it is for: its front matter's `description`, or else its first line
+/// of text, on one line.
+pub fn skill_description(text: &str) -> String {
+    let mut lines = text.lines();
+    let mut first = None;
+    if text.starts_with("---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("description:") {
+                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+                return one_line(value, DESCRIPTION_MAX);
+            }
+        }
+    }
+    for line in lines {
+        let line = line.trim().trim_start_matches('#').trim();
+        if !line.is_empty() {
+            first = Some(line);
+            break;
+        }
+    }
+    one_line(first.unwrap_or_default(), DESCRIPTION_MAX)
+}
+
+fn reads_section(wake: &Wake) -> String {
+    if wake.reads.is_empty() {
+        return "You have no read commands: find things out from your case and your memory.\n"
+            .into();
+    }
+    let mut out = String::new();
+    for (id, display) in wake.reads {
+        out.push_str(&format!("- {}: {display}\n", one_line(id, NAME_MAX)));
+    }
+    let mut slots = Vec::new();
+    let uses = |slot: &str| wake.reads.iter().any(|(_, display)| display.contains(slot));
+    if uses("{host}") {
+        let hosts = if wake.reach.ssh.is_empty() {
+            "none".to_string()
+        } else {
+            wake.reach.ssh.join(", ")
+        };
+        slots.push(format!("{{host}} is a host your reach names: {hosts}."));
+    }
+    if uses("{url}") {
+        let hosts = if wake.reach.http.is_empty() {
+            "none".to_string()
+        } else {
+            wake.reach.http.join(", ")
+        };
+        slots.push(format!("A {{url}} is https, on port 443, at a host of: {hosts}."));
+    }
+    if uses("{lines}") {
+        slots.push(format!("{{lines}} is a number up to {}.", crate::reads::MAX_LINES));
+    }
+    if !slots.is_empty() {
+        out.push('\n');
+        out.push_str(&slots.join(" "));
+        out.push('\n');
+    }
+    out
 }
 
 /// A fresh word for one wake's headings: 12 hex digits.
@@ -258,6 +334,25 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
     } else {
         &memory
     }));
+    out.push('\n');
+    out.push_str(&heading(
+        "your read commands, from reads.json: run one with Bash, word for word, filling its slots",
+    ));
+    out.push_str(&reads_section(wake));
+    if !wake.skills.is_empty() {
+        out.push('\n');
+        out.push_str(&heading(
+            "your skills, in /bot/skills: read one's SKILL.md before you follow it",
+        ));
+        for (name, description) in wake.skills.iter().take(SKILLS_LISTED) {
+            let name = one_line(name, NAME_MAX);
+            if description.is_empty() {
+                out.push_str(&format!("- {name}\n"));
+            } else {
+                out.push_str(&format!("- {name}: {description}\n"));
+            }
+        }
+    }
     out.push('\n');
     out.push_str(&heading(&format!(
         "{case}, {}, {} priority{}",
@@ -515,6 +610,12 @@ mod tests {
         }
     }
 
+    static NO_REACH: BotReach = BotReach {
+        ssh: Vec::new(),
+        http: Vec::new(),
+        reads: Vec::new(),
+    };
+
     fn wake<'a>(soul: &'a str, memory: &'a str) -> Wake<'a> {
         Wake {
             wake: 3,
@@ -523,7 +624,56 @@ mod tests {
             soul,
             memory,
             watches: &[],
+            reads: &[],
+            reach: &NO_REACH,
+            skills: &[],
         }
+    }
+
+    #[test]
+    fn the_wake_knows_its_read_commands_where_their_slots_may_point_and_its_skills() {
+        let reach = BotReach {
+            ssh: vec!["web-*".into()],
+            http: vec!["*.example.com".into()],
+            reads: vec![],
+        };
+        let reads = [
+            ("docker-ps".to_string(), "ssh {host} docker ps".to_string()),
+            ("http-get".to_string(), "curl -sS --max-time 10 {url}".to_string()),
+        ];
+        let skills = [("diagnose-container".to_string(), "When a container restarts.".into())];
+        let text = compose(
+            &Wake {
+                reads: &reads,
+                reach: &reach,
+                skills: &skills,
+                ..wake("", "")
+            },
+            &facts(vec![]),
+        );
+        assert!(text.contains("- docker-ps: ssh {host} docker ps\n"), "{text}");
+        assert!(text.contains("{host} is a host your reach names: web-*."));
+        assert!(text.contains("A {url} is https, on port 443, at a host of: *.example.com."));
+        assert!(!text.contains("{lines} is"));
+        assert!(text.contains(
+            "your skills, in /bot/skills: read one's SKILL.md before you follow it]\n\
+             - diagnose-container: When a container restarts.\n"
+        ));
+        let none = compose(&wake("", ""), &facts(vec![]));
+        assert!(none.contains("You have no read commands"));
+        assert!(!none.contains("your skills, in /bot/skills"));
+    }
+
+    #[test]
+    fn a_skill_says_what_it_is_for_in_its_front_matter_or_its_first_line() {
+        let front = "---\nname: diagnose\ndescription: \"When a container restarts.\"\n---\n# x\n";
+        assert_eq!(skill_description(front), "When a container restarts.");
+        assert_eq!(skill_description("\n# Check the disk\nSteps…"), "Check the disk");
+        assert_eq!(skill_description("---\nname: bare\n---\n\nFirst line.\n"), "First line.");
+        assert_eq!(skill_description(""), "");
+        let long = format!("description: {}\n", "x".repeat(500));
+        let clipped = skill_description(&format!("---\n{long}---\n"));
+        assert!(clipped.chars().count() <= DESCRIPTION_MAX + 1);
     }
 
     fn facts(events: Vec<Arrived>) -> Facts {
@@ -543,7 +693,7 @@ mod tests {
             &facts(vec![event(Origin::Owner, None, "check api")]),
         );
         let headings: Vec<&str> = text.lines().filter(|l| l.starts_with("[host ")).collect();
-        assert_eq!(headings.len(), 6, "{text}");
+        assert_eq!(headings.len(), 7, "{text}");
         assert!(
             headings
                 .iter()
