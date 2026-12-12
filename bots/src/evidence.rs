@@ -14,6 +14,7 @@ use crate::cases;
 use crate::reads;
 use crate::store::wake_ref;
 use crate::time::{Millis, rfc3339};
+use crate::written;
 
 /// The most characters of a read's output the host keeps; the rest is cut.
 pub const OUTPUT_MAX: usize = 16_000;
@@ -30,6 +31,22 @@ pub fn spelled(command: &str) -> Option<(String, String)> {
         return None;
     }
     Some((words.join(" "), serde_json::to_string(&words).ok()?))
+}
+
+/// `output` with each line shaped like a secret (a key, a token, a password written as a
+/// setting) replaced by a line saying what it held, as `security.md` §6 asks of command output
+/// before it reaches a case. The host's own secrets are replaced before this.
+pub fn without_secret_shapes(output: &str) -> String {
+    output
+        .split_inclusive('\n')
+        .map(|line| match written::secret_shape(line) {
+            Some(kind) => {
+                let end = if line.ends_with('\n') { "\n" } else { "" };
+                format!("[a line with {kind}, held back]{end}")
+            }
+            None => line.to_string(),
+        })
+        .collect()
 }
 
 /// Records that the hook let `command`, read template `read`, run as call `call` of `wake` on
@@ -270,6 +287,16 @@ mod tests {
         // An answer for a call that is no read, such as a host tool's, is not kept.
         returned(conn, wake, "toolu_9", "Sent to the owner.", false, 2_200).unwrap();
         assert_eq!(made(conn, wake).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_line_shaped_like_a_secret_is_held_back_and_the_rest_kept() {
+        let output = "DB_HOST=db-1\npassword = hunter2hunter2\nuptime 3 days";
+        let kept = without_secret_shapes(output);
+        assert!(kept.starts_with("DB_HOST=db-1\n[a line with "), "{kept}");
+        assert!(kept.ends_with(", held back]\nuptime 3 days"), "{kept}");
+        assert!(!kept.contains("hunter2"));
+        assert_eq!(without_secret_shapes("Mem: 512\n"), "Mem: 512\n");
     }
 
     #[test]

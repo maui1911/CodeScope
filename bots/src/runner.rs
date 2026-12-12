@@ -837,7 +837,7 @@ async fn watch(
 /// Keeps what a read of the wake returned, without the host's secrets, for its evidence. A
 /// failure to keep it costs only that evidence, so the wake goes on.
 async fn keep_output(host: &Host, wake: &door::Wake, call: String, text: &str, failed: bool) {
-    let output = wake.policy.redact(text);
+    let output = evidence::without_secret_shapes(&wake.policy.redact(text));
     let (id, now) = (wake.wake, host.state.now());
     let kept = host
         .state
