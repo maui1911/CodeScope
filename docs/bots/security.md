@@ -270,6 +270,7 @@ from `bot.json` and `reads.json`.
 | `Bash` | the command is one of the bot's read templates, with valid slot values (below), and the input has no field but `command`, `description`, `timeout` and `run_in_background` |
 | `WebFetch`, `WebSearch` | never; a bot that needs a page has an `http-get` template |
 | `mcp__host__*` | always; each host tool applies its own checks |
+| `ToolSearch` | always: Claude Code defers MCP tools, the host's among them, until it loads their definitions, and it reads nothing else |
 | anything else | never |
 
 A file tool's path must start with `/`, with no space at either end and
