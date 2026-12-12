@@ -1,0 +1,553 @@
+//! The bot hosts this CodeScope is paired with, kept with their device tokens in
+//! `bot_hosts.json`, and the requests that pair and check them (`docs/bots/host-api.md` §2).
+
+use std::fmt;
+use std::net::IpAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use codescope_bots_proto::API_VERSION;
+use codescope_bots_proto::api::{ApiError, HostInfo, PairRequest, Paired, Scope};
+use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use reqwest::{StatusCode, Url};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::atomic_write::write_atomic_private;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A device token, `csb_…`; its `Debug` hides the value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Token(String);
+
+impl Token {
+    /// The value sent as `Authorization: Bearer`.
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(…)")
+    }
+}
+
+/// A host this CodeScope paired with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotHost {
+    /// Where the API answers, as [`host_url`] wrote it.
+    pub url: String,
+    /// Stays the same for the host's database; a second pairing with it replaces the first.
+    pub host_id: String,
+    /// `name` from the host's `host.json`, as it was at pairing.
+    pub host_name: String,
+    /// `d_…`, what `codescope-bots ctl devices revoke` takes.
+    pub device_id: String,
+    /// The device token.
+    pub token: Token,
+    /// What this device may do.
+    pub scopes: Vec<Scope>,
+    /// RFC 3339, UTC.
+    pub paired_at: String,
+}
+
+/// `bot_hosts.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotHosts {
+    /// In the order they were first paired.
+    #[serde(default)]
+    pub hosts: Vec<BotHost>,
+}
+
+impl BotHosts {
+    /// Reads the file; a missing one holds no hosts.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// Writes the file so that on Unix only this user can read it.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut text = serde_json::to_string_pretty(self)?;
+        text.push('\n');
+        write_atomic_private(path, text.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Reads the file again, applies `edit` and saves it; returns what it saved.
+    pub fn update(path: &Path, edit: impl FnOnce(&mut Self)) -> Result<Self> {
+        let mut hosts = Self::load_from(path)?;
+        edit(&mut hosts);
+        hosts.save_to(path)?;
+        Ok(hosts)
+    }
+
+    /// Keeps `host`, in the place of an earlier pairing with the same host.
+    pub fn add(&mut self, host: BotHost) {
+        match self.hosts.iter_mut().find(|known| known.host_id == host.host_id) {
+            Some(known) => *known = host,
+            None => self.hosts.push(host),
+        }
+    }
+
+    /// Drops the pairing with `host_id`; `false` when there was none.
+    pub fn forget(&mut self, host_id: &str) -> bool {
+        let before = self.hosts.len();
+        self.hosts.retain(|host| host.host_id != host_id);
+        self.hosts.len() != before
+    }
+}
+
+/// The host's base URL as `bot_hosts.json` keeps it, or why `input` is refused. Plain `http` is
+/// for a host on this machine only; without a scheme, loopback gets `http` and the rest `https`.
+pub fn host_url(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Type the host's address.".to_string());
+    }
+    let unreadable = || format!("{input} isn't an address CodeScope can read.");
+    let url = if input.contains("://") {
+        Url::parse(input).map_err(|_| unreadable())?
+    } else {
+        let plain = Url::parse(&format!("http://{input}")).map_err(|_| unreadable())?;
+        if is_loopback(&plain) {
+            plain
+        } else {
+            Url::parse(&format!("https://{input}")).map_err(|_| unreadable())?
+        }
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback(&url) => {}
+        "http" => {
+            return Err("Plain http is only for a host on this machine. Use https:// through \
+                        the proxy or tunnel in front of the host."
+                .to_string());
+        }
+        other => return Err(format!("A host answers on https://, not {other}://.")),
+    }
+    if url.host().is_none() {
+        return Err(unreadable());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Leave the user name and password out of the address.".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Leave the ? and # parts out of the address.".to_string());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+fn is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Why a request to a host failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    /// The host ended this device: its token was revoked or is unknown.
+    SignedOut,
+    /// The host refused the pairing code, in its words.
+    Refused(String),
+    /// No answer came: the address, the network, a proxy or TLS, with the cause.
+    Unreachable(String),
+    /// Another answer, in the host's words when it gave some.
+    Failed(String),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostError::SignedOut => f.write_str("Signed out by the host. Pair again."),
+            HostError::Refused(why) | HostError::Failed(why) => f.write_str(why),
+            HostError::Unreachable(why) => write!(f, "No answer: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// Redeems a code from `codescope-bots ctl pair` at the host at `url`, which [`host_url`] wrote.
+/// `device` names this CodeScope in the host's device list unless `ctl pair` named it.
+pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<BotHost, HostError> {
+    let request = PairRequest {
+        code: code.trim().to_string(),
+        device: device.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        app_version: app_version.to_string(),
+    };
+    let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
+    let paired: Paired = send(
+        client()?
+            .post(format!("{url}/v1/pair"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body),
+    )?;
+    Ok(BotHost {
+        url: url.to_string(),
+        host_id: paired.host_id,
+        host_name: paired.host_name,
+        device_id: paired.device_id,
+        token: Token(paired.token),
+        scopes: paired.scopes,
+        paired_at: crate::time::now_iso8601(),
+    })
+}
+
+/// Asks the host who it is, which also proves the token still works.
+pub fn check(host: &BotHost) -> Result<HostInfo, HostError> {
+    send(
+        client()?
+            .get(format!("{}/v1/host", host.url))
+            .header(AUTHORIZATION, format!("Bearer {}", host.token.secret())),
+    )
+}
+
+/// Whether the host speaks a newer API than this CodeScope reads.
+pub fn needs_newer_app(info: &HostInfo) -> bool {
+    info.api_version > API_VERSION
+}
+
+/// This machine's name, for the host's device list.
+pub fn computer_name() -> Option<String> {
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()?
+    } else {
+        let output = std::process::Command::new("hostname").output().ok()?;
+        String::from_utf8(output.stdout).ok()?
+    };
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn client() -> Result<Client, HostError> {
+    Client::builder()
+        .user_agent(concat!("CodeScope/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(ANSWER_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| HostError::Failed(root_cause(&err)))
+}
+
+fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, HostError> {
+    let response = request.send().map_err(|err| HostError::Unreachable(root_cause(&err)))?;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = response.bytes().map_err(|err| HostError::Unreachable(root_cause(&err)))?;
+    if status.is_success() {
+        return serde_json::from_slice(&body)
+            .map_err(|err| HostError::Failed(format!("The host's answer can't be read: {err}")));
+    }
+    let said = serde_json::from_slice::<ApiError>(&body).ok().map(|api| api.error);
+    Err(match (status, said) {
+        (StatusCode::UNAUTHORIZED, Some(said))
+            if said.code == "revoked" || said.code == "unauthorized" =>
+        {
+            HostError::SignedOut
+        }
+        (StatusCode::FORBIDDEN, Some(said)) if said.code == "pair_refused" => {
+            HostError::Refused(said.message)
+        }
+        (_, Some(said)) => HostError::Failed(said.message),
+        (_, None) if status.is_redirection() => HostError::Failed(match location {
+            Some(to) => format!("The host answered {status} and points to {to}. Use that address."),
+            None => format!("The host answered {status}."),
+        }),
+        (_, None) => HostError::Failed(format!("The host answered {status}.")),
+    })
+}
+
+fn root_cause(err: &reqwest::Error) -> String {
+    let mut deepest: &dyn std::error::Error = err;
+    while let Some(cause) = deepest.source() {
+        deepest = cause;
+    }
+    deepest.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn ops(host_id: &str, token: &str) -> BotHost {
+        BotHost {
+            url: "https://ops.example.com".into(),
+            host_id: host_id.into(),
+            host_name: "ops".into(),
+            device_id: "d_1".into(),
+            token: Token(token.into()),
+            scopes: vec![Scope::Read, Scope::Chat],
+            paired_at: "2026-12-12T10:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn an_address_is_kept_without_its_trailing_slash_and_in_lower_case() {
+        let cases = [
+            ("https://ops.example.com/", "https://ops.example.com"),
+            ("  HTTPS://Ops.Example.com:8443/bots/ ", "https://ops.example.com:8443/bots"),
+            ("ops.example.com", "https://ops.example.com"),
+            ("127.0.0.1:7341", "http://127.0.0.1:7341"),
+            ("localhost:7341", "http://localhost:7341"),
+            ("http://[::1]:7341", "http://[::1]:7341"),
+            ("https://100.64.0.7:7341", "https://100.64.0.7:7341"),
+        ];
+        for (input, kept) in cases {
+            assert_eq!(host_url(input).as_deref(), Ok(kept), "{input}");
+        }
+    }
+
+    #[test]
+    fn plain_http_is_refused_for_a_host_on_another_machine() {
+        for input in [
+            "http://ops.example.com",
+            "http://10.0.0.5:7341",
+            "http://127.0.0.1.example.com",
+            "http://localhost.example.com:7341",
+        ] {
+            let err = host_url(input).unwrap_err();
+            assert!(err.starts_with("Plain http is only for a host on this machine"), "{input}");
+        }
+    }
+
+    #[test]
+    fn an_address_with_credentials_a_query_or_another_scheme_is_refused() {
+        for input in [
+            "",
+            "   ",
+            "ftp://ops.example.com",
+            "https://me:pw@ops.example.com",
+            "https://ops.example.com/?debug=1",
+            "https://ops.example.com/#x",
+            "https://",
+        ] {
+            assert!(host_url(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_never_shows_in_debug_output() {
+        let shown = format!("{:?}", ops("h_1", "csb_secret"));
+        assert!(!shown.contains("csb_secret"), "{shown}");
+        assert!(shown.contains("Token(…)"), "{shown}");
+    }
+
+    #[test]
+    fn a_missing_file_holds_no_hosts_and_a_saved_one_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("bot_hosts.json");
+        assert_eq!(BotHosts::load_from(&path).unwrap(), BotHosts::default());
+        let saved = BotHosts::update(&path, |hosts| hosts.add(ops("h_1", "csb_a"))).unwrap();
+        assert_eq!(BotHosts::load_from(&path).unwrap(), saved);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""token": "csb_a""#), "{text}");
+        assert!(text.contains(r#""scopes": ["#), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot_hosts.json");
+        BotHosts::update(&path, |hosts| hosts.add(ops("h_1", "csb_a"))).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn pairing_again_with_a_host_replaces_its_pairing_in_place() {
+        let mut hosts = BotHosts::default();
+        hosts.add(ops("h_1", "csb_a"));
+        hosts.add(ops("h_2", "csb_b"));
+        hosts.add(ops("h_1", "csb_c"));
+        let tokens: Vec<_> = hosts.hosts.iter().map(|h| h.token.secret()).collect();
+        assert_eq!(tokens, ["csb_c", "csb_b"]);
+        assert!(hosts.forget("h_1"));
+        assert!(!hosts.forget("h_1"));
+        assert_eq!(hosts.hosts.len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error_and_not_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot_hosts.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let err = format!("{:#}", BotHosts::load_from(&path).unwrap_err());
+        assert!(err.contains("bot_hosts.json"), "{err}");
+    }
+
+    struct Heard {
+        request_line: String,
+        authorization: Option<String>,
+        body: String,
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn json(status: &str, body: &str) -> String {
+        reply(status, "Content-Type: application/json\r\n", body)
+    }
+
+    /// Answers one request on loopback with `reply` and reports what it heard.
+    fn answer_once(reply: String) -> (String, mpsc::Receiver<Heard>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let (mut length, mut authorization) = (0, None);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    "authorization" => authorization = Some(value.trim().to_string()),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            let heard = Heard {
+                request_line: request_line.trim().to_string(),
+                authorization,
+                body: String::from_utf8(body).unwrap(),
+            };
+            let _ = tx.send(heard);
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn pairing_posts_the_code_and_this_machine_and_keeps_what_the_host_gave() {
+        let (url, heard) = answer_once(json(
+            "200 OK",
+            r#"{"host_id":"h_3f","host_name":"ops","device_id":"d_91","token":"csb_new",
+                "scopes":["read","chat","approve"]}"#,
+        ));
+        let host = pair(&url, " 7KQ-4HX-29P ", "DESK [dev]", "0.9.5").unwrap();
+        assert_eq!(host.url, url);
+        assert_eq!(
+            (host.host_id.as_str(), host.host_name.as_str(), host.device_id.as_str()),
+            ("h_3f", "ops", "d_91")
+        );
+        assert_eq!(host.token.secret(), "csb_new");
+        assert_eq!(host.scopes, [Scope::Read, Scope::Chat, Scope::Approve]);
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/pair HTTP/1.1");
+        assert_eq!(heard.authorization, None);
+        let sent: PairRequest = serde_json::from_str(&heard.body).unwrap();
+        assert_eq!(sent.code, "7KQ-4HX-29P");
+        assert_eq!(sent.device, "DESK [dev]");
+        assert_eq!(sent.platform, std::env::consts::OS);
+        assert_eq!(sent.app_version, "0.9.5");
+    }
+
+    #[test]
+    fn a_refused_code_reads_as_the_hosts_own_words() {
+        let (url, _) = answer_once(json(
+            "403 Forbidden",
+            r#"{"error":{"code":"pair_refused","message":"That code is wrong or used."}}"#,
+        ));
+        let err = pair(&url, "x", "", "").unwrap_err();
+        assert_eq!(err, HostError::Refused("That code is wrong or used.".into()));
+    }
+
+    #[test]
+    fn a_check_sends_the_token_and_reads_the_host() {
+        let (url, heard) = answer_once(json(
+            "200 OK",
+            r#"{"name":"ops","version":"0.0.1","api_version":1,"features":[],
+                "backends":["claude"]}"#,
+        ));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let info = check(&host).unwrap();
+        assert_eq!((info.name.as_str(), info.api_version), ("ops", 1));
+        assert!(!needs_newer_app(&info));
+        assert!(needs_newer_app(&HostInfo { api_version: API_VERSION + 1, ..info }));
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "GET /v1/host HTTP/1.1");
+        assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
+    }
+
+    #[test]
+    fn a_revoked_device_is_signed_out_and_a_proxys_401_is_not() {
+        let (url, _) = answer_once(json(
+            "401 Unauthorized",
+            r#"{"error":{"code":"revoked","message":"This device was signed out."}}"#,
+        ));
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        assert_eq!(err, HostError::SignedOut);
+        let (url, _) =
+            answer_once(reply("401 Unauthorized", "WWW-Authenticate: Basic\r\n", ""));
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        assert_eq!(err, HostError::Failed("The host answered 401 Unauthorized.".into()));
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_with_the_token_and_names_where_it_points() {
+        let (url, _) = answer_once(reply(
+            "301 Moved Permanently",
+            "Location: https://ops.example.com/v1/host\r\n",
+            "",
+        ));
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The host answered 301 Moved Permanently and points to \
+             https://ops.example.com/v1/host. Use that address."
+        );
+    }
+
+    #[test]
+    fn a_host_that_does_not_answer_is_unreachable() {
+        let url = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        assert!(matches!(err, HostError::Unreachable(_)), "{err:?}");
+        let said = err.to_string();
+        assert!(said.starts_with("No answer: "), "{said}");
+        assert!(!said.contains("error sending request"), "{said}");
+        assert!(!said.contains("127.0.0.1"), "{said}");
+    }
+}

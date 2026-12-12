@@ -1035,6 +1035,7 @@ name = "codescope-core"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "codescope-bots-proto",
  "libc",
  "reqwest",
  "rusqlite",
