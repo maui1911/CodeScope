@@ -209,6 +209,7 @@ impl AppShell {
             dot.into_iter().chain([div().text_color(color).child(text)])
         });
         div()
+            .flex_shrink_0()
             .h(px(56.0))
             .px(px(24.0))
             .flex()
