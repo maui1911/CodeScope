@@ -13,7 +13,7 @@ use gpui::{
     div, point, px,
 };
 
-use crate::app::AppShell;
+use crate::app::{AppShell, ToastKind};
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
 use crate::theme;
 
@@ -144,24 +144,43 @@ impl AppShell {
         paired: Result<BotHost, HostError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = self
+        let open = self
             .add_bot_host_dialog
             .as_mut()
-            .filter(|state| state.pairing == Some(pairing))
-        else {
-            return;
+            .filter(|state| state.pairing == Some(pairing));
+        let open = match open {
+            Some(state) => {
+                state.pairing = None;
+                true
+            }
+            None => false,
         };
-        state.pairing = None;
-        let kept = paired
-            .map_err(|err| err.to_string())
-            .and_then(|host| self.keep_bot_host(host, replaces.as_deref(), cx));
-        match kept {
-            Ok(()) => self.add_bot_host_dialog = None,
-            Err(err) => {
-                if let Some(state) = self.add_bot_host_dialog.as_mut() {
-                    state.error = Some(err);
+        let failed = match paired {
+            Ok(host) => {
+                let name = host.host_name.clone();
+                match (self.keep_bot_host(host, replaces.as_deref(), cx), open) {
+                    (Ok(()), true) => {
+                        self.add_bot_host_dialog = None;
+                        None
+                    }
+                    (Ok(()), false) => {
+                        self.push_toast(ToastKind::Ok, format!("Paired with {name}"), None, cx);
+                        None
+                    }
+                    (Err(err), true) => Some(err),
+                    (Err(err), false) => {
+                        let title = format!("Couldn't keep the pairing with {name}");
+                        self.push_toast(ToastKind::Err, title, Some(err.into()), cx);
+                        None
+                    }
                 }
             }
+            Err(err) => open.then(|| err.to_string()),
+        };
+        if let Some(err) = failed
+            && let Some(state) = self.add_bot_host_dialog.as_mut()
+        {
+            state.error = Some(err);
         }
         cx.notify();
     }
