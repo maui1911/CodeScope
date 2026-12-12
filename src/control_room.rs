@@ -10,8 +10,8 @@ use codescope_core::Theme;
 use codescope_core::time::{secs_since, span};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::app::AppShell;
@@ -346,8 +346,10 @@ impl AppShell {
             .iter()
             .map(|option| {
                 let (follow, id, key) = (live.follow, ask.id.clone(), option.key.clone());
-                let listener = cx.listener(move |this, _, _, cx| {
-                    this.answer_ask(follow, id.clone(), key.clone(), cx);
+                let listener = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count == 1 {
+                        this.answer_ask(follow, id.clone(), key.clone(), cx);
+                    }
                 });
                 let accent = theme::accent(theme);
                 let hover = theme::frost_10(theme);
