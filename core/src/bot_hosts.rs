@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use codescope_bots_proto::API_VERSION;
-use codescope_bots_proto::api::{ApiError, HostInfo, PairRequest, Paired, Scope};
+use codescope_bots_proto::api::{
+    AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CasePage, CaseView,
+    ConnectorList, ConnectorView, HostInfo, PairRequest, Paired, Scope,
+};
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::{StatusCode, Url};
@@ -19,7 +22,7 @@ use serde_json::Value;
 
 use crate::atomic_write::write_atomic_private;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The largest answer CodeScope reads from a host, in bytes.
@@ -249,16 +252,77 @@ fn check_with(
     host: &BotHost,
     app_version: &str,
 ) -> Result<HostInfo, HostError> {
-    let answer = send(
-        connect(builder, &host.url, app_version)?
-            .get(format!("{}/v1/host", host.url))
-            .header(AUTHORIZATION, format!("Bearer {}", host.token.secret())),
-    )?;
+    read_host(&connect(builder, &host.url, app_version)?, host)
+}
+
+fn read_host(client: &Client, host: &BotHost) -> Result<HostInfo, HostError> {
+    let answer = send(signed(client.get(format!("{}/v1/host", host.url)), host))?;
     let version = read::<Value>(&answer)?.get("api_version").and_then(Value::as_u64);
     if let Some(version) = version.filter(|v| *v > u64::from(API_VERSION)) {
         return Err(HostError::NeedsNewerApp(u32::try_from(version).unwrap_or(u32::MAX)));
     }
     read(&answer)
+}
+
+/// What the Control room shows of one host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostLists {
+    /// Who the host is.
+    pub host: HostInfo,
+    /// Every bot, in id order.
+    pub bots: Vec<BotView>,
+    /// The cases that are open or need you, newest first, at most 200.
+    pub cases: Vec<CaseView>,
+    /// The open asks, newest first, at most 500.
+    pub asks: Vec<AskView>,
+    /// Each connector and its health, in name order; none from a host that offers no connectors.
+    pub connectors: Vec<ConnectorView>,
+}
+
+/// Reads the host, then its bots, open cases, open asks and, when it offers them, connectors. A
+/// host whose API is newer than this build reads stops at [`HostError::NeedsNewerApp`].
+pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let info = read_host(&client, host)?;
+    let get = |path: &str| send(signed(client.get(format!("{}{path}", host.url)), host));
+    let bots: BotList = read(&get("/v1/bots")?)?;
+    let cases: CasePage = read(&get("/v1/cases?status=open,needs_you&limit=200")?)?;
+    let asks: AskList = read(&get("/v1/asks?limit=500")?)?;
+    let connectors = if info.features.iter().any(|feature| feature == "connectors") {
+        read::<ConnectorList>(&get("/v1/connectors")?)?.connectors
+    } else {
+        Vec::new()
+    };
+    Ok(HostLists {
+        host: info,
+        bots: bots.bots,
+        cases: cases.cases,
+        asks: asks.asks,
+        connectors,
+    })
+}
+
+/// Answers the ask `ask` with the option `key`, which wakes its bot.
+pub fn answer(host: &BotHost, app_version: &str, ask: &str, key: &str) -> Result<(), HostError> {
+    let request = AnswerRequest { option: Some(key.to_string()), text: None };
+    let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let endpoint = endpoint(host, &["v1", "asks", ask, "answer"])?;
+    send(signed(client.post(endpoint), host).header(CONTENT_TYPE, "application/json").body(body))?;
+    Ok(())
+}
+
+pub(crate) fn endpoint(host: &BotHost, segments: &[&str]) -> Result<Url, HostError> {
+    let mut url = Url::parse(&host.url).map_err(|err| HostError::Failed(err.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|()| HostError::Failed(format!("{} has no path.", host.url)))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
+fn signed(request: RequestBuilder, host: &BotHost) -> RequestBuilder {
+    request.header(AUTHORIZATION, format!("Bearer {}", host.token.secret()))
 }
 
 /// This machine's name, for the host's device list.
@@ -309,8 +373,12 @@ fn send(request: RequestBuilder) -> Result<Vec<u8>, HostError> {
     if status.is_success() {
         return Ok(body);
     }
-    let said = serde_json::from_slice::<ApiError>(&body).ok().map(|api| api.error);
-    Err(match (status, said) {
+    Err(refusal(status, location, &body))
+}
+
+pub(crate) fn refusal(status: StatusCode, location: Option<String>, body: &[u8]) -> HostError {
+    let said = serde_json::from_slice::<ApiError>(body).ok().map(|api| api.error);
+    match (status, said) {
         (StatusCode::UNAUTHORIZED, Some(said))
             if said.code == "revoked" || said.code == "unauthorized" =>
         {
@@ -325,14 +393,14 @@ fn send(request: RequestBuilder) -> Result<Vec<u8>, HostError> {
             None => format!("The host answered {status}."),
         }),
         (_, None) => HostError::Failed(format!("The host answered {status}.")),
-    })
+    }
 }
 
 fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, HostError> {
     serde_json::from_slice(body).map_err(unreadable)
 }
 
-fn unreadable(err: serde_json::Error) -> HostError {
+pub(crate) fn unreadable(err: serde_json::Error) -> HostError {
     HostError::Failed(format!("The host's answer can't be read: {err}"))
 }
 
@@ -353,6 +421,8 @@ mod tests {
 
     const HOST_INFO: &str = r#"{"name":"ops","version":"0.0.1","api_version":1,"features":[],
         "backends":["claude"]}"#;
+    const HOST_WITH_CONNECTORS: &str = r#"{"name":"ops","version":"0.0.1","api_version":1,
+        "features":["connectors"],"backends":["claude"]}"#;
 
     fn ops(host_id: &str, token: &str) -> BotHost {
         BotHost {
@@ -502,41 +572,46 @@ mod tests {
         reply(status, "Content-Type: application/json\r\n", body)
     }
 
-    /// Answers one request on loopback with `reply` and reports what it heard.
     fn answer_once(reply: String) -> (String, mpsc::Receiver<Heard>) {
+        answer_in_turn(vec![reply])
+    }
+
+    fn answer_in_turn(replies: Vec<String>) -> (String, mpsc::Receiver<Heard>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-            let (mut length, mut authorization, mut user_agent) = (0, None, None);
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line.is_empty() {
-                    break;
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let (mut length, mut authorization, mut user_agent) = (0, None, None);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        "authorization" => authorization = Some(value.trim().to_string()),
+                        "user-agent" => user_agent = Some(value.trim().to_string()),
+                        _ => {}
+                    }
                 }
-                let (name, value) = line.split_once(':').unwrap();
-                match name.to_ascii_lowercase().as_str() {
-                    "content-length" => length = value.trim().parse().unwrap(),
-                    "authorization" => authorization = Some(value.trim().to_string()),
-                    "user-agent" => user_agent = Some(value.trim().to_string()),
-                    _ => {}
-                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let _ = stream.write_all(reply.as_bytes());
+                let heard = Heard {
+                    request_line: request_line.trim().to_string(),
+                    authorization,
+                    user_agent,
+                    body: String::from_utf8(body).unwrap(),
+                };
+                let _ = tx.send(heard);
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let _ = stream.write_all(reply.as_bytes());
-            let heard = Heard {
-                request_line: request_line.trim().to_string(),
-                authorization,
-                user_agent,
-                body: String::from_utf8(body).unwrap(),
-            };
-            let _ = tx.send(heard);
         });
         (url, rx)
     }
@@ -643,6 +718,93 @@ mod tests {
         let (url, _) = answer_once(without_length);
         let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
         assert_eq!(err, HostError::Failed("The host's answer is larger than 1 MiB.".into()));
+    }
+
+    #[test]
+    fn the_lists_read_the_host_then_its_bots_open_cases_open_asks_and_connectors() {
+        let bots = r#"{"bots":[{"id":"sentinel","name":"Sentinel","purpose":"Watches.",
+            "paused":false,"working":true,"open_cases":1,"needs_you":1}]}"#;
+        let cases = r#"{"cases":[{"id":"c_4","bot":"sentinel","kind":"incident",
+            "title":"api down","status":"needs_you","priority":"urgent","tainted":false,
+            "subjects":[],"summary":"","opened_at":"2026-12-12T03:12:41Z",
+            "updated_at":"2026-12-12T03:14:05Z","open_asks":["a_7"]}]}"#;
+        let asks = r#"{"asks":[{"id":"a_7","case":"c_4","asker":"sentinel","question":"Restart?",
+            "options":[{"key":"A","label":"Restart"}],"status":"open",
+            "opened_at":"2026-12-12T03:14:05Z"}]}"#;
+        let connectors = r#"{"connectors":[{"name":"kuma","type":"kuma","ok":true}]}"#;
+        let (url, heard) = answer_in_turn(
+            [HOST_WITH_CONNECTORS, bots, cases, asks, connectors]
+                .map(|body| json("200 OK", body))
+                .to_vec(),
+        );
+        let lists = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
+        assert_eq!(lists.host.name, "ops");
+        assert!(lists.bots[0].working);
+        assert_eq!(lists.cases[0].open_asks, ["a_7"]);
+        assert_eq!(lists.asks[0].options[0].label, "Restart");
+        assert!(lists.connectors[0].ok);
+        let heard: Vec<_> = heard.iter().take(5).collect();
+        let lines: Vec<_> = heard.iter().map(|h| h.request_line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /v1/host HTTP/1.1",
+                "GET /v1/bots HTTP/1.1",
+                "GET /v1/cases?status=open,needs_you&limit=200 HTTP/1.1",
+                "GET /v1/asks?limit=500 HTTP/1.1",
+                "GET /v1/connectors HTTP/1.1",
+            ]
+        );
+        assert!(heard.iter().all(|h| h.authorization.as_deref() == Some("Bearer csb_a")));
+    }
+
+    #[test]
+    fn a_host_that_offers_no_connectors_is_not_asked_for_them() {
+        let (url, heard) = answer_in_turn(
+            [HOST_INFO, r#"{"bots":[]}"#, r#"{"cases":[]}"#, r#"{"asks":[]}"#]
+                .map(|body| json("200 OK", body))
+                .to_vec(),
+        );
+        let lists = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
+        assert!(lists.connectors.is_empty());
+        let asked: Vec<String> = heard.iter().take(4).map(|h| h.request_line).collect();
+        assert_eq!(asked.last().unwrap(), "GET /v1/asks?limit=500 HTTP/1.1");
+    }
+
+    #[test]
+    fn the_lists_of_a_host_with_a_newer_api_stop_at_the_host() {
+        let answer = format!(r#"{{"api_version":{}}}"#, API_VERSION + 1);
+        let (url, _) = answer_once(json("200 OK", &answer));
+        let err = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
+        assert_eq!(err, HostError::NeedsNewerApp(API_VERSION + 1));
+    }
+
+    #[test]
+    fn an_answer_posts_the_option_with_the_token() {
+        let (url, heard) = answer_once(reply("204 No Content", "", ""));
+        answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7", "B").unwrap();
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/asks/a_7/answer HTTP/1.1");
+        assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
+        assert_eq!(heard.body, r#"{"option":"B"}"#);
+    }
+
+    #[test]
+    fn an_answer_to_a_closed_ask_reads_as_the_hosts_own_words() {
+        let (url, _) = answer_once(json(
+            "409 Conflict",
+            r#"{"error":{"code":"ask_closed","message":"That ask was answered already."}}"#,
+        ));
+        let err = answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7", "B").unwrap_err();
+        assert_eq!(err, HostError::Failed("That ask was answered already.".into()));
+    }
+
+    #[test]
+    fn an_ask_id_stays_one_segment_of_the_path() {
+        let (url, heard) = answer_once(reply("204 No Content", "", ""));
+        answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7/../x?y", "B").unwrap();
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/asks/a_7%2F..%2Fx%3Fy/answer HTTP/1.1");
     }
 
     #[test]

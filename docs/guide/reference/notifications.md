@@ -1,10 +1,10 @@
 # Bells and toasts
 
-How CodeScope tells you what happened on a board, outside the cards themselves. `#N` is the
-item's number, `#M` the issue a pull request is for.
+How CodeScope tells you what happened on a board or a bot host, outside the cards themselves. `#N`
+is the item's number, `#M` the issue a pull request is for.
 
 - **Bell entry:** a line in the bell's list in the status bar. Click it to open the dispatch's tab,
-  or the item's card with its drawer when there is no tab.
+  or the item's card with its drawer when there is no tab. A bot's ask opens the Control room.
 - **OS notification:** the same title and text as the bell entry, from your operating system, sent
   only while CodeScope isn't the active window. On Windows a click on it opens nothing; the bell
   entry does.
@@ -82,6 +82,20 @@ Each rings once per wait:
 
 A ready pull request from a round gets a bell entry but no OS notification, and no setting turns
 it off.
+
+### A bot asks you
+
+| Title | Text |
+| --- | --- |
+| `<bot>` asks you | the question |
+| `<n>` asks on `<host>` | Open the Control room to answer them. |
+
+Rings once for each ask that appears on a paired bot host, also one opened while CodeScope couldn't
+reach the host. The asks a host already holds when CodeScope starts following it, at start or when
+you pair, don't ring. More than three new asks at once ring the second entry instead. While
+CodeScope isn't the active window it raises an OS notification too, at most one every 10 seconds per
+host, and no setting turns it off. See
+[Watch your bots and answer their asks](../how-to/watch-your-bots.md#the-bell).
 
 ### Tab bells
 

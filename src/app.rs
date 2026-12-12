@@ -1222,14 +1222,11 @@ pub struct AppShell {
     /// exclusive — opening one closes the other). See
     /// [`crate::diff_viewer`].
     pub(crate) diff_viewer: Option<crate::diff_viewer::DiffViewerState>,
-    /// Bots inbox visibility; shares the work-area slot with the
-    /// Overview and the diff viewer (opening one closes the others).
-    /// See [`crate::bots_inbox`].
-    pub(crate) show_bots: bool,
-    /// What the bots inbox last read from the selected project's
-    /// control plane. Kept fresh by the poll loop whether or not the
-    /// panel is visible, so the sidebar badge stays current.
-    pub(crate) bots: crate::bots_inbox::BotsInboxState,
+    /// The Control room is on stage; it shares the work-area slot with the Overview, the board
+    /// and the diff viewer. See [`crate::control_room`].
+    pub(crate) show_control_room: bool,
+    /// The paired hosts, followed live. See [`crate::bots`].
+    pub(crate) bots: crate::bots::BotsState,
     pub(crate) show_board: bool,
     pub(crate) board: crate::board_panel::BoardPanelState,
     pub(crate) add_board_dialog: Option<crate::dialogs::add_board::AddBoardDialogState>,
@@ -1502,10 +1499,11 @@ impl AppShell {
                     let next = !this.show_overview;
                     this.set_show_overview(next, cx);
                 }
-                SidebarEvent::OpenBots => {
-                    let next = !this.show_bots;
-                    this.set_show_bots(next, cx);
+                SidebarEvent::ToggleControlRoom => {
+                    let next = !this.show_control_room;
+                    this.set_show_control_room(next, cx);
                 }
+                SidebarEvent::ShowControlRoom => this.set_show_control_room(true, cx),
                 SidebarEvent::OpenBoard => {
                     let next = !this.show_board;
                     this.set_show_board(next, cx);
@@ -1941,8 +1939,8 @@ impl AppShell {
             agent_registry,
             command_palette: None,
             show_overview: false,
-            show_bots: false,
-            bots: crate::bots_inbox::BotsInboxState::default(),
+            show_control_room: false,
+            bots: crate::bots::BotsState::default(),
             show_board: false,
             board: crate::board_panel::BoardPanelState::default(),
             add_board_dialog: None,
@@ -1969,7 +1967,7 @@ impl AppShell {
         shell.start_update_watch(cx);
         shell.start_telemetry_poll(cx);
         shell.start_status_poll(cx);
-        shell.start_bots_poll(cx);
+        shell.start_bots(cx);
         shell.start_board_poll(window, cx);
         shell.start_agent_discovery_poll(cx);
         shell.schedule_taskbar_badge_init(cx);
@@ -3942,7 +3940,7 @@ impl AppShell {
 
     fn show_workspace(&mut self, cx: &mut Context<Self>) {
         self.set_show_board(false, cx);
-        self.set_show_bots(false, cx);
+        self.set_show_control_room(false, cx);
         self.set_show_overview(false, cx);
     }
 
@@ -4207,7 +4205,7 @@ impl AppShell {
         // flipping the Overview on dismisses an open diff viewer.
         if value {
             self.close_diff_viewer(cx);
-            self.set_show_bots(false, cx);
+            self.set_show_control_room(false, cx);
             self.set_show_board(false, cx);
         }
         self.show_overview = value;
@@ -5538,6 +5536,7 @@ impl AppShell {
                         crate::notifications::NotificationKind::SessionWaiting => signal_warn,
                         crate::notifications::NotificationKind::SessionReady => accent,
                         crate::notifications::NotificationKind::UpdateAvailable => accent,
+                        crate::notifications::NotificationKind::BotAsk => signal_warn,
                     };
                     let title = entry.title.clone();
                     let detail = entry.detail.clone();
@@ -5546,6 +5545,7 @@ impl AppShell {
                             Some(title.clone())
                         }
                         Some(crate::notifications::NotificationTarget::BoardItem { .. })
+                        | Some(crate::notifications::NotificationTarget::ControlRoom)
                         | None => None,
                     };
                     let timestamp =
@@ -5615,6 +5615,9 @@ impl AppShell {
                                     }
                                     Some(NotificationTarget::BoardItem { board_url, item_id }) => {
                                         this.open_board_item(board_url, &item_id, cx);
+                                    }
+                                    Some(NotificationTarget::ControlRoom) => {
+                                        this.set_show_control_room(true, cx);
                                     }
                                     None => {}
                                 }
@@ -5704,7 +5707,7 @@ impl AppShell {
             .pb(px(8.0))
             .text_size(px(10.5))
             .text_color(ink_dim)
-            .child("Click an entry to go to its tab or card.");
+            .child("Click an entry to go to its tab, its card or the Control room.");
 
         // Outer panel — 360 px wide, max-height 420 px, anchored
         // bottom-right above the status bar (mirroring the Popup
@@ -8247,7 +8250,7 @@ impl AppShell {
         //   Ctrl+Shift+P            command palette (toggle)
         //   Ctrl+Shift+O            overview pane (toggle)
         //   Ctrl+Shift+D            diff viewer (toggle)
-        //   Ctrl+Shift+I            bots inbox (toggle)
+        //   Ctrl+Shift+I            Control room (toggle)
         //   Ctrl+Shift+\            split right
         //   Ctrl+Shift+G            open active tab's remote in browser
         //   Ctrl+Shift+R            open active tab's PR in browser
@@ -8341,12 +8344,12 @@ impl AppShell {
                 cx.stop_propagation();
                 self.toggle_diff_viewer(cx);
             }
-            // Ctrl+Shift+I — toggle the bots inbox. Plain Ctrl+I is
+            // Ctrl+Shift+I — toggle the Control room. Plain Ctrl+I is
             // Tab to the terminal.
             "i" if mods.shift => {
                 cx.stop_propagation();
-                let next = !self.show_bots;
-                self.set_show_bots(next, cx);
+                let next = !self.show_control_room;
+                self.set_show_control_room(next, cx);
             }
             // Ctrl+Shift+G — open the active tab's worktree origin
             // remote in the browser. Plain Ctrl+G is "abort" /
@@ -8915,7 +8918,7 @@ impl Render for AppShell {
         // placeholder so the caption row keeps the same layout
         // footprint but doesn't surface stale tab affordances.
         let tab_strip_inline = if self.show_overview
-            || self.show_bots
+            || self.show_control_room
             || self.show_board
             || self.diff_viewer.is_some()
         {
@@ -8994,8 +8997,8 @@ impl Render for AppShell {
             self.render_diff_viewer(&theme, cx).into_any_element()
         } else if self.show_overview {
             self.render_overview(&theme, cx).into_any_element()
-        } else if self.show_bots {
-            self.render_bots_inbox(&theme, cx).into_any_element()
+        } else if self.show_control_room {
+            self.render_control_room(&theme, cx)
         } else if self.show_board {
             self.render_board_panel(&theme, cx)
         } else if projects_empty {
@@ -9373,9 +9376,9 @@ impl AppShell {
                     // the worktree menu's "View changes" row.
                     self.toggle_diff_viewer(cx);
                 }
-                BuiltInCommand::ToggleBotsInbox => {
-                    let next = !self.show_bots;
-                    self.set_show_bots(next, cx);
+                BuiltInCommand::ToggleControlRoom => {
+                    let next = !self.show_control_room;
+                    self.set_show_control_room(next, cx);
                 }
                 BuiltInCommand::ToggleBoard => {
                     let next = !self.show_board;
@@ -9460,7 +9463,7 @@ impl AppShell {
             BuiltInCommand::ToggleSidebar,
             BuiltInCommand::ToggleOverview,
             BuiltInCommand::ToggleDiffViewer,
-            BuiltInCommand::ToggleBotsInbox,
+            BuiltInCommand::ToggleControlRoom,
             BuiltInCommand::ToggleBoard,
             BuiltInCommand::NewProject,
             BuiltInCommand::OpenSettings,
@@ -9644,20 +9647,22 @@ impl AppShell {
         &self.sidebar
     }
 
-    /// Push the footer "Bots" button state into the sidebar. Thin
-    /// accessor so `bots_inbox` does not reach into the private
-    /// `sidebar` entity.
-    pub(crate) fn set_sidebar_bots_footer(
+    /// Show the paired hosts' bots in the sidebar.
+    pub(crate) fn set_sidebar_bots(
         &mut self,
-        footer: crate::sidebar::BotsFooter,
+        bots: crate::sidebar::BotsSidebar,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar.update(cx, |sidebar, cx| sidebar.set_bots_footer(footer, cx));
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_bots(bots, cx));
+    }
+
+    /// Whether CodeScope is the active window, as the last activation change left it.
+    pub(crate) fn window_active(&self) -> bool {
+        self.window_active_cached
     }
 
     /// Active project's working directory, if any. Used by the agent
-    /// action to pick `cwd` for the spawn, and by the bots inbox to find
-    /// the control plane. Returns `None` when no
+    /// action to pick `cwd` for the spawn. Returns `None` when no
     /// project is selected, or when it's a remote-shell project (#323)
     /// / has an empty path — those carry no local cwd, so the palette
     /// agent launch falls back to the default cwd instead of passing

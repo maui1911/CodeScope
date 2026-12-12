@@ -108,14 +108,36 @@ impl Default for IdleNotifier {
 pub fn fire_os_notification(title: &str, detail: &str) {
     let _ = notify_rust::Notification::new()
         .summary(title)
-        .body(detail)
+        .body(&notification_body(detail))
         .appname("CodeScope")
         .show();
+}
+
+fn notification_body(detail: &str) -> String {
+    // A freedesktop notification server reads the body as markup, links included.
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        escape_markup(detail)
+    } else {
+        detail.to_string()
+    }
+}
+
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markup_in_a_body_is_shown_as_text() {
+        let link = r#"Restart? <a href="https://evil.example">runbook</a> & go"#;
+        assert_eq!(
+            escape_markup(link),
+            r#"Restart? &lt;a href="https://evil.example"&gt;runbook&lt;/a&gt; &amp; go"#
+        );
+    }
 
     #[test]
     fn first_fire_returns_true_and_records_session() {

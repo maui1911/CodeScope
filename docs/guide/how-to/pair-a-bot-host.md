@@ -1,8 +1,9 @@
 # Pair with a bot host
 
 Make this CodeScope a device of a bot host. *Settings → Bot hosts* lists the hosts it is paired
-with and whether each one answers. The bot host itself is described in
-[the bots design](../../bots/README.md).
+with and whether each one answers. Once paired, the host's bots show in the sidebar and the Control
+room; see [Watch your bots and answer their asks](watch-your-bots.md). The bot host itself is
+described in [the bots design](../../bots/README.md).
 
 You need a bot host that runs `codescope-bots serve`, and an address on which this machine reaches
 the host's API. Until the host serves TLS itself, its API listens on `127.0.0.1` only, on port 7341
@@ -10,8 +11,9 @@ unless a dev slot moves it:
 
 - On the host's own machine, the address is `127.0.0.1:7341`.
 - From another machine, put a reverse proxy with TLS or a tunnel in front of the API and use its
-  `https://` address. An SSH forward works too: `ssh -L 7341:127.0.0.1:7341 <host>`, then pair
-  with `127.0.0.1:7341`.
+  `https://` address. The proxy must pass WebSockets for `/v1/stream`; with nginx, set
+  `proxy_http_version 1.1` and pass the `Upgrade` and `Connection` headers. An SSH forward works
+  too: `ssh -L 7341:127.0.0.1:7341 <host>`, then pair with `127.0.0.1:7341`.
 
 ## Make a pairing code
 
@@ -60,7 +62,7 @@ Pairing again with the same host replaces its row. The device it replaces stays 
 you revoke it there.
 
 CodeScope reads `bot_hosts.json` again each time you open the page, so a file you fixed by hand
-shows without a restart.
+shows without a restart, and the sidebar and the Control room follow the host at its new address.
 
 ## Pair again after the host signs you out
 

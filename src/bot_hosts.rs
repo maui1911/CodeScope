@@ -65,6 +65,7 @@ impl AppShell {
         let paths = self.paths_ref().clone();
         self.bot_hosts.read(&paths);
         self.check_bot_hosts(cx);
+        self.follow_bot_hosts(cx);
     }
 
     /// Ask every paired host who it is, which also tells whether its token still works.
@@ -116,6 +117,7 @@ impl AppShell {
         self.bot_hosts.hosts = saved;
         self.bot_hosts.error = None;
         self.check_bot_hosts(cx);
+        self.follow_bot_hosts(cx);
         Ok(())
     }
 
@@ -152,6 +154,7 @@ impl AppShell {
                     Ok(saved) => {
                         this.bot_hosts.hosts = saved;
                         this.bot_hosts.error = None;
+                        this.follow_bot_hosts(cx);
                     }
                     Err(err) => this.push_toast(
                         crate::app::ToastKind::Err,

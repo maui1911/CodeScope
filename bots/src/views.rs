@@ -39,6 +39,11 @@ fn bot_view(conn: &Connection, bot: &Bot) -> Result<BotView> {
         name: bot.config.name.clone(),
         purpose: bot.config.purpose.clone(),
         paused: crate::wakes::is_paused(conn, &bot.id)?,
+        working: conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM wakes WHERE bot = ?1 AND status = 'running')",
+            [&bot.id],
+            |row| row.get(0),
+        )?,
         open_cases: open,
         needs_you,
     })

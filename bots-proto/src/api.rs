@@ -96,6 +96,9 @@ pub struct BotView {
     pub purpose: String,
     /// Whether its wakes are paused; running wakes still finish.
     pub paused: bool,
+    /// Whether a wake of it runs now.
+    #[serde(default)]
+    pub working: bool,
     /// Cases that are open or need you.
     pub open_cases: u32,
     /// Of those, the cases with an open ask.
@@ -375,6 +378,9 @@ pub struct AnswerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
+
+/// The close code that ends the stream of a device the host signed out.
+pub const STREAM_SIGNED_OUT: u16 = 4401;
 
 /// The symbols of a pairing code: Crockford's base32, without `I`, `L`, `O` and `U`.
 pub const PAIRING_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";

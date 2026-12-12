@@ -1,5 +1,5 @@
 //! Board panel: the boards in `settings.json` and what dispatch does with their items
-//! (ADR-0027). It takes the work-area slot the Overview, the Bots inbox and the diff viewer
+//! (ADR-0027). It takes the work-area slot the Overview, the Control room and the diff viewer
 //! share; opening one closes the others. Boards are read every 30 s whether or not the panel is
 //! on stage.
 
@@ -389,7 +389,7 @@ impl AppShell {
         if value {
             self.close_diff_viewer(cx);
             self.set_show_overview(false, cx);
-            self.set_show_bots(false, cx);
+            self.set_show_control_room(false, cx);
         }
         self.show_board = value;
         self.sidebar_entity()

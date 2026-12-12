@@ -68,10 +68,12 @@ tabs and from boards:
 | Ready | An agent finished its turn: *Turn complete*, with how long it took. |
 | Needs attention | A session waits on you, with a question or a permission prompt. For Claude Code, CodeScope tells from its terminal title; see [how CodeScope tells an agent waits on you](explanation/waiting-on-you.md). |
 | Update available | A newer CodeScope release is out. |
+| A bot asks you | A bot of a paired host asks you something. See [Watch your bots](how-to/watch-your-bots.md). |
 | Board entries | See [Bells and toasts](reference/notifications.md). |
 
-Click an entry to jump to its tab, or to the item's card on the board. While CodeScope isn't the
-active window, a finished turn or a session that waits also raises an OS notification.
+Click an entry to jump to its tab, to the item's card on the board, or to the Control room. While
+CodeScope isn't the active window, a finished turn, a session that waits or a bot's ask also raises
+an OS notification.
 
 ## Updates
 

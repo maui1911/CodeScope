@@ -44,6 +44,8 @@ pub enum NotificationKind {
     SessionWaiting,
     /// A newer CodeScope release is available on GitHub.
     UpdateAvailable,
+    /// A bot of a paired host asks the user something.
+    BotAsk,
 }
 
 /// Where clicking an entry takes the user.
@@ -53,6 +55,8 @@ pub enum NotificationTarget {
     Tab(SharedString),
     /// The card of item `item_id` on the board at `board_url`, with its drawer open.
     BoardItem { board_url: String, item_id: String },
+    /// The Control room, where the asks of every paired host wait.
+    ControlRoom,
 }
 
 /// One entry in the ring buffer.  Mutable only for the `read` flag
