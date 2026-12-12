@@ -570,7 +570,7 @@ impl AppShell {
         }
         match section {
             SettingsSection::Boards => self.read_sign_in(cx),
-            SettingsSection::BotHosts => self.check_bot_hosts(cx),
+            SettingsSection::BotHosts => self.reload_bot_hosts(cx),
             SettingsSection::Appearance | SettingsSection::Agents => {}
         }
     }
