@@ -14,7 +14,7 @@ use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::atomic_write::write_atomic_private;
@@ -56,10 +56,16 @@ pub struct BotHost {
     pub device_id: String,
     /// The device token.
     pub token: Token,
-    /// What this device may do.
+    /// What this device may do, of the scopes this build knows.
+    #[serde(deserialize_with = "known_scopes")]
     pub scopes: Vec<Scope>,
     /// RFC 3339, UTC.
     pub paired_at: String,
+}
+
+fn known_scopes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scope>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    Ok(names.iter().filter_map(|name| Scope::parse(name)).collect())
 }
 
 /// `bot_hosts.json`.
@@ -211,7 +217,11 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
             .header(CONTENT_TYPE, "application/json")
             .body(body),
     )?;
-    let paired: Paired = read(&answer)?;
+    let mut answer: Value = read(&answer)?;
+    if let Some(Value::Array(scopes)) = answer.get_mut("scopes") {
+        scopes.retain(|scope| scope.as_str().and_then(Scope::parse).is_some());
+    }
+    let paired: Paired = serde_json::from_value(answer).map_err(unreadable)?;
     Ok(BotHost {
         url: url.to_string(),
         host_id: paired.host_id,
@@ -439,6 +449,18 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_this_build_does_not_know_is_left_out_of_a_kept_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot_hosts.json");
+        let one = BotHosts { hosts: vec![ops("h_1", "csb_a")] };
+        let mut text = serde_json::to_string(&one).unwrap();
+        text = text.replace(r#""scopes":["read","chat"]"#, r#""scopes":["read","admin"]"#);
+        std::fs::write(&path, text).unwrap();
+        let hosts = BotHosts::load_from(&path).unwrap();
+        assert_eq!(hosts.hosts[0].scopes, [Scope::Read]);
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_is_an_error_and_not_an_empty_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bot_hosts.json");
@@ -528,6 +550,17 @@ mod tests {
         assert_eq!(sent.device, "DESK [dev]");
         assert_eq!(sent.platform, std::env::consts::OS);
         assert_eq!(sent.app_version, "0.9.5");
+    }
+
+    #[test]
+    fn a_scope_this_build_does_not_know_is_left_out_and_the_pairing_kept() {
+        let (url, _) = answer_once(json(
+            "200 OK",
+            r#"{"host_id":"h_3f","host_name":"ops","device_id":"d_91","token":"csb_new",
+                "scopes":["read","admin"]}"#,
+        ));
+        let host = pair(&url, "7KQ-4HX-29P", "DESK", "0.9.5").unwrap();
+        assert_eq!(host.scopes, [Scope::Read]);
     }
 
     #[test]
