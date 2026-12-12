@@ -1,0 +1,217 @@
+# Bots — host API and data model
+
+How CodeScope talks to a bot host, and what the host keeps. The types
+are defined once, in the `codescope-bots-proto` crate, and used by both
+sides.
+
+## 1. Transport
+
+- **HTTPS** for requests, **one WebSocket** for everything the host
+  pushes. JSON bodies, read and written with `serde_json`.
+- Paths are versioned: `/v1/…`. `GET /v1/host` returns the host's name,
+  version, `api_version` and a `features` list; CodeScope hides what a
+  host does not offer instead of failing on it.
+- TLS comes from the host itself (a certificate path in `host.json`) or
+  from a reverse proxy in front of it. Plain HTTP is accepted only on
+  loopback, for development.
+- The host listens on a private address by default, on a port that
+  moves with its dev slot ([README §4.2](README.md#42-crates)).
+  Connectors that need a public webhook (WhatsApp) get their own path
+  behind the proxy; the API does not have to be public for that.
+
+## 2. Pairing and devices
+
+```
+server$ codescope-bots ctl pair --device "Desk" --scopes read,chat,approve --pin
+Pairing code: 7KQ-4HX-29P   (valid 10 minutes, once)
+PIN for irreversible approvals: ****
+```
+
+CodeScope, *Settings → Bot hosts → Add*:
+
+```
+POST /v1/pair
+{ "code": "7KQ-4HX-29P", "device": "Desk", "platform": "windows", "app_version": "0.10.0" }
+
+200
+{ "host_id": "h_3f2a…", "host_name": "ops", "device_id": "d_91c…",
+  "token": "csb_…", "scopes": ["read", "chat", "approve"] }
+```
+
+- The token is sent as `Authorization: Bearer csb_…` and stored by
+  CodeScope through `codescope_core::paths`, so a dev build pairs as a
+  device of its own.
+- Every device is the owner's; nobody else pairs. A device acts within
+  its scopes and the CodeScope channel's trust: `read` sees bots and
+  cases; `chat` adds messages, moves on a case (resolve, reopen, hand
+  off), and answers to asks without a proposal; `approve` adds approvals, changes to bots
+  and memory. An `irreversible` approval also needs the PIN set at
+  pairing, which the host keeps as a hash.
+- Pairing a device tells the owner on every channel of their reach.
+- `codescope-bots ctl devices` lists devices with their scopes and last
+  use; `ctl devices revoke <id>` ends one at once. CodeScope shows
+  *signed out by the host* and offers to pair again.
+
+## 3. Requests
+
+| Method and path | Scope | What |
+|---|---|---|
+| `GET /v1/host` | read | name, version, features, backends and their health |
+| `GET /v1/bots` | read | every bot: name, purpose, status, open cases, needs-you count |
+| `GET /v1/bots/{bot}` | read | one bot with its `bot.json`, watches and recent wakes |
+| `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
+| `PUT /v1/bots/{bot}/files/{path}` | approve | save a file; body has the content and the commit it was based on; the host commits and pushes it, or answers 409 when the file moved on |
+| `GET /v1/bots/{bot}/memory` | read | the lines, each with date, source and whether it is pending |
+| `GET /v1/bots/{bot}/memory/history` | read | the memory commits, each with its diff and the wake that made it |
+| `POST /v1/bots/{bot}/memory/revert` | approve | `{commit}`: revert one memory commit, refusing lines a later commit touched |
+| `POST /v1/bots/{bot}/memory/accept` | approve | `{lines}`: make pending facts live; `/reject` drops them |
+| `POST /v1/bots/{bot}/pause` · `/resume` | chat | stop or restart a bot's wakes; running wakes finish |
+| `GET /v1/cases?bot=&status=&before=` | read | cases, newest first, paged |
+| `GET /v1/cases/{case}` | read | a case with its timeline |
+| `POST /v1/cases` | chat | `{bot, text}`: start a conversation with a bot, which is a new case of kind `chat` |
+| `POST /v1/cases/{case}/messages` | chat | `{text, attachments}`: write on a case; wakes the bot |
+| `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
+| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for a proposal, the hash shown, so an approval can only be of what was shown, and the PIN for `irreversible` |
+| `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of a proposal, such as a reply with one sentence changed. The host makes it a new proposal on the same ask, with its own hash, and the next answer approves that one |
+| `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
+| `GET /v1/connectors` | read | each connector: health, last event, cursor lag, last reconcile |
+| `GET /v1/usage` | read | the governor's view: plan windows, the bots' estimated share, what is held back |
+| `GET /v1/log?after=` | read | the audit log, paged |
+
+Errors share one shape:
+
+```json
+{ "error": { "code": "proposal_changed", "message": "The proposal changed after you saw it. Read it again." } }
+```
+
+## 4. The stream
+
+```
+GET /v1/stream?after=<seq>      (WebSocket upgrade)
+```
+
+The host sends every change as one message:
+
+```json
+{ "seq": 18842, "at": "2026-12-09T03:12:41Z", "type": "case.opened",
+  "data": { "case": "c_41", "bot": "sentinel", "title": "api.example.com — 503", "priority": "urgent" } }
+```
+
+| `type` | When |
+|---|---|
+| `case.opened`, `case.updated`, `case.resolved` | a case starts, changes status, title or summary, or ends |
+| `timeline.appended` | anything new on a case: an event, a message, evidence, an action |
+| `wake.queued`, `wake.started`, `wake.delta`, `wake.finished` | a wake's life; `delta` carries streamed text for the case that is open on screen |
+| `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
+| `memory.changed` | a memory commit, or pending facts |
+| `bot.changed` | soul, skills, watches, status |
+| `connector.health` | a connector goes red or green |
+| `usage.updated` | the governor's reading |
+| `resync` | the client's `after` is older than the stream replays; refetch the lists |
+
+- `seq` is the position in the host's append-only log. A client that
+  reconnects passes the last `seq` it applied and gets everything after
+  it, in order; nothing is lost across a laptop lid or a restart of
+  either side.
+- The stream replays the last seven days of the log; an older cursor
+  gets `resync`. The log itself is kept longer
+  ([security.md §7](security.md#7-audit)).
+- `wake.delta` is the one exception to *everything is replayed*: deltas
+  are sent live only, because the finished wake carries the full text.
+
+## 5. Shapes
+
+A case:
+
+```json
+{
+  "id": "c_41", "bot": "sentinel", "kind": "incident",
+  "title": "api.example.com — 503",
+  "status": "needs_you",
+  "priority": "urgent",
+  "tainted": false,
+  "subjects": ["kuma:monitor/12"],
+  "summary": "api container in an OOM restart loop since 02:58; limit 512 MB; traffic 3× normal.",
+  "opened_at": "2026-12-09T03:12:41Z", "updated_at": "2026-12-09T03:14:05Z",
+  "sessions": [ { "bot": "sentinel", "backend": "claude", "id": "8d1e…" } ],
+  "open_asks": ["a_77"],
+  "links": [ { "kind": "monitor", "url": "https://status.example.com/dashboard/12" } ]
+}
+```
+
+A timeline entry is one of:
+
+| `kind` | Carries |
+|---|---|
+| `event` | the connector event, with the host's heading (who, how verified) |
+| `message` | text from the bot or the owner, with the channel it came through |
+| `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured |
+| `ask` | question, options, advice, expiry, the proposal if any, and who asked: the bot or the host |
+| `approval` | the hash approved, on which channel, through which device or message |
+| `action` | intent, then result, with its idempotency key |
+| `verify` | the probe, its readings, and the verdict |
+| `wake` | start, end, outcome, cost, refusals |
+| `handoff` | to which bot or which board issue |
+
+An ask with a proposal:
+
+```json
+{
+  "id": "a_77", "case": "c_41", "bot": "sentinel",
+  "question": "Raise the api memory limit to 1 GB and redeploy?",
+  "options": [
+    { "key": "A", "label": "Apply", "detail": "check mode: 1 line changes in api's compose file", "recommended": true },
+    { "key": "B", "label": "Restart only", "detail": "buys time; the loop will likely return under load" },
+    { "key": "C", "label": "Leave it", "detail": "I keep watching and tell you if it gets worse" }
+  ],
+  "proposal": {
+    "option": "A",
+    "action": "infra.apply-role",
+    "input": { "host": "web-2", "tags": "api" },
+    "argv": ["ansible-playbook", "site.yml", "--limit", "web-2", "--tags", "api"],
+    "commits": { "infra": "4be1c09", "bots": "a71f3d2" },
+    "check": { "kind": "ansible-diff", "text": "--- api/compose.yml\n+++ api/compose.yml\n-      memory: 512m\n+      memory: 1g\n" },
+    "valid_until": "2026-12-09T04:14:05Z",
+    "hash": "sha256:3f9a1c…"
+  },
+  "expires_at": "2026-12-09T04:14:05Z",
+  "on_expiry": "C"
+}
+```
+
+`hash` covers everything in the proposal but itself. `on_expiry` must
+name an option without a proposal; the host refuses an ask that does
+not.
+
+## 6. What the host keeps
+
+SQLite in WAL mode, one file under the host's state directory
+([README §4.2](README.md#42-crates)): `rusqlite` with its bundled
+SQLite, the crate ADR-0025 brought in to read OpenCode's database, here
+reading and writing. Writes go through one writer task; readers use
+their own connections.
+
+| Table | Rows | Written |
+|---|---|---|
+| `log` | every change, with `seq`; the stream and the audit read it | append only; pruned from the oldest end after `audit_days` |
+| `events` | connector events as received, deduplicated on `(connector, external_id)` | insert |
+| `cases` | one per case; status, summary, tainted | update by the host |
+| `case_subjects` | which subjects a case holds, from when until when | insert; closed, never deleted, when the case resolves |
+| `sessions` | a case's agent sessions, per bot and backend | insert |
+| `timeline` | the entries above | append only |
+| `wakes` | queued, running, finished, interrupted; session, cost, outcome | state transitions |
+| `host_calls` | every host-tool call: intent, then result, keyed by wake and `tool_use_id` | intent insert, result update once |
+| `asks` | open, answered, expired, withdrawn; the answer | state transitions |
+| `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
+| `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
+| `actions` | intent, then result; idempotency key | intent insert, result update once |
+| `outbox` | messages and idempotent actions owed to connectors, until acknowledged | insert, mark sent |
+| `cursors` | each pull connector's last acknowledged position; each push connector's last reconcile | update |
+| `schedules` | next due time, last run, missed-run state per watch | update |
+| `bot_state` | paused or running, since when | update |
+| `devices` | paired devices: scopes, token hash, PIN hash, last use | insert, revoke |
+| `memory_pending` | facts waiting for the owner | insert, accept or reject |
+
+The bots repo holds what bots *are*; this database holds what *happened*.
+Deleting the database loses history but no bot; deleting the repo loses
+the bots but leaves an audit of what they did.
