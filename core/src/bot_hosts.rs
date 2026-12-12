@@ -15,6 +15,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::atomic_write::write_atomic_private;
 
@@ -172,6 +173,8 @@ pub enum HostError {
     Refused(String),
     /// No answer came: the address, the network, a proxy or TLS, with the cause.
     Unreachable(String),
+    /// The host speaks this API version, newer than this build reads.
+    NeedsNewerApp(u32),
     /// Another answer, in the host's words when it gave some.
     Failed(String),
 }
@@ -182,6 +185,10 @@ impl fmt::Display for HostError {
             HostError::SignedOut => f.write_str("Signed out by the host. Pair again."),
             HostError::Refused(why) | HostError::Failed(why) => f.write_str(why),
             HostError::Unreachable(why) => write!(f, "No answer: {why}"),
+            HostError::NeedsNewerApp(version) => write!(
+                f,
+                "Speaks API v{version}, newer than this CodeScope reads. Update CodeScope."
+            ),
         }
     }
 }
@@ -198,12 +205,13 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
         app_version: app_version.to_string(),
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
-    let paired: Paired = send(
+    let answer = send(
         connect(Client::builder(), url, app_version)?
             .post(format!("{url}/v1/pair"))
             .header(CONTENT_TYPE, "application/json")
             .body(body),
     )?;
+    let paired: Paired = read(&answer)?;
     Ok(BotHost {
         url: url.to_string(),
         host_id: paired.host_id,
@@ -215,7 +223,8 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
     })
 }
 
-/// Asks the host who it is, which also proves the token still works.
+/// Asks the host who it is, which also proves the token still works. A host whose API is newer
+/// than this build reads is [`HostError::NeedsNewerApp`], whatever else its answer holds.
 pub fn check(host: &BotHost, app_version: &str) -> Result<HostInfo, HostError> {
     check_with(Client::builder(), host, app_version)
 }
@@ -225,16 +234,16 @@ fn check_with(
     host: &BotHost,
     app_version: &str,
 ) -> Result<HostInfo, HostError> {
-    send(
+    let answer = send(
         connect(builder, &host.url, app_version)?
             .get(format!("{}/v1/host", host.url))
             .header(AUTHORIZATION, format!("Bearer {}", host.token.secret())),
-    )
-}
-
-/// Whether the host speaks a newer API than this CodeScope reads.
-pub fn needs_newer_app(info: &HostInfo) -> bool {
-    info.api_version > API_VERSION
+    )?;
+    let version = read::<Value>(&answer)?.get("api_version").and_then(Value::as_u64);
+    if let Some(version) = version.filter(|v| *v > u64::from(API_VERSION)) {
+        return Err(HostError::NeedsNewerApp(u32::try_from(version).unwrap_or(u32::MAX)));
+    }
+    read(&answer)
 }
 
 /// This machine's name, for the host's device list.
@@ -262,7 +271,7 @@ fn connect(builder: ClientBuilder, url: &str, app_version: &str) -> Result<Clien
         .map_err(|err| HostError::Failed(root_cause(&err)))
 }
 
-fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, HostError> {
+fn send(request: RequestBuilder) -> Result<Vec<u8>, HostError> {
     let response = request.send().map_err(|err| HostError::Unreachable(root_cause(&err)))?;
     let status = response.status();
     let location = response
@@ -283,8 +292,7 @@ fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, HostError> {
         return Err(too_long());
     }
     if status.is_success() {
-        return serde_json::from_slice(&body)
-            .map_err(|err| HostError::Failed(format!("The host's answer can't be read: {err}")));
+        return Ok(body);
     }
     let said = serde_json::from_slice::<ApiError>(&body).ok().map(|api| api.error);
     Err(match (status, said) {
@@ -303,6 +311,14 @@ fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, HostError> {
         }),
         (_, None) => HostError::Failed(format!("The host answered {status}.")),
     })
+}
+
+fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, HostError> {
+    serde_json::from_slice(body).map_err(unreadable)
+}
+
+fn unreadable(err: serde_json::Error) -> HostError {
+    HostError::Failed(format!("The host's answer can't be read: {err}"))
 }
 
 fn root_cause(err: &reqwest::Error) -> String {
@@ -530,12 +546,23 @@ mod tests {
         let host = BotHost { url, ..ops("h_1", "csb_a") };
         let info = check(&host, "0.9.5").unwrap();
         assert_eq!((info.name.as_str(), info.api_version), ("ops", 1));
-        assert!(!needs_newer_app(&info));
-        assert!(needs_newer_app(&HostInfo { api_version: API_VERSION + 1, ..info }));
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "GET /v1/host HTTP/1.1");
         assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
         assert_eq!(heard.user_agent.as_deref(), Some("CodeScope/0.9.5"));
+    }
+
+    #[test]
+    fn a_host_with_a_newer_api_says_so_whatever_else_its_answer_holds() {
+        let newer = API_VERSION + 1;
+        let answer = format!(r#"{{"api_version":{newer},"name":5}}"#);
+        let (url, _) = answer_once(json("200 OK", &answer));
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
+        assert_eq!(err, HostError::NeedsNewerApp(newer));
+        assert_eq!(
+            err.to_string(),
+            format!("Speaks API v{newer}, newer than this CodeScope reads. Update CodeScope.")
+        );
     }
 
     #[test]

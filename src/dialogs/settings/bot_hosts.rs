@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use codescope_core::Theme;
-use codescope_core::bot_hosts::{BotHost, HostError, needs_newer_app};
+use codescope_core::bot_hosts::{BotHost, HostError};
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, Styled, div, px,
@@ -18,14 +18,6 @@ use crate::theme;
 fn check_line(check: Option<&HostCheck>, muted: Hsla) -> (SharedString, Hsla) {
     match check {
         None | Some(HostCheck::Checking) => ("Checking…".into(), muted),
-        Some(HostCheck::Answered(info)) if needs_newer_app(info) => (
-            format!(
-                "Speaks API v{}, newer than this CodeScope reads. Update CodeScope.",
-                info.api_version
-            )
-            .into(),
-            theme::signal_review(),
-        ),
         Some(HostCheck::Answered(info)) => {
             (format!("Online · codescope-bots {}", info.version).into(), theme::signal_ok())
         }
@@ -249,11 +241,8 @@ mod tests {
         assert_eq!(said(None), "Checking…");
         assert_eq!(said(Some(HostCheck::Answered(info(1)))), "Online · codescope-bots 0.0.1");
         assert_eq!(
-            said(Some(HostCheck::Answered(info(codescope_bots_proto::API_VERSION + 1)))),
-            format!(
-                "Speaks API v{}, newer than this CodeScope reads. Update CodeScope.",
-                codescope_bots_proto::API_VERSION + 1
-            )
+            said(Some(HostCheck::Failed(HostError::NeedsNewerApp(2)))),
+            "Speaks API v2, newer than this CodeScope reads. Update CodeScope."
         );
         assert_eq!(
             said(Some(HostCheck::Failed(HostError::SignedOut))),
