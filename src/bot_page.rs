@@ -23,6 +23,8 @@ const QUESTION_MAX: usize = 600;
 const LABEL_MAX: usize = 60;
 const DETAIL_MAX: usize = 200;
 const NOTE_MAX: usize = 300;
+/// The lines of a read's output an evidence card shows.
+const OUTPUT_LINES: usize = 40;
 /// The newest lines of a timeline drawn; a long-lived case draws its last ones, not every one
 /// on every frame.
 const DRAWN_MAX: usize = 200;
@@ -235,6 +237,8 @@ pub(crate) enum Line {
         /// When it expires, and the option that counts then.
         expires: Option<(String, String)>,
     },
+    /// What a read returned, as the host recorded it.
+    Evidence { read: String, command: String, output: String, cut: bool, failed: bool },
     Note { text: String, tone: Tone },
 }
 
@@ -365,6 +369,21 @@ pub(crate) fn lines(
                         note(format!("{bot}'s wake was interrupted{again}"), Tone::Bad)
                     }
                     Some(outcome) => note(format!("{bot}'s wake {outcome}{again}"), Tone::Bad),
+                }
+            }
+            "evidence" => {
+                let output = text(data, "output");
+                let clipped = data.get("clipped").and_then(Value::as_bool) == Some(true);
+                let joined = output.lines().take(OUTPUT_LINES).collect::<Vec<_>>().join("\n");
+                let cut = clipped
+                    || output.lines().count() > OUTPUT_LINES
+                    || joined.chars().count() > TEXT_MAX;
+                Line::Evidence {
+                    read: clip(text(data, "read"), LABEL_MAX),
+                    command: clip(text(data, "command"), DETAIL_MAX),
+                    output: clip(&joined, TEXT_MAX),
+                    cut,
+                    failed: data.get("failed").and_then(Value::as_bool) == Some(true),
                 }
             }
             "device" => {
@@ -963,7 +982,7 @@ mod tests {
                 "outcome": "failed: exit 1", "retrying": true })),
             entry(4, "status", json!({ "status": "resolved", "by": "codescope:d_1" })),
             entry(5, "status", json!({ "status": "open", "by": "router" })),
-            entry(6, "evidence", json!({})),
+            entry(6, "approval", json!({})),
         ]);
         assert_eq!(
             read,
@@ -973,9 +992,32 @@ mod tests {
                 note("Sentinel's wake failed: exit 1 · trying again", Tone::Bad),
                 note("Resolved by you", Tone::Good),
                 note("Reopened by a new event", Tone::Quiet),
-                note("evidence", Tone::Quiet),
+                note("approval", Tone::Quiet),
             ]
         );
+    }
+
+    #[test]
+    fn evidence_shows_the_read_its_command_and_the_first_lines_of_its_output() {
+        let long: Vec<String> = (0..OUTPUT_LINES + 5).map(|n| format!("line {n}")).collect();
+        let read = read(&[
+            entry(1, "evidence", json!({ "read": "free", "command": "ssh web-1 free -m",
+                "output": "Mem: 512\n", "clipped": false, "failed": false })),
+            entry(2, "evidence", json!({ "read": "docker-logs", "command": "docker logs api",
+                "output": long.join("\n"), "clipped": false, "failed": true })),
+            entry(3, "evidence", json!({ "read": "df", "command": "df", "output": "/ 91%",
+                "clipped": true, "failed": false })),
+        ]);
+        let Line::Evidence { read: id, command, output, cut, failed } = &read[0] else {
+            panic!("{read:?}");
+        };
+        assert_eq!((id.as_str(), command.as_str()), ("free", "ssh web-1 free -m"));
+        assert_eq!((output.as_str(), *cut, *failed), ("Mem: 512", false, false));
+        let Line::Evidence { output, cut, failed, .. } = &read[1] else { panic!() };
+        assert_eq!(output.lines().count(), OUTPUT_LINES);
+        assert!(*cut && *failed);
+        // The host cut it before it was stored.
+        assert!(matches!(&read[2], Line::Evidence { cut: true, .. }));
     }
 
     #[test]
