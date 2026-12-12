@@ -59,15 +59,18 @@ The host keeps secrets in `/etc/codescope-bots/secrets`, one file each, readable
 only:
 
 ```sh
-sudo install -d -m 0700 /etc/codescope-bots/secrets && cd /etc/codescope-bots/secrets
-sudo sh -c 'umask 077
-  printf %s "<token from claude setup-token>" > claude-oauth-token
-  openssl rand -hex 32 > kuma-hook
-  printf %s "<a Kuma API key>" > kuma-metrics'
-sudo cp ~/.ssh/ops-bots-deploy bots-repo-key
-sudo ssh-keygen -t ed25519 -N "" -C bot-reader -f bot-reader-key
-sudo chmod 0600 ./*
+sudo install -d -m 0700 /etc/codescope-bots/secrets
+sudo install -m 0600 ~/.ssh/ops-bots-deploy /etc/codescope-bots/secrets/bots-repo-key
+sudo sh -c 'umask 077 && cd /etc/codescope-bots/secrets &&
+  printf %s "<token from claude setup-token>" > claude-oauth-token &&
+  openssl rand -hex 32 > kuma-hook &&
+  printf %s "<a Kuma API key>" > kuma-metrics &&
+  ssh-keygen -q -t ed25519 -N "" -C bot-reader -f bot-reader-key'
+sudo ls -l /etc/codescope-bots/secrets
 ```
+
+Everything there but `bot-reader-key.pub` should read `-rw-------` and belong to root. The
+whole store is root's: the shell you type in never changes into it.
 
 - `claude-oauth-token` signs Sentinel's wakes in on your subscription.
 - `kuma-hook` is the bearer token Kuma sends with each notification (step 6).
@@ -127,6 +130,11 @@ On each server Sentinel may read, a `bot-reader` account runs one command for th
 `bot-read`, which runs what a wake sends only when it fits one of the `ssh` templates in its
 own copy of `reads.json`, word for word, with no shell. The hook in the wake checks the same
 templates first; the wrapper is the second lock, on the server's side.
+
+Copy three files into a folder on the server, and run the commands below from it:
+`bots/server/bot-read` from this repository, `reads.json` from the bots repo, and
+`bot-reader-key.pub` from the host's secret store (`sudo cat
+/etc/codescope-bots/secrets/bot-reader-key.pub` there).
 
 ```sh
 sudo useradd --system --create-home --shell /bin/sh bot-reader
