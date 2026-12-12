@@ -44,6 +44,14 @@ fn age(at: &str, now: f64) -> String {
     }
 }
 
+fn reconciled(at: &str, now: f64) -> Option<String> {
+    match age(at, now).as_str() {
+        "" => None,
+        "now" => Some("reconciled just now".to_string()),
+        ago => Some(format!("reconciled {ago} ago")),
+    }
+}
+
 fn not_read(hosts: &[LiveHost]) -> Vec<&LiveHost> {
     hosts.iter().filter(|live| live.lists.is_none()).collect()
 }
@@ -591,8 +599,9 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
 fn connector_row(connector: &ConnectorView, now: f64, theme: &Arc<Theme>) -> impl IntoElement {
     let dot = if connector.ok { theme::signal_ok() } else { theme::signal_warn() };
     let mut about = connector.kind.clone();
-    if let Some(at) = &connector.reconciled_at {
-        about = format!("{about} · reconciled {} ago", age(at, now));
+    let when = connector.reconciled_at.as_deref().and_then(|at| reconciled(at, now));
+    if let Some(when) = when {
+        about = format!("{about} · {when}");
     }
     let last = connector.last_event_at.as_deref().map_or_else(String::new, |at| age(at, now));
     let problems: Vec<AnyElement> = connector
@@ -646,5 +655,14 @@ mod tests {
         assert_eq!(age("2026-12-12T10:06:00Z", now), "now");
         assert_eq!(age("2026-12-12T10:00:00Z", now), "6 min");
         assert_eq!(age("soon", now), "");
+    }
+
+    #[test]
+    fn a_reconcile_reads_just_now_under_a_minute_and_nothing_for_a_bad_time() {
+        let now = codescope_core::time::parse_iso8601_secs("2026-12-12T10:06:30Z").unwrap();
+        let said = |at| reconciled(at, now);
+        assert_eq!(said("2026-12-12T10:06:00Z").as_deref(), Some("reconciled just now"));
+        assert_eq!(said("2026-12-12T10:00:00Z").as_deref(), Some("reconciled 6 min ago"));
+        assert_eq!(said("soon"), None);
     }
 }
