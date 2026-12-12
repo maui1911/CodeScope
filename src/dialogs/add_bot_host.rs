@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use codescope_bots_proto::api::pairing_code;
 use codescope_core::Theme;
 use codescope_core::bot_hosts::{self, BotHost, BotHosts, HostError};
 use gpui::{
@@ -108,13 +109,16 @@ impl AppShell {
                 return;
             }
         };
-        let code = state.code.text().trim().to_string();
-        if code.is_empty() {
-            state.error = Some("Type the code codescope-bots ctl pair printed.".to_string());
+        let Some(code) = pairing_code(state.code.text()) else {
+            state.error = Some(
+                "A pairing code is the nine letters and digits codescope-bots ctl pair printed, \
+                 such as 7KQ-4HX-29P."
+                    .to_string(),
+            );
             state.focused = PairField::Code;
             cx.notify();
             return;
-        }
+        };
         let pairing = NEXT_PAIRING.fetch_add(1, Ordering::Relaxed);
         let replaces = state.replaces.clone();
         state.pairing = Some(pairing);
