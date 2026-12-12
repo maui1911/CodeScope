@@ -115,30 +115,29 @@ fn follow_stream<S>(
     mut open: impl FnMut() -> Result<S, HostError>,
     stop: &flume::Receiver<()>,
     mut tell: impl FnMut(News) -> bool,
-    first_wait: Duration,
+    mut pause: impl FnMut(Duration) -> bool,
 ) where
     S: FnMut() -> Result<Change, HostError>,
 {
-    let mut wait = first_wait;
+    let mut wait = FIRST_WAIT;
     loop {
         let why = match open() {
             Ok(mut next) => {
                 if stop.is_disconnected() || !tell(News::Live) {
                     return;
                 }
-                wait = first_wait;
                 loop {
                     let change = next();
                     if stop.is_disconnected() {
                         return;
                     }
                     match change {
-                        Ok(change) if touches_lists(&change.kind) => {
-                            if !tell(News::Changed) {
+                        Ok(change) => {
+                            wait = FIRST_WAIT;
+                            if touches_lists(&change.kind) && !tell(News::Changed) {
                                 return;
                             }
                         }
-                        Ok(_) => {}
                         Err(why) => break why,
                     }
                 }
@@ -149,10 +148,7 @@ fn follow_stream<S>(
             return;
         }
         let signed_out = why == HostError::SignedOut;
-        if !tell(News::Down(why)) || signed_out {
-            return;
-        }
-        if !matches!(stop.recv_timeout(wait), Err(flume::RecvTimeoutError::Timeout)) {
+        if !tell(News::Down(why)) || signed_out || !pause(wait) {
             return;
         }
         wait = (wait * 2).min(LAST_WAIT);
@@ -165,7 +161,8 @@ fn start_follower(host: BotHost, follow: u64, news: flume::Sender<Heard>) -> flu
     let spawned = std::thread::Builder::new().name("bot-host-stream".into()).spawn(move || {
         let open = || bot_stream::open(&host, VERSION).map(|mut stream| move || stream.read());
         let tell = |said| news.send(Heard { follow, news: said }).is_ok();
-        follow_stream(open, &stop, tell, FIRST_WAIT);
+        let pause = |wait| matches!(stop.recv_timeout(wait), Err(flume::RecvTimeoutError::Timeout));
+        follow_stream(open, &stop, tell, pause);
     });
     if let Err(err) = spawned {
         let news = News::Down(HostError::Failed(format!("CodeScope can't follow it: {err}")));
@@ -548,6 +545,30 @@ mod tests {
         }
     }
 
+    type Opens = VecDeque<Result<Vec<Result<Change, HostError>>, HostError>>;
+
+    fn followed(mut opens: Opens) -> (Vec<News>, Vec<Duration>) {
+        let open = || {
+            let changes = opens.pop_front().expect("no try after a sign-out");
+            changes.map(|changes| {
+                let mut changes = VecDeque::from(changes);
+                move || changes.pop_front().unwrap()
+            })
+        };
+        let (_keep, stop) = flume::bounded(0);
+        let (mut told, mut waited) = (Vec::new(), Vec::new());
+        let tell = |news| {
+            told.push(news);
+            true
+        };
+        let pause = |wait| {
+            waited.push(wait);
+            true
+        };
+        follow_stream(open, &stop, tell, pause);
+        (told, waited)
+    }
+
     #[test]
     fn the_lists_are_read_again_for_the_changes_that_touch_them() {
         for kind in [
@@ -568,31 +589,16 @@ mod tests {
     #[test]
     fn a_follower_tells_what_the_stream_did_and_tries_again_until_the_host_signs_it_out() {
         let unreachable = |why: &str| HostError::Unreachable(why.to_string());
-        let mut opens: VecDeque<Result<Vec<Result<Change, HostError>>, HostError>> =
-            VecDeque::from([
-                Err(unreachable("refused")),
-                Ok(vec![
-                    Ok(change("resync")),
-                    Ok(change("wake.delta")),
-                    Ok(change("ask.opened")),
-                    Err(unreachable("closed")),
-                ]),
-                Ok(vec![Err(HostError::SignedOut)]),
-            ]);
-        let open = || {
-            let changes = opens.pop_front().expect("no try after a sign-out");
-            changes.map(|changes| {
-                let mut changes = VecDeque::from(changes);
-                move || changes.pop_front().unwrap()
-            })
-        };
-        let (_keep, stop) = flume::bounded(0);
-        let mut told = Vec::new();
-        let tell = |news| {
-            told.push(news);
-            true
-        };
-        follow_stream(open, &stop, tell, Duration::from_millis(1));
+        let (told, waited) = followed(Opens::from([
+            Err(unreachable("refused")),
+            Ok(vec![
+                Ok(change("resync")),
+                Ok(change("wake.delta")),
+                Ok(change("ask.opened")),
+                Err(unreachable("closed")),
+            ]),
+            Ok(vec![Err(HostError::SignedOut)]),
+        ]));
         assert_eq!(
             told,
             [
@@ -605,6 +611,19 @@ mod tests {
                 News::Down(HostError::SignedOut),
             ]
         );
+        assert_eq!(waited, [FIRST_WAIT, FIRST_WAIT]);
+    }
+
+    #[test]
+    fn a_stream_that_closes_before_its_first_change_waits_longer_each_time() {
+        let closed = || Ok(vec![Err(HostError::Unreachable("closed".into()))]);
+        let (_, waited) = followed(Opens::from([
+            closed(),
+            closed(),
+            closed(),
+            Err(HostError::SignedOut),
+        ]));
+        assert_eq!(waited, [FIRST_WAIT, FIRST_WAIT * 2, FIRST_WAIT * 4]);
     }
 
     #[test]
@@ -617,7 +636,7 @@ mod tests {
             told.push(news);
             true
         };
-        follow_stream(open, &stop, tell, Duration::from_millis(1));
+        follow_stream(open, &stop, tell, |_| true);
         assert!(told.is_empty());
     }
 
