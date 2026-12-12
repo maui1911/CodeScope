@@ -88,11 +88,14 @@ it off.
 | Title | Text |
 | --- | --- |
 | `<bot>` asks you | the question |
+| `<n>` asks on `<host>` | Open the Control room to answer them. |
 
 Rings once for each ask that appears on a paired bot host, also one opened while CodeScope couldn't
-reach the host. The asks a host already holds when CodeScope starts or pairs don't ring. It raises
-an OS notification too, and no setting turns it off. See
-[Watch your bots and answer their asks](../how-to/watch-your-bots.md#answer-an-ask).
+reach the host. The asks a host already holds when CodeScope starts following it, at start or when
+you pair, don't ring. More than three new asks at once ring the second entry instead. While
+CodeScope isn't the active window it raises an OS notification too, at most one every 10 seconds per
+host, and no setting turns it off. See
+[Watch your bots and answer their asks](../how-to/watch-your-bots.md#the-bell).
 
 ### Tab bells
 
