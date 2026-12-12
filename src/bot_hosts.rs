@@ -13,7 +13,8 @@ use crate::dialogs::confirm::ConfirmSpec;
 
 /// What the last check of a paired host found.
 pub(crate) enum HostCheck {
-    Checking,
+    /// The check with this number runs; an answer to an older one lands nowhere.
+    Checking(u64),
     Answered(HostInfo),
     Failed(HostError),
 }
@@ -25,6 +26,7 @@ pub(crate) struct BotHostsState {
     pub error: Option<String>,
     /// By device id, so a check of a pairing that was since replaced lands nowhere.
     pub checks: HashMap<String, HostCheck>,
+    next_check: u64,
 }
 
 impl BotHostsState {
@@ -56,7 +58,9 @@ impl AppShell {
 
     pub(crate) fn check_bot_host(&mut self, host: BotHost, cx: &mut Context<Self>) {
         let device = host.device_id.clone();
-        self.bot_hosts.checks.insert(device.clone(), HostCheck::Checking);
+        self.bot_hosts.next_check += 1;
+        let number = self.bot_hosts.next_check;
+        self.bot_hosts.checks.insert(device.clone(), HostCheck::Checking(number));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let found = cx
@@ -66,6 +70,9 @@ impl AppShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(check) = this.bot_hosts.checks.get_mut(&device) else { return };
+                if !matches!(check, HostCheck::Checking(running) if *running == number) {
+                    return;
+                }
                 *check = match found {
                     Ok(info) => HostCheck::Answered(info),
                     Err(err) => HostCheck::Failed(err),

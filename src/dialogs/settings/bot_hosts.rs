@@ -17,7 +17,7 @@ use crate::theme;
 /// What a row says of its host's last check, and in which colour.
 fn check_line(check: Option<&HostCheck>, muted: Hsla) -> (SharedString, Hsla) {
     match check {
-        None | Some(HostCheck::Checking) => ("Checking…".into(), muted),
+        None | Some(HostCheck::Checking(_)) => ("Checking…".into(), muted),
         Some(HostCheck::Answered(info)) => {
             (format!("Online · codescope-bots {}", info.version).into(), theme::signal_ok())
         }
@@ -240,6 +240,7 @@ mod tests {
         let said = |check: Option<HostCheck>| check_line(check.as_ref(), muted).0.to_string();
         assert_eq!(said(None), "Checking…");
         assert_eq!(said(Some(HostCheck::Answered(info(1)))), "Online · codescope-bots 0.0.1");
+        assert_eq!(said(Some(HostCheck::Checking(3))), "Checking…");
         assert_eq!(
             said(Some(HostCheck::Failed(HostError::NeedsNewerApp(2)))),
             "Speaks API v2, newer than this CodeScope reads. Update CodeScope."
