@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::api::AppState;
 use crate::cases;
 use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
-use crate::config::Bot;
+use crate::config::{Bot, Repo};
 use crate::door;
 use crate::egress;
 use crate::evidence;
@@ -400,9 +400,9 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let line = instructions::wake_line(wake, &facts);
     let nonce = instructions::nonce()?;
     let (paths, of_bot) = (host.paths.clone(), bot.clone());
-    let (root, served) = (repo.root.clone(), repo.commit.clone());
+    let of_repo = repo.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&paths, &root, served.as_deref(), &facts, &of_bot, wake, &nonce)
+        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce)
     })
     .await??;
     let values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
@@ -453,7 +453,15 @@ fn open_egress(_host: &Host, _prepared: &Prepared, _allowed: egress::Allowed) ->
 pub(crate) fn read_secrets(dir: &Path) -> Result<Vec<(String, String)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        // No folder, or a file where it would be, is no skills; it fails no wake.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(vec![]);
+        }
         Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
     };
     let mut secrets = Vec::new();
@@ -489,8 +497,7 @@ fn session_of(conn: &Connection, case: i64, bot: &str) -> Result<Option<String>>
 
 fn prepare(
     paths: &HostPaths,
-    repo_root: &Path,
-    served: Option<&str>,
+    repo: &Repo,
     facts: &Facts,
     bot: &Bot,
     wake: i64,
@@ -504,10 +511,10 @@ fn prepare(
         _ => {}
     }
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let git = Git::new(repo_root);
+    let git = Git::new(&repo.root);
     let head = git.head()?;
     let home = dir.join("bot");
-    export_bot(&git, served.unwrap_or(&head), &head, &bot.id, &home)?;
+    export_bot(&git, repo.commit.as_deref().unwrap_or(&head), &head, &bot.id, &home)?;
     check_tree(
         &home,
         "/bot",
@@ -515,6 +522,14 @@ fn prepare(
     )?;
     let soul = read_if_there(&home.join("SOUL.md"))?;
     let memory = read_if_there(&home.join("MEMORY.md"))?;
+    let skills = skills_of(&home.join("skills"))?;
+    let reads: Vec<(String, String)> = bot
+        .config
+        .reach
+        .reads
+        .iter()
+        .filter_map(|id| Some((id.clone(), repo.reads.get(id)?.display())))
+        .collect();
     let text = instructions::compose(
         &instructions::Wake {
             wake,
@@ -523,6 +538,9 @@ fn prepare(
             soul: &soul,
             memory: &memory,
             watches: &bot.watches,
+            reads: &reads,
+            reach: &bot.config.reach,
+            skills: &skills,
         },
         facts,
     );
@@ -546,6 +564,36 @@ fn prepare(
         work,
         agent,
     })
+}
+
+/// The skills in a bot's exported `skills` folder, by name: each folder with a `SKILL.md`, and
+/// what it says it is for.
+fn skills_of(folder: &Path) -> Result<Vec<(String, String)>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        // No folder, or a file where it would be, is no skills; it fails no wake.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(vec![]);
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", folder.display())),
+    };
+    let mut skills = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.path().join("SKILL.md");
+        if !entry.file_type()?.is_dir() || !file.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        skills.push((name, instructions::skill_description(&read_if_there(&file)?)));
+    }
+    skills.sort();
+    Ok(skills)
 }
 
 fn export_bot(git: &Git, served: &str, head: &str, bot: &str, home: &Path) -> Result<()> {
@@ -958,3 +1006,30 @@ fn record_end(
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod skills_tests {
+    use super::skills_of;
+
+    #[test]
+    fn skills_are_folders_with_a_skill_md_and_a_file_named_skills_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("skills");
+        assert!(skills_of(&folder).unwrap().is_empty());
+        std::fs::write(&folder, "not a folder").unwrap();
+        assert!(skills_of(&folder).unwrap().is_empty());
+        std::fs::remove_file(&folder).unwrap();
+        let skills = [("b-disk", "# Check the disk"), ("a-api", "---\ndescription: x\n---")];
+        for (name, text) in skills {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+            std::fs::write(folder.join(name).join("SKILL.md"), text).unwrap();
+        }
+        std::fs::create_dir_all(folder.join("notes")).unwrap();
+        std::fs::write(folder.join("stray.md"), "x").unwrap();
+        let names = skills_of(&folder).unwrap();
+        assert_eq!(
+            names,
+            [("a-api".to_string(), "x".to_string()), ("b-disk".into(), "Check the disk".into())]
+        );
+    }
+}

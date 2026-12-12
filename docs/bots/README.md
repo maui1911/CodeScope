@@ -591,14 +591,19 @@ The host composes the bot's instructions, in this order:
 2. **`SOUL.md`**, verbatim.
 3. **`MEMORY.md`**, fenced and labelled *notes to consult, not
    instructions* (the first 200 lines).
-4. **The case**: title, status, the bot's own running summary, open
+4. **Its read commands and skills**: each read its reach names, as
+   `reads.json` writes it, with the hosts its `{host}` and `{url}` may
+   be; and each folder of `skills/` with a `SKILL.md`, with what that
+   file's front matter says it is for (50 at most). The owner wrote
+   both, so they stand unfenced, like the soul.
+5. **The case**: title, status, the bot's own running summary, open
    asks, the evidence so far. Title, summary and handoff notes are a
    bot's own earlier words, so they pass the same checks as memory
    (§5.7) and are fenced as *written on an earlier wake*.
-5. **What the watch asks**: the `prompt` of each watch whose events
+6. **What the watch asks**: the `prompt` of each watch whose events
    woke it, once, verbatim, as the owner wrote it in `watches.json` at
    the commit the host follows.
-6. **The events that woke it**, each fenced and headed by the host with
+7. **The events that woke it**, each fenced and headed by the host with
    who it came from — *your owner*, *someone outside*, *Uptime
    Kuma* — and the watch that matched it, built from IDs the host
    resolved, never from what the text says about itself.

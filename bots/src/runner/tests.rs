@@ -214,6 +214,16 @@ impl Fixture {
             "- api runs on web-1 · from: owner\n",
         )
         .unwrap();
+        let skill = home.join("skills/diagnose-container");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: diagnose-container\ndescription: When a container restarts.\n---\n",
+        )
+        .unwrap();
+        // A folder without a SKILL.md is no skill.
+        std::fs::create_dir_all(home.join("skills/notes")).unwrap();
+        std::fs::write(home.join("skills/notes/todo.md"), "later\n").unwrap();
         commit_all(&root);
         let repo = Repo::load(&root).unwrap();
         std::fs::create_dir_all(paths.secrets_dir()).unwrap();
@@ -409,6 +419,11 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
                 .instructions
                 .contains("- api runs on web-1 · from: owner\n")
         );
+        let told = &launched.instructions;
+        assert!(told.contains("- docker-ps: ssh {host} docker ps\n"), "{told}");
+        assert!(told.contains("{host} is a host your reach names: web-*."));
+        assert!(told.contains("- diagnose-container: When a container restarts.\n"));
+        assert!(!told.contains("- notes"));
         launched.invocation.args[5].clone()
     };
     assert_eq!(f.session(case).await, std::slice::from_ref(&first));
