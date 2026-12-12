@@ -49,6 +49,7 @@ fn a_command_runs_only_when_it_fits_a_remote_half_word_for_word() {
     for (command, printed) in [
         ("echo 5", "5\n"),
         ("echo 1000", "1000\n"),
+        ("echo 00005", "00005\n"),
         ("echo logs api-1.web", "logs api-1.web\n"),
         ("echo unit nginx@a.service", "unit nginx@a.service\n"),
     ] {

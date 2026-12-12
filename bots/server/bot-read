@@ -30,7 +30,7 @@ COMMAND_MAX = 4096
 # fits no remote word, so a template that puts one there is never run.
 SLOTS = {
     "container": lambda w: len(w) <= 128 and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", w),
-    "lines": lambda w: re.fullmatch(r"[0-9]{1,4}", w) and 1 <= int(w) <= MAX_LINES,
+    "lines": lambda w: re.fullmatch(r"[0-9]+", w) and 1 <= int(w) <= MAX_LINES,
     "unit": lambda w: len(w) <= 256 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._:-]*", w),
 }
 SLOT = re.compile(r"\{([a-z]+)\}")
