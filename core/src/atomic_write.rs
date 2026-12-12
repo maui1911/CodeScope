@@ -66,10 +66,29 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with(path, |file| file.write_all(contents))
 }
 
+/// [`write_atomic`] for a file that holds a secret: on Unix only its owner can read or write it.
+pub fn write_atomic_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_as(path, Access::Owner, |file| file.write_all(contents))
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    Default,
+    Owner,
+}
+
 /// [`write_atomic`] with the temp file's body written by `fill`, so
 /// tests can make the write fail halfway.
 fn write_atomic_with(
     path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    write_atomic_as(path, Access::Default, fill)
+}
+
+fn write_atomic_as(
+    path: &Path,
+    access: Access,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let tmp = temp_path(path)?;
@@ -78,7 +97,7 @@ fn write_atomic_with(
     // poisoned lock is still usable.
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut backoff = Backoff::new();
-    let result = write_temp(&tmp, fill, &mut backoff)
+    let result = write_temp(&tmp, access, fill, &mut backoff)
         .and_then(|()| backoff.retry(path, || fs::rename(&tmp, path)));
     if result.is_err() {
         // Best effort: a temp we can't remove is reclaimed by the
@@ -104,13 +123,20 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
 /// into place.
 fn write_temp(
     tmp: &Path,
+    access: Access,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     backoff: &mut Backoff,
 ) -> io::Result<()> {
     remove_leftover(tmp);
-    let mut file = backoff.retry(tmp, || {
-        OpenOptions::new().write(true).create(true).truncate(true).open(tmp)
-    })?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Access::Owner = access {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = access;
+    let mut file = backoff.retry(tmp, || options.open(tmp))?;
     fill(&mut file)?;
     file.sync_all()
 }
@@ -210,6 +236,19 @@ mod tests {
         let mut name = path.file_name().unwrap().to_os_string();
         name.push(".tmp");
         path.with_file_name(name)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_for_its_owner_alone_and_replaces_an_open_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        fs::write(&path, b"old\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_private(&path, b"secret\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"secret\n");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
