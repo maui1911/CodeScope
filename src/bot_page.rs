@@ -81,6 +81,16 @@ impl BotPage {
         (self.device.clone(), self.bot.clone())
     }
 
+    /// On the Cases tab with none picked, pick the first of the list; whether it did.
+    fn pick_first_case(&mut self) -> bool {
+        if self.tab != BotTab::Cases || self.selected.is_some() {
+            return false;
+        }
+        let first = self.cases.as_deref().and_then(|cases| case_order(cases).first().copied());
+        self.selected = first.map(|case| case.id.clone());
+        self.selected.is_some()
+    }
+
     /// The case the open tab shows; `None` for a new conversation or before the cases are read.
     pub fn shown(&self) -> Option<String> {
         shown_case(self.tab, &self.chat, self.selected.as_deref(), self.cases.as_deref())
@@ -392,6 +402,7 @@ impl AppShell {
         };
         page.tab = tab;
         page.send_error = None;
+        page.pick_first_case();
         self.read_bot_page(cx);
         cx.notify();
     }
@@ -485,6 +496,9 @@ impl AppShell {
             Ok((mut cases, detail)) => {
                 cases.iter_mut().for_each(clip_case);
                 page.cases = Some(cases);
+                if page.pick_first_case() {
+                    page.read_again = true;
+                }
                 if let Some(mut detail) = detail {
                     clip_case(&mut detail.case);
                     let seen = page.detail.as_ref().map(|d| (d.case.id.clone(), d.timeline.len()));

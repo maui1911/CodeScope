@@ -11,7 +11,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    px, relative,
 };
 
 use crate::app::AppShell;
@@ -422,7 +422,9 @@ impl AppShell {
             ("Resolve myself", CaseMove::Resolve)
         };
         let mut about = vec![case.id.clone(), format!("{:?}", case.priority).to_lowercase()];
-        about.extend(case.subjects.iter().take(2).cloned());
+        // Every case holds `codescope:case/<id>`, which says nothing the id doesn't.
+        let subjects = case.subjects.iter().filter(|s| !s.starts_with("codescope:"));
+        about.extend(subjects.take(2).cloned());
         if case.tainted {
             about.push("outside text".to_string());
         }
@@ -526,10 +528,14 @@ impl AppShell {
                     Who::YouOn(on) => (format!("You · {on}"), true),
                     Who::Bot(bot) => (live.bot_name(bot).to_string(), false),
                 };
+                // A row sizes a bubble to its text on one line, so one that wraps gets a width
+                // of its own; else its lines spill under its border.
+                let wraps = text.chars().count() > 60 || text.contains('\n');
                 let bubble = div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
+                    .when(wraps, |s| s.w(relative(0.75)))
                     .max_w(px(640.0))
                     .px(px(12.0))
                     .py(px(8.0))
