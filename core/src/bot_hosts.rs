@@ -2,6 +2,7 @@
 //! `bot_hosts.json`, and the requests that pair and check them (`docs/bots/host-api.md` §2).
 
 use std::fmt;
+use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -19,6 +20,9 @@ use crate::atomic_write::write_atomic_private;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The largest answer CodeScope reads from a host, in bytes.
+pub const ANSWER_MAX: u64 = 1024 * 1024;
 
 /// A device token, `csb_…`; its `Debug` hides the value.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,7 +270,18 @@ fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, HostError> {
         .get(LOCATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let body = response.bytes().map_err(|err| HostError::Unreachable(root_cause(&err)))?;
+    let too_long = || HostError::Failed("The host's answer is larger than 1 MiB.".to_string());
+    if response.content_length().is_some_and(|length| length > ANSWER_MAX) {
+        return Err(too_long());
+    }
+    let mut body = Vec::new();
+    response
+        .take(ANSWER_MAX + 1)
+        .read_to_end(&mut body)
+        .map_err(|err| HostError::Unreachable(err.to_string()))?;
+    if body.len() as u64 > ANSWER_MAX {
+        return Err(too_long());
+    }
     if status.is_success() {
         return serde_json::from_slice(&body)
             .map_err(|err| HostError::Failed(format!("The host's answer can't be read: {err}")));
@@ -461,7 +476,7 @@ mod tests {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.write_all(reply.as_bytes());
             let heard = Heard {
                 request_line: request_line.trim().to_string(),
                 authorization,
@@ -535,6 +550,24 @@ mod tests {
         check_with(through(), &remote, "0.9.5").unwrap();
         let heard = proxied.recv().unwrap();
         assert_eq!(heard.request_line, "GET http://ops.example.com/v1/host HTTP/1.1");
+    }
+
+    #[test]
+    fn an_answer_past_its_size_is_refused_and_read_no_further() {
+        let too_long = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ANSWER_MAX + 1
+        );
+        let (url, _) = answer_once(too_long);
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
+        assert_eq!(err, HostError::Failed("The host's answer is larger than 1 MiB.".into()));
+        let without_length = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+            " ".repeat(ANSWER_MAX as usize + 10)
+        );
+        let (url, _) = answer_once(without_length);
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
+        assert_eq!(err, HostError::Failed("The host's answer is larger than 1 MiB.".into()));
     }
 
     #[test]
