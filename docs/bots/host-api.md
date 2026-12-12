@@ -73,7 +73,9 @@ POST /v1/pair
 
 - The token is sent as `Authorization: Bearer csb_…` and stored by
   CodeScope through `codescope_core::paths`, so a dev build pairs as a
-  device of its own. The host keeps its hash. The device is named after
+  device of its own. The host keeps its hash. CodeScope keeps the token
+  in `bot_hosts.json`, which on Unix only its user can read; it sends
+  it over plain HTTP only to loopback, and follows no redirect with it. The device is named after
   `--device` when `ctl pair` had one, else after the body's `device`.
 - Every device is the owner's; nobody else pairs. A device acts within
   its scopes and the CodeScope channel's trust. Scopes build on each
