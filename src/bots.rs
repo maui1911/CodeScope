@@ -174,6 +174,10 @@ fn start_follower(host: BotHost, follow: u64, news: flume::Sender<Heard>) -> flu
     stop_sender
 }
 
+fn keeps(live: &LiveHost, host: &BotHost) -> bool {
+    live.host == *host && live.link != Link::Down(HostError::SignedOut)
+}
+
 fn new_asks<'a>(before: &[AskView], now: &'a [AskView]) -> Vec<&'a AskView> {
     now.iter().filter(|ask| before.iter().all(|old| old.id != ask.id)).collect()
 }
@@ -289,15 +293,15 @@ impl AppShell {
         self.follow_bot_hosts(cx);
     }
 
-    /// Follow the hosts `bot_hosts.json` holds now: one no longer there stops, a new one starts.
+    /// Follow the hosts `bot_hosts.json` holds now. One gone or changed stops, and so does one
+    /// its host signed out; a new or changed one starts, and one signed out starts over.
     pub(crate) fn follow_bot_hosts(&mut self, cx: &mut Context<Self>) {
         let Some(news) = self.bots.news.clone() else {
             return;
         };
         let mut followed = std::mem::take(&mut self.bots.hosts);
         for host in &self.bot_hosts.hosts.hosts {
-            let at = followed.iter().position(|live| live.host.device_id == host.device_id);
-            let live = match at {
+            let live = match followed.iter().position(|live| keeps(live, host)) {
                 Some(at) => followed.remove(at),
                 None => {
                     self.bots.next_follow += 1;
@@ -615,6 +619,19 @@ mod tests {
         };
         follow_stream(open, &stop, tell, Duration::from_millis(1));
         assert!(told.is_empty());
+    }
+
+    #[test]
+    fn a_host_changed_in_the_file_or_signed_out_is_followed_anew() {
+        let followed = live(None, Link::Live);
+        assert!(keeps(&followed, &host()));
+        let moved = BotHost { url: "https://ops.example.com".into(), ..host() };
+        assert!(!keeps(&followed, &moved));
+        let narrowed = BotHost { scopes: vec![Scope::Read], ..host() };
+        assert!(!keeps(&followed, &narrowed));
+        let down = live(None, Link::Down(HostError::Unreachable("refused".into())));
+        assert!(keeps(&down, &host()));
+        assert!(!keeps(&live(None, Link::Down(HostError::SignedOut)), &host()));
     }
 
     #[test]
