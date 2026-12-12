@@ -3,7 +3,6 @@
 //! slot, like the Overview and the board.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use codescope_bots_proto::api::{AskView, CaseView, ConnectorView};
 use codescope_bots_proto::{CaseKind, CaseStatus, Priority};
@@ -16,7 +15,7 @@ use gpui::{
 };
 
 use crate::app::AppShell;
-use crate::bots::{Answering, Link, LiveHost, initials, needs_you};
+use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
 use crate::dialogs::settings::SettingsSection;
 use crate::theme;
 
@@ -43,10 +42,6 @@ fn age(at: &str, now: f64) -> String {
         Some(secs) => span(secs),
         None => String::new(),
     }
-}
-
-fn now_secs() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
 }
 
 fn label(text: impl Into<SharedString>, count: Option<usize>) -> gpui::Div {

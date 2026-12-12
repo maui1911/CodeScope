@@ -3,12 +3,13 @@
 //! Control room show what was read; an ask that appears rings the bell.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codescope_bots_proto::Priority;
 use codescope_bots_proto::api::{AskView, BotView, Change, Scope};
 use codescope_core::bot_hosts::{self, BotHost, HostError, HostLists};
 use codescope_core::bot_stream;
+use codescope_core::time::parse_iso8601_secs;
 use gpui::{AppContext as _, Context};
 
 use crate::app::AppShell;
@@ -20,6 +21,8 @@ const FIRST_WAIT: Duration = Duration::from_secs(2);
 const LAST_WAIT: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(30);
 const STALE: Duration = Duration::from_secs(60);
+const TOAST_GAP: Duration = Duration::from_secs(10);
+const RING_EACH: usize = 3;
 
 /// How the change stream of a host stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +55,9 @@ pub(crate) struct LiveHost {
     pub follow: u64,
     /// The host answered a read of its lists since its stream went down.
     pub read_while_down: bool,
+    since: f64,
     read_at: Option<Instant>,
+    toasted_at: Option<Instant>,
     reading: bool,
     read_again: bool,
     _stop: flume::Sender<()>,
@@ -100,6 +105,11 @@ enum News {
     Live,
     Changed,
     Down(HostError),
+}
+
+/// Seconds since the Unix epoch, as the host's RFC 3339 times are compared with.
+pub(crate) fn now_secs() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
 }
 
 fn touches_lists(kind: &str) -> bool {
@@ -183,8 +193,28 @@ fn stale(live: &LiveHost, now: Instant) -> bool {
     live.link == Link::Live && live.read_at.is_none_or(|at| now.duration_since(at) >= STALE)
 }
 
-fn new_asks<'a>(before: &[AskView], now: &'a [AskView]) -> Vec<&'a AskView> {
-    now.iter().filter(|ask| before.iter().all(|old| old.id != ask.id)).collect()
+fn new_asks<'a>(before: Option<&[AskView]>, now: &'a [AskView], since: f64) -> Vec<&'a AskView> {
+    let new = |ask: &&AskView| match before {
+        Some(before) => before.iter().all(|old| old.id != ask.id),
+        None => parse_iso8601_secs(&ask.opened_at).is_some_and(|at| at > since),
+    };
+    now.iter().filter(new).collect()
+}
+
+type Ring = (String, String);
+
+fn rings(host: &str, asks: Vec<Ring>) -> (Vec<Ring>, Option<Ring>) {
+    let all = |count: usize| {
+        let title = format!("{count} asks on {host}");
+        (title, "Open the Control room to answer them.".to_string())
+    };
+    let toast = match asks.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => Some(all(many.len())),
+    };
+    let entries = if asks.len() > RING_EACH { vec![all(asks.len())] } else { asks };
+    (entries, toast)
 }
 
 /// The open asks of every host: those on an urgent case first, then the oldest.
@@ -321,7 +351,9 @@ impl AppShell {
                         answering: HashMap::new(),
                         follow,
                         read_while_down: false,
+                        since: now_secs(),
                         read_at: None,
+                        toasted_at: None,
                         reading: false,
                         read_again: false,
                         _stop: start_follower(host.clone(), follow, news.clone()),
@@ -386,20 +418,20 @@ impl AppShell {
         read: Result<HostLists, HostError>,
         cx: &mut Context<Self>,
     ) {
+        let active = self.window_active();
         let Some(live) = self.bots.live_mut(follow) else {
             return;
         };
         live.reading = false;
         live.read_at = Some(Instant::now());
-        let mut rings = Vec::new();
+        let mut asked = Vec::new();
         match read {
             Ok(lists) => {
-                if let Some(before) = &live.lists {
-                    rings = new_asks(&before.asks, &lists.asks)
-                        .into_iter()
-                        .map(|ask| (ask.asker.clone(), ask.question.clone()))
-                        .collect();
-                }
+                let before = live.lists.as_ref().map(|before| before.asks.as_slice());
+                asked = new_asks(before, &lists.asks, live.since)
+                    .into_iter()
+                    .map(|ask| (ask.asker.clone(), ask.question.clone()))
+                    .collect();
                 live.answering.retain(|ask, _| lists.asks.iter().any(|open| open.id == *ask));
                 live.read_while_down = matches!(live.link, Link::Down(_));
                 live.lists = Some(lists);
@@ -410,14 +442,18 @@ impl AppShell {
                 live.read_while_down = false;
             }
         }
-        let rings: Vec<(String, String)> = rings
+        let asked: Vec<Ring> = asked
             .into_iter()
             .map(|(asker, question)| (format!("{} asks you", live.bot_name(&asker)), question))
             .collect();
-        let again = std::mem::take(&mut live.read_again);
-        for (title, question) in rings {
-            self.ring_ask(title, question, cx);
+        let (entries, toast) = rings(live.name(), asked);
+        let quiet = live.toasted_at.is_none_or(|at| at.elapsed() >= TOAST_GAP);
+        let toast = toast.filter(|_| quiet && !active);
+        if toast.is_some() {
+            live.toasted_at = Some(Instant::now());
         }
+        let again = std::mem::take(&mut live.read_again);
+        self.ring_asks(entries, toast, cx);
         if again {
             self.read_lists(follow, cx);
         }
@@ -425,17 +461,18 @@ impl AppShell {
         cx.notify();
     }
 
-    fn ring_ask(&mut self, title: String, question: String, cx: &mut Context<Self>) {
-        if !self.window_active() {
-            let (toast_title, toast_detail) = (title.clone(), question.clone());
+    fn ring_asks(&mut self, entries: Vec<Ring>, toast: Option<Ring>, cx: &mut Context<Self>) {
+        if let Some((title, question)) = toast {
             cx.background_executor()
                 .spawn(async move {
-                    crate::idle_notifier::fire_os_notification(&toast_title, &toast_detail);
+                    crate::idle_notifier::fire_os_notification(&title, &question);
                 })
                 .detach();
         }
-        let target = Some(NotificationTarget::ControlRoom);
-        self.push_notification(NotificationKind::BotAsk, title, question, target, cx);
+        for (title, question) in entries {
+            let target = Some(NotificationTarget::ControlRoom);
+            self.push_notification(NotificationKind::BotAsk, title, question, target, cx);
+        }
     }
 
     /// Answer ask `ask` of the host followed as `follow` with option `key`, one answer at a time,
@@ -560,7 +597,9 @@ mod tests {
             answering: HashMap::new(),
             follow: 1,
             read_while_down: false,
+            since: 0.0,
             read_at: None,
+            toasted_at: None,
             reading: false,
             read_again: false,
             _stop: flume::bounded(0).0,
@@ -709,8 +748,38 @@ mod tests {
             ask("a_2", "sentinel", "c_1", "2026-12-12T02:00:00Z"),
             ask("a_1", "sentinel", "c_1", "2026-12-12T01:00:00Z"),
         ];
-        let ids: Vec<&str> = new_asks(&before, &now).iter().map(|ask| ask.id.as_str()).collect();
+        let ids: Vec<&str> =
+            new_asks(Some(&before), &now, 0.0).iter().map(|ask| ask.id.as_str()).collect();
         assert_eq!(ids, ["a_2"]);
+    }
+
+    #[test]
+    fn the_first_read_rings_only_the_asks_opened_since_the_host_was_followed() {
+        let since = parse_iso8601_secs("2026-12-12T02:00:00Z").unwrap();
+        let now = [
+            ask("a_after", "sentinel", "c_1", "2026-12-12T02:30:00Z"),
+            ask("a_before", "sentinel", "c_1", "2026-12-12T01:00:00Z"),
+            ask("a_unknown", "sentinel", "c_1", "soon"),
+        ];
+        let ids: Vec<&str> =
+            new_asks(None, &now, since).iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(ids, ["a_after"]);
+    }
+
+    #[test]
+    fn a_read_rings_each_of_a_few_asks_and_one_entry_for_many() {
+        let ring = |n: usize| (format!("Bot{n} asks you"), format!("q{n}?"));
+        let (entries, toast) = rings("ops", vec![ring(1)]);
+        assert_eq!((entries, toast), (vec![ring(1)], Some(ring(1))));
+        let all = |count: usize| {
+            (format!("{count} asks on ops"), "Open the Control room to answer them.".to_string())
+        };
+        let (entries, toast) = rings("ops", (1..=3).map(ring).collect());
+        assert_eq!(entries.len(), 3);
+        assert_eq!(toast, Some(all(3)));
+        let (entries, toast) = rings("ops", (1..=4).map(ring).collect());
+        assert_eq!((entries, toast), (vec![all(4)], Some(all(4))));
+        assert_eq!(rings("ops", Vec::new()), (Vec::new(), None));
     }
 
     #[test]
