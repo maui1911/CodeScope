@@ -98,7 +98,8 @@ fn the_example_repos_ssh_reads_fit_bot_read() {
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("server/bot-read");
     for (command, fits) in [
-        ("docker ps", true),
+        ("docker ps -a", true),
+        ("docker ps", false),
         ("docker logs --tail 200 api", true),
         ("journalctl -k -n 200 --grep oom", true),
         ("free -m", true),

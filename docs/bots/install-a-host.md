@@ -159,12 +159,12 @@ Check it from the host, with the key and the host keys the wakes use:
 
 ```sh
 sudo ssh -i /etc/codescope-bots/secrets/bot-reader-key \
-  -o UserKnownHostsFile=/etc/codescope-bots/known_hosts bot-reader@web-1 docker ps
+  -o UserKnownHostsFile=/etc/codescope-bots/known_hosts bot-reader@web-1 docker ps -a
 sudo ssh -i /etc/codescope-bots/secrets/bot-reader-key \
   -o UserKnownHostsFile=/etc/codescope-bots/known_hosts bot-reader@web-1 id
 ```
 
-The first lists the containers; the second says `bot-read: refused: 'id' fits no read
+The first lists the containers, stopped ones too; the second says `bot-read: refused: 'id' fits no read
 command`.
 
 ## 6. Point Uptime Kuma at the host
