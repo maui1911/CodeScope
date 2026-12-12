@@ -32,6 +32,8 @@ pub struct AddBotHostDialogState {
     pub error: Option<String>,
     /// The pairing in flight; a result for another belongs to a dialog that was closed.
     pub pairing: Option<u64>,
+    /// The host id of the row *Pair again* started from, which the new pairing replaces.
+    pub replaces: Option<String>,
 }
 
 impl AddBotHostDialogState {
@@ -44,10 +46,11 @@ impl AddBotHostDialogState {
 }
 
 impl AppShell {
-    /// Open the dialog, with `address` filled in when the user pairs again with a known host.
+    /// Open the dialog; for *Pair again*, with the address of `again` filled in and its row to
+    /// replace.
     pub fn open_add_bot_host_dialog(
         &mut self,
-        address: Option<String>,
+        again: Option<&BotHost>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -58,14 +61,19 @@ impl AppShell {
         focus_handle.focus(window);
         // gpui hands the focus to the root's `track_focus` on the click that opened this.
         window.prevent_default();
-        let focused = if address.is_some() { PairField::Code } else { PairField::Address };
+        let focused = if again.is_some() { PairField::Code } else { PairField::Address };
+        let (address, replaces) = match again {
+            Some(again) => (TextField::with_text(again.url.clone()), Some(again.host_id.clone())),
+            None => (TextField::new(), None),
+        };
         self.add_bot_host_dialog = Some(AddBotHostDialogState {
             focus_handle,
-            address: address.map_or_else(TextField::new, TextField::with_text),
+            address,
             code: TextField::new(),
             focused,
             error: None,
             pairing: None,
+            replaces,
         });
         cx.notify();
     }
@@ -108,6 +116,7 @@ impl AppShell {
             return;
         }
         let pairing = NEXT_PAIRING.fetch_add(1, Ordering::Relaxed);
+        let replaces = state.replaces.clone();
         state.pairing = Some(pairing);
         state.error = None;
         cx.notify();
@@ -117,7 +126,9 @@ impl AppShell {
                     bot_hosts::pair(&url, &code, &device, env!("CARGO_PKG_VERSION"))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.finish_add_bot_host(pairing, paired, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.finish_add_bot_host(pairing, replaces, paired, cx)
+            });
         })
         .detach();
     }
@@ -125,6 +136,7 @@ impl AppShell {
     fn finish_add_bot_host(
         &mut self,
         pairing: u64,
+        replaces: Option<String>,
         paired: Result<BotHost, HostError>,
         cx: &mut Context<Self>,
     ) {
@@ -138,7 +150,7 @@ impl AppShell {
         state.pairing = None;
         let kept = paired
             .map_err(|err| err.to_string())
-            .and_then(|host| self.keep_bot_host(host, cx));
+            .and_then(|host| self.keep_bot_host(host, replaces.as_deref(), cx));
         match kept {
             Ok(()) => self.add_bot_host_dialog = None,
             Err(err) => {

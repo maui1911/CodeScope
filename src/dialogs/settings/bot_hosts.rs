@@ -74,7 +74,7 @@ impl AppShell {
                 let (said, color) = check_line(check, muted);
                 let paired_on = host.paired_at.get(..10).unwrap_or(&host.paired_at);
                 let facts = format!("{} · {} · paired {paired_on}", scopes(host), host.device_id);
-                let again_url = host.url.clone();
+                let again = host.clone();
                 let forget_id = host.host_id.clone();
                 div()
                     .flex()
@@ -142,7 +142,7 @@ impl AppShell {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.open_add_bot_host_dialog(Some(again_url.clone()), window, cx);
+                                this.open_add_bot_host_dialog(Some(&again), window, cx);
                             }),
                         )
                     }))

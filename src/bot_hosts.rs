@@ -76,14 +76,16 @@ impl AppShell {
         .detach();
     }
 
-    /// Keep a new pairing in `bot_hosts.json` and check it.
+    /// Keep a new pairing in `bot_hosts.json`, in the place of `replaces` when *Pair again*
+    /// started it, and check it.
     pub(crate) fn keep_bot_host(
         &mut self,
         host: BotHost,
+        replaces: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let path = self.paths_ref().bot_hosts_file();
-        let saved = BotHosts::update(&path, |hosts| hosts.add(host.clone()))
+        let saved = BotHosts::update(&path, |hosts| hosts.add(host.clone(), replaces))
             .map_err(|err| format!("The pairing worked, but CodeScope couldn't keep it: {err:#}"))?;
         self.bot_hosts.hosts = saved;
         self.bot_hosts.error = None;
