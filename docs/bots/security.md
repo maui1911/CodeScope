@@ -31,6 +31,7 @@ over before the host starts.
 | Asset | Where it lives | Who may use it |
 |---|---|---|
 | deploy keys, SMTP and ticket credentials | the host's secret store | action runners and connectors only |
+| the bots repo's deploy key | `bots-repo-key` in the host's secret store | the host's git, to fetch and push that one repository |
 | the read-only server account | its key in the host's secret store; a copy in the wake's folder of a bot whose reach names servers, used through the image's `ssh` config | that bot's read templates |
 | customer data (mail, tickets) | the mail and ticket systems; excerpts on cases | the bots handling those cases |
 | the agent subscription token | the host's secret store; in a wake, the agent CLI's own environment only | the agent CLI |
@@ -393,14 +394,14 @@ CodeScope repo, with the repo's root as its context: Debian's Node 22,
 the pinned Claude Code, `codescope-bots` built from the same commit as
 the host, the managed settings with the hook, an SSH client set up for
 the relay, `curl`, `rg`, `openssl`, and no `git`. The host runs
-`codescope-bots-runtime:<its version>`, or the image `host.json` names
-under `backends.claude.image`, and never pulls one. At start it runs
-`claude --version` and `codescope-bots --version` in the image, and runs
-no wake on an image whose Claude Code is another version than it is
-built for, or whose `codescope-bots` was built from other sources:
-`--version` carries a hash of the bots crates and `bots/image`. It logs
-why as `host.wakes_off`, the wakes stay queued, and it checks again
-every minute.
+`codescope-bots-runtime:<its version>`, or the image `host.json` named
+under `backends.claude.image` when it started, and never pulls one. At
+start it runs `claude --version` and `codescope-bots --version` in the
+image, and runs no wake on an image whose Claude Code is another
+version than it is built for, or whose `codescope-bots` was built from
+other sources: `--version` carries a hash of the bots crates and
+`bots/image`. It logs why as `host.wakes_off`, the wakes stay queued,
+and it checks again every minute.
 
 The servers' `bot-reader` key is a secret like the others,
 `bot-reader-key` in the host's secret store, and the servers' host keys
@@ -445,7 +446,8 @@ independent locks on the same door.
   environment only, an API key never in the sandbox (R3).
 - Never in a prompt, in memory (R6 refuses them), in a tool call, or in
   evidence: the host redacts secret-shaped strings and every secret it
-  holds from command output and diffs before they reach a case.
+  holds from command output, diffs and the reasons it refuses a commit
+  before they reach a case.
 
 ## 7. Audit
 

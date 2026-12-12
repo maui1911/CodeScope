@@ -35,6 +35,7 @@ pub mod sandbox;
 pub mod serve;
 pub mod store;
 pub mod stream;
+pub mod sync;
 pub mod time;
 pub mod tools;
 pub mod views;

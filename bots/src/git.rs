@@ -2,9 +2,13 @@
 //! but the clone itself, reads only the clone's own config, and commits through a scratch index, so
 //! a change in the working tree never reaches a commit. See `docs/bots/README.md` §4.4.
 
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -16,6 +20,10 @@ const DEVICE_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 pub const COMMITTER_EMAIL: &str = "host@codescope-bots.invalid";
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
+static WRITING: Mutex<()> = Mutex::new(());
+
+const MARKER: usize = 40;
+const NETWORK: Duration = Duration::from_secs(60);
 
 /// The host's clone of the bots repo.
 #[derive(Debug, Clone)]
@@ -47,6 +55,32 @@ pub struct Change<'a> {
     pub message: &'a str,
     /// The commit's time.
     pub at: Millis,
+}
+
+/// A commit's who, when and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// The author's name.
+    pub author_name: String,
+    /// The author's mail.
+    pub author_email: String,
+    /// When the author made it.
+    pub at: Millis,
+    /// The committer's mail: [`COMMITTER_EMAIL`] on the host's own commits.
+    pub committer_email: String,
+    /// How many parents it has: two or more for a merge.
+    pub parents: usize,
+    /// The whole message.
+    pub message: String,
+}
+
+/// How a three-way merge of one file came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Merged {
+    /// The merged text; where both sides added lines at one place, it holds ours, then theirs.
+    Clean(String),
+    /// Both sides changed the same lines.
+    Conflict,
 }
 
 impl Git {
@@ -86,14 +120,15 @@ impl Git {
             .map(Some)
     }
 
-    /// Writes the files of `folder` at `commit` under `dest`, a folder that is not there yet, and
-    /// returns how many. Links and submodules stay out: a link could point anywhere on the host.
+    /// Writes the files of `folder` at `commit`, or all of them for `""`, under `dest`, a folder
+    /// that is not there yet, and returns how many. Links and submodules stay out: a link could
+    /// point anywhere on the host.
     pub fn export(&self, commit: &str, folder: &str, dest: &Path) -> Result<usize> {
-        let listed = self.output(
-            &["ls-tree", "-r", "-z", "--full-name", commit, "--", folder],
-            None,
-            &[],
-        )?;
+        let mut args = vec!["ls-tree", "-r", "-z", "--full-name", commit];
+        if !folder.is_empty() {
+            args.extend(["--", folder]);
+        }
+        let listed = self.output(&args, None, &[])?;
         std::fs::create_dir(dest).with_context(|| format!("creating {}", dest.display()))?;
         let mut written = 0;
         for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -108,7 +143,12 @@ impl Git {
             if kind != "blob" || mode == "120000" {
                 continue;
             }
-            let Some(inside) = path.strip_prefix(folder).and_then(|p| p.strip_prefix('/')) else {
+            let inside = if folder.is_empty() {
+                Some(path)
+            } else {
+                path.strip_prefix(folder).and_then(|p| p.strip_prefix('/'))
+            };
+            let Some(inside) = inside else {
                 bail!("git listed {path:?} outside {folder}");
             };
             let mut file = dest.to_path_buf();
@@ -132,29 +172,94 @@ impl Git {
     /// Commits `change` and moves `HEAD` to it, unless `HEAD` left `change.parent`. The working
     /// tree's copy of the file follows, unless it holds a change of its own. Returns the commit.
     pub fn commit(&self, change: &Change) -> Result<String> {
+        let commit = self.commit_tree(change)?;
+        self.run(
+            &[
+                "update-ref",
+                "-m",
+                "codescope-bots",
+                "HEAD",
+                &commit,
+                change.parent,
+            ],
+            None,
+            &[],
+        )
+        .context("the bots repo moved on while the host committed")?;
+        self.follow(change.parent, &commit, change.path);
+        Ok(commit)
+    }
+
+    /// Writes `change` as a commit on `change.parent` and returns it; no ref moves.
+    pub fn commit_tree(&self, change: &Change) -> Result<String> {
         let blob = self.run(
             &["hash-object", "-w", "--stdin"],
             Some(change.content.as_bytes()),
             &[],
         )?;
-        let index = self.scratch_index()?;
+        let index = self.scratch("index")?;
         let committed = self.commit_through(&index, &blob, change);
         let _ = std::fs::remove_file(&index);
-        let commit = committed?;
-        let on_disk = std::fs::read_to_string(self.dir.join(change.path)).ok();
-        if on_disk != self.read(change.parent, change.path)? {
+        committed
+    }
+
+    /// Moves `HEAD` from `from` to `to`, unless it left `from`, and brings along each file of the
+    /// working tree that holds no change of its own.
+    pub fn move_head(&self, from: &str, to: &str) -> Result<()> {
+        self.run(&["update-ref", "-m", "codescope-bots", "HEAD", to, from], None, &[])
+            .context("the bots repo moved on while the host moved it")?;
+        for path in self.differ(from, to)? {
+            self.follow(from, to, &path);
+        }
+        Ok(())
+    }
+
+    /// The files that differ between the commits `from` and `to`.
+    pub fn differ(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let listed = self.output(&["diff-tree", "-r", "-z", "--name-only", from, to], None, &[])?;
+        Ok(names(&listed))
+    }
+
+    fn follow(&self, from: &str, to: &str, path: &str) {
+        if self.beyond_a_link(path) {
             eprintln!(
-                "codescope-bots: committed {} and left the working tree's copy, which holds a \
-                 change of its own",
-                change.path
+                "codescope-bots: left {path} in the bots repo's working tree as it is: a folder \
+                 above it is a link"
             );
-        } else if let Err(error) = self.run(&["checkout", &commit, "--", change.path], None, &[]) {
+            return;
+        }
+        let on_disk = std::fs::read_to_string(self.dir.join(path)).ok();
+        let followed = match self.read(from, path) {
+            Ok(before) if before != on_disk => {
+                eprintln!(
+                    "codescope-bots: left {path} in the bots repo's working tree as it is: it \
+                     holds a change of its own"
+                );
+                return;
+            }
+            Ok(_) => match self.read(to, path) {
+                Ok(Some(_)) => self.run(&["checkout", to, "--", path], None, &[]).map(drop),
+                Ok(None) => self
+                    .run(&["rm", "-q", "--cached", "--ignore-unmatch", "--", path], None, &[])
+                    .and_then(|_| Ok(std::fs::remove_file(self.dir.join(path))?)),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = followed {
             eprintln!(
-                "codescope-bots: committed {} but could not update the working tree: {error:#}",
-                change.path
+                "codescope-bots: could not bring {path} in the working tree along: {error:#}"
             );
         }
-        Ok(commit)
+    }
+
+    fn beyond_a_link(&self, path: &str) -> bool {
+        let mut at = self.dir.clone();
+        let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders);
+        folders.split('/').filter(|part| !part.is_empty()).any(|part| {
+            at.push(part);
+            std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink())
+        })
     }
 
     fn commit_through(&self, index: &Path, blob: &str, change: &Change) -> Result<String> {
@@ -169,7 +274,7 @@ impl Git {
         )?;
         let tree = self.run(&["write-tree"], None, &with_index)?;
         let date = format!("@{} +0000", change.at.div_euclid(SECOND));
-        let commit = self.run(
+        self.run(
             &[
                 "commit-tree",
                 "--no-gpg-sign",
@@ -188,30 +293,161 @@ impl Git {
                 ("GIT_COMMITTER_EMAIL", COMMITTER_EMAIL),
                 ("GIT_COMMITTER_DATE", &date),
             ],
-        )?;
-        self.run(
-            &[
-                "update-ref",
-                "-m",
-                "codescope-bots",
-                "HEAD",
-                &commit,
-                change.parent,
-            ],
-            None,
-            &[],
         )
-        .context("the bots repo moved on while the host committed")?;
-        Ok(commit)
     }
 
-    fn scratch_index(&self) -> Result<PathBuf> {
+    /// A path in the clone's git folder that nothing uses yet, for a scratch file or folder of
+    /// `kind`; the caller removes it.
+    pub(crate) fn scratch(&self, kind: &str) -> Result<PathBuf> {
         let git_dir = self.run(&["rev-parse", "--absolute-git-dir"], None, &[])?;
         let number = SCRATCH.fetch_add(1, Ordering::Relaxed);
         Ok(Path::new(&git_dir).join(format!(
-            "codescope-bots-{}-{number}.index",
+            "codescope-bots-{}-{number}.{kind}",
             std::process::id()
         )))
+    }
+
+    /// Holds off the process's other writers of the clone while it lives: the host's commits,
+    /// and the sync's moves of `HEAD`.
+    pub fn writing(&self) -> MutexGuard<'static, ()> {
+        WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The branch `HEAD` is on; `None` when it is detached.
+    pub fn branch(&self) -> Result<Option<String>> {
+        self.maybe(&["symbolic-ref", "--quiet", "--short", "HEAD"], &[])
+    }
+
+    /// The value of `key` in the clone's own config; `None` when it is not set.
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        self.maybe(&["config", "--get", key], &[])
+    }
+
+    /// The commit `name` names; `None` when it names none.
+    pub fn resolve(&self, name: &str) -> Result<Option<String>> {
+        let commit = format!("{name}^{{commit}}");
+        self.maybe(&["rev-parse", "--verify", "--quiet", &commit], &[])
+    }
+
+    /// Points the ref `name` at `commit`.
+    pub fn set_ref(&self, name: &str, commit: &str) -> Result<()> {
+        self.run(&["update-ref", "-m", "codescope-bots", name, commit], None, &[])
+            .map(drop)
+    }
+
+    /// Whether `ancestor` is `commit` or comes before it.
+    pub fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
+        let answered = self.maybe(&["merge-base", "--is-ancestor", ancestor, commit], &[])?;
+        Ok(answered.is_some())
+    }
+
+    /// The commits `to` holds and none of `not` does, oldest first.
+    pub fn between(&self, not: &[&str], to: &str) -> Result<Vec<String>> {
+        let mut args = vec!["rev-list", "--reverse", to, "--not"];
+        args.extend(not);
+        let listed = self.run(&args, None, &[])?;
+        Ok(listed.lines().map(str::to_string).collect())
+    }
+
+    /// The files `commit` changes against any of its parents, or all it holds when it has none.
+    pub fn changed(&self, commit: &str) -> Result<Vec<String>> {
+        let listed = self.output(
+            &["diff-tree", "--no-commit-id", "--root", "-m", "-r", "-z", "--name-only", commit],
+            None,
+            &[],
+        )?;
+        let unique: BTreeSet<String> = names(&listed).into_iter().collect();
+        Ok(unique.into_iter().collect())
+    }
+
+    /// Who made `commit`, when, and why.
+    pub fn info(&self, commit: &str) -> Result<CommitInfo> {
+        let format = "--format=%an%x00%ae%x00%at%x00%ce%x00%P%x00%B";
+        let text = self.output(&["log", "-1", format, commit], None, &[])?;
+        let text = String::from_utf8_lossy(&text);
+        let mut fields = text.splitn(6, '\0');
+        let mut next = || fields.next().unwrap_or_default().to_string();
+        let (author_name, author_email, at, committer_email, parents, message) =
+            (next(), next(), next(), next(), next(), next());
+        let at: Millis = at.parse().with_context(|| format!("git dated {commit} {at:?}"))?;
+        Ok(CommitInfo {
+            author_name,
+            author_email,
+            at: at * SECOND,
+            committer_email,
+            parents: parents.split_whitespace().count(),
+            message: message.strip_suffix('\n').unwrap_or(&message).to_string(),
+        })
+    }
+
+    /// What `[commit]` changes against each of its parents, or what changes from `[from, to]`, in
+    /// `paths`, or in every file for none, as a patch.
+    pub fn patch(&self, commits: &[&str], paths: &[&str]) -> Result<String> {
+        let mut args = vec!["diff-tree", "--patch", "--no-commit-id", "--root", "-m", "-r"];
+        args.extend(["--no-color", "--no-ext-diff", "--no-textconv"]);
+        args.extend(commits);
+        args.push("--");
+        args.extend(paths);
+        let patch = self.output(&args, None, &[])?;
+        Ok(String::from_utf8_lossy(&patch).into_owned())
+    }
+
+    /// Fetches `branch` of `remote` and returns its commit; no ref but `FETCH_HEAD` moves. `env`
+    /// reaches `ssh`; a remote that does not answer within a minute fails it.
+    pub fn fetch(&self, remote: &str, branch: &str, env: &[(&str, &str)]) -> Result<String> {
+        let refspec = format!("refs/heads/{branch}");
+        let args = ["fetch", "--quiet", "--no-tags", "--refmap=", remote, &refspec];
+        self.network(&args, env, NETWORK)?;
+        self.resolve("FETCH_HEAD")?
+            .with_context(|| format!("git fetched no commit of {remote}'s {branch}"))
+    }
+
+    /// Pushes `commit` to `branch` of `remote`, never by force, and records it as the remote's; a
+    /// remote that does not answer within a minute fails it.
+    pub fn push(
+        &self,
+        remote: &str,
+        branch: &str,
+        commit: &str,
+        env: &[(&str, &str)],
+    ) -> Result<()> {
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        self.network(&["push", "--quiet", remote, &refspec], env, NETWORK)?;
+        self.set_ref(&format!("refs/remotes/{remote}/{branch}"), commit)
+    }
+
+    /// Merges the change from `base` to `theirs` into `ours`, line by line.
+    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merged> {
+        let folder = self.scratch("merge")?;
+        std::fs::create_dir(&folder).with_context(|| format!("creating {}", folder.display()))?;
+        let merged = self.merge_in(&folder, base, ours, theirs);
+        let _ = std::fs::remove_dir_all(&folder);
+        merged
+    }
+
+    fn merge_in(&self, folder: &Path, base: &str, ours: &str, theirs: &str) -> Result<Merged> {
+        let mut files = Vec::new();
+        for (name, text) in [("ours", ours), ("base", base), ("theirs", theirs)] {
+            let file = folder.join(name);
+            std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+            files.push(file.to_string_lossy().into_owned());
+        }
+        let marker = format!("--marker-size={MARKER}");
+        let mut args = vec!["merge-file", "-p", "--diff3", &marker];
+        args.extend(["-L", "ours", "-L", "base", "-L", "theirs"]);
+        args.extend(files.iter().map(String::as_str));
+        let output = self.spawn(&args, None, &[])?;
+        let text = String::from_utf8(output.stdout).context("git merged to other than UTF-8")?;
+        let marked = [ours, base, theirs].iter().any(|text| holds_a_marker(text));
+        match output.status.code() {
+            Some(0) => Ok(Merged::Clean(text)),
+            Some(1..=127) if marked => Ok(Merged::Conflict),
+            Some(1..=127) => Ok(keep_both_additions(&text)),
+            _ => bail!(
+                "git merge-file: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
     }
 
     /// The newest commit the host made up to `HEAD` whose message holds the line `line`, if any.
@@ -251,7 +487,87 @@ impl Git {
         Ok(text)
     }
 
+    fn maybe(&self, args: &[&str], env: &[(&str, &str)]) -> Result<Option<String>> {
+        let output = self.spawn(args, None, env)?;
+        match output.status.code() {
+            Some(0) => {
+                let text = String::from_utf8(output.stdout).context("git wrote other than UTF-8")?;
+                Ok(Some(text.trim_end_matches('\n').to_string()))
+            }
+            Some(1) => Ok(None),
+            _ => bail!(
+                "git {}: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    }
+
     fn output(&self, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Result<Vec<u8>> {
+        let output = self.spawn(args, input, env)?;
+        if !output.status.success() {
+            bail!(
+                "git {}: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output.stdout)
+    }
+
+    fn network(&self, args: &[&str], env: &[(&str, &str)], patience: Duration) -> Result<()> {
+        let mut child = self.command(args, false, env)?.spawn().context("starting git")?;
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let _out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let deadline = Instant::now() + patience;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("waiting for git")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "git {}: no answer within {} s",
+                    args.first().copied().unwrap_or_default(),
+                    patience.as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if status.success() {
+            return Ok(());
+        }
+        let stderr = err.join().unwrap_or_default();
+        bail!(
+            "git {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&stderr).trim()
+        )
+    }
+
+    fn spawn(&self, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Result<Output> {
+        let mut child = self
+            .command(args, input.is_some(), env)?
+            .spawn()
+            .context("starting git")?;
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().context("git's stdin")?;
+            stdin.write_all(input).context("writing to git")?;
+        }
+        child.wait_with_output().context("waiting for git")
+    }
+
+    fn command(&self, args: &[&str], input: bool, env: &[(&str, &str)]) -> Result<Command> {
         let mut command = Command::new("git");
         command.arg("-C").arg(&self.dir).args(args);
         for (name, _) in std::env::vars_os() {
@@ -267,29 +583,64 @@ impl Git {
             .env("GIT_CONFIG_GLOBAL", DEVICE_NULL)
             .env("GIT_TERMINAL_PROMPT", "0")
             .envs(env.iter().copied())
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().context("starting git")?;
-        if let Some(input) = input {
-            use std::io::Write;
-            let mut stdin = child.stdin.take().context("git's stdin")?;
-            stdin.write_all(input).context("writing to git")?;
-        }
-        let output = child.wait_with_output().context("waiting for git")?;
-        if !output.status.success() {
-            bail!(
-                "git {}: {}",
-                args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(output.stdout)
+        Ok(command)
     }
+}
+
+fn names(listed: &[u8]) -> Vec<String> {
+    listed
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}
+
+fn holds_a_marker(text: &str) -> bool {
+    text.lines().any(|line| {
+        ['<', '|', '=', '>']
+            .iter()
+            .any(|mark| line.len() >= MARKER && line.bytes().take(MARKER).all(|b| b == *mark as u8))
+    })
+}
+
+fn keep_both_additions(merged: &str) -> Merged {
+    let mark = |c: &str, label: &str| format!("{}{label}", c.repeat(MARKER));
+    let (ours_mark, base_mark) = (mark("<", " ours"), mark("|", " base"));
+    let (theirs_mark, end_mark) = (mark("=", ""), mark(">", " theirs"));
+    let mut kept = String::new();
+    let mut lines = merged.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if line.trim_end_matches(['\n', '\r']) != ours_mark {
+            kept.push_str(line);
+            continue;
+        }
+        let (mut sides, mut side) = ([String::new(), String::new(), String::new()], 0);
+        loop {
+            let Some(line) = lines.next() else {
+                return Merged::Conflict;
+            };
+            let bare = line.trim_end_matches(['\n', '\r']);
+            if bare == base_mark {
+                side = 1;
+            } else if bare == theirs_mark {
+                side = 2;
+            } else if bare == end_mark {
+                break;
+            } else {
+                sides[side].push_str(line);
+            }
+        }
+        let [ours, base, theirs] = sides;
+        if !base.is_empty() {
+            return Merged::Conflict;
+        }
+        kept.push_str(&ours);
+        kept.push_str(&theirs);
+    }
+    Merged::Clean(kept)
 }
 
 fn escape_pattern(line: &str) -> String {
@@ -304,6 +655,14 @@ fn escape_pattern(line: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The owner, as git reads an author and a committer from the environment.
+    pub(crate) const OWNER: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "owner"),
+        ("GIT_AUTHOR_EMAIL", "owner@example.invalid"),
+        ("GIT_COMMITTER_NAME", "owner"),
+        ("GIT_COMMITTER_EMAIL", "owner@example.invalid"),
+    ];
 
     /// A clone with one commit by the owner holding `files`.
     pub(crate) fn clone_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Git) {
@@ -483,6 +842,241 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(git.find("Host-Call: w_1 toolu_2").unwrap(), None);
+    }
+
+    #[test]
+    fn lines_both_sides_added_at_one_place_are_kept_ours_first() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let merged = git
+            .merge3("- a\n", "- a\n- the owner's\n", "- a\n- the host's\n")
+            .unwrap();
+        assert_eq!(merged, Merged::Clean("- a\n- the owner's\n- the host's\n".into()));
+        let into_nothing = git.merge3("", "- the owner's\n", "- the host's\n").unwrap();
+        assert_eq!(
+            into_nothing,
+            Merged::Clean("- the owner's\n- the host's\n".into())
+        );
+    }
+
+    #[test]
+    fn a_line_both_sides_changed_is_a_conflict() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let merged = git
+            .merge3("- a\n- b\n", "- a\n- b, said the owner\n", "- a\n- b, said the host\n")
+            .unwrap();
+        assert_eq!(merged, Merged::Conflict);
+        let emptied = git.merge3("- a\n", "", "- a\n- b\n").unwrap();
+        assert_eq!(emptied, Merged::Conflict);
+    }
+
+    #[test]
+    fn a_conflict_around_a_line_that_looks_like_a_marker_is_left_to_the_owner() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let marker = format!("{} ours\n", "<".repeat(MARKER));
+        let ours = format!("- a\n{marker}");
+        let merged = git.merge3("- a\n", &ours, "- a\n- the host's\n").unwrap();
+        assert_eq!(merged, Merged::Conflict);
+    }
+
+    #[test]
+    fn changes_apart_merge_and_a_marker_like_line_stays_text() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let base = "- a\n- b\n- c\n- d\n- e\n";
+        let ours = "- a, said the owner\n- b\n- c\n- d\n- e\n";
+        let marker = format!("{}\n", "<".repeat(MARKER));
+        let theirs = format!("- a\n- b\n- c\n- d\n- e\n{marker}");
+        let merged = git.merge3(base, ours, &theirs).unwrap();
+        assert_eq!(
+            merged,
+            Merged::Clean(format!("- a, said the owner\n- b\n- c\n- d\n- e\n{marker}"))
+        );
+    }
+
+    /// Commits `files` on `parent` as the owner, `None` removing one; no ref moves.
+    pub(crate) fn owner_commit(git: &Git, parent: &str, files: &[(&str, Option<&str>)]) -> String {
+        let owner = [
+            ("GIT_AUTHOR_NAME", "owner"),
+            ("GIT_AUTHOR_EMAIL", "owner@example.invalid"),
+            ("GIT_COMMITTER_NAME", "owner"),
+            ("GIT_COMMITTER_EMAIL", "owner@example.invalid"),
+        ];
+        let index = git.scratch("index").unwrap();
+        let index_env = index.to_string_lossy().into_owned();
+        let with_index = [owner.as_slice(), &[("GIT_INDEX_FILE", index_env.as_str())]].concat();
+        git.run(&["read-tree", parent], None, &with_index).unwrap();
+        for (path, content) in files {
+            match content {
+                Some(content) => {
+                    let blob = git
+                        .run(&["hash-object", "-w", "--stdin"], Some(content.as_bytes()), &[])
+                        .unwrap();
+                    let entry = format!("100644,{blob},{path}");
+                    git.run(&["update-index", "--add", "--cacheinfo", &entry], None, &with_index)
+                        .unwrap();
+                }
+                None => {
+                    git.run(&["rm", "-q", "--cached", path], None, &with_index)
+                        .unwrap();
+                }
+            }
+        }
+        let tree = git.run(&["write-tree"], None, &with_index).unwrap();
+        std::fs::remove_file(index).unwrap();
+        git.run(&["commit-tree", &tree, "-p", parent, "-m", "owner"], None, &owner)
+            .unwrap()
+    }
+
+    #[test]
+    fn moving_head_brings_along_the_files_nobody_changed_in_the_working_tree() {
+        let (dir, git) = clone_with(&[
+            ("host.json", "{}\n"),
+            ("bots/a/SOUL.md", "a\n"),
+            ("bots/b/SOUL.md", "b\n"),
+            ("bots/c/SOUL.md", "c\n"),
+        ]);
+        let from = git.head().unwrap();
+        std::fs::write(dir.path().join("bots/b/SOUL.md"), "the owner's edit\n").unwrap();
+        let to = owner_commit(
+            &git,
+            &from,
+            &[
+                ("bots/a/SOUL.md", Some("a2\n")),
+                ("bots/b/SOUL.md", Some("b2\n")),
+                ("bots/c/SOUL.md", None),
+                ("bots/d/SOUL.md", Some("d\n")),
+            ],
+        );
+        git.move_head(&from, &to).unwrap();
+        assert_eq!(git.head().unwrap(), to);
+        let read = |path: &str| std::fs::read_to_string(dir.path().join(path)).ok();
+        assert_eq!(read("bots/a/SOUL.md").as_deref(), Some("a2\n"));
+        assert_eq!(read("bots/b/SOUL.md").as_deref(), Some("the owner's edit\n"));
+        assert_eq!(read("bots/c/SOUL.md"), None);
+        assert_eq!(read("bots/d/SOUL.md").as_deref(), Some("d\n"));
+        assert!(git.move_head(&from, &to).is_err(), "HEAD left from");
+    }
+
+    #[test]
+    fn a_commit_tells_who_made_it_and_what_it_changed() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let parent = git.head().unwrap();
+        let commit = git
+            .commit(&change(&parent, "- a\n", "memory(sentinel): remember\n\n    a\n"))
+            .unwrap();
+        let info = git.info(&commit).unwrap();
+        assert_eq!(info.author_name, "Sentinel");
+        assert_eq!(info.author_email, "sentinel@codescope-bots.invalid");
+        assert_eq!(info.committer_email, COMMITTER_EMAIL);
+        assert_eq!(info.at, 1_800_000_000_000);
+        assert_eq!(info.message, "memory(sentinel): remember\n\n    a\n");
+        assert_eq!(git.changed(&commit).unwrap(), ["bots/sentinel/MEMORY.md"]);
+        assert_eq!(git.changed(&parent).unwrap(), ["host.json"]);
+        assert_eq!(git.between(&[&parent], &commit).unwrap(), std::slice::from_ref(&commit));
+        assert!(git.is_ancestor(&parent, &commit).unwrap());
+        assert!(!git.is_ancestor(&commit, &parent).unwrap());
+        assert_eq!(git.resolve("HEAD").unwrap(), Some(commit.clone()));
+        assert_eq!(git.resolve("refs/remotes/origin/main").unwrap(), None);
+        assert_eq!(info.parents, 1);
+        assert!(git.patch(&[&commit], &[]).unwrap().contains("+- a"));
+        assert_eq!(git.patch(&[&commit], &["host.json"]).unwrap(), "");
+        let both = git.patch(&[&parent, &commit], &[]).unwrap();
+        assert!(both.contains("+- a"), "{both}");
+    }
+
+    #[test]
+    fn a_merge_lists_each_file_it_holds_other_than_a_parent_does() {
+        let (_dir, git) = clone_with(&[("actions.json", "{ \"old\": 1 }\n")]);
+        let old = git.head().unwrap();
+        let tightened = owner_commit(&git, &old, &[("actions.json", Some("{ \"new\": 1 }\n"))]);
+        let aside = owner_commit(&git, &old, &[("bots/sentinel/SOUL.md", Some("# S\n"))]);
+        let tree = format!("{aside}^{{tree}}");
+        let args = ["commit-tree", &tree, "-p", &tightened, "-p", &aside, "-m", "merge"];
+        let merge = git.run(&args, None, &OWNER).unwrap();
+        assert_eq!(git.changed(&merge).unwrap(), ["actions.json", "bots/sentinel/SOUL.md"]);
+        assert_eq!(git.info(&merge).unwrap().parents, 2);
+        let patch = git.patch(&[&merge], &["actions.json"]).unwrap();
+        assert!(patch.contains("+{ \"old\": 1 }"), "{patch}");
+    }
+
+    /// A commit on `parent` whose author and message hold `raw` bytes as they are.
+    pub(crate) fn raw_commit(git: &Git, parent: &str, raw: &[u8]) -> String {
+        let tree = git.run(&["rev-parse", &format!("{parent}^{{tree}}")], None, &[]).unwrap();
+        let mut object = format!("tree {tree}\nparent {parent}\nauthor own").into_bytes();
+        object.extend(raw);
+        object.extend(b" <own@example.invalid> 1800000000 +0000\n");
+        object.extend(b"committer own <own@example.invalid> 1800000000 +0000\n\npolicy ");
+        object.extend(raw);
+        object.push(b'\n');
+        git.run(&["hash-object", "-t", "commit", "-w", "--stdin"], Some(&object), &[])
+            .unwrap()
+    }
+
+    #[test]
+    fn a_commit_in_bytes_other_than_utf8_is_still_read() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let parent = git.head().unwrap();
+        let commit = raw_commit(&git, &parent, b"\xff\xfe");
+        let info = git.info(&commit).unwrap();
+        assert_eq!(info.author_name, "own\u{fffd}\u{fffd}");
+        assert_eq!(info.message, "policy \u{fffd}\u{fffd}\n");
+        assert_eq!(names(b"bots/a\xff/bot.json\0"), ["bots/a\u{fffd}/bot.json"]);
+    }
+
+    #[test]
+    fn a_remote_that_does_not_answer_is_given_up() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let silent = [("GIT_SSH_COMMAND", "sleep 30; true")];
+        let started = Instant::now();
+        let error = git
+            .network(
+                &["fetch", "--quiet", "ssh://silent.invalid/bots.git", "main"],
+                &silent,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("no answer within 1 s"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_beyond_a_link_in_the_working_tree_is_left_alone() {
+        let (dir, git) = clone_with(&[("bots/x/victim", "K\n"), ("host.json", "{}\n")]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim"), "K\n").unwrap();
+        std::fs::remove_dir_all(dir.path().join("bots/x")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("bots/x")).unwrap();
+        let from = git.head().unwrap();
+        let to = owner_commit(&git, &from, &[("bots/x/victim", None)]);
+        git.move_head(&from, &to).unwrap();
+        assert!(outside.path().join("victim").is_file(), "the file outside the clone stays");
+    }
+
+    #[test]
+    fn a_push_lands_on_the_remote_and_a_fetch_brings_its_commits() {
+        let (_dir, git) = clone_with(&[("host.json", "{}\n")]);
+        let remote = tempfile::tempdir().unwrap();
+        let bare = Git::new(remote.path());
+        bare.run(&["init", "-q", "--bare", "-b", "main"], None, &[]).unwrap();
+        let url = remote.path().to_string_lossy().into_owned();
+        git.run(&["remote", "add", "origin", &url], None, &[]).unwrap();
+        assert_eq!(git.config("remote.origin.url").unwrap(), Some(url.clone()));
+        assert_eq!(git.config("remote.upstream.url").unwrap(), None);
+        assert_eq!(git.branch().unwrap().as_deref(), Some("main"));
+        let head = git.head().unwrap();
+        git.push("origin", "main", &head, &[]).unwrap();
+        assert_eq!(bare.resolve("main").unwrap(), Some(head.clone()));
+        assert_eq!(git.resolve("refs/remotes/origin/main").unwrap(), Some(head.clone()));
+        let commit = git.commit(&change(&head, "- a\n", "a")).unwrap();
+        git.push("origin", "main", &commit, &[]).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let fresh = Git::new(other.path());
+        fresh.run(&["init", "-q", "-b", "main"], None, &[]).unwrap();
+        fresh.run(&["remote", "add", "origin", &url], None, &[]).unwrap();
+        assert_eq!(fresh.fetch("origin", "main", &[]).unwrap(), commit);
+        assert_eq!(fresh.resolve("refs/remotes/origin/main").unwrap(), None);
+        let error = git.push("origin", "main", &head, &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("git push"), "{error:#}");
     }
 
     #[test]

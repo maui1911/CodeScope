@@ -1,8 +1,8 @@
 //! The host API over HTTP: requests, the devices that make them, and one error shape. See
 //! `docs/bots/host-api.md` §1 to §3.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::Json;
 use axum::Router;
@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::cases::{self, Answer};
 use crate::config::Repo;
@@ -48,12 +48,12 @@ pub struct AppState(Arc<Shared>);
 pub struct Shared {
     /// The database.
     pub db: Db,
-    /// The bots repo as the host read it.
-    pub repo: Arc<Repo>,
+    repo: RwLock<Arc<Repo>>,
     /// The time.
     pub clock: Clock,
     stopping: watch::Sender<bool>,
     streams: AtomicUsize,
+    sync: Notify,
 }
 
 impl AppState {
@@ -61,11 +61,31 @@ impl AppState {
     pub fn new(db: Db, repo: Repo, clock: Clock) -> Self {
         AppState(Arc::new(Shared {
             db,
-            repo: Arc::new(repo),
+            repo: RwLock::new(Arc::new(repo)),
             clock,
             stopping: watch::Sender::new(false),
             streams: AtomicUsize::new(0),
+            sync: Notify::new(),
         }))
+    }
+
+    /// The bots repo as the host last accepted it; whoever holds one keeps it as it was.
+    pub fn repo(&self) -> Arc<Repo> {
+        self.0.repo.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Serves `repo` from now on, in place of the one accepted before.
+    pub fn accept(&self, repo: Repo) {
+        *self.0.repo.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(repo);
+    }
+
+    /// Has the bots repo's sync run a round now rather than at its next minute.
+    pub fn sync_now(&self) {
+        self.0.sync.notify_one();
+    }
+
+    pub(crate) async fn sync_asked(&self) {
+        self.0.sync.notified().await;
     }
 
     /// The time now, by the state's clock.
@@ -304,7 +324,7 @@ async fn pair(
     Body(request): Body<PairRequest>,
 ) -> Answered<Json<Paired>> {
     let now = state.now();
-    let host_name = state.repo.host.name.clone();
+    let host_name = state.repo().host.name.clone();
     let paired = state
         .db
         .write(move |tx| devices::redeem(tx, &request, &host_name, now))
@@ -321,17 +341,17 @@ async fn pair(
 async fn host(device: Device, State(state): State<AppState>) -> Answered<Json<HostInfo>> {
     allow(&device, Scope::Read)?;
     Ok(Json(HostInfo {
-        name: state.repo.host.name.clone(),
+        name: state.repo().host.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: API_VERSION,
         features: FEATURES.iter().map(|f| f.to_string()).collect(),
-        backends: state.repo.host.backends.keys().cloned().collect(),
+        backends: state.repo().host.backends.keys().cloned().collect(),
     }))
 }
 
 async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<BotList>> {
     allow(&device, Scope::Read)?;
-    let repo = state.repo.clone();
+    let repo = state.repo();
     let bots = state.db.read(move |conn| views::bots(conn, &repo)).await?;
     Ok(Json(BotList { bots }))
 }
@@ -342,7 +362,7 @@ async fn bot(
     Segment(id): Segment,
 ) -> Answered<Json<BotDetail>> {
     allow(&device, Scope::Read)?;
-    let repo = state.repo.clone();
+    let repo = state.repo();
     let lookup = id.clone();
     state
         .db
@@ -367,7 +387,7 @@ async fn set_paused(
     paused: bool,
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
-    if !state.repo.bots.contains_key(&id) {
+    if !state.repo().bots.contains_key(&id) {
         return Err(Failure::not_found(&format!("bot {id}")));
     }
     let now = state.now();
@@ -532,7 +552,7 @@ async fn new_chat(
     Body(chat): Body<NewChat>,
 ) -> Answered<(StatusCode, Json<Posted>)> {
     allow(&device, Scope::Chat)?;
-    if !state.repo.bots.contains_key(&chat.bot) {
+    if !state.repo().bots.contains_key(&chat.bot) {
         return Err(Failure::not_found(&format!("bot {}", chat.bot)));
     }
     let text = message_text(&chat.text)?;
@@ -546,7 +566,7 @@ async fn new_chat(
         text,
         now,
     );
-    let repo = state.repo.clone();
+    let repo = state.repo();
     let posted = state
         .db
         .write(move |tx| {
@@ -569,7 +589,7 @@ async fn message(
     let id = message_id(&device, message.client_id.as_deref())?;
     let now = state.now();
     let event = owner_message(&device, id, codescope_subject(case), None, body, now);
-    let repo = state.repo.clone();
+    let repo = state.repo();
     let posted = state
         .db
         .write(move |tx| {
@@ -738,7 +758,10 @@ async fn answer(
         })
         .await?;
     match outcome {
-        Answering::Done => Ok(StatusCode::NO_CONTENT),
+        Answering::Done => {
+            state.sync_now();
+            Ok(StatusCode::NO_CONTENT)
+        }
         Answering::Missing => Err(Failure::not_found(&format!("ask {text}"))),
         Answering::Closed(status) => Err(Failure::conflict(
             "ask_closed",

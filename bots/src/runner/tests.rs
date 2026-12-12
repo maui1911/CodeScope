@@ -445,6 +445,34 @@ async fn a_work_folder_with_a_file_an_agent_loads_starts_nothing() {
     assert!(f.fake.seen.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_wake_gets_the_bot_folder_the_host_serves_with_the_memory_at_head() {
+    let (_dir, git) = crate::git::tests::clone_with(&[
+        ("bots/sentinel/SOUL.md", "# served\n"),
+        ("bots/sentinel/MEMORY.md", "- a\n"),
+        ("bots/sentinel/memory/old.md", "- old\n"),
+    ]);
+    let served = git.head().unwrap();
+    let head = crate::git::tests::owner_commit(
+        &git,
+        &served,
+        &[
+            ("bots/sentinel/SOUL.md", Some("# refused\n")),
+            ("bots/sentinel/MEMORY.md", Some("- a\n- b\n")),
+            ("bots/sentinel/memory/disks.md", Some("- sda\n")),
+            ("bots/sentinel/memory/old.md", None),
+        ],
+    );
+    let out = tempfile::tempdir().unwrap();
+    let home = out.path().join("bot");
+    export_bot(&git, &served, &head, "sentinel", &home).unwrap();
+    let read = |path: &str| std::fs::read_to_string(home.join(path)).ok();
+    assert_eq!(read("SOUL.md").as_deref(), Some("# served\n"));
+    assert_eq!(read("MEMORY.md").as_deref(), Some("- a\n- b\n"));
+    assert_eq!(read("memory/disks.md").as_deref(), Some("- sda\n"));
+    assert_eq!(read("memory/old.md"), None);
+}
+
 #[tokio::test]
 async fn a_bot_folder_with_a_file_an_agent_loads_starts_nothing() {
     let f = Fixture::new(says(&[]), Duration::from_secs(60));

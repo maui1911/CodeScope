@@ -355,6 +355,9 @@ pub enum HostPurpose {
     /// The bot says the case is resolved and the host has no evidence of it; option A resolves
     /// it, any other wakes the bot with the answer.
     ConfirmResolved,
+    /// Syncing the bots repo stopped at a commit it cannot put on the remote's; option B drops
+    /// the clone's own commits, any other syncs again. The sync reads the answer itself.
+    SyncStopped,
 }
 
 impl HostPurpose {
@@ -362,13 +365,14 @@ impl HostPurpose {
         match self {
             HostPurpose::RetryWake { .. } => "retry_wake",
             HostPurpose::ConfirmResolved => "confirm_resolved",
+            HostPurpose::SyncStopped => "sync_stopped",
         }
     }
 
     fn wake(self) -> Option<i64> {
         match self {
             HostPurpose::RetryWake { wake } => Some(wake),
-            HostPurpose::ConfirmResolved => None,
+            HostPurpose::ConfirmResolved | HostPurpose::SyncStopped => None,
         }
     }
 
@@ -376,6 +380,7 @@ impl HostPurpose {
         match (text, wake) {
             ("retry_wake", Some(wake)) => Some(HostPurpose::RetryWake { wake }),
             ("confirm_resolved", None) => Some(HostPurpose::ConfirmResolved),
+            ("sync_stopped", None) => Some(HostPurpose::SyncStopped),
             _ => None,
         }
     }
@@ -492,13 +497,15 @@ pub struct AskState {
     pub status: AskStatus,
     /// What the host does with the answer, for an ask of the host's.
     pub purpose: Option<HostPurpose>,
+    /// The answer, as the timeline holds it: `{"option": "B"}`, or the expiry's option.
+    pub answer: Option<Value>,
 }
 
 /// Reads where an ask stands; `None` when there is no such ask.
 pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
     let row = conn
         .query_row(
-            "SELECT case_id, asker, status, purpose, wake_id FROM asks WHERE id = ?1",
+            "SELECT case_id, asker, status, purpose, wake_id, answer FROM asks WHERE id = ?1",
             [id],
             |row| {
                 Ok((
@@ -507,13 +514,15 @@ pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((case, asker, status, purpose, wake)) = row else {
+    let Some((case, asker, status, purpose, wake, answer)) = row else {
         return Ok(None);
     };
+    let answer = answer.map(|text| serde_json::from_str(&text)).transpose()?;
     let purpose = match purpose {
         None => None,
         Some(text) => Some(store::decode(
@@ -527,6 +536,7 @@ pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
         asker,
         status: store::decode(&status, AskStatus::parse, "ask status")?,
         purpose,
+        answer,
     }))
 }
 
@@ -810,6 +820,7 @@ fn follow_answer(
             }
             true
         }
+        Some(HostPurpose::SyncStopped) => return Ok(()),
     };
     if !wakes_the_bot {
         return wakes::queue_left_over(conn, case.id, &case.bot, now);

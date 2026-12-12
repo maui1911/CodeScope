@@ -121,6 +121,12 @@ impl HostPaths {
         self.config_dir.join("secrets")
     }
 
+    /// The SSH key the host fetches and pushes the bots repo with, when the file is there: a
+    /// deploy key that can write to that repository only.
+    pub fn deploy_key_file(&self) -> PathBuf {
+        self.secrets_dir().join("bots-repo-key")
+    }
+
     /// The private key of the servers' `bot-reader` account, a secret like the others.
     pub fn reader_key_file(&self) -> PathBuf {
         self.secrets_dir().join("bot-reader-key")

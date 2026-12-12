@@ -172,6 +172,7 @@ pub fn remember(
         Ok(file) => file,
         Err(why) => return Ok(Outcome::Refused(why)),
     };
+    let _writing = git.writing();
     if let Some(commit) = done_before(git, by)? {
         return logged(conn, by, Kind::Remember, &file, commit, now);
     }
@@ -235,6 +236,7 @@ pub fn forget(
     let line = format!("- {bare}");
     let parsed = parse(&line).map_or(bare, |f| f.text);
     let reads = |text: &str| [given, bare, parsed].contains(&text);
+    let _writing = git.writing();
     if let Some(commit) = done_before(git, by)? {
         return logged(conn, by, Kind::Forget, &file, commit, now);
     }

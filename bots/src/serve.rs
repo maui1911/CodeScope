@@ -11,13 +11,14 @@ use tokio::net::TcpListener;
 
 use crate::api::{self, AppState};
 use crate::cases;
-use crate::config::Repo;
 use crate::db::Db;
 use crate::devices;
 use crate::docker::Docker;
+use crate::git::Git;
 use crate::paths::HostPaths;
 use crate::runner::{self, Launcher};
 use crate::store;
+use crate::sync::{self, Places};
 use crate::time;
 use crate::wakes;
 
@@ -27,29 +28,58 @@ const EXPIRY_TICK: Duration = Duration::from_secs(15);
 const LOG_TICK: Duration = Duration::from_secs(1);
 const CLOSING: Duration = Duration::from_secs(2);
 
-/// Reads the bots repo, picks up the wakes a stop interrupted, runs wakes, and serves the API on
-/// loopback until Ctrl-C or SIGTERM, which stops the running wakes for the next start to resume.
+/// Reads the bots repo at `HEAD`, picks up the wakes a stop interrupted, runs wakes, syncs the
+/// bots repo, and serves the API on loopback until Ctrl-C or SIGTERM, which stops the running
+/// wakes for the next start to resume.
 pub async fn serve(paths: &HostPaths) -> Result<()> {
     paths.ensure_dirs().context("creating the host's folders")?;
     let _lock = lock_instance(&paths.run_dir)?;
-    let repo_dir = paths.repo_dir();
-    let repo = Repo::load(&repo_dir).with_context(|| {
-        format!(
-            "reading the bots repo at {}; clone it there first",
-            repo_dir.display()
-        )
-    })?;
-    let name = repo.host.name.clone();
     let db = Db::open(&paths.database_file())?;
+    let repo_dir = paths.repo_dir();
+    let accepted = db.read(sync::accepted).await?;
+    let git = Git::new(&repo_dir);
+    let places = Places {
+        key: paths.deploy_key_file(),
+        secrets: paths.secrets_dir(),
+    };
+    let secrets = places.secrets()?;
+    let (repo, refused) = sync::load_at_start(&git, accepted.as_deref(), &secrets)
+        .with_context(|| {
+            format!(
+                "reading the bots repo at {}; clone it there first",
+                repo_dir.display()
+            )
+        })?;
+    let head = git.head()?;
+    let name = repo.host.name.clone();
+    let commit = repo.commit.clone().unwrap_or_default();
+    if let Some((head, why)) = &refused {
+        eprintln!("codescope-bots: {name} serves {commit}, as {head} is refused: {why}");
+    }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, paths.port));
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("listening on {address}"))?;
     let now = time::now();
-    let recovered = db.write(move |tx| wakes::recover(tx, now)).await?;
+    let noted = refused.clone();
+    let recovered = db
+        .write(move |tx| {
+            if accepted.as_deref() != Some(commit.as_str()) {
+                sync::accept(tx, &commit, now)?;
+            }
+            sync::describe_from(tx, &head)?;
+            if let Some((head, why)) = &noted {
+                sync::refuse(tx, head, &commit, why, now)?;
+            }
+            wakes::recover(tx, now)
+        })
+        .await?;
     let state = AppState::new(db, repo, Arc::new(time::now));
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
+    let (stop_syncing, syncing) = tokio::sync::watch::channel(false);
+    let refused = refused.map(|(commit, _)| commit);
+    let sync = tokio::spawn(sync::run(state.clone(), places, refused, syncing));
     let wakes = start_wakes(paths, &state);
     eprintln!(
         "codescope-bots: {name} serves on http://{address}; {} interrupted wakes queued again",
@@ -63,6 +93,8 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         })
         .await?;
     wakes.stop().await;
+    let _ = stop_syncing.send(true);
+    let _ = tokio::time::timeout(CLOSING, sync).await;
     let deadline = tokio::time::Instant::now() + CLOSING;
     while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -118,7 +150,7 @@ async fn run_wakes(
         return wakes_off(&state, "wakes run on Linux only".into()).await;
     }
     let id = state.db.write(|tx| devices::host_id(tx)).await;
-    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo.host));
+    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo().host));
     let launcher: Arc<dyn Launcher> = match docker {
         Ok(docker) => Arc::new(docker),
         Err(error) => return wakes_off(&state, format!("{error:#}")).await,
