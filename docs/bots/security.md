@@ -536,6 +536,12 @@ ships the stubs that attack what it builds.
   words (R6).
 - **A stolen device reads.** Scopes and the PIN protect approvals; a
   stolen device token still reads every case until it is revoked.
+- **CodeScope's token is its user's.** Every process of the desktop
+  user can read `bot_hosts.json`, the agent sessions CodeScope hosts
+  included. A session steered by what it read can take the token and
+  speak to the bots as the owner, within the device's scopes. So pair
+  CodeScope with `read,chat` until the PIN guards approvals; `ctl
+  devices revoke` ends a token that got out.
 - **Signal and WhatsApp bridges** run outside their vendors' official
   bot programmes, with the account risks [connectors.md](connectors.md)
   lists per connector.

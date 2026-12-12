@@ -398,8 +398,12 @@ idiom mirrors the in-app modals (`new_project_dialog.rs`,
   cursor), *Agents* (default agent, an agent's extra arguments and
   Claude Code's permission mode, ADR-0031) and *Boards* (how `gh` is
   signed in, each board with *Map columns* and *Remove*, the dispatch
-  limit, and which board events notify). A section appears once it has a setting,
-  so the design's *General* and *Updates* aren't there yet. The design's
+  limit, and which board events notify), and *Bot hosts* (the paired bot
+  hosts, ADR-0039). A section appears once it has a setting,
+  so the design's *General* and *Updates* aren't there yet. *Bot hosts*
+  has none in `settings.json`: a device token belongs to one machine and
+  one build, so the pairings live in `bot_hosts.json` in the state
+  folder and change at once, without *Save*, like a board's *Remove*. The design's
   *Project for draft issues* is left out: a draft issue is not
   dispatched (ADR-0027), so there is nothing for it to pick.
 - Saves go through [`Settings::update`]: the dialog writes its own fields
