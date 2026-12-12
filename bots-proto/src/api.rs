@@ -376,6 +376,28 @@ pub struct AnswerRequest {
     pub text: Option<String>,
 }
 
+/// The symbols of a pairing code: Crockford's base32, without `I`, `L`, `O` and `U`.
+pub const PAIRING_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// How many symbols a pairing code has.
+pub const PAIRING_CODE_LENGTH: usize = 9;
+
+/// A pairing code as typed, as its symbols: case, spaces and dashes do not matter, and `O`, `I`
+/// and `L` read as `0`, `1`, `1`. `None` for text that can't be a code.
+pub fn pairing_code(typed: &str) -> Option<String> {
+    let symbols: String = typed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        })
+        .collect();
+    let known = symbols.bytes().all(|b| PAIRING_ALPHABET.contains(&b));
+    (known && symbols.len() == PAIRING_CODE_LENGTH).then_some(symbols)
+}
+
 /// Every error the API answers with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
@@ -422,5 +444,23 @@ mod tests {
     fn requests_refuse_fields_they_do_not_know() {
         let error = serde_json::from_str::<NewMessage>(r#"{"text":"hi","txet":"x"}"#).unwrap_err();
         assert!(error.to_string().contains("txet"), "{error}");
+    }
+
+    #[test]
+    fn a_pairing_code_reads_without_case_spaces_or_dashes_and_nothing_else_is_one() {
+        assert_eq!(pairing_code("7kq-4hx-29p").as_deref(), Some("7KQ4HX29P"));
+        assert_eq!(pairing_code(" 7KQ 4HX 29P ").as_deref(), Some("7KQ4HX29P"));
+        assert_eq!(pairing_code("OIL-000-000").as_deref(), Some("011000000"));
+        for wrong in [
+            "",
+            "7KQ-4HX-29",
+            "7KQ-4HX-29PP",
+            "7KQ-4HX-29U",
+            "Pairing code: 7KQ-4HX-29P   (valid 10 minutes, once)",
+        ] {
+            assert_eq!(pairing_code(wrong), None, "{wrong}");
+        }
+        let all_one = |b: &u8| char::from(*b).to_string().repeat(PAIRING_CODE_LENGTH);
+        assert!(PAIRING_ALPHABET.iter().all(|b| pairing_code(&all_one(b)).is_some()));
     }
 }
