@@ -44,6 +44,10 @@ fn age(at: &str, now: f64) -> String {
     }
 }
 
+fn not_read(hosts: &[LiveHost]) -> Vec<&LiveHost> {
+    hosts.iter().filter(|live| live.lists.is_none()).collect()
+}
+
 fn label(text: impl Into<SharedString>, count: Option<usize>) -> gpui::Div {
     div()
         .flex()
@@ -127,13 +131,19 @@ impl AppShell {
         }
         let now = now_secs();
         let many = hosts.len() > 1;
+        let unread = not_read(hosts);
+        let unread_line = |live: &LiveHost, what: &str| {
+            let text = format!("{} isn't read yet, so its {what} don't show.", live.name());
+            quiet_line(text, theme::ink_dim(theme))
+        };
 
         let mut needs = column("control-room-needs", theme)
             .flex_1()
             .child(label("NEEDS YOU", Some(asks.len())));
-        if asks.is_empty() {
+        if asks.is_empty() && unread.is_empty() {
             needs = needs.child(quiet_line("Nothing needs you.", theme::ink_dim(theme)));
         }
+        needs = needs.children(unread.iter().map(|live| unread_line(live, "asks")));
         for (live, ask) in &asks {
             needs = needs.child(self.ask_card(live, ask, now, many, theme, cx));
         }
@@ -141,9 +151,10 @@ impl AppShell {
         let mut open = column("control-room-cases", theme)
             .flex_1()
             .child(label("OPEN CASES", Some(cases.len())));
-        if cases.is_empty() {
+        if cases.is_empty() && unread.is_empty() {
             open = open.child(quiet_line("No open cases.", theme::ink_dim(theme)));
         }
+        open = open.children(unread.iter().map(|live| unread_line(live, "cases")));
         for (live, case) in &cases {
             open = open.child(case_card(live, case, now, many, theme));
         }
@@ -172,11 +183,31 @@ impl AppShell {
             [live] => format!("host {}", live.name()),
             many => format!("{} hosts", many.len()),
         };
-        let open = match (hosts.is_empty(), cases.len()) {
+        let unread = not_read(hosts).len();
+        let open = match (unread == hosts.len(), cases.len()) {
             (true, _) => None,
             (false, 1) => Some("1 open case".to_string()),
             (false, n) => Some(format!("{n} open cases")),
         };
+        let unread = match unread {
+            0 => None,
+            n if n == hosts.len() => Some("not read yet".to_string()),
+            n => Some(format!("{n} not read yet")),
+        };
+        let mut parts: Vec<(String, Hsla)> = Vec::new();
+        if !asks.is_empty() {
+            let need = if asks.len() == 1 { "needs" } else { "need" };
+            parts.push((format!("{} {need} you", asks.len()), theme::signal_warn()));
+        }
+        parts.extend(open.map(|open| (open, theme::ink(theme))));
+        if !place.is_empty() {
+            parts.push((place, theme::ink_dim(theme)));
+        }
+        parts.extend(unread.map(|unread| (unread, theme::signal_warn())));
+        let parts = parts.into_iter().enumerate().flat_map(|(at, (text, color))| {
+            let dot = (at > 0).then(|| div().text_color(theme::text_faint()).child("·"));
+            dot.into_iter().chain([div().text_color(color).child(text)])
+        });
         div()
             .h(px(56.0))
             .px(px(24.0))
@@ -206,20 +237,7 @@ impl AppShell {
                     .gap(px(6.0))
                     .text_size(px(13.0))
                     .font(theme::font_sans())
-                    .when(!asks.is_empty(), |s| {
-                        let need = if asks.len() == 1 { "needs" } else { "need" };
-                        s.child(
-                            div()
-                                .text_color(theme::signal_warn())
-                                .child(SharedString::from(format!("{} {need} you", asks.len()))),
-                        )
-                        .child(div().text_color(theme::text_faint()).child("·"))
-                    })
-                    .children(open.map(|open| div().text_color(theme::ink(theme)).child(open)))
-                    .when(!place.is_empty(), |s| {
-                        s.child(div().text_color(theme::text_faint()).child("·"))
-                            .child(div().text_color(theme::ink_dim(theme)).child(place))
-                    }),
+                    .children(parts),
             )
             .child(div().flex_grow())
             .child(
