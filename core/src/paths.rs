@@ -93,6 +93,10 @@ impl AppPaths {
     /// `%LOCALAPPDATA%\CodeScope\board.log` — a line for each error the board shows.
     pub fn board_log_file(&self) -> PathBuf { self.state_dir.join("board.log") }
 
+    /// `%LOCALAPPDATA%\CodeScope\bot_hosts.json`: the paired bot hosts and their device tokens,
+    /// kept per machine and per dev slot.
+    pub fn bot_hosts_file(&self) -> PathBuf { self.state_dir.join("bot_hosts.json") }
+
     /// Single-instance mutex name — `Local\CodeScope.SingleInstance`
     /// (and dev equivalent). Only meaningful on Windows.
     ///
@@ -245,6 +249,17 @@ mod tests {
         assert_eq!(installed, Path::new("state").join("CodeScope").join("board.log"));
         assert_eq!(dev, Path::new("state").join("CodeScope.Dev").join("board.log"));
         assert_eq!(dogfood, Path::new("state").join("CodeScope.Dev.dogfood").join("board.log"));
+    }
+
+    #[test]
+    fn each_dev_slot_pairs_with_bot_hosts_on_its_own() {
+        let installed = slot(None).bot_hosts_file();
+        let dogfood = slot(Some("dogfood")).bot_hosts_file();
+        assert_eq!(installed, Path::new("state").join("CodeScope").join("bot_hosts.json"));
+        assert_eq!(
+            dogfood,
+            Path::new("state").join("CodeScope.Dev.dogfood").join("bot_hosts.json")
+        );
     }
 
     #[test]
