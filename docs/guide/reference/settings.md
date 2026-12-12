@@ -1,6 +1,7 @@
 # Settings
 
-Every setting that changes how the board works. CodeScope keeps them in two files:
+Every setting that changes how the board works. CodeScope keeps them in two files, and the bot
+hosts in a third, [`bot_hosts.json`](#settings--bot-hosts):
 
 - `settings.json` holds the agents, the boards, the dispatch limit, the free space a start needs
   and the bells.

@@ -31,7 +31,8 @@ CodeScope sends this machine's name, followed by `[dev …]` for a dev build.
 1. Open *Settings* with the gear in the status bar and pick *Bot hosts*.
 2. Click *+ Add host*.
 3. Type the address and the code, and click *Pair*. Case, spaces and dashes in the code don't
-   matter.
+   matter. Anything but its nine letters and digits is refused before CodeScope sends it, so a
+   whole pasted line doesn't count as a wrong code on the host.
 
 The address takes `https://` for any host. Plain `http://` is for this machine only: `127.0.0.1`,
 `localhost` or `[::1]`. An address without a scheme gets `http://` when it is this machine and
@@ -39,6 +40,9 @@ The address takes `https://` for any host. Plain `http://` is for this machine o
 
 A code that is wrong, used or expired is refused in the host's words. Five wrong codes in a row
 withdraw every open code, so make a new one with `ctl pair`.
+
+Once you click *Pair*, the pairing is kept even if you close the dialog before the host answers: the
+host has spent the code on it by then. A toast says so.
 
 ## Read the list
 
@@ -55,11 +59,15 @@ CodeScope asks every host who it is when you open the page; the last line says w
 Pairing again with the same host replaces its row. The device it replaces stays on the host until
 you revoke it there.
 
+CodeScope reads `bot_hosts.json` again each time you open the page, so a file you fixed by hand
+shows without a restart.
+
 ## Pair again after the host signs you out
 
 `codescope-bots ctl devices revoke <device id>` on the host ends a device at once. Its row then
 says *Signed out by the host. Pair again.* Make a new code on the host, click *Pair again*, which
-opens the dialog with the address filled in, and type the code.
+opens the dialog with the address filled in, and type the code. The new pairing takes the row's
+place, also when the host was set up again and has a new id.
 
 ## Forget a host
 
@@ -72,6 +80,13 @@ the id.
 CodeScope keeps each host's device token in `bot_hosts.json` in its state folder; see
 [Files](../reference/files.md#in-codescopes-folders). On Linux and macOS only your user can read
 that file. A dev build keeps its own, so it pairs as a device of its own.
+
+Every program you run can read that file, the agent sessions in CodeScope included. Pair with
+`--scopes read,chat` unless you need *approve*, and revoke a device on the host when its token may
+have got out.
+
+CodeScope sends the token over plain `http` only to this machine, and never through a proxy there.
+It follows no redirect with it, and reads at most 1 MiB of a host's answer.
 
 When CodeScope can't read `bot_hosts.json`, it leaves the file as it is, says why on the page, and
 pairs nothing until the file reads again: a pairing it couldn't keep would spend the code and

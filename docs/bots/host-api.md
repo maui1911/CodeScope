@@ -60,7 +60,7 @@ code, so a code cannot be guessed: after five tries there is none left.
 The count is kept in the database, so a restart does not reset it; a
 new code does.
 
-CodeScope, *Settings → Bot hosts → Add*:
+CodeScope, *Settings → Bot hosts → + Add host*:
 
 ```
 POST /v1/pair
@@ -75,7 +75,9 @@ POST /v1/pair
   CodeScope through `codescope_core::paths`, so a dev build pairs as a
   device of its own. The host keeps its hash. CodeScope keeps the token
   in `bot_hosts.json`, which on Unix only its user can read; it sends
-  it over plain HTTP only to loopback, and follows no redirect with it. The device is named after
+  it over plain HTTP only to loopback and never through a proxy there,
+  and follows no redirect with it. CodeScope checks a code's shape
+  before it sends it, so a pasted line does not count as a wrong code. The device is named after
   `--device` when `ctl pair` had one, else after the body's `device`.
 - Every device is the owner's; nobody else pairs. A device acts within
   its scopes and the CodeScope channel's trust. Scopes build on each
