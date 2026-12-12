@@ -551,6 +551,7 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
         }
         Link::Down(why) => (theme::signal_warn(), why.to_string()),
     };
+    let offers = live.offers_connectors();
     let version = live.lists.as_ref().map(|lists| format!("v{}", lists.host.version));
     let scopes: Vec<&str> = live.host.scopes.iter().map(|scope| scope.as_str()).collect();
     let connectors = live.lists.as_ref().map(|lists| lists.connectors.as_slice()).unwrap_or(&[]);
@@ -589,8 +590,8 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
         .children(live.error.as_ref().map(|why| {
             quiet_line(format!("Its lists can't be read: {why}"), theme::danger())
         }))
-        .child(label("CONNECTORS", Some(connectors.len())).pt(px(8.0)))
-        .when(live.lists.is_some() && connectors.is_empty(), |s| {
+        .when(offers, |s| s.child(label("CONNECTORS", Some(connectors.len())).pt(px(8.0))))
+        .when(offers && connectors.is_empty(), |s| {
             s.child(quiet_line("It has no connectors.", theme::ink_dim(theme)))
         })
         .children(connectors.iter().map(|connector| connector_row(connector, now, theme)))

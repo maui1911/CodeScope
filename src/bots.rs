@@ -79,6 +79,12 @@ impl LiveHost {
         let lists = self.lists.as_ref();
         lists.and_then(|l| l.bots.iter().find(|bot| bot.id == id)).map_or(id, |bot| &bot.name)
     }
+
+    /// Whether the host lists connectors at all; a host that doesn't has no connector block.
+    pub fn offers_connectors(&self) -> bool {
+        let lists = self.lists.as_ref();
+        lists.is_some_and(|lists| lists.host.features.iter().any(|f| f == "connectors"))
+    }
 }
 
 #[derive(Default)]
