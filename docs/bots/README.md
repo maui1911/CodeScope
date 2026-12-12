@@ -911,8 +911,9 @@ installed build and a dev build, show the same thing.
 - **Control room** (`Ctrl+Shift+I`, the inbox shortcut): everything
   that needs you, across bots, oldest urgent first; open cases;
   connector health; the usage governor.
-- **Notifications.** An ask raises a toast and the taskbar badge, the
-  same path as a session waiting on you.
+- **Notifications.** An ask rings the bell and, while CodeScope isn't
+  the active window, raises an OS notification: the same path as a
+  session waiting on you.
 - **Open in terminal** on any case attaches to its session (§5.8).
 
 The mockups show both screens:

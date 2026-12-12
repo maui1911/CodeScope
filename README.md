@@ -88,9 +88,9 @@ CodeScope checks GitHub Releases in the background (15 s after launch, then ever
 - **Status bar** — the active tab's project and branch, its context window, and CodeScope's own memory. With Claude Code signed in to a Claude plan, also the plan's 5-hour and 7-day usage, and the monthly one when extra usage is on, refreshed every 2 minutes and amber from 80% ([ADR-0032](docs/DECISIONS.md#adr-0032--status-bar-shows-claude-plan-usage-from-the-clis-oauth-endpoint)). Windows and Linux only: on macOS, Claude Code keeps its login in the Keychain.
 - **Claude Code updates without closing CodeScope** — when `claude --version` reports a newer build than a tab runs, the tab gets a `↑` and moves onto the new build by itself once it is idle, holds no draft and isn't in view. *Restart on new Claude version* in the tab menu does it at once ([ADR-0026](docs/DECISIONS.md#adr-0026--restart-claude-tabs-onto-a-new-claude-code-build-in-place)).
 - **Pull-request awareness** — the open PR for each worktree's branch and its CI rollup on the worktree row, via the GitHub CLI (`gh`). `Ctrl+Shift+R` opens the PR, `Ctrl+Shift+G` the remote.
-- **Notifications** — when an agent finishes its turn, or a Claude Code session waits on you with a question or a permission prompt, while CodeScope isn't the active window, an OS notification fires; the status-bar bell keeps the history with an unread dot. The taskbar / dock badge counts busy agents.
+- **Notifications** — when an agent finishes its turn, or a Claude Code session waits on you with a question or a permission prompt, while CodeScope isn't the active window, an OS notification fires; the status-bar bell keeps the history with an unread dot. A bot that asks you something rings the bell the same way. The taskbar / dock badge counts busy agents.
 - **Clickable terminal output** — `Ctrl+click` opens URLs and file paths.
-- **Bots inbox** (experimental, `Ctrl+Shift+I`) — a read-only view of the task board for projects that carry a `labs/agent-bots/.state` control plane ([ADR-0023](docs/DECISIONS.md#adr-0023--bots-inbox-is-a-read-only-view-of-the-lab-control-plane)). Hidden for every other project.
+- **Bots** (Phase 0, `Ctrl+Shift+I`) — pair CodeScope with a `codescope-bots` host in *Settings → Bot hosts*. The sidebar lists its bots under the projects, and the Control room shows what they ask you, with the options as buttons, their open cases, and how the host and its connectors stand ([ADR-0039](docs/DECISIONS.md#adr-0039--bots-run-on-a-bot-host-codescope-is-their-cockpit)).
 - **Multi-pane layout persisted** — groups, tabs, widths, focus — all restored on restart.
 
 ## Install
@@ -179,7 +179,7 @@ App chords use `Ctrl+Shift`, never plain `Ctrl+letter`. Plain `Ctrl+letter` belo
 | `Ctrl+Shift+B` | Toggle sidebar |
 | `Ctrl+Shift+O` | Toggle overview |
 | `Ctrl+Shift+D` | Toggle diff viewer |
-| `Ctrl+Shift+I` | Toggle bots inbox (projects with a bots control plane only) |
+| `Ctrl+Shift+I` | Toggle the Control room |
 | `Ctrl+Shift+G` | Open the active tab's git remote in the browser |
 | `Ctrl+Shift+R` | Open the active tab's pull request in the browser |
 

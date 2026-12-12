@@ -1,8 +1,9 @@
 # Pair with a bot host
 
 Make this CodeScope a device of a bot host. *Settings → Bot hosts* lists the hosts it is paired
-with and whether each one answers. The bot host itself is described in
-[the bots design](../../bots/README.md).
+with and whether each one answers. Once paired, the host's bots show in the sidebar and the Control
+room; see [Watch your bots and answer their asks](watch-your-bots.md). The bot host itself is
+described in [the bots design](../../bots/README.md).
 
 You need a bot host that runs `codescope-bots serve`, and an address on which this machine reaches
 the host's API. Until the host serves TLS itself, its API listens on `127.0.0.1` only, on port 7341

@@ -638,7 +638,7 @@ record:
 ## ADR-0023 — Bots inbox is a read-only view of the lab control plane
 
 **Date:** 2026-09-13
-**Status:** Accepted
+**Status:** Superseded by ADR-0039
 
 `labs/agent-bots` runs unattended coding bots against this repository.
 Its state lives in a control plane directory
