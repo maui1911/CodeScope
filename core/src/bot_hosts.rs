@@ -107,10 +107,15 @@ impl BotHosts {
         Ok(hosts)
     }
 
-    /// Keeps `host`, in the place of an earlier pairing with the same host.
-    pub fn add(&mut self, host: BotHost) {
-        match self.hosts.iter_mut().find(|known| known.host_id == host.host_id) {
-            Some(known) => *known = host,
+    /// Keeps `host` in the place of an earlier pairing with the same host, or of `replaces`: the
+    /// pairing *Pair again* started from, whose host may have a new id since.
+    pub fn add(&mut self, host: BotHost, replaces: Option<&str>) {
+        let id = host.host_id.clone();
+        let earlier = |known: &BotHost| known.host_id == id || replaces == Some(&known.host_id);
+        let at = self.hosts.iter().position(earlier);
+        self.hosts.retain(|known| !earlier(known));
+        match at {
+            Some(at) => self.hosts.insert(at, host),
             None => self.hosts.push(host),
         }
     }
@@ -417,7 +422,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state").join("bot_hosts.json");
         assert_eq!(BotHosts::load_from(&path).unwrap(), BotHosts::default());
-        let saved = BotHosts::update(&path, |hosts| hosts.add(ops("h_1", "csb_a"))).unwrap();
+        let saved = BotHosts::update(&path, |hosts| hosts.add(ops("h_1", "csb_a"), None)).unwrap();
         assert_eq!(BotHosts::load_from(&path).unwrap(), saved);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""token": "csb_a""#), "{text}");
@@ -430,7 +435,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bot_hosts.json");
-        BotHosts::update(&path, |hosts| hosts.add(ops("h_1", "csb_a"))).unwrap();
+        BotHosts::update(&path, |hosts| hosts.add(ops("h_1", "csb_a"), None)).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
@@ -438,14 +443,24 @@ mod tests {
     #[test]
     fn pairing_again_with_a_host_replaces_its_pairing_in_place() {
         let mut hosts = BotHosts::default();
-        hosts.add(ops("h_1", "csb_a"));
-        hosts.add(ops("h_2", "csb_b"));
-        hosts.add(ops("h_1", "csb_c"));
+        hosts.add(ops("h_1", "csb_a"), None);
+        hosts.add(ops("h_2", "csb_b"), None);
+        hosts.add(ops("h_1", "csb_c"), None);
         let tokens: Vec<_> = hosts.hosts.iter().map(|h| h.token.secret()).collect();
         assert_eq!(tokens, ["csb_c", "csb_b"]);
         assert!(hosts.forget("h_1"));
         assert!(!hosts.forget("h_1"));
         assert_eq!(hosts.hosts.len(), 1);
+    }
+
+    #[test]
+    fn pairing_again_from_a_row_replaces_it_even_when_the_host_has_a_new_id() {
+        let mut hosts = BotHosts::default();
+        hosts.add(ops("h_1", "csb_a"), None);
+        hosts.add(ops("h_2", "csb_b"), None);
+        hosts.add(ops("h_9", "csb_c"), Some("h_1"));
+        let ids: Vec<_> = hosts.hosts.iter().map(|h| h.host_id.as_str()).collect();
+        assert_eq!(ids, ["h_9", "h_2"]);
     }
 
     #[test]
