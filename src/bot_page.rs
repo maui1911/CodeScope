@@ -1,0 +1,987 @@
+//! A bot's page (`docs/bots/README.md` §6): its Chat, your home conversation with it, and its
+//! Cases, each with its timeline. It takes the work-area slot, like the Control room, and
+//! reads everything from the host: the bot's cases, then the case on show with its timeline.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use codescope_bots_proto::api::{CaseDetail, CaseView, MESSAGE_MAX, TimelineEntry};
+use codescope_bots_proto::{AskOption, CaseKind, CaseStatus};
+use codescope_core::bot_hosts::{self, CaseMove, HostError};
+use gpui::{AppContext as _, Context, FocusHandle, ScrollHandle};
+use serde_json::Value;
+
+use crate::app::AppShell;
+use crate::bots::clip;
+use crate::text_field::TextField;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const TEXT_MAX: usize = 4_000;
+const TITLE_MAX: usize = 200;
+const QUESTION_MAX: usize = 600;
+const LABEL_MAX: usize = 60;
+const DETAIL_MAX: usize = 200;
+const NOTE_MAX: usize = 300;
+/// The newest lines of a timeline drawn; a long-lived case draws its last ones, not every one
+/// on every frame.
+const DRAWN_MAX: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BotTab {
+    Chat,
+    Cases,
+}
+
+/// Which conversation the Chat tab shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChatOn {
+    /// The bot's newest chat case, or a new one when it has none.
+    Newest,
+    /// A new conversation: the next message starts one.
+    New,
+    /// The case a message just landed on, until a read of the cases lists it; the Chat tab
+    /// then follows the newest chat again.
+    Case(String),
+}
+
+/// Where the composer's message goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Destination {
+    /// On this case.
+    Case(String),
+    /// It opens a new chat case.
+    NewChat,
+}
+
+/// A message on its way, kept with its id until the host took it, so sending it again to the
+/// same place after a failure changes nothing on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sending {
+    pub client_id: String,
+    pub text: String,
+    pub to: Destination,
+    pub done: bool,
+}
+
+/// Tells each opened page from those before it, so a request's answer only lands on its own.
+static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct BotPage {
+    /// This page's own number; an answer to a request of a page since closed carries another.
+    pub generation: u64,
+    /// This device's id on the host, which names the host across follows.
+    pub device: String,
+    pub bot: String,
+    pub tab: BotTab,
+    pub chat: ChatOn,
+    /// The case the Cases tab shows.
+    pub selected: Option<String>,
+    /// The bot's cases, newest first; `None` until read.
+    pub cases: Option<Vec<CaseView>>,
+    /// The case on show, with its timeline, while it is the one asked for.
+    pub detail: Option<CaseDetail>,
+    /// Why the last read failed.
+    pub error: Option<String>,
+    pub composer: TextField,
+    pub focus: FocusHandle,
+    /// The timeline's; it goes to the bottom when the timeline shown grows or changes.
+    pub scroll: ScrollHandle,
+    pub sending: Option<Sending>,
+    pub send_error: Option<String>,
+    /// A resolve or reopen is on its way.
+    pub moving: bool,
+    reading: bool,
+    read_again: bool,
+}
+
+impl BotPage {
+    /// Where a message written now goes; `None` until that is known, which on the Chat tab
+    /// takes a read of the cases.
+    pub fn destination(&self) -> Option<Destination> {
+        destination(self.tab, &self.chat, self.selected.as_deref(), self.cases.as_deref())
+    }
+
+    /// On the Cases tab with none picked, pick the first of the list; whether it did.
+    fn pick_first_case(&mut self) -> bool {
+        if self.tab != BotTab::Cases || self.selected.is_some() {
+            return false;
+        }
+        let first = self.cases.as_deref().and_then(|cases| case_order(cases).first().copied());
+        self.selected = first.map(|case| case.id.clone());
+        self.selected.is_some()
+    }
+
+    /// The case the open tab shows; `None` for a new conversation or before the cases are read.
+    pub fn shown(&self) -> Option<String> {
+        shown_case(self.tab, &self.chat, self.selected.as_deref(), self.cases.as_deref())
+    }
+
+    /// The timeline of the case on show, when it is read and still the one on show.
+    pub fn shown_detail(&self) -> Option<&CaseDetail> {
+        let shown = self.shown()?;
+        self.detail.as_ref().filter(|detail| detail.case.id == shown)
+    }
+}
+
+fn shown_case(
+    tab: BotTab,
+    chat: &ChatOn,
+    selected: Option<&str>,
+    cases: Option<&[CaseView]>,
+) -> Option<String> {
+    match (tab, chat) {
+        (BotTab::Cases, _) => selected.map(str::to_string),
+        (BotTab::Chat, ChatOn::New) => None,
+        (BotTab::Chat, ChatOn::Case(case)) => Some(case.clone()),
+        (BotTab::Chat, ChatOn::Newest) => newest_chat(cases?).map(|case| case.id.clone()),
+    }
+}
+
+fn destination(
+    tab: BotTab,
+    chat: &ChatOn,
+    selected: Option<&str>,
+    cases: Option<&[CaseView]>,
+) -> Option<Destination> {
+    match (tab, chat) {
+        (BotTab::Cases, _) => selected.map(|case| Destination::Case(case.to_string())),
+        (BotTab::Chat, ChatOn::New) => Some(Destination::NewChat),
+        (BotTab::Chat, ChatOn::Case(case)) => Some(Destination::Case(case.clone())),
+        (BotTab::Chat, ChatOn::Newest) => Some(match newest_chat(cases?) {
+            Some(case) => Destination::Case(case.id.clone()),
+            None => Destination::NewChat,
+        }),
+    }
+}
+
+/// After a message sent from `from` (the tab, the Chat tab's conversation and the Cases tab's
+/// pick then) landed on `case`, the conversation it was written in follows it there; one the
+/// owner left since stays where the owner put it.
+fn land(
+    from: &(BotTab, ChatOn, Option<String>),
+    case: String,
+    chat: &mut ChatOn,
+    selected: &mut Option<String>,
+) {
+    match from {
+        (BotTab::Chat, was, _) if chat == was => *chat = ChatOn::Case(case),
+        (BotTab::Cases, _, was) if selected == was => *selected = Some(case),
+        _ => {}
+    }
+}
+
+/// Once `cases` lists the case a message landed on, the Chat tab follows the newest chat again.
+fn follow_newest(chat: &mut ChatOn, cases: &[CaseView]) {
+    if let ChatOn::Case(landed) = chat
+        && cases.iter().any(|case| &case.id == landed)
+    {
+        *chat = ChatOn::Newest;
+    }
+}
+
+/// The bot's newest chat case.
+pub(crate) fn newest_chat(cases: &[CaseView]) -> Option<&CaseView> {
+    let chats = cases.iter().filter(|case| case.kind == CaseKind::Chat);
+    chats.max_by(|a, b| a.opened_at.cmp(&b.opened_at))
+}
+
+/// The Cases tab's order: needs you, then open, then resolved; each the last changed first.
+pub(crate) fn case_order(cases: &[CaseView]) -> Vec<&CaseView> {
+    let rank = |case: &CaseView| match case.status {
+        CaseStatus::NeedsYou => 0,
+        CaseStatus::Open => 1,
+        _ => 2,
+    };
+    let mut ordered: Vec<&CaseView> = cases.iter().collect();
+    ordered.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| b.updated_at.cmp(&a.updated_at)));
+    ordered
+}
+
+fn clip_case(case: &mut CaseView) {
+    case.title = clip(&case.title, TITLE_MAX);
+    case.summary = clip(&case.summary, 400);
+}
+
+/// Who wrote a line of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// The owner, from this device.
+    You,
+    /// The owner, from another device or channel: its name.
+    YouOn(String),
+    /// The bot, by its id.
+    Bot(String),
+}
+
+/// How a note reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Quiet,
+    Good,
+    Bad,
+}
+
+/// One entry of a timeline, ready to draw: its text clipped, its ids resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Line {
+    Said { who: Who, text: String },
+    Event { source: String, title: String, body: String, outside: bool },
+    Ask {
+        id: String,
+        asker: String,
+        question: String,
+        options: Vec<AskOption>,
+        /// When it expires, and the option that counts then.
+        expires: Option<(String, String)>,
+    },
+    Note { text: String, tone: Tone },
+}
+
+/// A timeline entry with when it happened.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Entry {
+    pub at: String,
+    pub line: Line,
+}
+
+fn text<'a>(data: &'a Value, key: &str) -> &'a str {
+    data.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// How `by` (`codescope:d_1`, a bot's id, `router`) reads, `you` for this device.
+fn by_whom(by: &str, device: &str, bot_name: &dyn Fn(&str) -> String) -> String {
+    match by.strip_prefix("codescope:") {
+        Some(id) if id == device => "you".to_string(),
+        Some(_) => "you on another device".to_string(),
+        None if by == "router" => "a new event".to_string(),
+        None => clip(&bot_name(by), LABEL_MAX),
+    }
+}
+
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+fn option_line(options: Option<&Vec<AskOption>>, key: &str) -> String {
+    let label = options.and_then(|options| options.iter().find(|o| o.key == key));
+    match label {
+        Some(option) => format!("{key} · {}", option.label),
+        None => key.to_string(),
+    }
+}
+
+/// The newest of `entries` to draw, with how many earlier ones are left out.
+pub(crate) fn drawn(entries: &[Entry]) -> (usize, &[Entry]) {
+    let earlier = entries.len().saturating_sub(DRAWN_MAX);
+    (earlier, &entries[earlier..])
+}
+
+/// The lines of a timeline, oldest first. `device` is this CodeScope's id on the host, so its
+/// own messages read as *you*; `bot_name` names a bot by its id.
+pub(crate) fn lines(
+    timeline: &[TimelineEntry],
+    device: &str,
+    bot_name: &dyn Fn(&str) -> String,
+) -> Vec<Entry> {
+    let mut options: HashMap<String, Vec<AskOption>> = HashMap::new();
+    let mut entries = Vec::new();
+    for entry in timeline {
+        let data = &entry.data;
+        let note = |text: String, tone| Line::Note { text: clip(&text, NOTE_MAX), tone };
+        let line = match entry.kind.as_str() {
+            "event" => event_line(data, device),
+            "message" => Line::Said {
+                who: Who::Bot(text(data, "from").to_string()),
+                text: clip(text(data, "text"), TEXT_MAX),
+            },
+            "ask" => {
+                let id = text(data, "ask").to_string();
+                let mut asked: Vec<AskOption> = data
+                    .get("options")
+                    .and_then(|options| serde_json::from_value(options.clone()).ok())
+                    .unwrap_or_default();
+                for option in &mut asked {
+                    option.label = clip(&option.label, LABEL_MAX);
+                    option.detail = clip(&option.detail, DETAIL_MAX);
+                }
+                options.insert(id.clone(), asked.clone());
+                Line::Ask {
+                    id,
+                    asker: text(data, "asker").to_string(),
+                    question: clip(text(data, "question"), QUESTION_MAX),
+                    options: asked,
+                    expires: data.get("expires_at").and_then(Value::as_str).map(|expires| {
+                        (expires.to_string(), text(data, "on_expiry").to_string())
+                    }),
+                }
+            }
+            "answer" => {
+                let asked = options.get(text(data, "ask"));
+                let who = capital(&by_whom(text(data, "via"), device, bot_name));
+                if let Some(option) = data.pointer("/answer/option").and_then(Value::as_str) {
+                    note(format!("{who} answered {}", option_line(asked, option)), Tone::Good)
+                } else if let Some(said) = data.pointer("/answer/text").and_then(Value::as_str) {
+                    note(format!("{who} answered: {said}"), Tone::Good)
+                } else if let Some(option) = data.pointer("/expired/option").and_then(Value::as_str)
+                {
+                    let fallback = option_line(asked, option);
+                    note(format!("No answer in time, so {fallback} counts"), Tone::Quiet)
+                } else if data.get("withdrawn_by").is_some() {
+                    let by = by_whom(text(data, "withdrawn_by"), device, bot_name);
+                    note(format!("The ask was withdrawn by {by}"), Tone::Quiet)
+                } else {
+                    note("The ask was closed".to_string(), Tone::Quiet)
+                }
+            }
+            "status" => {
+                let by = by_whom(text(data, "by"), device, bot_name);
+                match text(data, "status") {
+                    "resolved" => note(format!("Resolved by {by}"), Tone::Good),
+                    "open" => note(format!("Reopened by {by}"), Tone::Quiet),
+                    other => note(format!("Now {other}, by {by}"), Tone::Quiet),
+                }
+            }
+            "wake" => {
+                let bot = bot_name(text(data, "bot"));
+                let retrying = data.get("retrying").and_then(Value::as_bool) == Some(true);
+                let again = if retrying { " · trying again" } else { "" };
+                match data.get("outcome").and_then(Value::as_str) {
+                    None => {
+                        let events = data.get("events").and_then(Value::as_u64).unwrap_or(0);
+                        let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+                        let mut said = format!("{bot} woke");
+                        if events > 1 {
+                            said.push_str(&format!(" · {events} events"));
+                        }
+                        if attempt > 1 {
+                            said.push_str(&format!(" · attempt {attempt}"));
+                        }
+                        note(said, Tone::Quiet)
+                    }
+                    Some("done") => note(format!("{bot} is done"), Tone::Quiet),
+                    Some("interrupted") => {
+                        note(format!("{bot}'s wake was interrupted{again}"), Tone::Bad)
+                    }
+                    Some(outcome) => note(format!("{bot}'s wake {outcome}{again}"), Tone::Bad),
+                }
+            }
+            "device" => {
+                let device_id = text(data, "device");
+                if data.get("revoked").is_some() {
+                    note(format!("Device {device_id} was signed out"), Tone::Quiet)
+                } else {
+                    let name = clip(text(data, "name"), LABEL_MAX);
+                    let scopes: Vec<&str> = data
+                        .get("scopes")
+                        .and_then(Value::as_array)
+                        .map(|scopes| scopes.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    note(format!("{name} paired · may {}", scopes.join(", ")), Tone::Quiet)
+                }
+            }
+            other => note(other.to_string(), Tone::Quiet),
+        };
+        entries.push(Entry { at: entry.at.clone(), line });
+    }
+    entries
+}
+
+fn event_line(data: &Value, device: &str) -> Line {
+    let connector = text(data, "connector");
+    let origin = text(data, "origin");
+    let body = clip(text(data, "body"), TEXT_MAX);
+    if origin == "owner" {
+        let from = data.pointer("/actor/codescope").and_then(Value::as_str);
+        let who = match from {
+            Some(id) if id == device => Who::You,
+            Some(_) => {
+                let name = data.pointer("/actor/device").and_then(Value::as_str);
+                Who::YouOn(clip(name.unwrap_or("another device"), LABEL_MAX))
+            }
+            None => Who::YouOn(clip(connector, LABEL_MAX)),
+        };
+        return Line::Said { who, text: body };
+    }
+    let kind = text(data, "kind");
+    let source = if kind.is_empty() {
+        clip(connector, LABEL_MAX)
+    } else {
+        clip(&format!("{connector} · {kind}"), LABEL_MAX * 2)
+    };
+    Line::Event {
+        source,
+        title: clip(text(data, "title"), TITLE_MAX),
+        body,
+        outside: origin == "outsider",
+    }
+}
+
+/// A fresh id for a message, so the host takes it once however often it is sent.
+fn client_id() -> String {
+    format!("m_{}", uuid::Uuid::new_v4().simple())
+}
+
+impl AppShell {
+    /// Show bot `bot` of the host this device is `device` on, on its Chat tab; hides the
+    /// Control room, the Overview and the board.
+    pub(crate) fn open_bot_page(&mut self, device: String, bot: String, cx: &mut Context<Self>) {
+        let same = self.bot_page.as_ref().is_some_and(|p| p.device == device && p.bot == bot);
+        if !same {
+            self.bot_page = Some(BotPage {
+                generation: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
+                device,
+                bot,
+                tab: BotTab::Chat,
+                chat: ChatOn::Newest,
+                selected: None,
+                cases: None,
+                detail: None,
+                error: None,
+                composer: TextField::new(),
+                focus: cx.focus_handle(),
+                scroll: ScrollHandle::new(),
+                sending: None,
+                send_error: None,
+                moving: false,
+                reading: false,
+                read_again: false,
+            });
+        }
+        self.close_diff_viewer(cx);
+        self.set_show_overview(false, cx);
+        self.set_show_board(false, cx);
+        self.set_show_control_room(false, cx);
+        self.read_bot_page(cx);
+        self.push_bots_sidebar(cx);
+        cx.notify();
+    }
+
+    /// Hide the bot's page.
+    pub(crate) fn close_bot_page(&mut self, cx: &mut Context<Self>) {
+        if self.bot_page.take().is_some() {
+            self.push_bots_sidebar(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_bot_tab(&mut self, tab: BotTab, cx: &mut Context<Self>) {
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        page.tab = tab;
+        page.send_error = None;
+        page.pick_first_case();
+        self.read_bot_page(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn select_bot_case(&mut self, case: String, cx: &mut Context<Self>) {
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        page.tab = BotTab::Cases;
+        page.selected = Some(case);
+        page.send_error = None;
+        self.read_bot_page(cx);
+        cx.notify();
+    }
+
+    /// Start a new conversation on the Chat tab: the next message opens a chat case.
+    pub(crate) fn new_bot_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        page.tab = BotTab::Chat;
+        page.chat = ChatOn::New;
+        page.send_error = None;
+        cx.notify();
+    }
+
+    /// The host the bot's page is on, as followed now.
+    pub(crate) fn bot_page_host(&self) -> Option<&crate::bots::LiveHost> {
+        let page = self.bot_page.as_ref()?;
+        self.bots.hosts.iter().find(|live| live.host.device_id == page.device)
+    }
+
+    /// Whether the bot's page shows a bot of the host followed as `follow`.
+    pub(crate) fn bot_page_on(&self, follow: u64) -> bool {
+        self.bot_page_host().is_some_and(|live| live.follow == follow)
+    }
+
+    /// Read the bot's cases, then the case on show with its timeline; one read at a time.
+    pub(crate) fn read_bot_page(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.bot_page_host().map(|live| live.host.clone()) else {
+            return;
+        };
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        if page.reading {
+            page.read_again = true;
+            return;
+        }
+        page.reading = true;
+        let generation = page.generation;
+        let bot = page.bot.clone();
+        let (tab, chat, selected) = (page.tab, page.chat.clone(), page.selected.clone());
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    let cases = bot_hosts::cases(&host, VERSION, &bot)?;
+                    // The case on show as the cases just read have it: a chat newer than the
+                    // last read is the one the Chat tab shows now.
+                    let shown = shown_case(tab, &chat, selected.as_deref(), Some(&cases));
+                    let detail = match shown {
+                        Some(case) => Some(bot_hosts::case(&host, VERSION, &case)?),
+                        None => None,
+                    };
+                    Ok::<_, HostError>((cases, detail))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.take_bot_page(generation, read, cx));
+        })
+        .detach();
+    }
+
+    fn take_bot_page(
+        &mut self,
+        generation: u64,
+        read: Result<(Vec<CaseView>, Option<CaseDetail>), HostError>,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self.bot_page.as_mut();
+        let Some(page) = page.filter(|page| page.generation == generation) else {
+            return;
+        };
+        page.reading = false;
+        match read {
+            Ok((mut cases, detail)) => {
+                cases.iter_mut().for_each(clip_case);
+                follow_newest(&mut page.chat, &cases);
+                page.cases = Some(cases);
+                if page.pick_first_case() {
+                    page.read_again = true;
+                }
+                if let Some(mut detail) = detail {
+                    clip_case(&mut detail.case);
+                    let seen = page.detail.as_ref().map(|d| (d.case.id.clone(), d.timeline.len()));
+                    if seen != Some((detail.case.id.clone(), detail.timeline.len())) {
+                        page.scroll.scroll_to_bottom();
+                    }
+                    page.detail = Some(detail);
+                }
+                // The tab, the pick or the list moved on while this read ran.
+                let read = page.detail.as_ref().map(|detail| detail.case.id.clone());
+                if page.shown().is_some_and(|shown| read.as_ref() != Some(&shown)) {
+                    page.read_again = true;
+                }
+                page.error = None;
+            }
+            Err(why) => page.error = Some(clip(&why.to_string(), NOTE_MAX)),
+        }
+        if std::mem::take(&mut page.read_again) {
+            self.read_bot_page(cx);
+        }
+        cx.notify();
+    }
+
+    /// Edit the composer, unless a message is on its way.
+    pub(crate) fn edit_bot_composer(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut TextField) -> bool,
+    ) {
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        if page.sending.as_ref().is_some_and(|s| !s.done) {
+            return;
+        }
+        let before = page.composer.text().trim().to_string();
+        if !edit(&mut page.composer) {
+            return;
+        }
+        // Only a change of the text makes it another message: a caret moved keeps the failed
+        // one's id and its note, so sending it again still counts once.
+        if page.composer.text().trim() != before {
+            page.send_error = None;
+            page.sending = None;
+        }
+        self.wake_text_blink(cx);
+        cx.notify();
+    }
+
+    /// Send what the composer holds: on the case on show, or as a new conversation.
+    pub(crate) fn send_bot_message(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.bot_page_host().map(|live| live.host.clone()) else {
+            return;
+        };
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        let typed = page.composer.text().trim().to_string();
+        if typed.is_empty() || page.sending.as_ref().is_some_and(|s| !s.done) {
+            return;
+        }
+        // Until the cases are read, the Chat tab doesn't know whether a conversation exists.
+        let Some(to) = page.destination() else {
+            return;
+        };
+        if typed.chars().count() > MESSAGE_MAX {
+            page.send_error = Some(format!("A message is at most {MESSAGE_MAX} characters."));
+            cx.notify();
+            return;
+        }
+        let client_id = match &page.sending {
+            Some(sending) if sending.text == typed && sending.to == to => sending.client_id.clone(),
+            _ => client_id(),
+        };
+        let sending = Sending {
+            client_id: client_id.clone(),
+            text: typed.clone(),
+            to: to.clone(),
+            done: false,
+        };
+        page.sending = Some(sending);
+        page.send_error = None;
+        let generation = page.generation;
+        let from = (page.tab, page.chat.clone(), page.selected.clone());
+        let bot = page.bot.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let posted = cx
+                .background_spawn(async move {
+                    match to {
+                        Destination::Case(case) => {
+                            bot_hosts::write(&host, VERSION, &case, &typed, &client_id)
+                        }
+                        Destination::NewChat => {
+                            bot_hosts::start_chat(&host, VERSION, &bot, &typed, &client_id)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let page = this.bot_page.as_mut();
+                let Some(page) = page.filter(|page| page.generation == generation) else {
+                    return;
+                };
+                match posted {
+                    Ok(posted) => {
+                        page.sending = None;
+                        page.composer.set_text("");
+                        land(&from, posted.case, &mut page.chat, &mut page.selected);
+                    }
+                    Err(why) => {
+                        if let Some(sending) = page.sending.as_mut() {
+                            sending.done = true;
+                        }
+                        page.send_error = Some(clip(&why.to_string(), NOTE_MAX));
+                    }
+                }
+                this.read_bot_page(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Resolve or reopen the case on show.
+    pub(crate) fn move_bot_case(&mut self, to: CaseMove, cx: &mut Context<Self>) {
+        let Some(host) = self.bot_page_host().map(|live| live.host.clone()) else {
+            return;
+        };
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        let Some(case) = page.shown().filter(|_| !page.moving) else {
+            return;
+        };
+        page.moving = true;
+        page.send_error = None;
+        let generation = page.generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let moved =
+                cx.background_spawn(async move { bot_hosts::move_case(&host, VERSION, &case, to) })
+                    .await;
+            let _ = this.update(cx, |this, cx| {
+                let page = this.bot_page.as_mut();
+                let Some(page) = page.filter(|page| page.generation == generation) else {
+                    return;
+                };
+                page.moving = false;
+                if let Err(why) = moved {
+                    page.send_error = Some(clip(&why.to_string(), NOTE_MAX));
+                }
+                this.read_bot_page(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn case(id: &str, kind: &str, status: &str, opened: &str, updated: &str) -> CaseView {
+        serde_json::from_value(json!({
+            "id": id, "bot": "sentinel", "kind": kind, "title": id, "status": status,
+            "priority": "normal", "tainted": false, "subjects": [], "summary": "",
+            "opened_at": opened, "updated_at": updated, "open_asks": []
+        }))
+        .unwrap()
+    }
+
+    fn entry(id: i64, kind: &str, data: Value) -> TimelineEntry {
+        TimelineEntry { id, at: "2026-12-12T03:12:41Z".into(), kind: kind.into(), data }
+    }
+
+    fn name(id: &str) -> String {
+        match id {
+            "sentinel" => "Sentinel".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    fn read(timeline: &[TimelineEntry]) -> Vec<Line> {
+        lines(timeline, "d_1", &name).into_iter().map(|entry| entry.line).collect()
+    }
+
+    fn note(text: &str, tone: Tone) -> Line {
+        Line::Note { text: text.to_string(), tone }
+    }
+
+    #[test]
+    fn the_chat_tab_shows_the_newest_chat_case() {
+        let cases = [
+            case("c_9", "incident", "open", "2026-12-12T09:00:00Z", "2026-12-12T09:00:00Z"),
+            case("c_3", "chat", "resolved", "2026-12-10T09:00:00Z", "2026-12-11T09:00:00Z"),
+            case("c_7", "chat", "open", "2026-12-12T08:00:00Z", "2026-12-12T08:00:00Z"),
+        ];
+        assert_eq!(newest_chat(&cases).map(|c| c.id.as_str()), Some("c_7"));
+        assert_eq!(newest_chat(&cases[..1]), None);
+    }
+
+    #[test]
+    fn cases_list_needs_you_then_open_then_resolved_each_the_last_changed_first() {
+        let cases = [
+            case("c_1", "incident", "resolved", "2026-12-01T00:00:00Z", "2026-12-12T09:00:00Z"),
+            case("c_2", "incident", "open", "2026-12-01T00:00:00Z", "2026-12-12T01:00:00Z"),
+            case("c_3", "incident", "needs_you", "2026-12-01T00:00:00Z", "2026-12-11T00:00:00Z"),
+            case("c_4", "chat", "open", "2026-12-01T00:00:00Z", "2026-12-12T02:00:00Z"),
+        ];
+        let ids: Vec<&str> = case_order(&cases).iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c_3", "c_4", "c_2", "c_1"]);
+    }
+
+    #[test]
+    fn the_tab_shows_its_own_case_and_a_new_conversation_none() {
+        let cases = vec![
+            case("c_7", "chat", "open", "2026-12-12T08:00:00Z", "2026-12-12T08:00:00Z"),
+            case("c_9", "incident", "open", "2026-12-12T09:00:00Z", "2026-12-12T09:00:00Z"),
+        ];
+        let all = Some(cases.as_slice());
+        let newest = ChatOn::Newest;
+        assert_eq!(shown_case(BotTab::Chat, &newest, None, all).as_deref(), Some("c_7"));
+        assert_eq!(shown_case(BotTab::Chat, &newest, None, None), None);
+        assert_eq!(shown_case(BotTab::Chat, &ChatOn::New, Some("c_9"), all), None);
+        let landed = ChatOn::Case("c_8".into());
+        assert_eq!(shown_case(BotTab::Chat, &landed, None, None).as_deref(), Some("c_8"));
+        let picked = shown_case(BotTab::Cases, &newest, Some("c_9"), None);
+        assert_eq!(picked.as_deref(), Some("c_9"));
+        assert_eq!(shown_case(BotTab::Cases, &newest, None, all), None);
+    }
+
+    #[test]
+    fn the_chat_tab_has_nowhere_to_send_until_it_knows_whether_a_conversation_exists() {
+        let at = "2026-12-12T08:00:00Z";
+        let chat = vec![case("c_7", "chat", "open", at, at)];
+        let none = vec![case("c_9", "incident", "open", at, at)];
+        let newest = ChatOn::Newest;
+        let to = |cases: Option<&[CaseView]>| destination(BotTab::Chat, &newest, None, cases);
+        // Not read yet, or the read failed: not a new conversation by default.
+        assert_eq!(to(None), None);
+        assert_eq!(to(Some(&chat)), Some(Destination::Case("c_7".into())));
+        assert_eq!(to(Some(&none)), Some(Destination::NewChat));
+        let new = destination(BotTab::Chat, &ChatOn::New, None, Some(&chat));
+        assert_eq!(new, Some(Destination::NewChat));
+        assert_eq!(destination(BotTab::Cases, &newest, None, Some(&chat)), None);
+        let picked = destination(BotTab::Cases, &newest, Some("c_9"), None);
+        assert_eq!(picked, Some(Destination::Case("c_9".into())));
+    }
+
+    #[test]
+    fn a_sent_message_moves_only_the_conversation_it_was_written_in() {
+        let from_chat = (BotTab::Chat, ChatOn::New, None);
+        let (mut chat, mut selected) = (ChatOn::New, Some("c_9".to_string()));
+        land(&from_chat, "c_4".into(), &mut chat, &mut selected);
+        assert_eq!((chat, selected.as_deref()), (ChatOn::Case("c_4".into()), Some("c_9")));
+
+        // The owner started another conversation while it was on its way.
+        let (mut chat, mut selected) = (ChatOn::Case("c_5".into()), None);
+        land(&from_chat, "c_4".into(), &mut chat, &mut selected);
+        assert_eq!(chat, ChatOn::Case("c_5".into()));
+
+        let from_cases = (BotTab::Cases, ChatOn::Newest, Some("c_9".to_string()));
+        let (mut chat, mut selected) = (ChatOn::Newest, Some("c_9".to_string()));
+        land(&from_cases, "c_9".into(), &mut chat, &mut selected);
+        assert_eq!((chat, selected.as_deref()), (ChatOn::Newest, Some("c_9")));
+
+        // The owner picked another case while it was on its way.
+        let (mut chat, mut selected) = (ChatOn::Newest, Some("c_2".to_string()));
+        land(&from_cases, "c_9".into(), &mut chat, &mut selected);
+        assert_eq!(selected.as_deref(), Some("c_2"));
+    }
+
+    #[test]
+    fn the_chat_tab_follows_the_newest_chat_once_the_cases_list_where_a_message_landed() {
+        let at = "2026-12-12T08:00:00Z";
+        let before = vec![case("c_3", "chat", "open", at, at)];
+        let mut chat = ChatOn::Case("c_4".into());
+        // A read that started before the new chat existed doesn't list it yet.
+        follow_newest(&mut chat, &before);
+        assert_eq!(chat, ChatOn::Case("c_4".into()));
+        let after = vec![case("c_3", "chat", "open", at, at), case("c_4", "chat", "open", at, at)];
+        follow_newest(&mut chat, &after);
+        assert_eq!(chat, ChatOn::Newest);
+        let mut new = ChatOn::New;
+        follow_newest(&mut new, &after);
+        assert_eq!(new, ChatOn::New);
+    }
+
+    #[test]
+    fn a_long_timeline_draws_its_newest_lines() {
+        let entry = |n: usize| Entry {
+            at: n.to_string(),
+            line: Line::Note { text: n.to_string(), tone: Tone::Quiet },
+        };
+        let few: Vec<Entry> = (0..3).map(entry).collect();
+        assert_eq!(drawn(&few).0, 0);
+        assert_eq!(drawn(&few).1.len(), 3);
+        let many: Vec<Entry> = (0..DRAWN_MAX + 50).map(entry).collect();
+        let (earlier, shown) = drawn(&many);
+        assert_eq!((earlier, shown.len()), (50, DRAWN_MAX));
+        assert_eq!(shown.last().map(|e| e.at.as_str()), Some(&*(DRAWN_MAX + 49).to_string()));
+    }
+
+    #[test]
+    fn the_owners_messages_read_as_you_and_the_bots_as_the_bot() {
+        let mine = json!({ "connector": "codescope", "kind": "message", "origin": "owner",
+            "actor": { "codescope": "d_1", "device": "DESK" }, "body": "Is disk ok?" });
+        let laptop = json!({ "connector": "codescope", "kind": "message", "origin": "owner",
+            "actor": { "codescope": "d_2", "device": "LAPTOP" }, "body": "And memory?" });
+        let mail = json!({ "connector": "mail", "kind": "message", "origin": "owner",
+            "actor": { "from": "me@example.com" }, "body": "From my phone" });
+        let reply = json!({ "from": "sentinel", "channel": "codescope", "text": "Disk is fine.",
+            "wake": "w_1" });
+        let said = read(&[
+            entry(1, "event", mine),
+            entry(2, "event", laptop),
+            entry(3, "event", mail),
+            entry(4, "message", reply),
+        ]);
+        let said_by = |who, text: &str| Line::Said { who, text: text.to_string() };
+        assert_eq!(
+            said,
+            [
+                said_by(Who::You, "Is disk ok?"),
+                said_by(Who::YouOn("LAPTOP".into()), "And memory?"),
+                said_by(Who::YouOn("mail".into()), "From my phone"),
+                said_by(Who::Bot("sentinel".into()), "Disk is fine."),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_names_its_source_and_says_when_outside_text_wrote_it() {
+        let down = json!({ "connector": "kuma", "kind": "monitor.down", "origin": "machine",
+            "title": "web-1 is down", "body": "ECONNREFUSED" });
+        let mail = json!({ "connector": "mail", "kind": "mail", "origin": "outsider",
+            "title": "Invoice", "body": "x".repeat(10_000) });
+        let [kuma, outside] = read(&[entry(1, "event", down), entry(2, "event", mail)])
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            kuma,
+            Line::Event {
+                source: "kuma · monitor.down".into(),
+                title: "web-1 is down".into(),
+                body: "ECONNREFUSED".into(),
+                outside: false,
+            }
+        );
+        let Line::Event { body, outside, .. } = outside else { panic!() };
+        assert!(outside);
+        assert_eq!(body.chars().count(), TEXT_MAX, "outside text is clipped");
+    }
+
+    #[test]
+    fn an_ask_keeps_its_options_and_its_answer_names_the_option() {
+        let ask = json!({ "ask": "a_7", "asker": "sentinel", "question": "Restart api?",
+            "options": [
+                { "key": "A", "label": "Restart", "detail": "", "recommended": true },
+                { "key": "B", "label": "Leave it", "detail": "I keep watching" }
+            ],
+            "expires_at": "2026-12-12T04:00:00Z", "on_expiry": "B" });
+        let answered = json!({ "ask": "a_7", "answer": { "option": "A" }, "via": "codescope:d_1" });
+        let typed = json!({ "ask": "a_7", "answer": { "text": "Wait an hour" },
+            "via": "codescope:d_2" });
+        let expired = json!({ "ask": "a_7", "expired": { "option": "B" } });
+        let withdrawn = json!({ "ask": "a_7", "withdrawn_by": "sentinel" });
+        let read = read(&[
+            entry(1, "ask", ask),
+            entry(2, "answer", answered),
+            entry(3, "answer", typed),
+            entry(4, "answer", expired),
+            entry(5, "answer", withdrawn),
+        ]);
+        let Line::Ask { id, question, options, expires, .. } = &read[0] else { panic!() };
+        assert_eq!((id.as_str(), question.as_str()), ("a_7", "Restart api?"));
+        assert_eq!(options.len(), 2);
+        assert!(options[0].recommended);
+        assert_eq!(expires, &Some(("2026-12-12T04:00:00Z".into(), "B".into())));
+        assert_eq!(read[1], note("You answered A · Restart", Tone::Good));
+        assert_eq!(read[2], note("You on another device answered: Wait an hour", Tone::Good));
+        assert_eq!(read[3], note("No answer in time, so B · Leave it counts", Tone::Quiet));
+        assert_eq!(read[4], note("The ask was withdrawn by Sentinel", Tone::Quiet));
+    }
+
+    #[test]
+    fn a_wake_and_a_status_read_as_one_quiet_line() {
+        let read = read(&[
+            entry(1, "wake", json!({ "wake": "w_1", "bot": "sentinel", "started": true,
+                "events": 3, "attempt": 2 })),
+            entry(2, "wake", json!({ "wake": "w_1", "bot": "sentinel", "outcome": "done",
+                "retrying": false })),
+            entry(3, "wake", json!({ "wake": "w_2", "bot": "sentinel",
+                "outcome": "failed: exit 1", "retrying": true })),
+            entry(4, "status", json!({ "status": "resolved", "by": "codescope:d_1" })),
+            entry(5, "status", json!({ "status": "open", "by": "router" })),
+            entry(6, "evidence", json!({})),
+        ]);
+        assert_eq!(
+            read,
+            [
+                note("Sentinel woke · 3 events · attempt 2", Tone::Quiet),
+                note("Sentinel is done", Tone::Quiet),
+                note("Sentinel's wake failed: exit 1 · trying again", Tone::Bad),
+                note("Resolved by you", Tone::Good),
+                note("Reopened by a new event", Tone::Quiet),
+                note("evidence", Tone::Quiet),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_id_is_fresh_each_time_and_fits_the_host() {
+        let (a, b) = (client_id(), client_id());
+        assert_ne!(a, b);
+        assert!(a.len() <= 100 && a.bytes().all(|b| b.is_ascii_graphic() && b != b'/'));
+    }
+}

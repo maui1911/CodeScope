@@ -110,6 +110,7 @@ impl AppShell {
         self.set_show_overview(false, cx);
         self.set_show_control_room(false, cx);
         self.set_show_board(false, cx);
+        self.close_bot_page(cx);
 
         self.diff_request_seq += 1;
         let request_id = self.diff_request_seq;

@@ -36,7 +36,7 @@ use crate::views::{self, AskFilter, CaseFilter};
 use crate::{stream, wakes};
 
 /// The longest message the API takes, in characters.
-pub const MAX_TEXT: usize = 20_000;
+pub const MAX_TEXT: usize = codescope_bots_proto::api::MESSAGE_MAX;
 
 const FEATURES: [&str; 8] = [
     "bots",

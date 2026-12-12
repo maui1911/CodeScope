@@ -1017,8 +1017,8 @@ Phase 0 is built as a stack of pull requests, each on the one before:
 5. The connectors: the generic webhook, and Uptime Kuma with reconcile;
    the bots repo's push webhook as a reason to fetch at once; the hooks'
    own listener on a private address, and each connector's health.
-6. CodeScope: pairing, the Bots sidebar, a bot's Chat and Cases, and
-   the Control room.
+6. CodeScope: pairing with a host (#627), the Bots sidebar and the Control
+   room (#628), a bot's Chat and Cases (#629).
 7. Sentinel.
 
 ### Phase 1 — Hands
