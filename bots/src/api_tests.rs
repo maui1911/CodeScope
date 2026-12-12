@@ -323,6 +323,25 @@ async fn a_conversation_opens_a_chat_case_that_wakes_the_bot() {
 }
 
 #[tokio::test]
+async fn a_bot_works_while_one_of_its_wakes_runs() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    api.chat(&token, "Hello").await;
+    let (_, bots) = api.get("/v1/bots", &token).await;
+    assert_eq!(bots["bots"][0]["working"], false);
+    let (repo, now) = (api.state.repo(), api.state.now());
+    let started = api
+        .state
+        .db
+        .write(move |tx| crate::wakes::start_next(tx, &repo, &|_| true, now))
+        .await
+        .unwrap();
+    assert!(started.is_some());
+    let (_, bots) = api.get("/v1/bots", &token).await;
+    assert_eq!(bots["bots"][0]["working"], true);
+}
+
+#[tokio::test]
 async fn a_message_sent_twice_with_one_client_id_counts_once() {
     let api = Api::new();
     let token = api.token("read,chat").await;

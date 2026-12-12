@@ -96,6 +96,9 @@ pub struct BotView {
     pub purpose: String,
     /// Whether its wakes are paused; running wakes still finish.
     pub paused: bool,
+    /// Whether a wake of it runs now.
+    #[serde(default)]
+    pub working: bool,
     /// Cases that are open or need you.
     pub open_cases: u32,
     /// Of those, the cases with an open ask.

@@ -101,7 +101,7 @@ POST /v1/pair
 | Method and path | Scope | What |
 |---|---|---|
 | `GET /v1/host` | read | name, version, features, backends and their health |
-| `GET /v1/bots` | read | every bot: name, purpose, status, open cases, needs-you count |
+| `GET /v1/bots` | read | every bot: name, purpose, whether it is paused and whether a wake of it runs (`working`), open cases, needs-you count |
 | `GET /v1/bots/{bot}` | read | one bot as the host loaded it (`bot.json` and watches, defaults filled in) and its recent wakes |
 | `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
 | `PUT /v1/bots/{bot}/files/{path}` | approve | save a file; body has the content and the commit it was based on; the host commits and pushes it, or answers 409 when the file moved on |
