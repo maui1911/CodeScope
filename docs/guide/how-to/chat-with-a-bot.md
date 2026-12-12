@@ -20,7 +20,8 @@ bottom and press `Enter` or click *Send*; the message goes on that case and wake
 chat case starts one with your first message.
 
 When the host refuses a message, the box keeps it and says why; press `Enter` to send it again. A
-message sent again after a failure counts once on the host.
+message sent again to the same case after a failure counts once on the host. Until the bot's
+cases are read, *Send* waits: the page doesn't yet know whether a conversation exists.
 
 ## Cases
 
@@ -45,7 +46,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | An answer, a status, a wake | One line each: *You answered A · Restart*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,
-a question at 600.
+a question at 600. A long timeline shows its last 200 entries.
 
 A pairing without `chat` can only read: the box says so, an ask's buttons are dimmed, and *Resolve
 myself* doesn't show. Pair again with `--scopes read,chat` to write.

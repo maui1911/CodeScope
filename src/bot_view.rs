@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::app::AppShell;
-use crate::bot_page::{BotPage, BotTab, ChatOn, Entry, Line, Tone, Who, case_order, lines};
+use crate::bot_page::{BotPage, BotTab, ChatOn, Entry, Line, Tone, Who, case_order, drawn, lines};
 use crate::bots::{LiveHost, now_secs};
 use crate::control_room::{age, badge, chip, column, label, quiet_line};
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
@@ -506,7 +506,12 @@ impl AppShell {
         if entries.is_empty() {
             list = list.child(quiet_line("Nothing on it yet.", theme::ink_dim(theme)));
         }
-        for entry in &entries {
+        let (earlier, entries) = drawn(&entries);
+        if earlier > 0 {
+            let said = format!("{earlier} earlier entries aren't shown.");
+            list = list.child(quiet_line(said, theme::ink_dim(theme)));
+        }
+        for entry in entries {
             list = list.child(self.entry(live, &detail.case, entry, now, theme, cx));
         }
         list
@@ -728,7 +733,9 @@ impl AppShell {
                 caret.typing(&page.focus),
             ));
         let send = button("bot-composer-send", if sending { "Sending…" } else { "Send" }, theme)
-            .when(sending || page.composer.is_empty(), |s| s.opacity(0.45))
+            .when(sending || page.composer.is_empty() || page.destination().is_none(), |s| {
+                s.opacity(0.45)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.send_bot_message(cx)),

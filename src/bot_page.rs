@@ -3,6 +3,7 @@
 //! reads everything from the host: the bot's cases, then the case on show with its timeline.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use codescope_bots_proto::api::{CaseDetail, CaseView, MESSAGE_MAX, TimelineEntry};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus};
@@ -22,6 +23,9 @@ const QUESTION_MAX: usize = 600;
 const LABEL_MAX: usize = 60;
 const DETAIL_MAX: usize = 200;
 const NOTE_MAX: usize = 300;
+/// The newest lines of a timeline drawn; a long-lived case draws its last ones, not every one
+/// on every frame.
+const DRAWN_MAX: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BotTab {
@@ -40,16 +44,31 @@ pub(crate) enum ChatOn {
     Case(String),
 }
 
-/// A message on its way, kept with its id until the host took it, so sending it again after a
-/// failure changes nothing on the host.
+/// Where the composer's message goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Destination {
+    /// On this case.
+    Case(String),
+    /// It opens a new chat case.
+    NewChat,
+}
+
+/// A message on its way, kept with its id until the host took it, so sending it again to the
+/// same place after a failure changes nothing on the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sending {
     pub client_id: String,
     pub text: String,
+    pub to: Destination,
     pub done: bool,
 }
 
+/// Tells each opened page from those before it, so a request's answer only lands on its own.
+static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct BotPage {
+    /// This page's own number; an answer to a request of a page since closed carries another.
+    pub generation: u64,
     /// This device's id on the host, which names the host across follows.
     pub device: String,
     pub bot: String,
@@ -76,9 +95,10 @@ pub(crate) struct BotPage {
 }
 
 impl BotPage {
-    /// The host and the bot, which tell an answer for this page from one for a page since left.
-    pub fn key(&self) -> (String, String) {
-        (self.device.clone(), self.bot.clone())
+    /// Where a message written now goes; `None` until that is known, which on the Chat tab
+    /// takes a read of the cases.
+    pub fn destination(&self) -> Option<Destination> {
+        destination(self.tab, &self.chat, self.selected.as_deref(), self.cases.as_deref())
     }
 
     /// On the Cases tab with none picked, pick the first of the list; whether it did.
@@ -114,6 +134,39 @@ fn shown_case(
         (BotTab::Chat, ChatOn::New) => None,
         (BotTab::Chat, ChatOn::Case(case)) => Some(case.clone()),
         (BotTab::Chat, ChatOn::Newest) => newest_chat(cases?).map(|case| case.id.clone()),
+    }
+}
+
+fn destination(
+    tab: BotTab,
+    chat: &ChatOn,
+    selected: Option<&str>,
+    cases: Option<&[CaseView]>,
+) -> Option<Destination> {
+    match (tab, chat) {
+        (BotTab::Cases, _) => selected.map(|case| Destination::Case(case.to_string())),
+        (BotTab::Chat, ChatOn::New) => Some(Destination::NewChat),
+        (BotTab::Chat, ChatOn::Case(case)) => Some(Destination::Case(case.clone())),
+        (BotTab::Chat, ChatOn::Newest) => Some(match newest_chat(cases?) {
+            Some(case) => Destination::Case(case.id.clone()),
+            None => Destination::NewChat,
+        }),
+    }
+}
+
+/// After a message sent from `from` (the tab, the Chat tab's conversation and the Cases tab's
+/// pick then) landed on `case`, the conversation it was written in follows it there; one the
+/// owner left since stays where the owner put it.
+fn land(
+    from: &(BotTab, ChatOn, Option<String>),
+    case: String,
+    chat: &mut ChatOn,
+    selected: &mut Option<String>,
+) {
+    match from {
+        (BotTab::Chat, was, _) if chat == was => *chat = ChatOn::Case(case),
+        (BotTab::Cases, _, was) if selected == was => *selected = Some(case),
+        _ => {}
     }
 }
 
@@ -207,6 +260,12 @@ fn option_line(options: Option<&Vec<AskOption>>, key: &str) -> String {
         Some(option) => format!("{key} · {}", option.label),
         None => key.to_string(),
     }
+}
+
+/// The newest of `entries` to draw, with how many earlier ones are left out.
+pub(crate) fn drawn(entries: &[Entry]) -> (usize, &[Entry]) {
+    let earlier = entries.len().saturating_sub(DRAWN_MAX);
+    (earlier, &entries[earlier..])
 }
 
 /// The lines of a timeline, oldest first. `device` is this CodeScope's id on the host, so its
@@ -361,6 +420,7 @@ impl AppShell {
         let same = self.bot_page.as_ref().is_some_and(|p| p.device == device && p.bot == bot);
         if !same {
             self.bot_page = Some(BotPage {
+                generation: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
                 device,
                 bot,
                 tab: BotTab::Chat,
@@ -453,22 +513,16 @@ impl AppShell {
             return;
         }
         page.reading = true;
-        let (device, bot) = (page.device.clone(), page.bot.clone());
-        let asked = page.shown();
-        let chat = page.chat.clone();
-        let tab = page.tab;
-        let of = bot.clone();
+        let generation = page.generation;
+        let bot = page.bot.clone();
+        let (tab, chat, selected) = (page.tab, page.chat.clone(), page.selected.clone());
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
-                    let cases = bot_hosts::cases(&host, VERSION, &of)?;
-                    let shown = match (tab, &chat, asked) {
-                        (_, _, Some(case)) => Some(case),
-                        (BotTab::Chat, ChatOn::Newest, None) => {
-                            newest_chat(&cases).map(|case| case.id.clone())
-                        }
-                        _ => None,
-                    };
+                    let cases = bot_hosts::cases(&host, VERSION, &bot)?;
+                    // The case on show as the cases just read have it: a chat newer than the
+                    // last read is the one the Chat tab shows now.
+                    let shown = shown_case(tab, &chat, selected.as_deref(), Some(&cases));
                     let detail = match shown {
                         Some(case) => Some(bot_hosts::case(&host, VERSION, &case)?),
                         None => None,
@@ -476,19 +530,19 @@ impl AppShell {
                     Ok::<_, HostError>((cases, detail))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.take_bot_page((&device, &bot), read, cx));
+            let _ = this.update(cx, |this, cx| this.take_bot_page(generation, read, cx));
         })
         .detach();
     }
 
     fn take_bot_page(
         &mut self,
-        (device, bot): (&str, &str),
+        generation: u64,
         read: Result<(Vec<CaseView>, Option<CaseDetail>), HostError>,
         cx: &mut Context<Self>,
     ) {
         let page = self.bot_page.as_mut();
-        let Some(page) = page.filter(|page| page.device == device && page.bot == bot) else {
+        let Some(page) = page.filter(|page| page.generation == generation) else {
             return;
         };
         page.reading = false;
@@ -506,6 +560,11 @@ impl AppShell {
                         page.scroll.scroll_to_bottom();
                     }
                     page.detail = Some(detail);
+                }
+                // The tab, the pick or the list moved on while this read ran.
+                let read = page.detail.as_ref().map(|detail| detail.case.id.clone());
+                if page.shown().is_some_and(|shown| read.as_ref() != Some(&shown)) {
+                    page.read_again = true;
                 }
                 page.error = None;
             }
@@ -547,42 +606,54 @@ impl AppShell {
         if typed.is_empty() || page.sending.as_ref().is_some_and(|s| !s.done) {
             return;
         }
+        // Until the cases are read, the Chat tab doesn't know whether a conversation exists.
+        let Some(to) = page.destination() else {
+            return;
+        };
         if typed.chars().count() > MESSAGE_MAX {
             page.send_error = Some(format!("A message is at most {MESSAGE_MAX} characters."));
             cx.notify();
             return;
         }
         let client_id = match &page.sending {
-            Some(sending) if sending.text == typed => sending.client_id.clone(),
+            Some(sending) if sending.text == typed && sending.to == to => sending.client_id.clone(),
             _ => client_id(),
         };
-        let sending = Sending { client_id: client_id.clone(), text: typed.clone(), done: false };
+        let sending = Sending {
+            client_id: client_id.clone(),
+            text: typed.clone(),
+            to: to.clone(),
+            done: false,
+        };
         page.sending = Some(sending);
         page.send_error = None;
-        let (key, case) = (page.key(), page.shown());
+        let generation = page.generation;
+        let from = (page.tab, page.chat.clone(), page.selected.clone());
         let bot = page.bot.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let posted = cx
                 .background_spawn(async move {
-                    match case {
-                        Some(case) => bot_hosts::write(&host, VERSION, &case, &typed, &client_id),
-                        None => bot_hosts::start_chat(&host, VERSION, &bot, &typed, &client_id),
+                    match to {
+                        Destination::Case(case) => {
+                            bot_hosts::write(&host, VERSION, &case, &typed, &client_id)
+                        }
+                        Destination::NewChat => {
+                            bot_hosts::start_chat(&host, VERSION, &bot, &typed, &client_id)
+                        }
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(page) = this.bot_page.as_mut().filter(|page| page.key() == key) else {
+                let page = this.bot_page.as_mut();
+                let Some(page) = page.filter(|page| page.generation == generation) else {
                     return;
                 };
                 match posted {
                     Ok(posted) => {
                         page.sending = None;
                         page.composer.set_text("");
-                        match page.tab {
-                            BotTab::Chat => page.chat = ChatOn::Case(posted.case),
-                            BotTab::Cases => page.selected = Some(posted.case),
-                        }
+                        land(&from, posted.case, &mut page.chat, &mut page.selected);
                     }
                     Err(why) => {
                         if let Some(sending) = page.sending.as_mut() {
@@ -611,14 +682,15 @@ impl AppShell {
         };
         page.moving = true;
         page.send_error = None;
-        let key = page.key();
+        let generation = page.generation;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let moved =
                 cx.background_spawn(async move { bot_hosts::move_case(&host, VERSION, &case, to) })
                     .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(page) = this.bot_page.as_mut().filter(|page| page.key() == key) else {
+                let page = this.bot_page.as_mut();
+                let Some(page) = page.filter(|page| page.generation == generation) else {
                     return;
                 };
                 page.moving = false;
@@ -705,6 +777,62 @@ mod tests {
         let picked = shown_case(BotTab::Cases, &newest, Some("c_9"), None);
         assert_eq!(picked.as_deref(), Some("c_9"));
         assert_eq!(shown_case(BotTab::Cases, &newest, None, all), None);
+    }
+
+    #[test]
+    fn the_chat_tab_has_nowhere_to_send_until_it_knows_whether_a_conversation_exists() {
+        let at = "2026-12-12T08:00:00Z";
+        let chat = vec![case("c_7", "chat", "open", at, at)];
+        let none = vec![case("c_9", "incident", "open", at, at)];
+        let newest = ChatOn::Newest;
+        let to = |cases: Option<&[CaseView]>| destination(BotTab::Chat, &newest, None, cases);
+        // Not read yet, or the read failed: not a new conversation by default.
+        assert_eq!(to(None), None);
+        assert_eq!(to(Some(&chat)), Some(Destination::Case("c_7".into())));
+        assert_eq!(to(Some(&none)), Some(Destination::NewChat));
+        let new = destination(BotTab::Chat, &ChatOn::New, None, Some(&chat));
+        assert_eq!(new, Some(Destination::NewChat));
+        assert_eq!(destination(BotTab::Cases, &newest, None, Some(&chat)), None);
+        let picked = destination(BotTab::Cases, &newest, Some("c_9"), None);
+        assert_eq!(picked, Some(Destination::Case("c_9".into())));
+    }
+
+    #[test]
+    fn a_sent_message_moves_only_the_conversation_it_was_written_in() {
+        let from_chat = (BotTab::Chat, ChatOn::New, None);
+        let (mut chat, mut selected) = (ChatOn::New, Some("c_9".to_string()));
+        land(&from_chat, "c_4".into(), &mut chat, &mut selected);
+        assert_eq!((chat, selected.as_deref()), (ChatOn::Case("c_4".into()), Some("c_9")));
+
+        // The owner started another conversation while it was on its way.
+        let (mut chat, mut selected) = (ChatOn::Case("c_5".into()), None);
+        land(&from_chat, "c_4".into(), &mut chat, &mut selected);
+        assert_eq!(chat, ChatOn::Case("c_5".into()));
+
+        let from_cases = (BotTab::Cases, ChatOn::Newest, Some("c_9".to_string()));
+        let (mut chat, mut selected) = (ChatOn::Newest, Some("c_9".to_string()));
+        land(&from_cases, "c_9".into(), &mut chat, &mut selected);
+        assert_eq!((chat, selected.as_deref()), (ChatOn::Newest, Some("c_9")));
+
+        // The owner picked another case while it was on its way.
+        let (mut chat, mut selected) = (ChatOn::Newest, Some("c_2".to_string()));
+        land(&from_cases, "c_9".into(), &mut chat, &mut selected);
+        assert_eq!(selected.as_deref(), Some("c_2"));
+    }
+
+    #[test]
+    fn a_long_timeline_draws_its_newest_lines() {
+        let entry = |n: usize| Entry {
+            at: n.to_string(),
+            line: Line::Note { text: n.to_string(), tone: Tone::Quiet },
+        };
+        let few: Vec<Entry> = (0..3).map(entry).collect();
+        assert_eq!(drawn(&few).0, 0);
+        assert_eq!(drawn(&few).1.len(), 3);
+        let many: Vec<Entry> = (0..DRAWN_MAX + 50).map(entry).collect();
+        let (earlier, shown) = drawn(&many);
+        assert_eq!((earlier, shown.len()), (50, DRAWN_MAX));
+        assert_eq!(shown.last().map(|e| e.at.as_str()), Some(&*(DRAWN_MAX + 49).to_string()));
     }
 
     #[test]
