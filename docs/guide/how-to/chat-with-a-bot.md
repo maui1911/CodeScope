@@ -42,6 +42,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | Your message | A bubble on the right, *You*, or *You · <device>* when you wrote it from another device or channel. |
 | The bot's message | A bubble on the left with the bot's name. |
 | An event | A card with its source, such as *kuma · monitor.down*, its title and its text. *OUTSIDE TEXT* marks text someone outside wrote, such as a customer's mail. |
+| Evidence | A card for a read command the bot cited: *EVIDENCE*, the read's name, the command it ran and the first 40 lines of what it returned, as the host recorded it, not as the bot retells it. *FAILED* marks a read that failed. The bot's message after it says what it concluded. |
 | An ask | A card with the question and its options. While it is open, its buttons answer it as in the [Control room](watch-your-bots.md#answer-an-ask), and a line says which option counts when no answer comes in time. |
 | An answer, a status, a wake | One line each: *You answered A · Restart*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
 

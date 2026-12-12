@@ -635,7 +635,7 @@ The bot works with two kinds of tools:
 
 | Tool | What it does |
 |---|---|
-| `reply` | write to the owner: on the case's timeline in CodeScope, and on the channel the owner's message came in on. Never to someone outside. A final message does the same; `NO_REPLY` stays quiet |
+| `reply` | write to the owner: on the case's timeline in CodeScope, and on the channel the owner's message came in on. Never to someone outside. `cites` names the read commands it rests on, and the host puts what each returned on the case as evidence; on an incident, a reply after reads must cite. A final message does the same; `NO_REPLY` stays quiet |
 | `case_update` | set the case's title, status, summary; link things. *Resolved* needs evidence (§5.9) |
 | `ask` | put a question with options to the owner; ends the wake |
 | `withdraw` | take back an open ask that events overtook |

@@ -157,6 +157,16 @@ impl Policy {
         self.refuse_command(lead)
     }
 
+    /// The read template a Bash call of `input` runs, when the policy allows it.
+    pub fn read_of(&self, input: &Value) -> Option<&str> {
+        if self.bash(input) != Decision::Allow {
+            return None;
+        }
+        let argv = reads::split(text(input, "command")?).ok()?;
+        let template = self.reads.iter().find(|t| t.check(&argv, &self.reach).is_ok())?;
+        Some(template.id.as_str())
+    }
+
     fn refuse_command(&self, lead: String) -> Decision {
         let offered = if self.reads.is_empty() {
             "You have no read commands.".to_string()
@@ -283,6 +293,18 @@ mod tests {
         let repo = Repo::load(dir.path()).unwrap();
         let secrets: Vec<String> = secrets.iter().map(|s| s.to_string()).collect();
         Policy::new(&repo.bots["sentinel"], &repo, &secrets)
+    }
+
+    #[test]
+    fn an_allowed_command_names_its_read_and_a_refused_one_none() {
+        let policy = policy();
+        let read = |command: &str| policy.read_of(&json!({ "command": command })).map(String::from);
+        assert_eq!(read("ssh web-1 docker ps").as_deref(), Some("docker-ps"));
+        let logs = read("ssh web-1 docker logs --tail 50 api");
+        assert_eq!(logs.as_deref(), Some("docker-logs"));
+        assert_eq!(read("ssh web-1 reboot"), None);
+        assert_eq!(read("ssh db-1 docker ps"), None);
+        assert_eq!(policy.read_of(&json!({ "command": 7 })), None);
     }
 
     fn bash(command: &str) -> Decision {

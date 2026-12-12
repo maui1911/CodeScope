@@ -209,6 +209,15 @@ pub enum Said {
         /// The tool.
         name: String,
     },
+    /// What a tool call returned, as the CLI hands it back to the model.
+    Returned {
+        /// The call's `tool_use_id`.
+        id: String,
+        /// Its text; the text blocks of an array, one per line.
+        text: String,
+        /// Whether the call failed.
+        failed: bool,
+    },
     /// The CLI retries a failed API request; `category` is its kind of failure.
     Retrying {
         /// `rate_limit`, `authentication_failed`, …
@@ -283,6 +292,28 @@ pub fn parse(line: &str) -> Vec<Said> {
                     name: block["name"].as_str()?.to_string(),
                 }),
                 _ => None,
+            })
+            .collect(),
+        (Some("user"), _) => value["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| {
+                let text = match &block["content"] {
+                    Value::String(text) => text.clone(),
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                Some(Said::Returned {
+                    id: block["tool_use_id"].as_str()?.to_string(),
+                    text,
+                    failed: block["is_error"].as_bool().unwrap_or(false),
+                })
             })
             .collect(),
         (Some("result"), subtype) => vec![Said::Result(Ending {
@@ -419,6 +450,28 @@ mod tests {
                 cost: Some(0.12),
                 turns: Some(4),
             })]
+        );
+        let returned = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1", "content": "Mem: 512" },
+            { "type": "tool_result", "tool_use_id": "toolu_2", "is_error": true,
+              "content": [{ "type": "text", "text": "no such" },
+                          { "type": "text", "text": "host" }] },
+            { "type": "text", "text": "not a result" },
+        ] } });
+        assert_eq!(
+            parse(&returned.to_string()),
+            [
+                Said::Returned {
+                    id: "toolu_1".into(),
+                    text: "Mem: 512".into(),
+                    failed: false
+                },
+                Said::Returned {
+                    id: "toolu_2".into(),
+                    text: "no such\nhost".into(),
+                    failed: true
+                }
+            ]
         );
         assert!(parse("not json").is_empty());
         assert!(parse(r#"{"type":"user"}"#).is_empty());

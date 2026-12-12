@@ -244,7 +244,7 @@ A timeline entry is one of:
 |---|---|
 | `event` | the connector event, with the host's heading (who, how verified), and its `body`, `actor` and `occurred_at`. A message from the owner is an event from their channel |
 | `message` | text from the bot or the owner, with the channel it came through. A client shows a bot's text without fetching anything it names: no images, no link previews |
-| `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured |
+| `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured. A read a bot cited: `read` (its template in `reads.json`), `command`, `ran_at`, `output` (the host's secrets as `[secret]`, cut to 16 000 characters), `clipped`, `failed` (the read itself failed) and `wake` |
 | `ask` | question, options, advice, `expires_at` and `on_expiry`, the proposal if any, and who asked: the bot or the host |
 | `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
 | `status` | the case resolved or reopened, and by whom |

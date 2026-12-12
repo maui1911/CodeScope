@@ -328,6 +328,16 @@ like a secret; in what comes back on a later wake (a title, a summary, a
 question), no heading and no fence either, also inside a quote or a
 list.
 
+A `reply` cites the reads it rests on in `cites`, at most ten, each as the
+command the bot ran. The host knows a read by the hook's decision that let
+it run, which keeps the call's id, its read template and the command, and
+takes its output from the stream's tool result for that id. A cited read
+goes on the case as an `evidence` entry once, when both are in: a cite
+that comes before the output waits for it. A cite of a command that ran
+on no read of the case refuses the whole reply. On an incident, a reply
+in a wake that made reads must cite at least one, so a diagnosis never
+reaches the owner without what it rests on.
+
 A bot has one open ask on a case at a time and three asks a wake, and an
 ask expires after ten minutes at the soonest. Three of a bot's asks may
 expire on one case; after that it asks without an expiry, so a bot
@@ -353,7 +363,7 @@ that it may or may not have taken effect.
 |---|---|
 | `system` / `init` | checks `mcp_servers`; on a first wake, records the session |
 | `assistant` text | ends a run of retries; streaming it to CodeScope as `wake.delta` comes with the CodeScope screens (README §9) |
-| `assistant` tool use, `user` tool result | logs every call and its outcome on the wake; reads go to the case as evidence when the bot cites them |
+| `assistant` tool use, `user` tool result | logs every call and its outcome on the wake; keeps what each read returned, redacted and cut to 16 000 characters, for the evidence the bot cites |
 | `system` / `api_retry` | `rate_limit` is throttling to wait out, not a plan window; `authentication_failed` means signed out |
 | `result` | ends the wake: `subtype` `success` or one of `error_max_turns`, `error_max_budget_usd`, `error_during_execution`; `session_id`, `total_cost_usd`, `usage`, `num_turns`, `stop_reason`. The host reads the cost and the turns; the usage governor keeps them (Phase 1) |
 

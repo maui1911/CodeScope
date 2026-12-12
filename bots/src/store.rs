@@ -169,6 +169,25 @@ CREATE INDEX memory_pending_by_bot ON memory_pending (bot, status);
     r#"
 ALTER TABLE case_events ADD COLUMN watch TEXT;
 "#,
+    r#"
+CREATE TABLE reads (
+    id         INTEGER PRIMARY KEY,
+    wake_id    INTEGER NOT NULL REFERENCES wakes (id),
+    case_id    INTEGER NOT NULL REFERENCES cases (id),
+    call_id    TEXT NOT NULL,
+    read       TEXT NOT NULL,
+    command    TEXT NOT NULL,
+    argv       TEXT NOT NULL,
+    ran_at     INTEGER NOT NULL,
+    output     TEXT,
+    clipped    INTEGER NOT NULL DEFAULT 0,
+    failed     INTEGER NOT NULL DEFAULT 0,
+    cited_at   INTEGER,
+    evidence   INTEGER REFERENCES timeline (id),
+    UNIQUE (wake_id, call_id)
+);
+CREATE INDEX reads_by_case ON reads (case_id, argv);
+"#,
 ];
 
 /// The host's open database.

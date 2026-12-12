@@ -3,7 +3,7 @@
 //! `docs/bots/agent-backends.md` §2.4.
 
 use anyhow::Result;
-use codescope_bots_proto::{AskOption, AskStatus, CaseStatus};
+use codescope_bots_proto::{AskOption, AskStatus, CaseKind, CaseStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
 use crate::config::Repo;
+use crate::evidence;
 use crate::git::Git;
 use crate::memory::{self, Outcome};
 use crate::reads::clip;
@@ -79,7 +80,12 @@ pub fn catalog() -> Value {
                 "properties": {
                     "text": { "type": "string", "maxLength": REPLY_MAX,
                               "description": "What you tell the owner. Markdown is fine; \
-                                  links stay text." }
+                                  links stay text." },
+                    "cites": { "type": "array", "maxItems": evidence::CITES_MAX,
+                               "items": { "type": "string" },
+                               "description": "The read commands your reply rests on, each as \
+                                   you ran it. The host puts what each returned on the case as \
+                                   evidence. On an incident, a reply after reads must cite." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -275,12 +281,42 @@ fn held_case(conn: &Connection, caller: Caller, resolved_too: bool) -> Result<Ch
 #[serde(deny_unknown_fields)]
 struct Reply {
     text: String,
+    #[serde(default)]
+    cites: Vec<String>,
 }
 
 fn reply(conn: &Connection, caller: Caller, arguments: &Value, now: Millis) -> Result<ToolResult> {
     let args: Reply = checked!(parse("reply", arguments));
     checked!(written::message(&args.text, "The reply", REPLY_MAX).map_err(refusal));
-    checked!(held_case(conn, caller, true)?);
+    let case = checked!(held_case(conn, caller, true)?);
+    if args.cites.len() > evidence::CITES_MAX {
+        return Ok(refusal(format!(
+            "A reply cites {} reads at most",
+            evidence::CITES_MAX
+        )));
+    }
+    // An incident's findings rest on what was read: after reading, a reply says on which.
+    if args.cites.is_empty()
+        && case.kind == CaseKind::Incident
+        && evidence::made(conn, caller.wake)? > 0
+    {
+        return Ok(refusal(
+            "On an incident, a reply after your reads cites the ones it rests on: put each \
+             command, as you ran it, in cites. The host puts what it returned on the case as \
+             evidence"
+                .into(),
+        ));
+    }
+    let cited = match evidence::find(conn, caller.case, &args.cites)? {
+        Ok(cited) => cited,
+        Err(command) => {
+            return Ok(refusal(format!(
+                "{:?} is not a read command run on this case, so it cannot be cited",
+                clip(&command, 200)
+            )));
+        }
+    };
+    evidence::cite(conn, &cited, now)?;
     cases::timeline(
         conn,
         caller.case,
@@ -835,6 +871,42 @@ pub(crate) mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["call"], "toolu_1");
         assert_eq!(calls[0]["done"], true);
+    }
+
+    #[test]
+    fn an_incident_reply_after_reads_cites_them_and_they_go_on_the_case_as_evidence() {
+        let f = Fixture::new();
+        let conn = f.store.conn();
+        let evidence = "SELECT COUNT(*) FROM timeline WHERE case_id = ?1 AND kind = 'evidence'";
+        // Before any read, a reply needs no cite.
+        let early = f.call("reply", json!({ "text": "Looking." }), "toolu_1");
+        assert!(!early.is_error, "{}", early.text);
+        evidence::ran(conn, f.wake, f.case, "toolu_2", "docker-ps", "docker ps", 4_000).unwrap();
+        evidence::returned(conn, f.wake, "toolu_2", "api Restarting", false, 4_100).unwrap();
+
+        let bare = f.call("reply", json!({ "text": "It is an OOM loop." }), "toolu_3");
+        assert!(bare.is_error && bare.text.contains("cites"), "{}", bare.text);
+        let unknown = json!({ "text": "It is an OOM loop.", "cites": ["docker ps", "rm -rf /"] });
+        let refused = f.call("reply", unknown, "toolu_4");
+        assert!(refused.is_error && refused.text.contains("rm -rf /"), "{}", refused.text);
+        assert_eq!((f.count(MESSAGES), f.count(evidence)), (1, 0));
+
+        let cited = json!({ "text": "It is an OOM loop.", "cites": ["docker  ps"] });
+        let sent = f.call("reply", cited, "toolu_5");
+        assert!(!sent.is_error, "{}", sent.text);
+        assert_eq!((f.count(MESSAGES), f.count(evidence)), (2, 1));
+        // The evidence comes before the reply that rests on it.
+        let kinds: Vec<String> = conn
+            .prepare("SELECT kind FROM timeline WHERE case_id = ?1 ORDER BY id DESC LIMIT 2")
+            .unwrap()
+            .query_map([f.case], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kinds, ["message", "evidence"]);
+        let again = json!({ "text": "Still the same.", "cites": ["docker ps"] });
+        assert!(!f.call("reply", again, "toolu_6").is_error);
+        assert_eq!(f.count(evidence), 1);
     }
 
     #[test]
