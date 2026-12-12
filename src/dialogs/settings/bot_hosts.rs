@@ -202,7 +202,7 @@ impl AppShell {
             )
             .children(unreadable)
             .children(rows)
-            .children(state.hosts.hosts.is_empty().then(|| {
+            .children((state.hosts.hosts.is_empty() && state.error.is_none()).then(|| {
                 note(
                     "No bot hosts yet. Run codescope-bots ctl pair on a host, then add it here \
                      with the code it prints."

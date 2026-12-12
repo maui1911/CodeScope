@@ -31,9 +31,21 @@ pub(crate) struct BotHostsState {
 
 impl BotHostsState {
     pub fn load(paths: &AppPaths) -> Self {
+        let mut state = Self::default();
+        state.read(paths);
+        state
+    }
+
+    fn read(&mut self, paths: &AppPaths) {
         match BotHosts::load_from(&paths.bot_hosts_file()) {
-            Ok(hosts) => Self { hosts, ..Self::default() },
-            Err(err) => Self { error: Some(format!("{err:#}")), ..Self::default() },
+            Ok(hosts) => {
+                self.hosts = hosts;
+                self.error = None;
+            }
+            Err(err) => {
+                self.hosts = BotHosts::default();
+                self.error = Some(format!("{err:#}"));
+            }
         }
     }
 }
@@ -48,6 +60,13 @@ pub(crate) fn device_name(paths: &AppPaths) -> String {
 }
 
 impl AppShell {
+    /// Read `bot_hosts.json` again, so a file fixed by hand shows, and check every host in it.
+    pub(crate) fn reload_bot_hosts(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths_ref().clone();
+        self.bot_hosts.read(&paths);
+        self.check_bot_hosts(cx);
+    }
+
     /// Ask every paired host who it is, which also tells whether its token still works.
     pub(crate) fn check_bot_hosts(&mut self, cx: &mut Context<Self>) {
         let hosts = self.bot_hosts.hosts.hosts.clone();
@@ -56,7 +75,7 @@ impl AppShell {
         }
     }
 
-    pub(crate) fn check_bot_host(&mut self, host: BotHost, cx: &mut Context<Self>) {
+    fn check_bot_host(&mut self, host: BotHost, cx: &mut Context<Self>) {
         let device = host.device_id.clone();
         self.bot_hosts.next_check += 1;
         let number = self.bot_hosts.next_check;
@@ -84,7 +103,7 @@ impl AppShell {
     }
 
     /// Keep a new pairing in `bot_hosts.json`, in the place of `replaces` when *Pair again*
-    /// started it, and check it.
+    /// started it, and check every host the file holds.
     pub(crate) fn keep_bot_host(
         &mut self,
         host: BotHost,
@@ -92,11 +111,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let path = self.paths_ref().bot_hosts_file();
-        let saved = BotHosts::update(&path, |hosts| hosts.add(host.clone(), replaces))
+        let saved = BotHosts::update(&path, |hosts| hosts.add(host, replaces))
             .map_err(|err| format!("The pairing worked, but CodeScope couldn't keep it: {err:#}"))?;
         self.bot_hosts.hosts = saved;
         self.bot_hosts.error = None;
-        self.check_bot_host(host, cx);
+        self.check_bot_hosts(cx);
         Ok(())
     }
 
