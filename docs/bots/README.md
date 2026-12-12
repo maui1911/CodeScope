@@ -22,6 +22,7 @@ bot.
 | [connectors.md](connectors.md) | the connector protocol, and every connector in the first catalog |
 | [host-api.md](host-api.md) | the API between CodeScope and the bot host, and the host's data model |
 | [agent-backends.md](agent-backends.md) | how the host runs Claude Code and Codex on a subscription |
+| [install-a-host.md](install-a-host.md) | running a host on Linux with Sentinel, from the example bots repo |
 | [`../design/html/CodeScope - Bots.html`](../design/html/CodeScope%20-%20Bots.html) | mockup: one bot, one outage, one decision |
 | [`../design/html/CodeScope - Bots Control Room.html`](../design/html/CodeScope%20-%20Bots%20Control%20Room.html) | mockup: every bot, everything that needs you |
 
@@ -1024,7 +1025,9 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    own listener on a private address, and each connector's health.
 6. CodeScope: pairing with a host (#627), the Bots sidebar and the Control
    room (#628), a bot's Chat and Cases (#629).
-7. Sentinel.
+7. Sentinel: the evidence its replies cite (#632), the read commands and skills its
+   wakes are told (#634), and the example bots repo with the servers' `bot-read`
+   and [how to install a host](install-a-host.md) (#635).
 
 ### Phase 1 — Hands
 

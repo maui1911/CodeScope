@@ -1,0 +1,12 @@
+{
+  "name": "Sentinel",
+  "purpose": "Watches uptime, finds out why something broke, proposes the fix.",
+  "backend": { "agent": "claude", "fallback": "claude-api", "effort": "high" },
+  "sandbox": { "kind": "container" },
+  "reach": { "ssh": ["web-*"], "http": ["*.example.com"],
+             "reads": ["docker-ps", "docker-logs", "kernel-oom", "free", "df", "http-get", "search"] },
+  "actions": [],
+  "priority": "urgent",
+  "budgets": { "wake_minutes": 15, "wakes_per_hour": 12, "parallel_wakes": 1,
+               "turns": 40 }
+}

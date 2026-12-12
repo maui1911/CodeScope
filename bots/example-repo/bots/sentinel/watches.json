@@ -1,0 +1,11 @@
+[
+  { "id": "monitor-down", "on": { "connector": "kuma", "kind": "monitor.down" },
+    "case": "open", "priority": "urgent",
+    "prompt": "A monitor went down. Diagnose read-only, report with evidence, propose a fix only if it is safe." },
+  { "id": "monitor-up", "on": { "connector": "kuma", "kind": "monitor.up" },
+    "case": "attach",
+    "prompt": "The monitor is back. Check it holds, then ask to resolve the case with a two-line summary." },
+  { "id": "cert-expiring", "on": { "connector": "kuma", "kind": "monitor.cert_expiring" },
+    "case": "open", "priority": "normal",
+    "prompt": "A certificate expires soon. Find out what serves it and how it is renewed, and say what to do." }
+]

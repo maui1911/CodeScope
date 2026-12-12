@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""bot-read: the forced command of a server's bot-reader account.
+
+sshd runs it for every command a bot's wake sends, with the command in
+SSH_ORIGINAL_COMMAND. It runs that command, with execve and no shell, only
+when it fits the remote half of an `ssh {host} ...` template in its own copy
+of the host's reads.json, and refuses everything else. See
+docs/bots/security.md §5: the hook's templates and this wrapper are two
+independent locks on the same door.
+
+In ~bot-reader/.ssh/authorized_keys:
+
+    restrict,command="/usr/local/bin/bot-read" ssh-ed25519 AAAA... bot-reader
+
+The templates are read from /etc/bot-read/reads.json, or from the path given
+as the one argument (the forced command's, never the client's).
+"""
+
+import json
+import os
+import re
+import sys
+
+READS = "/etc/bot-read/reads.json"
+MAX_LINES = 1000
+COMMAND_MAX = 4096
+
+# The slots a remote half may hold, each as the host checks it (bots/src/reads.rs). A slot
+# the host fills with something a server should not take as one word (url, path, pattern)
+# fits no remote word, so a template that puts one there is never run.
+SLOTS = {
+    "container": lambda w: len(w) <= 128 and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", w),
+    "lines": lambda w: re.fullmatch(r"[0-9]+", w) and 1 <= int(w) <= MAX_LINES,
+    "unit": lambda w: len(w) <= 256 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._:-]*", w),
+}
+SLOT = re.compile(r"\{([a-z]+)\}")
+
+
+def refuse(why):
+    print(f"bot-read: refused: {why}", file=sys.stderr)
+    sys.exit(126)
+
+
+def remote_halves(path):
+    """The remote half of each `ssh {host} ...` template in reads.json, by id."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            templates = json.load(file)
+    except (OSError, ValueError) as error:
+        refuse(f"cannot read {path}: {error}")
+    if not isinstance(templates, list):
+        refuse(f"{path} is not a list of templates")
+    halves = []
+    for template in templates:
+        argv = template.get("argv") if isinstance(template, dict) else None
+        if not isinstance(argv, list) or not all(isinstance(w, str) for w in argv):
+            refuse(f"{path} holds a template without an argv of words")
+        if len(argv) >= 3 and argv[0] == "ssh" and argv[1] == "{host}":
+            halves.append((template.get("id", "?"), argv[2:]))
+    return halves
+
+
+def fits(words, half):
+    if len(words) != len(half):
+        return False
+    for word, part in zip(words, half):
+        slot = SLOT.fullmatch(part)
+        if slot is None:
+            if word != part:
+                return False
+        elif slot.group(1) not in SLOTS or not SLOTS[slot.group(1)](word):
+            return False
+    return True
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) == 2 else READS
+    command = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if command is None:
+        refuse("no command; this account runs read commands only")
+    if len(command) > COMMAND_MAX:
+        refuse("the command is too long")
+    # The ssh client joins its words with one space, and a template's words hold none, so
+    # the command is split on single spaces and nothing else: no quote, no escape, no glob.
+    if not command or command != command.strip(" ") or "  " in command:
+        refuse("the command is not words joined by single spaces")
+    if any((ord(c) < 0x21 and c != " ") or ord(c) == 0x7F for c in command):
+        refuse("the command holds a control character")
+    words = command.split(" ")
+    for read, half in remote_halves(path):
+        if fits(words, half):
+            try:
+                os.execvp(words[0], words)
+            except OSError as error:
+                refuse(f"{read}: cannot run {words[0]}: {error}")
+    refuse(f"{command[:200]!r} fits no read command")
+
+
+if __name__ == "__main__":
+    main()

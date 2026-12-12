@@ -432,7 +432,9 @@ on stdin and builds the argv from its own copy of the action's template.
 Both are set up by a configuration-management role alongside the rest of
 the server, so the read and act surfaces are reviewed like any other
 server change. The hook's templates and the server's wrapper are two
-independent locks on the same door.
+independent locks on the same door. The wrapper is
+[`bots/server/bot-read`](../../bots/server/bot-read), set up as in
+[install-a-host.md §5](install-a-host.md#5-let-sentinel-read-the-servers).
 
 ## 6. Secrets
 

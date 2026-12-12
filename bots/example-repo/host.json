@@ -1,0 +1,7 @@
+{
+  "name": "ops",
+  "max_wakes": 2,
+  "hooks": { "listen": "10.0.0.5:7342" },
+  "backends": { "claude": { "auth": "subscription" },
+                "claude-api": { "auth": "api_key" } }
+}
