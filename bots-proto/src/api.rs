@@ -379,6 +379,9 @@ pub struct AnswerRequest {
     pub text: Option<String>,
 }
 
+/// The close code that ends the stream of a device the host signed out.
+pub const STREAM_SIGNED_OUT: u16 = 4401;
+
 /// The symbols of a pairing code: Crockford's base32, without `I`, `L`, `O` and `U`.
 pub const PAIRING_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 

@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::atomic_write::write_atomic_private;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The largest answer CodeScope reads from a host, in bytes.
@@ -308,7 +308,7 @@ pub fn answer(host: &BotHost, app_version: &str, ask: &str, key: &str) -> Result
     Ok(())
 }
 
-fn endpoint(host: &BotHost, segments: &[&str]) -> Result<Url, HostError> {
+pub(crate) fn endpoint(host: &BotHost, segments: &[&str]) -> Result<Url, HostError> {
     let mut url = Url::parse(&host.url).map_err(|err| HostError::Failed(err.to_string()))?;
     url.path_segments_mut()
         .map_err(|()| HostError::Failed(format!("{} has no path.", host.url)))?
@@ -369,8 +369,12 @@ fn send(request: RequestBuilder) -> Result<Vec<u8>, HostError> {
     if status.is_success() {
         return Ok(body);
     }
-    let said = serde_json::from_slice::<ApiError>(&body).ok().map(|api| api.error);
-    Err(match (status, said) {
+    Err(refusal(status, location, &body))
+}
+
+pub(crate) fn refusal(status: StatusCode, location: Option<String>, body: &[u8]) -> HostError {
+    let said = serde_json::from_slice::<ApiError>(body).ok().map(|api| api.error);
+    match (status, said) {
         (StatusCode::UNAUTHORIZED, Some(said))
             if said.code == "revoked" || said.code == "unauthorized" =>
         {
@@ -385,14 +389,14 @@ fn send(request: RequestBuilder) -> Result<Vec<u8>, HostError> {
             None => format!("The host answered {status}."),
         }),
         (_, None) => HostError::Failed(format!("The host answered {status}.")),
-    })
+    }
 }
 
 fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, HostError> {
     serde_json::from_slice(body).map_err(unreadable)
 }
 
-fn unreadable(err: serde_json::Error) -> HostError {
+pub(crate) fn unreadable(err: serde_json::Error) -> HostError {
     HostError::Failed(format!("The host's answer can't be read: {err}"))
 }
 
@@ -566,7 +570,6 @@ mod tests {
         answer_in_turn(vec![reply])
     }
 
-    /// Answers one request per reply on loopback, in turn, and reports what it heard.
     fn answer_in_turn(replies: Vec<String>) -> (String, mpsc::Receiver<Heard>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

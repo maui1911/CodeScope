@@ -24,7 +24,7 @@ use crate::views;
 pub const REPLAY: Millis = 7 * DAY;
 
 /// The close code that ends the stream of a device the host revoked.
-pub const REVOKED: u16 = 4401;
+pub const REVOKED: u16 = codescope_bots_proto::api::STREAM_SIGNED_OUT;
 
 const BATCH: usize = 500;
 const PING: Duration = Duration::from_secs(30);
