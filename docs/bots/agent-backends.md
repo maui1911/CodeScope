@@ -55,6 +55,12 @@ pub enum WakeOutcome {
 wake's own socket; `wake_line` is the fixed line the backend starts
 with. Outside text is only ever in the instructions file.
 
+As built, Phase 0 has one backend and no trait yet. `claude.rs` builds
+Claude Code's command line and environment and reads its stream;
+`runner.rs` prepares the wake's folders, opens its door, and starts the
+agent through a `Launcher`, the part that knows the sandbox. The trait
+above takes its shape when a second backend needs it.
+
 What a backend must offer to be allowed to run bots:
 
 1. **A non-interactive mode** with a machine-readable event stream.
@@ -114,8 +120,9 @@ run on a subscription. Without `--bare`, Claude Code loads `CLAUDE.md`
 (and `AGENTS.md` when there is no `CLAUDE.md`) from the working directory
 and above, and a `CLAUDE.md` in a subdirectory as soon as the agent reads
 a file there. So the host guarantees there is none: the home is
-read-only and its export holds none, and in `/work` the hook refuses to
-write one and the host checks before every wake
+read-only and a wake whose export holds one fails, naming the file, and
+in `/work` the hook refuses to write one and the host checks before
+every wake
 ([security.md R1](security.md#r1--nothing-the-bot-wrote-decides-what-the-host-runs)).
 
 ### 2.2 Environment
@@ -126,7 +133,8 @@ ANTHROPIC_BASE_URL=http://egress:8080                      # api-key mode: the h
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
 CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
-CLAUDE_CONFIG_DIR=/var/lib/codescope-bots/agents/claude/<bot>
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>, mounted
 HTTPS_PROXY=http://egress:8080
 ```
 
@@ -150,14 +158,22 @@ exactly one credential.
   keys central.
 - **Auto memory off.** The bot's memory is the host's; the CLI's own
   auto memory would load notes the host never checked.
+- **Nonessential traffic off.** No telemetry, error reports or update
+  checks, so the egress proxy has only the API to allow.
 
 `CLAUDE_CONFIG_DIR` is per bot, so sessions, transcripts and any
 user-level settings are the bot's alone. The bot cannot write there —
 its writes are limited to `/work` — but the CLI loads more from it than
 settings: `CLAUDE.md`, `rules/`, agents, commands, skills, output
-styles. Before every wake the host compares `settings.json` with the
-hash it wrote at install, and refuses to start if anything else the CLI
-would load is there (**verify** that list against the pinned version).
+styles, plugins, `settings.local.json`. Before every wake the host
+writes `settings.json` if it is missing, and fails the wake if that file
+no longer holds what the host wrote or if anything else the CLI would
+load is there; a link counts as there, and the host never writes
+through one. Claude Code 2.1.341 leaves `.claude.json`, `backups/`,
+`projects/`, `sessions/` and `plugins/store/` behind on its first run,
+and loads none of them as settings or plugins, so a `plugins/` that
+holds only `store/` passes (**verify** the list against the version the
+image pins).
 
 ### 2.3 The veto
 
@@ -294,7 +310,9 @@ question), no heading and no fence either, also inside a quote or a
 list.
 
 A bot has one open ask on a case at a time and three asks a wake, and an
-ask expires after ten minutes at the soonest. `case_update` with
+ask expires after ten minutes at the soonest. Three of a bot's asks may
+expire on one case; after that it asks without an expiry, so a bot
+cannot keep waking itself with asks nobody answers. `case_update` with
 `resolved` asks the owner while the host has no evidence for it
 ([README §5.9](README.md#59-closing-a-case)); the bot can withdraw that
 question when the case turns out not to be resolved.
@@ -314,14 +332,32 @@ that it may or may not have taken effect.
 
 | Event | The host |
 |---|---|
-| `system` / `init` | records the model and tools; checks `mcp_servers` |
-| `assistant` text | streams to CodeScope as `wake.delta`; keeps the last as the final message |
+| `system` / `init` | checks `mcp_servers`; on a first wake, records the session |
+| `assistant` text | ends a run of retries; streaming it to CodeScope as `wake.delta` comes with the CodeScope screens (README §9) |
 | `assistant` tool use, `user` tool result | logs every call and its outcome on the wake; reads go to the case as evidence when the bot cites them |
 | `system` / `api_retry` | `rate_limit` is throttling to wait out, not a plan window; `authentication_failed` means signed out |
-| `result` | ends the wake: `subtype` `success` or one of `error_max_turns`, `error_max_budget_usd`, `error_during_execution`; `session_id`, `total_cost_usd`, `usage`, `num_turns`, `stop_reason` |
+| `result` | ends the wake: `subtype` `success` or one of `error_max_turns`, `error_max_budget_usd`, `error_during_execution`; `session_id`, `total_cost_usd`, `usage`, `num_turns`, `stop_reason`. The host reads the cost and the turns; the usage governor keeps them (Phase 1) |
 
 The host matches on `type == "result"`, not on "the last line", and keeps
 reading stdout until the process exits.
+
+- An `init` whose `mcp_servers` does not list `host` as `connected`
+  stops the wake, which fails.
+- A first wake's `init` records its session, so the bot's next wake on
+  the case resumes it. The host records only the id it chose for
+  `--session-id`, when `init` names it, and resumes only an id shaped
+  like the UUIDs it chooses: a line on the agent's stdout never decides
+  an argument of a later wake. A resume the CLI answers with *No
+  conversation found* fails the wake and forgets the session, so the
+  next run starts a new one.
+- A `success` result's text is the bot's last message. It reaches the
+  owner like a `reply`, after the same checks, the host's own secrets
+  included, unless its last line is `NO_REPLY`; a last message the
+  checks refuse is logged as `wake.message_refused` and not sent. A
+  failed wake's reason, taken from the result or the CLI's stderr, has
+  every secret of the host's replaced by `[secret]` before it is
+  stored.
+- A line longer than 8 MiB, a tool's whole output, is skipped.
 
 On Linux, Claude Code has no `Grep` and `Glob` tools: it searches with
 Bash. The host sees those searches as Bash calls, matched against the
@@ -330,17 +366,28 @@ search templates ([security.md §4](security.md#4-the-wakes-tool-policy)).
 ### 2.6 Limits, retries and the watchdog
 
 - Claude Code retries transient failures up to ten times with backoff,
-  emitting `api_retry` each time. For background wakes the host does not
-  wait that out: after two minutes of retries it stops the wake and
-  queues it again.
+  emitting `api_retry` each time. The host does not wait that out: after
+  two minutes of retries it stops the wake, which fails, and a first
+  failure runs again. An `authentication_failed` retry stops the wake
+  at once as signed out, and a result that says *Not logged in* ends it
+  the same way. Until the governor (README §9, Phase 1), a signed-out
+  wake and one that hit a plan limit fail like a crash and run once
+  more; waiting for a new token or the reset comes with the governor.
 - A plan limit shows at the end of a wake, in a result whose text says
   which window ran out (*You've hit your session limit*, *weekly
   limit*), and in the plan-usage reading. The documentation gives no
   structured reset time, so the governor takes it from that reading
   (ADR-0032).
-- A wake has a wall-clock budget (`bot.json`, default 15 minutes). On
-  expiry the host sends SIGINT, which ends the turn, then SIGTERM after
-  30 seconds; exit 143 is recorded as *stopped by the host*.
+- A wake has a wall-clock budget (`bot.json`, default 15 minutes) and a
+  budget of turns (`budgets.turns`, default 40, passed as
+  `--max-turns`). On expiry the host sends SIGINT, which ends the turn,
+  then SIGTERM after 30 seconds and SIGKILL 30 seconds later; the wake
+  is recorded as *overran its budget*, and so is a result of
+  `error_max_turns`. An agent that has not ended 30 seconds after
+  SIGKILL is left behind and its wake recorded all the same, so a hung
+  process never holds a case or a slot.
+- An `ask` that opened ends the wake the same way: SIGINT, then SIGTERM
+  and SIGKILL. The answer starts the next wake.
 - One process per session at a time: two `-p` runs resuming one session
   write to one transcript and can lose messages. The scheduler's *one
   wake per case* rule is what guarantees this.

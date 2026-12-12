@@ -166,6 +166,9 @@ CREATE TABLE memory_pending (
 );
 CREATE INDEX memory_pending_by_bot ON memory_pending (bot, status);
 "#,
+    r#"
+ALTER TABLE case_events ADD COLUMN watch TEXT;
+"#,
 ];
 
 /// The host's open database.

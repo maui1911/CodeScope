@@ -121,9 +121,20 @@ impl HostPaths {
         self.config_dir.join("secrets")
     }
 
-    /// The folder of one wake: its socket, its exported bot folder, its scratch space.
+    /// The folder of one wake: its socket, its instructions, its MCP configuration and its
+    /// exported bot folder. It goes when the wake ends.
     pub fn wake_dir(&self, wake: &str) -> PathBuf {
         self.run_dir.join("wakes").join(wake)
+    }
+
+    /// The scratch folder of one case, `/work` in its wakes; it lasts as long as the case.
+    pub fn work_dir(&self, case: &str) -> PathBuf {
+        self.state_dir.join("work").join(case)
+    }
+
+    /// The agent CLI's own folder for one bot: its sessions and transcripts.
+    pub fn agent_dir(&self, backend: &str, bot: &str) -> PathBuf {
+        self.state_dir.join("agents").join(backend).join(bot)
     }
 
     /// Creates the folders the host writes to; on Unix only their owner may open them.

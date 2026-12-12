@@ -234,7 +234,8 @@ fn deliver(
     let held = origin != Origin::Owner
         && priority < Priority::Urgent
         && !cases::open_asks(conn, case)?.is_empty();
-    let wake = wakes::enqueue(conn, case, bot, event_id, priority, held, now)?;
+    let watch = target.watch.map(|w| w.id.as_str());
+    let wake = wakes::enqueue(conn, case, bot, event_id, watch, priority, held, now)?;
     Ok(Delivery {
         bot: bot.to_string(),
         how,

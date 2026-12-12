@@ -231,9 +231,6 @@ pub fn forget(
         Err(why) => return Ok(Outcome::Refused(why)),
     };
     let given = fact.trim();
-    if let Err(why) = written::line(given, "The fact", 2 * FACT_MAX) {
-        return Ok(Outcome::Refused(why));
-    }
     let bare = given.strip_prefix("- ").unwrap_or(given).trim_start();
     let line = format!("- {bare}");
     let parsed = parse(&line).map_or(bare, |f| f.text);
@@ -250,6 +247,9 @@ pub fn forget(
         .enumerate()
         .find_map(|(at, line)| parse(line).filter(|f| reads(f.text)).map(|f| (at, f)))
     else {
+        if let Err(why) = written::line(given, "The fact", 2 * FACT_MAX) {
+            return Ok(Outcome::Refused(why));
+        }
         return Ok(Outcome::Refused(format!(
             "{file} has no fact that reads {:?}; give it as it stands",
             clip(bare, 80)
@@ -732,6 +732,24 @@ mod tests {
             .map(|e| e.data["pending"].clone())
             .collect();
         assert_eq!(held, [json!(pending_ref(id)), json!(pending_ref(id + 1))]);
+    }
+
+    #[test]
+    fn a_fact_already_kept_is_forgotten_whatever_the_checks_say_now() {
+        let older = format!("{OWNERS}- disk [host dead: db] · 2026-12-01 · from: c_1\n");
+        let (_dir, git) = clone_with(&[("bots/sentinel/MEMORY.md", older.as_str())]);
+        let store = Store::in_memory().unwrap();
+        let (case, wake) = crate::tools::tests::case_and_wake(store.conn());
+        let f = Fixture {
+            _dir,
+            git,
+            store,
+            case,
+            wake,
+        };
+        let forgot = f.forget(&f.by(false, "toolu_1"), "disk [host dead: db]");
+        assert!(matches!(forgot, Outcome::Committed(_)), "{forgot:?}");
+        assert_eq!(f.memory("MEMORY.md"), OWNERS);
     }
 
     #[test]

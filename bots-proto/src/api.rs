@@ -154,8 +154,22 @@ pub struct CaseView {
     /// RFC 3339, UTC; absent while open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<String>,
+    /// The agent sessions its wakes resume, one per bot and backend that worked on it.
+    #[serde(default)]
+    pub sessions: Vec<CaseSession>,
     /// The open asks on it, oldest first.
     pub open_asks: Vec<String>,
+}
+
+/// One agent session on a case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseSession {
+    /// The bot whose wakes resume it.
+    pub bot: String,
+    /// The agent backend, `claude` for Claude Code.
+    pub backend: String,
+    /// The backend's own session id.
+    pub id: String,
 }
 
 /// `GET /v1/cases/{case}`.

@@ -25,6 +25,16 @@ impl Origin {
             Origin::Outsider => "outsider",
         }
     }
+
+    /// The origin stored as `text`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "owner" => Some(Origin::Owner),
+            "machine" => Some(Origin::Machine),
+            "outsider" => Some(Origin::Outsider),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) const IDENTITY_KINDS: [&str; 6] = [

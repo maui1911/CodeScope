@@ -86,6 +86,49 @@ impl Git {
             .map(Some)
     }
 
+    /// Writes the files of `folder` at `commit` under `dest`, a folder that is not there yet, and
+    /// returns how many. Links and submodules stay out: a link could point anywhere on the host.
+    pub fn export(&self, commit: &str, folder: &str, dest: &Path) -> Result<usize> {
+        let listed = self.output(
+            &["ls-tree", "-r", "-z", "--full-name", commit, "--", folder],
+            None,
+            &[],
+        )?;
+        std::fs::create_dir(dest).with_context(|| format!("creating {}", dest.display()))?;
+        let mut written = 0;
+        for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let entry = std::str::from_utf8(entry).context("git listed a name other than UTF-8")?;
+            let (meta, path) = entry.split_once('\t').context("git listed a line without a tab")?;
+            let mut fields = meta.split(' ');
+            let (Some(mode), Some(kind), Some(object)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                bail!("git listed {meta:?}");
+            };
+            if kind != "blob" || mode == "120000" {
+                continue;
+            }
+            let Some(inside) = path.strip_prefix(folder).and_then(|p| p.strip_prefix('/')) else {
+                bail!("git listed {path:?} outside {folder}");
+            };
+            let mut file = dest.to_path_buf();
+            for part in inside.split('/') {
+                if matches!(part, "" | "." | "..") {
+                    bail!("{path:?} is not a name the host writes");
+                }
+                file.push(part);
+            }
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            let content = self.output(&["cat-file", "blob", object], None, &[])?;
+            std::fs::write(&file, content).with_context(|| format!("writing {}", file.display()))?;
+            written += 1;
+        }
+        Ok(written)
+    }
+
     /// Commits `change` and moves `HEAD` to it, unless `HEAD` left `change.parent`. The working
     /// tree's copy of the file follows, unless it holds a change of its own. Returns the commit.
     pub fn commit(&self, change: &Change) -> Result<String> {
@@ -356,6 +399,25 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(left.is_empty(), "the scratch index is removed");
+    }
+
+    #[test]
+    fn export_writes_one_folder_as_committed() {
+        let (dir, git) = clone_with(&[
+            ("bots/sentinel/SOUL.md", "# Sentinel\n"),
+            ("bots/sentinel/skills/disk.md", "df -h\n"),
+            ("bots/desk/SOUL.md", "# Desk\n"),
+        ]);
+        std::fs::write(dir.path().join("bots/sentinel/SOUL.md"), "changed\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("bot");
+        let head = git.head().unwrap();
+        assert_eq!(git.export(&head, "bots/sentinel", &dest).unwrap(), 2);
+        let soul = std::fs::read_to_string(dest.join("SOUL.md")).unwrap();
+        assert_eq!(soul, "# Sentinel\n");
+        assert!(dest.join("skills/disk.md").is_file());
+        assert!(!out.path().join("bot/desk").exists());
+        assert!(git.export(&head, "bots/sentinel", &dest).is_err());
     }
 
     #[test]

@@ -173,7 +173,8 @@ impl Policy {
         ))
     }
 
-    fn holds_secret(&self, value: &Value) -> bool {
+    /// Whether any string or key in `value` holds a secret of the host's, as kept here.
+    pub fn holds_secret(&self, value: &Value) -> bool {
         match value {
             Value::String(text) => self.secrets.iter().any(|s| text.contains(s.as_str())),
             Value::Array(items) => items.iter().any(|item| self.holds_secret(item)),

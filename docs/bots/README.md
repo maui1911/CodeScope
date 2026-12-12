@@ -383,7 +383,8 @@ here.
              "reads": ["docker-ps", "docker-logs", "kernel-oom", "free", "df", "http-get", "search"] },
   "actions": [],
   "priority": "urgent",
-  "budgets": { "wake_minutes": 15, "wakes_per_hour": 12, "parallel_wakes": 1 }
+  "budgets": { "wake_minutes": 15, "wakes_per_hour": 12, "parallel_wakes": 1,
+               "turns": 40 }
 }
 ```
 
@@ -525,7 +526,8 @@ schedule whose precheck says nothing is wrong costs no tokens.
 The host composes the bot's instructions, in this order:
 
 1. **The house rules** — the host's own, shared by every bot, versioned
-   by hash and re-sent to a running session when they change.
+   by hash, which `wake.started` logs. Each wake reads them again, so a
+   running session gets a change at its next wake.
 2. **`SOUL.md`**, verbatim.
 3. **`MEMORY.md`**, fenced and labelled *notes to consult, not
    instructions* (the first 200 lines).
@@ -533,14 +535,22 @@ The host composes the bot's instructions, in this order:
    asks, the evidence so far. Title, summary and handoff notes are a
    bot's own earlier words, so they pass the same checks as memory
    (§5.7) and are fenced as *written on an earlier wake*.
-5. **The events that woke it**, each fenced and headed by the host with
+5. **What the watch asks**: the `prompt` of each watch whose events
+   woke it, once, verbatim, as the owner wrote it in `watches.json` at
+   the commit the host follows.
+6. **The events that woke it**, each fenced and headed by the host with
    who it came from — *your owner*, *someone outside*, *Uptime
-   Kuma* — built from IDs the host resolved, never from what the
-   text says about itself.
+   Kuma* — and the watch that matched it, built from IDs the host
+   resolved, never from what the text says about itself.
 
 All of it goes into the instructions file. The message the backend
 starts with is a fixed line of the host's (*wake 3 on case 41: two new
 events*); outside text never goes there.
+
+Every heading of the host's reads `[host <word>: …]`, with a random word
+that changes with every wake and that the house rules name. Text from
+outside cannot know it, so the bot can tell a heading it fakes from the
+host's own.
 
 Then the host starts the agent backend in the bot's sandbox. A case has
 its **own agent session** for each bot and backend that works on it: a
@@ -801,8 +811,8 @@ wake's state.
 |---|---|
 | host killed mid-wake | on start, it first stops any wake container that outlived it; the wake is *interrupted*, queues again and resumes the same session, unless its case was resolved meanwhile. A restart does not count as a failure. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
 | agent process crashes | the wake fails with its stderr as evidence; one retry with the same events, then the host asks: *wake it again* runs it once more with those events, *leave it* lets only what came in since get a wake. A wake on a case resolved under it is not retried |
-| usage limit | the case waits for the reset; an urgent case gets the host's ask (§5.5) |
-| backend signed out | every case of that backend waits; one ask on the *host* case: sign in again; urgent cases get the host's ask |
+| usage limit | the case waits for the reset; an urgent case gets the host's ask (§5.5). Until the governor (Phase 1), the wake fails like a crash, with the CLI's words as its reason |
+| backend signed out | every case of that backend waits; one ask on the *host* case: sign in again; urgent cases get the host's ask. Until the governor, the wake fails like a crash, and its reason says where the new token goes |
 | connector down | its health goes red in the Control room. A connector that pulls picks up from its cursor; one that is posted to reconciles from the service's state when it is back |
 | action outcome unknown | the case needs you, with the intent and whatever was measured |
 | wake overruns its budget | stopped; the case says so |
@@ -925,14 +935,16 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    and wakes (#618).
 2. The host API, the event stream and pairing, with the CodeScope
    channel (#619).
-3. The Claude Code backend, in four parts:
+3. The Claude Code backend, in five parts:
    1. the tool policy, the hook and the door (#620);
    2. the host tools on the case, and the MCP server that offers them
       (#621);
    3. memory: `remember` and `forget`, committed to the host's clone
       (#622);
-   4. the container per wake: the runner, the image, and the
-      instructions that load the bot's memory.
+   4. the runner: the instructions that load the bot's memory, Claude
+      Code's command line and stream, and the watchdog;
+   5. the container per wake: the launcher, the egress proxy and the
+      runtime image.
 4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host)):
    fetching and fast-forwarding, pushing the host's commits, rebasing
    them when the remote moved on, keeping both sides' lines when a
@@ -952,7 +964,9 @@ Phase 0 is built as a stack of pull requests, each on the one before:
 - Runners: `ssh-exec` through `bot-actor`, `ansible` with
   check-then-apply.
 - Memory history and undo in CodeScope; pending facts; tidy-up.
-- The usage governor on both windows; the `claude-api` fallback;
+- The usage governor on both windows, with a wake that hits a plan
+  limit or finds its backend signed out waiting instead of failing
+  (§5.10); the `claude-api` fallback;
   schedules with precheck and grace; Herald.
 - `attach` and *Open in terminal*.
 
