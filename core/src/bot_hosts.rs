@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{ApiError, HostInfo, PairRequest, Paired, Scope};
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -195,7 +195,7 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let paired: Paired = send(
-        client(app_version)?
+        connect(Client::builder(), url, app_version)?
             .post(format!("{url}/v1/pair"))
             .header(CONTENT_TYPE, "application/json")
             .body(body),
@@ -213,8 +213,16 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
 
 /// Asks the host who it is, which also proves the token still works.
 pub fn check(host: &BotHost, app_version: &str) -> Result<HostInfo, HostError> {
+    check_with(Client::builder(), host, app_version)
+}
+
+fn check_with(
+    builder: ClientBuilder,
+    host: &BotHost,
+    app_version: &str,
+) -> Result<HostInfo, HostError> {
     send(
-        client(app_version)?
+        connect(builder, &host.url, app_version)?
             .get(format!("{}/v1/host", host.url))
             .header(AUTHORIZATION, format!("Bearer {}", host.token.secret())),
     )
@@ -237,8 +245,11 @@ pub fn computer_name() -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn client(app_version: &str) -> Result<Client, HostError> {
-    Client::builder()
+fn connect(builder: ClientBuilder, url: &str, app_version: &str) -> Result<Client, HostError> {
+    let on_loopback = Url::parse(url).is_ok_and(|url| is_loopback(&url));
+    // reqwest sends loopback through HTTP_PROXY or ALL_PROXY too, and the token in plain http.
+    let builder = if on_loopback { builder.no_proxy() } else { builder };
+    builder
         .user_agent(format!("CodeScope/{app_version}"))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(ANSWER_TIMEOUT)
@@ -293,6 +304,9 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    const HOST_INFO: &str = r#"{"name":"ops","version":"0.0.1","api_version":1,"features":[],
+        "backends":["claude"]}"#;
 
     fn ops(host_id: &str, token: &str) -> BotHost {
         BotHost {
@@ -497,11 +511,7 @@ mod tests {
 
     #[test]
     fn a_check_sends_the_token_and_reads_the_host() {
-        let (url, heard) = answer_once(json(
-            "200 OK",
-            r#"{"name":"ops","version":"0.0.1","api_version":1,"features":[],
-                "backends":["claude"]}"#,
-        ));
+        let (url, heard) = answer_once(json("200 OK", HOST_INFO));
         let host = BotHost { url, ..ops("h_1", "csb_a") };
         let info = check(&host, "0.9.5").unwrap();
         assert_eq!((info.name.as_str(), info.api_version), ("ops", 1));
@@ -511,6 +521,20 @@ mod tests {
         assert_eq!(heard.request_line, "GET /v1/host HTTP/1.1");
         assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
         assert_eq!(heard.user_agent.as_deref(), Some("CodeScope/0.9.5"));
+    }
+
+    #[test]
+    fn a_loopback_host_is_reached_past_a_proxy_and_a_remote_one_through_it() {
+        let (proxy, proxied) = answer_once(json("200 OK", HOST_INFO));
+        let through = || Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap());
+        let (url, heard) = answer_once(json("200 OK", HOST_INFO));
+        check_with(through(), &BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
+        assert_eq!(heard.recv().unwrap().request_line, "GET /v1/host HTTP/1.1");
+        assert!(proxied.recv_timeout(Duration::from_millis(300)).is_err());
+        let remote = BotHost { url: "http://ops.example.com".into(), ..ops("h_1", "csb_a") };
+        check_with(through(), &remote, "0.9.5").unwrap();
+        let heard = proxied.recv().unwrap();
+        assert_eq!(heard.request_line, "GET http://ops.example.com/v1/host HTTP/1.1");
     }
 
     #[test]
