@@ -85,6 +85,10 @@ impl Policy {
             "Write" | "Edit" | "MultiEdit" => write(text(input, "file_path")),
             "NotebookEdit" => write(text(input, "notebook_path")),
             "Bash" => self.bash(input),
+            // Claude Code defers MCP tools, the host's among them, until ToolSearch loads their
+            // definitions; a wake refused it could not find `reply`. It reads nothing but the
+            // CLI's own tool list and runs nothing.
+            "ToolSearch" => Decision::Allow,
             "WebFetch" | "WebSearch" => Decision::Deny(
                 "The web is not open to you. Read a page with one of your read commands, \
                  such as http-get, if you have one."
@@ -540,9 +544,12 @@ mod tests {
     }
 
     #[test]
-    fn host_tools_run_and_every_other_tool_is_refused() {
+    fn host_tools_and_tool_search_run_and_every_other_tool_is_refused() {
         let p = policy();
         assert_eq!(p.decide("mcp__host__ask", &json!({})), Decision::Allow);
+        // How a real wake finds the host's tools: Claude Code defers them.
+        let search = json!({ "query": "select:mcp__host__reply", "max_results": 5 });
+        assert_eq!(p.decide("ToolSearch", &search), Decision::Allow);
         for tool in [
             "WebFetch",
             "WebSearch",

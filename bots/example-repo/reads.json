@@ -1,5 +1,5 @@
 [
-  { "id": "docker-ps",   "argv": ["ssh", "{host}", "docker", "ps"] },
+  { "id": "docker-ps",   "argv": ["ssh", "{host}", "docker", "ps", "-a"] },
   { "id": "docker-logs", "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}", "{container}"] },
   { "id": "kernel-oom",  "argv": ["ssh", "{host}", "journalctl", "-k", "-n", "{lines}", "--grep", "oom"] },
   { "id": "free",        "argv": ["ssh", "{host}", "free", "-m"] },

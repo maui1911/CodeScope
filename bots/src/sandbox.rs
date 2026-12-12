@@ -114,12 +114,65 @@ pub fn connect(host: &str, port: u16, socket: &std::path::Path) -> anyhow::Resul
     }
     let mut to_host = stream.try_clone()?;
     let upstream = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin(), &mut to_host);
+        let _ = carry(std::io::stdin().lock(), &mut to_host);
         let _ = to_host.shutdown(std::net::Shutdown::Write);
     });
-    std::io::copy(&mut stream, &mut std::io::stdout())?;
+    carry(&mut stream, std::io::stdout().lock())?;
     drop(upstream);
     Ok(())
+}
+
+/// Copies `from` to `to` until `from` ends, flushing after each read. ssh waits on every packet
+/// it reads from its `ProxyCommand`, and Rust's stdout holds bytes back until a line ends: with
+/// `std::io::copy`, a small encrypted packet without a `\n` in it never reached ssh, and a wake's
+/// first `ssh` hung after the key exchange.
+pub fn carry(mut from: impl std::io::Read, mut to: impl std::io::Write) -> std::io::Result<u64> {
+    let mut buffer = [0u8; 16 * 1024];
+    let mut carried = 0;
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => return Ok(carried),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&buffer[..read])?;
+        to.flush()?;
+        carried += read as u64;
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::carry;
+    use std::io::{LineWriter, Read};
+
+    /// Gives its bytes one read at a time, as a pipe does, so a test sees what reached the
+    /// writer after each.
+    struct Packets(Vec<&'static [u8]>);
+
+    impl Read for Packets {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let packet = self.0.remove(0);
+            buffer[..packet.len()].copy_from_slice(packet);
+            Ok(packet.len())
+        }
+    }
+
+    #[test]
+    fn a_packet_without_a_line_break_reaches_a_line_buffered_writer_at_once() {
+        let packets = || Packets(vec![b"SSH-2.0-x\r\n", b"\x00\x00\x00\x0c\x0a\x15", b"\x9f\x00"]);
+        let mut held = LineWriter::new(Vec::new());
+        std::io::copy(&mut packets(), &mut held).unwrap();
+        // std::io::copy hands on what ends in a line break, and holds the rest.
+        assert_eq!(held.get_ref().len(), 16, "the bytes up to the last \\n");
+        let mut out = LineWriter::new(Vec::new());
+        assert_eq!(carry(packets(), &mut out).unwrap(), 19);
+        assert_eq!(out.get_ref().as_slice(), b"SSH-2.0-x\r\n\x00\x00\x00\x0c\x0a\x15\x9f\x00");
+    }
 }
 
 #[cfg(all(test, unix))]
