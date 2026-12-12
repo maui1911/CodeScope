@@ -21,7 +21,10 @@ below names the part of the host that enforces it.
   account taken over.
 - **A connector turned against you.** A leaked webhook URL, a ticket
   system user who should not have access, a connector program that
-  misbehaves.
+  misbehaves. A hook takes nothing without its token or signature,
+  compared in constant time; its listener binds a private address only,
+  serves nothing but the hooks, and drops a connection that is slow to
+  send, so a stranger on that network can stop hooks but not the host.
 
 Not defended: someone with root on the bot host's server. That game is
 over before the host starts.
@@ -435,7 +438,14 @@ independent locks on the same door.
 
 - Stored by the host: a root-only file or systemd credentials, decided
   at install. Referenced by name from `connectors.json` and
-  `actions.json`.
+  `actions.json`. A name there is a file name in the store, in
+  lowercase so no other spelling opens the same file, and never one of
+  the host's own secrets (the Claude token, the bots repo's deploy key,
+  the reader key): a connector sends its secrets to the address its
+  config names, so a commit naming the Claude token as Kuma's metrics
+  key would hand it to whoever that address is. Only those three are
+  kept from a commit; any other secret in the store, another hook's
+  token included, a commit can send the same way (§9).
 - Given only to what needs them: a connector gets its secrets in
   `initialize` ([connectors.md §2](connectors.md#2-the-protocol)), a
   runner as an environment variable or a file descriptor; never on a
@@ -501,10 +511,29 @@ ships the stubs that attack what it builds.
   without them cannot be the owner's, and a receiving server that keeps
   forged `Authentication-Results` headers undoes the rule.
 - **Push access to the bots repo is power over the bots.** Whoever can
-  push to the branch the host follows can change what bots may do. The
-  host shows every such change on the host case
-  ([README §4.4](README.md#44-the-bots-repo-on-the-host)); protecting
-  the branch is the Git host's job.
+  push to the branch the host follows can change what bots may do, and
+  can have a connector send any secret in the store but the host's own
+  to an address the commit names; a hook's key sent that way still
+  works after the push access is gone, so rotate the secrets a commit
+  you did not expect touched. The host shows every such change on the
+  host case ([README §4.4](README.md#44-the-bots-repo-on-the-host));
+  protecting the branch is the Git host's job.
+- **A hook's token crosses the private network in the clear.** The hooks'
+  own listener speaks plain HTTP, because a monitor on the same network
+  should not need a proxy to post. Its address must be private, but
+  anyone on that network who can read the traffic can replay a bearer
+  token. A signature cannot be reused for another body, but the same
+  body can be sent again: a hook without a mapped `id` takes it as new
+  a day later, when its hash no longer counts. Map an `id` for a signed
+  hook, and put a proxy with TLS in front, posting to the API's port
+  through it, where the network is not yours alone.
+- **Kuma quotes what it checked.** A keyword monitor's beat carries up
+  to 50 characters of the page it read, a JSON-query monitor the value
+  it found, and an HTTP check that fails the status text the server
+  sent. The host takes Kuma's beats as the owner's machine's, so the
+  owner of a checked page can put a line on a case that stays
+  untainted: fenced as data (R2), but not held back as an outsider's
+  words (R6).
 - **A stolen device reads.** Scopes and the PIN protect approvals; a
   stolen device token still reads every case until it is revoked.
 - **Signal and WhatsApp bridges** run outside their vendors' official

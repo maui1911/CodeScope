@@ -1,6 +1,7 @@
 //! The host API over HTTP: requests, the devices that make them, and one error shape. See
 //! `docs/bots/host-api.md` §1 to §3.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -12,8 +13,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use codescope_bots_proto::api::{
-    AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ErrorBody,
-    HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted, Scope, WakeView,
+    AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
+    ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted,
+    Scope, WakeView,
 };
 use codescope_bots_proto::{API_VERSION, AskStatus, CaseKind, CaseStatus, Event};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,6 +26,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::cases::{self, Answer};
 use crate::config::Repo;
+use crate::connectors::{Connector, Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device};
 use crate::router::{self, Routed, codescope_subject};
@@ -35,7 +38,16 @@ use crate::{stream, wakes};
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = 20_000;
 
-const FEATURES: [&str; 7] = ["bots", "cases", "asks", "wakes", "log", "stream", "pause"];
+const FEATURES: [&str; 8] = [
+    "bots",
+    "cases",
+    "asks",
+    "wakes",
+    "log",
+    "stream",
+    "pause",
+    "connectors",
+];
 
 /// The wall clock, or a test's.
 pub type Clock = Arc<dyn Fn() -> Millis + Send + Sync>;
@@ -54,6 +66,8 @@ pub struct Shared {
     stopping: watch::Sender<bool>,
     streams: AtomicUsize,
     sync: Notify,
+    /// The connectors' health.
+    pub connectors: Health,
 }
 
 impl AppState {
@@ -66,6 +80,7 @@ impl AppState {
             stopping: watch::Sender::new(false),
             streams: AtomicUsize::new(0),
             sync: Notify::new(),
+            connectors: Health::default(),
         }))
     }
 
@@ -76,6 +91,7 @@ impl AppState {
 
     /// Serves `repo` from now on, in place of the one accepted before.
     pub fn accept(&self, repo: Repo) {
+        self.0.connectors.keep(&repo.connectors);
         *self.0.repo.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(repo);
     }
 
@@ -147,6 +163,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/asks", get(asks))
         .route("/v1/asks/{ask}/answer", post(answer))
         .route("/v1/wakes/{wake}", get(wake))
+        .route("/v1/connectors", get(connectors))
         .route("/v1/log", get(log))
         .route("/v1/stream", get(stream::upgrade))
         .method_not_allowed_fallback(|| async {
@@ -169,7 +186,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Failure {
             status,
             code,
@@ -177,7 +194,7 @@ impl Failure {
         }
     }
 
-    fn not_found(what: &str) -> Self {
+    pub(crate) fn not_found(what: &str) -> Self {
         Failure::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -354,6 +371,38 @@ async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<Bo
     let repo = state.repo();
     let bots = state.db.read(move |conn| views::bots(conn, &repo)).await?;
     Ok(Json(BotList { bots }))
+}
+
+async fn connectors(
+    device: Device,
+    State(state): State<AppState>,
+) -> Answered<Json<ConnectorList>> {
+    allow(&device, Scope::Read)?;
+    let repo = state.repo();
+    let last = state.db.read(views::last_events).await?;
+    let connectors = repo
+        .connectors
+        .iter()
+        .map(|(name, connector)| {
+            let status = state.connectors.of(name);
+            let reconciles = matches!(connector, Connector::Kuma(_));
+            let problems: BTreeMap<String, String> = status
+                .problems
+                .iter()
+                .filter(|(part, _)| reconciles || **part != Part::Reconcile)
+                .map(|(part, why)| (part.as_str().to_string(), why.clone()))
+                .collect();
+            ConnectorView {
+                name: name.clone(),
+                kind: connector.kind().to_string(),
+                ok: problems.is_empty(),
+                problems,
+                last_event_at: last.get(name).map(|at| rfc3339(*at)),
+                reconciled_at: status.reconciled_at.filter(|_| reconciles).map(rfc3339),
+            }
+        })
+        .collect();
+    Ok(Json(ConnectorList { connectors }))
 }
 
 async fn bot(

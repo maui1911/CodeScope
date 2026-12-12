@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 /// The port the host's API listens on outside a dev slot.
 pub const DEFAULT_PORT: u16 = 7341;
 
+/// The secret store's file of the bots repo's deploy key.
+pub const DEPLOY_KEY: &str = "bots-repo-key";
+
+/// The secret store's file of the servers' `bot-reader` key.
+pub const READER_KEY: &str = "bot-reader-key";
+
 /// One resolved set of the host's folders, decided once at start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPaths {
@@ -124,12 +130,12 @@ impl HostPaths {
     /// The SSH key the host fetches and pushes the bots repo with, when the file is there: a
     /// deploy key that can write to that repository only.
     pub fn deploy_key_file(&self) -> PathBuf {
-        self.secrets_dir().join("bots-repo-key")
+        self.secrets_dir().join(DEPLOY_KEY)
     }
 
     /// The private key of the servers' `bot-reader` account, a secret like the others.
     pub fn reader_key_file(&self) -> PathBuf {
-        self.secrets_dir().join("bot-reader-key")
+        self.secrets_dir().join(READER_KEY)
     }
 
     /// The host keys of the servers bots may read, as `ssh` takes them.

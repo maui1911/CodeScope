@@ -135,55 +135,121 @@ buttons, proposals with their diffs, memory review, attach.
 Built in. For anything that can POST JSON: a deploy script, a backup
 job, a cron on another machine, a monitoring tool without a connector.
 
-- **In:** `POST /hooks/<name>` with the body as the event's data. The
-  hook's config in `connectors.json` maps fields to `kind`, `subject`,
-  `title` and, when the sender has one, the event's `id`, with JSON
-  pointers. Without an `id` the host deduplicates on a hash of the body.
-- **Auth:** an HMAC-SHA256 signature header, a static bearer token, or
-  both; a hook without either is refused at start-up.
+```json
+{
+  "deploys": { "type": "webhook",
+               "signature": { "secret": "deploy-hmac" },
+               "map": { "kind": "/event", "subject": "/app", "title": "/message",
+                        "id": "/run" } }
+}
+```
+
+- **In:** `POST /hooks/<name>`
+  ([host-api.md §1](host-api.md#1-transport)), a JSON body of at most
+  1 MiB. `map` makes the event: `kind`,
+  `subject` and `title` are each a JSON pointer into the body (`/event`)
+  or fixed text (`"deploy.done"`), and `id`, when the sender has one, a
+  pointer to it. The subject is the value after the hook's name and a
+  colon (`deploys:web`). A kind takes letters, digits, `.`, `_` and `-`;
+  a subject or an ID is one line of at most 200 characters; a title is
+  made one line and clipped. The event's text is the body, pretty
+  printed and clipped at 20 000 characters, and its data the body
+  whole. A body that does not fit the map is refused with 422 and the
+  reason, so the sender sees what to fix.
+- **Once:** a second delivery of the same kind with the same `id` is
+  dropped, so a run's ID serves for each of its events; without an `id`,
+  the same bytes within a day are.
+- **Auth:** a static `Authorization: Bearer` token (`"token": {"secret":
+  …}`), an HMAC-SHA256 of the body as hex in a header (`"signature":
+  {"secret": …, "header": …}`, `X-Hub-Signature-256` by default, with or
+  without `sha256=`), or both, and then both must hold. A hook without
+  either refuses the commit.
+- **Who:** a machine of the owner's, so its events taint nothing.
+  `"outside": true` marks a hook that carries what a stranger wrote,
+  such as a contact form: its events are an outsider's and taint their
+  case ([README §5.1](README.md#51-from-event-to-case)).
 - **Delivery:** push, with nothing to reconcile from (§3).
 - **Out:** none. Pair it with a channel.
 - **Catch:** whoever has the URL and secret can open cases. Keep hooks on
   the private network.
 
+**The bots repo's push webhook** is a hook of its own type, `repo-push`,
+with a token, a signature or both like a webhook. A request that passes
+has the sync run a round at once instead of at its next minute
+([README §4.4](README.md#44-the-bots-repo-on-the-host)); it makes no
+event, and its body is not read. GitHub, Gitea and Forgejo sign their
+push webhooks in `X-Hub-Signature-256`.
+
 ## 6. Uptime Kuma
 
-Built in. The first connector, because outages are the first job.
+Built in. The first connector, because outages are the first job. It
+reads Uptime Kuma 2 or later.
 
-- **In:** Kuma's *Webhook* notification, body type JSON, posting to the
-  host. Kuma notifies on important beats only — DOWN after UP, UP after
-  DOWN, a first beat that is DOWN — and repeats while a monitor stays
-  down, every *resend interval* beats. It never notifies PENDING or
-  MAINTENANCE. The body is `{heartbeat, monitor, msg}`:
-  - `heartbeat.status`: `0` down, `1` up; also `monitorID`, `time`,
-    `msg`, `ping`, `duration`, `retries`, and on recovery
-    `lastDownTime`.
+```json
+{
+  "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
+            "token": { "secret": "kuma-hook" },
+            "metrics_key": { "secret": "kuma-metrics" } }
+}
+```
+
+- **In:** Kuma's *Webhook* notification, request body *Preset -
+  application/json*, posting to `/hooks/kuma`. Kuma notifies on
+  important beats only — DOWN after UP, UP after DOWN, a first beat
+  that is DOWN — and repeats while a monitor stays down, every *resend
+  interval* beats. It never notifies PENDING or MAINTENANCE. The body is
+  `{heartbeat, monitor, msg}`:
+  - `heartbeat.status`: `0` down, `1` up; also `monitorID`, `time` (UTC,
+    `2026-12-11 18:57:26.998`), `msg`, `ping`, `duration`, `retries`,
+    `localDateTime`, `timezone`, on recovery `lastDownTime`, and the
+    checked page's `response` when the monitor saves it.
   - `monitor`: `id`, `name`, `url`, `hostname`, `port`, `type`,
-    `interval` — Kuma strips its secrets.
+    `interval` and the rest of the monitor's settings — Kuma strips its
+    secrets.
+
+  The event keeps those named fields and leaves `response` and the
+  other settings out. Its ID is the monitor, the status and the beat's
+  time, so a resend is a new event and a retried post is not.
 - **Messages without a monitor.** Kuma's certificate-expiry warnings,
   and its *Test* button, send only `msg`, with `heartbeat` and `monitor`
   as `null`. The connector reads a certificate warning from its text
-  (`[<monitor name>][<url>] … will be expired in <n> days`), finds the
-  monitor's ID through `/metrics` by its name, and reports
-  `monitor.cert_expiring`. Any other text becomes a `kuma.message`
-  event, which no watch matches by default and the host logs on its
-  host case. Nothing is dropped.
+  (`[<monitor name>][<url>] <type> certificate <name> will expire in <n>
+  days`, or Kuma 1's *will be expired in*), finds the monitor's ID
+  through `/metrics` by its name, and reports `monitor.cert_expiring`.
+  A name that `/metrics` lacks or holds twice, a `/metrics` it cannot
+  read, and any other text become a `kuma.message` event, which no watch
+  matches by default and the host logs on its host case; the *Test*
+  button's says `<notification name> Testing`. Nothing is dropped.
 - **Events:** `monitor.down`, `monitor.up`, `monitor.cert_expiring`,
-  `kuma.message`. Subject `kuma:monitor/<id>`. Repeats of a down monitor
-  fold into the open case.
+  `kuma.message`. Subject `<name>:monitor/<id>`, and `<name>:message`
+  for a message. Repeats of a down monitor fold into the open case.
 - **Auth:** Kuma cannot sign a webhook. Its *Additional Headers* option
-  sends a static `Authorization: Bearer <secret>`, which the connector
-  requires; the receiver listens on the private network only.
-- **Delivery:** push. `reconcile` reads `/metrics` and reports, as
-  synthetic events, every monitor whose status differs from what the
-  host last heard.
-- **Probes:** `monitor.status` reads Kuma's Prometheus endpoint
-  (`GET /metrics`, an API key as basic auth with an empty user):
-  `monitor_status{monitor_id="12"}` is `1` up, `0` down, `2` pending, `3`
-  maintenance. That is how the host verifies a fix held, and actions
-  name it `kuma.monitor.status`. Kuma 3 can switch the endpoint off
-  (`prometheusApiEnabled`); the connector checks at start and goes red
-  if it is off, because without it neither verify nor reconcile works.
+  sends a static `{ "Authorization": "Bearer <secret>" }`, which the
+  connector requires; the receiver listens on the private network only.
+- **Delivery:** push. When the host starts and every five minutes it
+  reads `/metrics` and compares each monitor's `monitor_status` with
+  the last `monitor.down` or `monitor.up` it heard for that monitor. A
+  monitor down that it never heard of, or up after it heard down,
+  becomes a synthetic event (`"synthetic": true` in its data); pending
+  and maintenance are never news. Kuma sets its gauge only after it has
+  sent every notification of a beat, so a monitor whose hook arrived
+  within two minutes before the read, or while it was being read, waits
+  for the next round: the hook and `/metrics` make no false flap. So a
+  monitor that went down while the host was stopped opens its case as
+  the host starts again. A round reports at most 50 monitors; the rest
+  wait for the next, and the log says how many were `held`.
+- **`/metrics`** takes a Kuma API key (*Settings → API Keys*) as the
+  basic-auth password with an empty user, within 30 seconds and 4 MiB,
+  and no redirect is followed: `monitor_status{monitor_id="12"}` is `1`
+  up, `0` down, `2` pending, `3` maintenance; pausing a monitor removes
+  its series. A Kuma whose Prometheus endpoint is off answers 404, one
+  that refuses the key 401, and Kuma 1 names no `monitor_id`: each makes the
+  connector `connector.failing` with the reason, which is its health in
+  `GET /v1/connectors`, because without `/metrics` neither verify nor
+  reconcile works.
+- **Probes** (Phase 1): `monitor.status` reads the same endpoint. That
+  is how the host verifies a fix held, and actions name it
+  `kuma.monitor.status`.
 - **Actions:** none in Kuma 2.x, which has no stable API for changing
   monitors. Kuma 3 (in beta) adds an API with keys and an MCP endpoint;
   pausing a monitor during maintenance becomes an action when that is
@@ -420,10 +486,12 @@ idempotency key — and reports what it got wrong.
 
 ## Sources
 
-Uptime Kuma: `louislam/uptime-kuma` (`server/notification-providers/webhook.js`,
-`server/model/monitor.js`, `server/prometheus.js`, `src/util.ts`, PR
-#8072). Telegram: `core.telegram.org/bots/api`, `/bots/faq`,
-`telegram.org/tos/bot-developers`. Signal: `AsamK/signal-cli` (man
+Uptime Kuma: `louislam/uptime-kuma`
+(`server/notification-providers/webhook.js`, `server/model/monitor.js`,
+`server/model/heartbeat.js`, `server/prometheus.js`, `server/server.js`,
+`server/auth.ts`, `src/util.ts`, PR #8072; read again 2026-12-11 and
+checked against `louislam/uptime-kuma:2` running). Telegram:
+`core.telegram.org/bots/api`, `/bots/faq`, `telegram.org/tos/bot-developers`. Signal: `AsamK/signal-cli` (man
 pages), `signal.org/legal`. WhatsApp: `developers.facebook.com` WhatsApp
 Business Platform pages (webhooks, interactive reply buttons, pricing,
 messaging limits). Matrix: `spec.matrix.org` client-server API, MSC4153.

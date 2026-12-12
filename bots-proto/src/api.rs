@@ -109,6 +109,34 @@ pub struct BotList {
     pub bots: Vec<BotView>,
 }
 
+/// `GET /v1/connectors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorList {
+    /// In name order.
+    pub connectors: Vec<ConnectorView>,
+}
+
+/// One connector of `connectors.json`, and what the host knows of its health since it started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorView {
+    /// Its name, the prefix of its subjects.
+    pub name: String,
+    /// Its `type` in `connectors.json`: `kuma`, `webhook` or `repo-push`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Whether the host knows of no problem with it.
+    pub ok: bool,
+    /// Each problem by the part it is on, `hook` or `reconcile`.
+    #[serde(default)]
+    pub problems: std::collections::BTreeMap<String, String>,
+    /// When its last event arrived; none before the first.
+    #[serde(default)]
+    pub last_event_at: Option<String>,
+    /// When its last reconcile finished; none for a connector that does not reconcile.
+    #[serde(default)]
+    pub reconciled_at: Option<String>,
+}
+
 /// `GET /v1/bots/{bot}`: one bot as the host loaded it, defaults filled in, and its last wakes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotDetail {
