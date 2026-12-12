@@ -36,6 +36,23 @@ fn write_repo(root: &Path) {
     .unwrap();
 }
 
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "owner")
+        .env("GIT_AUTHOR_EMAIL", "owner@example.invalid")
+        .env("GIT_COMMITTER_NAME", "owner")
+        .env("GIT_COMMITTER_EMAIL", "owner@example.invalid")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
 fn run(binary_args: &[&str], socket: &Path, stdin: String) -> Vec<u8> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_codescope-bots"))
         .args(binary_args)
@@ -61,6 +78,9 @@ async fn claude_code_reaches_the_host_tools_through_the_hook_and_the_mcp_server(
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("repo");
     write_repo(&repo_dir);
+    git(&repo_dir, &["init", "-q", "-b", "main"]);
+    git(&repo_dir, &["add", "-A"]);
+    git(&repo_dir, &["commit", "-q", "-m", "bots"]);
     let repo = Repo::load(&repo_dir).unwrap();
     let db = Db::open(&dir.path().join("host.db")).unwrap();
     let (case, wake) = db
@@ -97,20 +117,26 @@ async fn claude_code_reaches_the_host_tools_through_the_hook_and_the_mcp_server(
     .unwrap();
 
     let arguments = json!({ "text": "api is in an OOM loop; reading its logs." });
-    let hook_call = json!({ "hook_event_name": "PreToolUse", "tool_name": "mcp__host__reply",
-                            "tool_input": arguments, "tool_use_id": "toolu_7" });
-    let socket_path = socket.clone();
-    let printed = tokio::task::spawn_blocking(move || {
-        run(
-            &["hook", "pre-tool-use"],
-            &socket_path,
-            hook_call.to_string(),
-        )
-    })
-    .await
-    .unwrap();
-    let printed: Value = serde_json::from_slice(&printed).unwrap();
-    assert_eq!(printed["hookSpecificOutput"]["permissionDecision"], "allow");
+    let fact = json!({ "fact": "api needs 1 GB under the Monday batch" });
+    for (tool, input, call) in [
+        ("mcp__host__reply", &arguments, "toolu_7"),
+        ("mcp__host__remember", &fact, "toolu_8"),
+    ] {
+        let hook_call = json!({ "hook_event_name": "PreToolUse", "tool_name": tool,
+                                "tool_input": input, "tool_use_id": call });
+        let socket_path = socket.clone();
+        let printed = tokio::task::spawn_blocking(move || {
+            run(
+                &["hook", "pre-tool-use"],
+                &socket_path,
+                hook_call.to_string(),
+            )
+        })
+        .await
+        .unwrap();
+        let printed: Value = serde_json::from_slice(&printed).unwrap();
+        assert_eq!(printed["hookSpecificOutput"]["permissionDecision"], "allow");
+    }
 
     let session = [
         json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
@@ -120,6 +146,8 @@ async fn claude_code_reaches_the_host_tools_through_the_hook_and_the_mcp_server(
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "reply", "arguments": arguments } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "remember", "arguments": fact } }),
     ]
     .iter()
     .map(|message| format!("{message}\n"))
@@ -133,10 +161,18 @@ async fn claude_code_reaches_the_host_tools_through_the_hook_and_the_mcp_server(
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers.len(), 4, "{answers:?}");
     assert_eq!(answers[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    let listed = answers[1]["result"]["tools"].as_array().unwrap().len();
+    assert_eq!(listed, codescope_bots::tools::NAMES.len());
     assert_eq!(answers[2]["result"]["isError"], false, "{}", answers[2]);
+    assert_eq!(answers[3]["result"]["isError"], false, "{}", answers[3]);
+
+    let remembered = git(&repo_dir, &["log", "-1", "--format=%an%n%s"]);
+    assert_eq!(remembered, "Sentinel\nmemory(sentinel): remember in MEMORY.md\n");
+    let memory = git(&repo_dir, &["show", "HEAD:bots/sentinel/MEMORY.md"]);
+    let line = "- api needs 1 GB under the Monday batch · 1970-01-01 · from: c_";
+    assert!(memory.starts_with(line), "{memory}");
 
     let timeline: Vec<Value> = state
         .db

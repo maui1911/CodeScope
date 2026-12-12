@@ -434,11 +434,16 @@ a remote you choose (`main` by default).
   wake's directory. A file changed in the working tree, by anyone, never
   reaches a wake.
 - The host's own commits — memory, files saved from CodeScope — are
-  pushed at once, with a deploy key that can write to this repository
-  only. If the remote moved on, the host rebases its commits onto it.
-  They touch only what the host wrote, so a conflict is rare; when one
-  happens, the host stops syncing and raises an ask on the *host* case
-  instead of guessing.
+  made on the commit the clone's `HEAD` is at, through a scratch index,
+  so a file changed in the working tree never reaches one. Git finds no
+  repository but the clone itself and reads only the clone's own config.
+  The commits are pushed at once, with a deploy key that can write to
+  this repository only. If the remote moved on, the host rebases its
+  commits onto it. A memory commit appends lines to a file the owner may
+  also have appended to meanwhile; that conflict, lines added at the
+  same place on both sides, the host settles by keeping both sides'
+  lines. Any other conflict stops syncing and raises an ask on the
+  *host* case instead of guessing.
 - Whoever can push to that branch can change what bots may do, so
   protect it on the Git host the way you protect production. A commit
   that changes `actions.json`, `reads.json`, `owner.json`,
@@ -719,22 +724,33 @@ governor keeps them from eating it:
 
 Orca's mechanics, with the lab's suspicion:
 
-- One fact per line, dated, with provenance (` · from: case 41`, ` ·
-  from: owner`). Details go in `memory/<topic>.md`.
+- One fact per line, dated, with provenance:
+  `- api needs 1 GB under the Monday batch · 2026-12-11 · from: c_41`.
+  The host writes the date and the source; a line the owner writes says
+  `from: owner`, or nothing. Details on one subject go in
+  `memory/<topic>.md`, a topic of lowercase letters, digits and `-`. A
+  file holds 200 lines at most, the facts waiting for the owner counted
+  in, which is as much of `MEMORY.md` as a wake loads; past that, the
+  bot forgets one or moves details into a topic.
 - The bot changes memory only with `remember` and `forget`; its home is
   read-only. The host checks every call before it takes effect: it
   refuses lines that would restructure the prompt they are quoted in (a
-  heading, a fence, a marker of the host's — the lab's F-41 shape check)
-  and secret-shaped strings, tells the bot why, and **commits** what it
-  accepts to the bots repo as the bot. Memory history is `git log`; undo
-  is a revert of one commit.
+  heading, a fence, a marker of the host's — the lab's F-41 shape check),
+  a `from:` that would fake a fact's source, and secret-shaped strings,
+  tells the bot why, and **commits** what it accepts to the bots repo as
+  the bot. Memory history is `git log`; undo is a revert of one commit.
+- A bot forgets only what a case taught it. Lines the owner wrote are the
+  owner's to drop.
 - **What a tainted case teaches waits.** Facts remembered in a tainted
   case are stored but not loaded until you accept them in CodeScope,
   whoever started the wake: a customer's text that reaches a wake you
   started is still the customer's. Facts from cases without outside text
   are live at once. This is the middle between the lab (every
   note approved, which nobody keeps up) and Orca (nothing approved, so a
-  customer can teach your bot).
+  customer can teach your bot). A fact forgotten in a tainted case waits
+  the same way, and one wake leaves ten changes waiting at most. Until
+  CodeScope can accept them (Phase 1), held changes stay in the host's
+  database and memory stays as it is.
 - A nightly tidy-up, without tools, proposes merges and retirements;
   the host checks them against hard limits (a fifth of the lines at
   most, owner lines untouched) and commits them.
@@ -902,6 +918,32 @@ resumes; a monitor that goes down while the host is stopped opens its
 case when the host is back; Phase 0's adversarial stubs
 ([security.md §8](security.md#8-adversarial-tests)) get nothing past
 the host.
+
+Phase 0 is built as a stack of pull requests, each on the one before:
+
+1. The host core: the store, the bots repo's files, the router, cases
+   and wakes (#618).
+2. The host API, the event stream and pairing, with the CodeScope
+   channel (#619).
+3. The Claude Code backend, in four parts:
+   1. the tool policy, the hook and the door (#620);
+   2. the host tools on the case, and the MCP server that offers them
+      (#621);
+   3. memory: `remember` and `forget`, committed to the host's clone
+      (#622);
+   4. the container per wake: the runner, the image, and the
+      instructions that load the bot's memory.
+4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host)):
+   fetching and fast-forwarding, pushing the host's commits, rebasing
+   them when the remote moved on, keeping both sides' lines when a
+   memory file was appended to on both, an ask on the host case for any
+   other conflict, and a commit that changes policy as an event on the
+   host case. The host reads its configuration again from each new
+   commit, and keeps the last one it accepted when a file is refused.
+5. The connectors: the generic webhook, and Uptime Kuma with reconcile.
+6. CodeScope: pairing, the Bots sidebar, a bot's Chat and Cases, and
+   the Control room.
+7. Sentinel.
 
 ### Phase 1 — Hands
 

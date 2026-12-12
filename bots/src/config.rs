@@ -2,7 +2,7 @@
 //! See `docs/bots/README.md` §4.3.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
@@ -368,6 +368,8 @@ pub struct Bot {
 /// Everything the host reads from the bots repo at one commit.
 #[derive(Debug, Clone)]
 pub struct Repo {
+    /// Where it was read from: the host's clone.
+    pub root: PathBuf,
     /// `host.json`.
     pub host: HostConfig,
     /// `owner.json`.
@@ -422,6 +424,7 @@ impl Repo {
             bail!("owner.json: default_bot {default:?} is not a bot");
         }
         Ok(Repo {
+            root: root.to_path_buf(),
             host,
             owner,
             bots,

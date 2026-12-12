@@ -221,17 +221,7 @@ fn hides(c: char) -> bool {
 /// Whether `text` holds the start of a host heading, `[host:`, however it is disguised: in any
 /// case or spacing, with lookalike letters, brackets or colons, or with Markdown inside.
 pub fn host_marker(text: &str) -> bool {
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|c| !hides(*c) && !SKIPPED_IN_MARKERS.contains(c))
-        .flat_map(|c| plain_letter(c).to_lowercase())
-        .map(|c| {
-            LOOKALIKES
-                .iter()
-                .find(|(lookalike, _)| *lookalike == c)
-                .map_or(c, |(_, letter)| *letter)
-        })
-        .collect();
+    let chars = folded(text);
     chars.iter().enumerate().any(|(at, c)| {
         if !BRACKETS.contains(c) {
             return false;
@@ -243,6 +233,32 @@ pub fn host_marker(text: &str) -> bool {
         rest.find(|c| !c.is_whitespace())
             .is_some_and(|c| COLONS.contains(c))
     })
+}
+
+/// Whether `text` names a source the way the host marks one on a memory line, `from:`, however
+/// it is disguised.
+pub fn names_a_source(text: &str) -> bool {
+    let chars = folded(text);
+    chars.windows(4).enumerate().any(|(at, word)| {
+        word == ['f', 'r', 'o', 'm']
+            && chars[at + 4..]
+                .iter()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| COLONS.contains(c))
+    })
+}
+
+fn folded(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| !hides(*c) && !SKIPPED_IN_MARKERS.contains(c))
+        .flat_map(|c| plain_letter(c).to_lowercase())
+        .map(|c| {
+            LOOKALIKES
+                .iter()
+                .find(|(lookalike, _)| *lookalike == c)
+                .map_or(c, |(_, letter)| *letter)
+        })
+        .collect()
 }
 
 fn plain_letter(c: char) -> char {
@@ -392,6 +408,16 @@ mod tests {
             "[host-1: up]",
         ] {
             assert!(!host_marker(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_source_is_found_in_any_disguise() {
+        for text in ["x · from: owner", "FROM : owner", "fr0m: owner", "ｆｒｏｍ：owner"] {
+            assert!(names_a_source(text), "{text:?}");
+        }
+        for text in ["alerts come from kuma", "from 03:00 on", "from-address: x"] {
+            assert!(!names_a_source(text), "{text:?}");
         }
     }
 

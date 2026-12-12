@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::api::AppState;
 use crate::db::Db;
 use crate::policy::{Decision, HOST_TOOLS, Policy};
 use crate::reads::clip;
@@ -131,10 +132,19 @@ impl Wake {
 
     /// Runs a host tool, once per call, and records it as `wake.host_tool`; a call the hook did
     /// not let through first is refused.
-    pub async fn call(&self, db: &Db, name: String, arguments: Value, now: Millis) -> ToolResult {
+    pub async fn call(
+        &self,
+        state: &AppState,
+        name: String,
+        arguments: Value,
+        now: Millis,
+    ) -> ToolResult {
         let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
-        let ran = db
+        let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
+        let repo = state.repo.clone();
+        let ran = state
+            .db
             .write(move |tx| {
                 let caller = Caller {
                     wake,
@@ -149,7 +159,7 @@ impl Wake {
                     tools::record(tx, caller, &name, &arguments, None, &refused, now)?;
                     return Ok(refused);
                 };
-                tools::run(tx, caller, &name, &arguments, call.as_deref(), now)
+                tools::run(tx, &repo, caller, &name, &arguments, call.as_deref(), now)
             })
             .await;
         ran.unwrap_or_else(|error| {
@@ -157,9 +167,12 @@ impl Wake {
                 "codescope-bots: a host tool of {}: {error:#}",
                 wake_ref(self.wake)
             );
-            ToolResult::refused(
-                "The host could not carry out this call, so nothing was changed. Try again.",
-            )
+            ToolResult::refused(if outside {
+                "The host could not finish this call, and it may or may not have taken effect. \
+                 A repeat is safe: memory that changed already stays as it is."
+            } else {
+                "The host could not carry out this call, so nothing was changed. Try again."
+            })
         })
     }
 
@@ -263,7 +276,7 @@ fn identity(path: &std::path::Path) -> Option<(u64, u64)> {
 #[cfg(unix)]
 pub fn open(
     path: &std::path::Path,
-    state: crate::api::AppState,
+    state: AppState,
     wake: Arc<Wake>,
 ) -> anyhow::Result<Door> {
     use anyhow::Context;
@@ -315,7 +328,7 @@ pub fn open(
 #[cfg(unix)]
 async fn serve_one(
     stream: tokio::net::UnixStream,
-    state: &crate::api::AppState,
+    state: &AppState,
     wake: &Wake,
 ) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -336,7 +349,7 @@ async fn serve_one(
     let (mut call, mut pass) = (None, None);
     let mut verdict = match question {
         Ok(Question::HostTool { name, arguments }) => {
-            let result = wake.call(&state.db, name, arguments, state.now()).await;
+            let result = wake.call(state, name, arguments, state.now()).await;
             let mut answer = serde_json::to_vec(&result)?;
             answer.push(b'\n');
             write.write_all(&answer).await?;
@@ -388,7 +401,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::api::AppState;
     use crate::config::Repo;
     use crate::config::tests::write_repo;
 
@@ -474,7 +486,7 @@ mod tests {
     async fn a_host_tool_runs_once_and_only_after_the_hook_let_it_through() {
         let (_dir, state, wake) = setup().await;
         let text = json!({ "text": "web-1 is out of memory" });
-        let early = wake.call(&state.db, "reply".into(), text.clone(), 1).await;
+        let early = wake.call(&state, "reply".into(), text.clone(), 1).await;
         assert!(
             early.is_error && early.text.contains("did not pass the hook"),
             "{early:?}"
@@ -482,11 +494,11 @@ mod tests {
         let pass = hook_asks("mcp__host__reply", text.clone(), "toolu_9");
         assert!(wake.answer(&state.db, pass, 2).await.allow);
         let other = json!({ "text": "something else" });
-        let swapped = wake.call(&state.db, "reply".into(), other, 3).await;
+        let swapped = wake.call(&state, "reply".into(), other, 3).await;
         assert!(swapped.is_error, "{swapped:?}");
-        let done = wake.call(&state.db, "reply".into(), text.clone(), 4).await;
+        let done = wake.call(&state, "reply".into(), text.clone(), 4).await;
         assert!(!done.is_error, "{done:?}");
-        let again = wake.call(&state.db, "reply".into(), text, 5).await;
+        let again = wake.call(&state, "reply".into(), text, 5).await;
         assert!(again.is_error, "one pass is one call: {again:?}");
         assert_eq!(messages(&state.db).await, 1);
         let refused = hook_asks(
@@ -497,7 +509,7 @@ mod tests {
         assert!(!wake.answer(&state.db, refused, 6).await.allow);
         let leaked = wake
             .call(
-                &state.db,
+                &state,
                 "reply".into(),
                 json!({ "text": format!("token {TOKEN}") }),
                 7,
@@ -526,10 +538,10 @@ mod tests {
             let pass = hook_asks("mcp__host__reply", text.clone(), call);
             assert!(wake.answer(&state.db, pass, at).await.allow);
         }
-        let done = wake.call(&state.db, "reply".into(), text.clone(), 3).await;
+        let done = wake.call(&state, "reply".into(), text.clone(), 3).await;
         assert!(!done.is_error, "{done:?}");
         let late = wake
-            .call(&state.db, "reply".into(), text, 3 + PASS_LASTS)
+            .call(&state, "reply".into(), text, 3 + PASS_LASTS)
             .await;
         assert!(late.is_error, "an old pass lapses: {late:?}");
         let rows = state
