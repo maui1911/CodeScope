@@ -108,7 +108,7 @@ Why each one:
 |---|---|
 | `-p`, `stream-json`, `--verbose` | non-interactive, with one JSON event per line; every documented stream-json example passes `--verbose`, so the host does too |
 | `--session-id` / `--resume` | a bot keeps one session on a case across wakes; resume does **not** restore launch flags, so every flag here is passed again on every wake |
-| `--append-system-prompt-file` | the house rules, soul, memory, case and events go *after* Claude Code's own prompt rather than replacing it, so the bot keeps the tool skills the CLI teaches |
+| `--append-system-prompt-file` | the house rules, soul, memory, read commands, skills, case and events go *after* Claude Code's own prompt rather than replacing it, so the bot keeps the tool skills the CLI teaches |
 | `--system-prompt-snapshot off` | by default a resumed session reuses the prompt recorded on its first request; a bot's memory and the case change between wakes, so the snapshot is turned off. The flag exists from 2.1.257; **verify** that a resumed session then takes the new file |
 | `--mcp-config` + `--strict-mcp-config` | the bot gets the host's tools and nothing else: no `.mcp.json` from its home, no user-level servers |
 | `--setting-sources user` | project and local settings are ignored, so no `.claude/settings.json` anywhere in reach can add permissions or hooks; the managed settings that carry the hook apply regardless (§2.3) |
