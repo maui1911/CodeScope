@@ -45,6 +45,7 @@ path = "examples/ptytest.rs"
 gpui.workspace = true
 codescope-terminal = { path = "terminal" }
 codescope-core = { path = "core" }
+codescope-bots-proto = { path = "bots-proto" }
 anyhow.workspace = true
 parking_lot.workspace = true
 uuid.workspace = true
