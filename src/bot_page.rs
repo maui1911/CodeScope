@@ -40,7 +40,8 @@ pub(crate) enum ChatOn {
     Newest,
     /// A new conversation: the next message starts one.
     New,
-    /// The case a message just landed on, until the cases are read again.
+    /// The case a message just landed on, until a read of the cases lists it; the Chat tab
+    /// then follows the newest chat again.
     Case(String),
 }
 
@@ -167,6 +168,15 @@ fn land(
         (BotTab::Chat, was, _) if chat == was => *chat = ChatOn::Case(case),
         (BotTab::Cases, _, was) if selected == was => *selected = Some(case),
         _ => {}
+    }
+}
+
+/// Once `cases` lists the case a message landed on, the Chat tab follows the newest chat again.
+fn follow_newest(chat: &mut ChatOn, cases: &[CaseView]) {
+    if let ChatOn::Case(landed) = chat
+        && cases.iter().any(|case| &case.id == landed)
+    {
+        *chat = ChatOn::Newest;
     }
 }
 
@@ -549,6 +559,7 @@ impl AppShell {
         match read {
             Ok((mut cases, detail)) => {
                 cases.iter_mut().for_each(clip_case);
+                follow_newest(&mut page.chat, &cases);
                 page.cases = Some(cases);
                 if page.pick_first_case() {
                     page.read_again = true;
@@ -585,11 +596,19 @@ impl AppShell {
         let Some(page) = self.bot_page.as_mut() else {
             return;
         };
-        if page.sending.as_ref().is_some_and(|s| !s.done) || !edit(&mut page.composer) {
+        if page.sending.as_ref().is_some_and(|s| !s.done) {
             return;
         }
-        page.send_error = None;
-        page.sending = None;
+        let before = page.composer.text().trim().to_string();
+        if !edit(&mut page.composer) {
+            return;
+        }
+        // Only a change of the text makes it another message: a caret moved keeps the failed
+        // one's id and its note, so sending it again still counts once.
+        if page.composer.text().trim() != before {
+            page.send_error = None;
+            page.sending = None;
+        }
         self.wake_text_blink(cx);
         cx.notify();
     }
@@ -818,6 +837,22 @@ mod tests {
         let (mut chat, mut selected) = (ChatOn::Newest, Some("c_2".to_string()));
         land(&from_cases, "c_9".into(), &mut chat, &mut selected);
         assert_eq!(selected.as_deref(), Some("c_2"));
+    }
+
+    #[test]
+    fn the_chat_tab_follows_the_newest_chat_once_the_cases_list_where_a_message_landed() {
+        let at = "2026-12-12T08:00:00Z";
+        let before = vec![case("c_3", "chat", "open", at, at)];
+        let mut chat = ChatOn::Case("c_4".into());
+        // A read that started before the new chat existed doesn't list it yet.
+        follow_newest(&mut chat, &before);
+        assert_eq!(chat, ChatOn::Case("c_4".into()));
+        let after = vec![case("c_3", "chat", "open", at, at), case("c_4", "chat", "open", at, at)];
+        follow_newest(&mut chat, &after);
+        assert_eq!(chat, ChatOn::Newest);
+        let mut new = ChatOn::New;
+        follow_newest(&mut new, &after);
+        assert_eq!(new, ChatOn::New);
     }
 
     #[test]
