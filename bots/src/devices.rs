@@ -1,7 +1,9 @@
 //! Paired devices: pairing codes, tokens and their scopes. See `docs/bots/host-api.md` §2.
 
 use anyhow::{Result, anyhow, bail};
-use codescope_bots_proto::api::{PairRequest, Paired, Scope};
+use codescope_bots_proto::api::{
+    PAIRING_ALPHABET, PAIRING_CODE_LENGTH, PairRequest, Paired, Scope, pairing_code,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -19,8 +21,6 @@ pub const WRONG_CODES: i64 = 5;
 /// The most characters the host keeps of a device's name, platform or app version.
 pub const LABEL_LENGTH: usize = 64;
 
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const CODE_LENGTH: usize = 9;
 const TOKEN_PREFIX: &str = "csb_";
 
 /// Reads `read,chat,approve`. Scopes build on each other: `read` always, `approve` with `chat`.
@@ -61,9 +61,9 @@ pub fn create_code(
     let scopes = parse_scopes(scopes)?;
     let device = device.map(label).filter(|d| !d.is_empty());
     set_wrong_codes(conn, 0)?;
-    let symbols: String = random_bytes(CODE_LENGTH)?
+    let symbols: String = random_bytes(PAIRING_CODE_LENGTH)?
         .iter()
-        .map(|b| char::from(ALPHABET[usize::from(b & 31)]))
+        .map(|b| char::from(PAIRING_ALPHABET[usize::from(b & 31)]))
         .collect();
     conn.execute(
         "INSERT INTO pairing_codes (code_hash, device, scopes, created_at, expires_at)
@@ -91,20 +91,6 @@ pub fn create_code(
     ))
 }
 
-fn normalize(code: &str) -> Option<String> {
-    let symbols: String = code
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| match c.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            other => other,
-        })
-        .collect();
-    let known = symbols.bytes().all(|b| ALPHABET.contains(&b));
-    (known && symbols.len() == CODE_LENGTH).then_some(symbols)
-}
-
 /// Redeems a pairing code: the device is paired and its token returned, this once. `None` for a
 /// code that is wrong, used, burned or expired; the [`WRONG_CODES`]th in a row burns the rest.
 pub fn redeem(
@@ -113,7 +99,7 @@ pub fn redeem(
     host_name: &str,
     now: Millis,
 ) -> Result<Option<Paired>> {
-    let Some(code) = normalize(&request.code) else {
+    let Some(code) = pairing_code(&request.code) else {
         return refuse(conn, now);
     };
     let hash = sha256(&code);

@@ -41,7 +41,7 @@ over before the host starts.
 | an API key | the host's secret store; never in a sandbox | the host's egress proxy |
 | your name on outgoing mail and replies | the mail and ticket connectors | `outward` actions, after an ask |
 | the bots repo (souls, skills, actions) | git, on the remote branch the host follows | whoever can push to that branch, and the host for memory |
-| paired devices | tokens, hashed on the host | the owner, within each device's scopes |
+| paired devices | tokens, hashed on the host; each in its own CodeScope's `bot_hosts.json`, which on Unix only its user can read | the owner, within each device's scopes |
 
 ## 2. The rules
 
@@ -536,6 +536,12 @@ ships the stubs that attack what it builds.
   words (R6).
 - **A stolen device reads.** Scopes and the PIN protect approvals; a
   stolen device token still reads every case until it is revoked.
+- **CodeScope's token is its user's.** Every process of the desktop
+  user can read `bot_hosts.json`, the agent sessions CodeScope hosts
+  included. A session steered by what it read can take the token and
+  speak to the bots as the owner, within the device's scopes. So pair
+  CodeScope with `read,chat` until the PIN guards approvals; `ctl
+  devices revoke` ends a token that got out.
 - **Signal and WhatsApp bridges** run outside their vendors' official
   bot programmes, with the account risks [connectors.md](connectors.md)
   lists per connector.

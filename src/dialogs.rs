@@ -2,6 +2,7 @@
 //! dialog the [`crate::app::AppShell`] composes into its z-stack.
 
 pub mod add_board;
+pub mod add_bot_host;
 pub mod board_settings;
 pub mod clone_start;
 pub mod confirm;

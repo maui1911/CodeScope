@@ -14,6 +14,7 @@ semver = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+codescope-bots-proto = { path = "../bots-proto" }
 uuid.workspace = true
 # Read-only access to OpenCode's `opencode.db` (ADR-0025). `bundled`
 # compiles SQLite in, so nothing has to be installed on the machine.
