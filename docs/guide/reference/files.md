@@ -69,9 +69,10 @@ the round. The item and the handover rules stay. See
 | `board.log` | A line for each error the board shows: the time in UTC, the board, the item's number, what failed and the whole message, not the excerpt on the card or in the toast. A setup, take or leave that failed adds the path of its own log. A board that can't be read gets a line when the reads start failing and one when it reads again. |
 | `board.prev.log` | The lines before those in `board.log`, which moves here once it holds 1 MB. |
 | `update.log` | Each update check's route and outcome. |
+| `bot_hosts.json` | The bot hosts this CodeScope is paired with: each host's address, name and id, and this device's id, scopes and token. Only your user can read it on Linux and macOS. See [Pair with a bot host](../how-to/pair-a-bot-host.md). |
 
-`settings.json` and `projects.json` are in the folder [Settings](settings.md) names. The logs are in
-CodeScope's state folder: `%LOCALAPPDATA%\CodeScope\` on Windows, `~/.local/state/CodeScope/` on
+`settings.json` and `projects.json` are in the folder [Settings](settings.md) names. The logs and
+`bot_hosts.json` are in CodeScope's state folder: `%LOCALAPPDATA%\CodeScope\` on Windows, `~/.local/state/CodeScope/` on
 Linux and `~/Library/Application Support/CodeScope/` on macOS. A dev build keeps its own, in a folder
 of its own; see [Run a dev build next to the installed one](../how-to/second-dev-build.md).
 

@@ -885,10 +885,11 @@ CodeScope connects to one or more bot hosts. It stores no bot state of
 its own: everything is read from the host, so two CodeScopes, or the
 installed build and a dev build, show the same thing.
 
-- **Pairing.** *Settings → Bot hosts → Add* takes the host's URL and a
-  one-time code from `codescope-bots ctl pair`. The device token it gets
-  back is stored through `codescope_core::paths`, so dev builds pair on
-  their own. Every device is yours; pairing says what it may do: a
+- **Pairing.** *Settings → Bot hosts → + Add host* takes the host's URL
+  and a one-time code from `codescope-bots ctl pair`. The device token
+  it gets back is kept in `bot_hosts.json` in CodeScope's state folder,
+  resolved through `codescope_core::paths`, so dev builds pair on their
+  own ([the guide](../guide/how-to/pair-a-bot-host.md)). Every device is yours; pairing says what it may do: a
   laptop paired to read and chat cannot approve
   ([host-api.md §2](host-api.md#2-pairing-and-devices)).
 - **Sidebar.** A **Bots** section under the projects: one row per bot

@@ -175,7 +175,7 @@ App chords use `Ctrl+Shift`, never plain `Ctrl+letter`. Plain `Ctrl+letter` belo
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+Shift+1`…`Ctrl+Shift+9` | Jump to tab by index |
 | `Ctrl+Shift+P` | Command palette |
-| `Ctrl+Shift+,` | Open settings (appearance, agents, boards) |
+| `Ctrl+Shift+,` | Open settings (appearance, agents, boards, bot hosts) |
 | `Ctrl+Shift+B` | Toggle sidebar |
 | `Ctrl+Shift+O` | Toggle overview |
 | `Ctrl+Shift+D` | Toggle diff viewer |

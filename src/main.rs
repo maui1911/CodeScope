@@ -26,6 +26,7 @@ mod command_palette;
 mod dialogs;
 mod board_panel;
 mod board_drawer;
+mod bot_hosts;
 mod bots_inbox;
 mod diff_viewer;
 mod empty_state;

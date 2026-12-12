@@ -34,6 +34,7 @@ use crate::theme;
 
 pub(crate) mod agents;
 pub(crate) mod boards;
+pub(crate) mod bot_hosts;
 
 use boards::{SignInRead, parse_dispatch_limit, parse_free_space, step_limit};
 use codescope_core::board::attention::Attention;
@@ -60,12 +61,17 @@ pub enum SettingsSection {
     Appearance,
     Agents,
     Boards,
+    BotHosts,
 }
 
 impl SettingsSection {
     /// The sections in the order the left column lists them.
-    pub const ALL: [SettingsSection; 3] =
-        [SettingsSection::Appearance, SettingsSection::Agents, SettingsSection::Boards];
+    pub const ALL: [SettingsSection; 4] = [
+        SettingsSection::Appearance,
+        SettingsSection::Agents,
+        SettingsSection::Boards,
+        SettingsSection::BotHosts,
+    ];
 
     /// The name in the left column.
     pub fn label(self) -> &'static str {
@@ -73,6 +79,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Agents => "Agents",
             SettingsSection::Boards => "Boards",
+            SettingsSection::BotHosts => "Bot hosts",
         }
     }
 
@@ -84,6 +91,7 @@ impl SettingsSection {
             }
             SettingsSection::Agents => &[SettingsField::AgentArgs],
             SettingsSection::Boards => &[SettingsField::DispatchLimit, SettingsField::FreeSpace],
+            SettingsSection::BotHosts => &[],
         }
     }
 }
@@ -560,8 +568,10 @@ impl AppShell {
             state.show_section(section);
             cx.notify();
         }
-        if section == SettingsSection::Boards {
-            self.read_sign_in(cx);
+        match section {
+            SettingsSection::Boards => self.read_sign_in(cx),
+            SettingsSection::BotHosts => self.reload_bot_hosts(cx),
+            SettingsSection::Appearance | SettingsSection::Agents => {}
         }
     }
 
@@ -695,6 +705,7 @@ impl AppShell {
         let state = self.settings_dialog.as_ref()?;
         let viewport = window.viewport_size();
         let stacked = self.add_board_dialog.is_some()
+            || self.add_bot_host_dialog.is_some()
             || self.board_settings_dialog.is_some()
             || self.confirm_dialog.is_some();
         if !stacked && !state.focus_handle.is_focused(window) {
@@ -1058,6 +1069,7 @@ impl AppShell {
                 );
                 self.render_boards_page(state, limit_input, free_space_input, theme, cx)
             }
+            SettingsSection::BotHosts => self.render_bot_hosts_page(theme, cx),
         };
 
         let nav = div()
@@ -1747,6 +1759,7 @@ mod tests {
             order(SettingsSection::Boards),
             [SettingsField::DispatchLimit, SettingsField::FreeSpace]
         );
+        assert_eq!(order(SettingsSection::BotHosts), []);
     }
 
     // `SettingsDialogState` holds a `FocusHandle` and so can't be
