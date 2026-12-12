@@ -41,7 +41,7 @@ over before the host starts.
 | an API key | the host's secret store; never in a sandbox | the host's egress proxy |
 | your name on outgoing mail and replies | the mail and ticket connectors | `outward` actions, after an ask |
 | the bots repo (souls, skills, actions) | git, on the remote branch the host follows | whoever can push to that branch, and the host for memory |
-| paired devices | tokens, hashed on the host | the owner, within each device's scopes |
+| paired devices | tokens, hashed on the host; each in its own CodeScope's `bot_hosts.json`, which on Unix only its user can read | the owner, within each device's scopes |
 
 ## 2. The rules
 

@@ -41,6 +41,19 @@ what it started with.
 | Notify me when: A dispatch needs you | `notify.needsYou` | on | Rings [A dispatch needs you](notifications.md#a-dispatch-needs-you). |
 | Notify me when: A session may be waiting for you | `notify.mayBeWaiting` | on | Rings [A session may be waiting for you](notifications.md#a-session-may-be-waiting-for-you). |
 
+## Settings → Bot hosts
+
+The bot hosts this CodeScope is paired with. They are kept in `bot_hosts.json` in CodeScope's
+state folder, not in `settings.json`, and change at once, without *Save*. See
+[Pair with a bot host](../how-to/pair-a-bot-host.md).
+
+| Label | Kept as | What it does |
+| --- | --- | --- |
+| *+ Add host* | `hosts[]` | Pairs with a host: its address and a code from `codescope-bots ctl pair`. |
+| A host's last line | none | What CodeScope found when it asked the host, as the page opened. |
+| *Pair again* | `hosts[]` | Shown when the host signed this device out. Opens *+ Add host* with the address filled in. |
+| *Forget* | `hosts[]` | Deletes the device token for that host. The host keeps the device until it is revoked there. |
+
 ## Board settings
 
 *Board settings* in the board panel's header, per board:
