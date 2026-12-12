@@ -1,0 +1,789 @@
+//! The host API over HTTP: requests, the devices that make them, and one error shape. See
+//! `docs/bots/host-api.md` §1 to §3.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use codescope_bots_proto::api::{
+    AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ErrorBody,
+    HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted, Scope, WakeView,
+};
+use codescope_bots_proto::{API_VERSION, AskStatus, CaseKind, CaseStatus, Event};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::cases::{self, Answer};
+use crate::config::Repo;
+use crate::db::Db;
+use crate::devices::{self, Device};
+use crate::router::{self, Routed, codescope_subject};
+use crate::store::{self, case_ref, parse_ref, wake_ref};
+use crate::time::{MINUTE, Millis, rfc3339};
+use crate::views::{self, AskFilter, CaseFilter};
+use crate::{stream, wakes};
+
+/// The longest message the API takes, in characters.
+pub const MAX_TEXT: usize = 20_000;
+
+const FEATURES: [&str; 7] = ["bots", "cases", "asks", "wakes", "log", "stream", "pause"];
+
+/// The wall clock, or a test's.
+pub type Clock = Arc<dyn Fn() -> Millis + Send + Sync>;
+
+/// What every request handler shares.
+#[derive(Clone)]
+pub struct AppState(Arc<Shared>);
+
+/// The server's state behind [`AppState`].
+pub struct Shared {
+    /// The database.
+    pub db: Db,
+    /// The bots repo as the host read it.
+    pub repo: Arc<Repo>,
+    /// The time.
+    pub clock: Clock,
+    stopping: watch::Sender<bool>,
+    streams: AtomicUsize,
+}
+
+impl AppState {
+    /// The state of a server on `db`, serving `repo`.
+    pub fn new(db: Db, repo: Repo, clock: Clock) -> Self {
+        AppState(Arc::new(Shared {
+            db,
+            repo: Arc::new(repo),
+            clock,
+            stopping: watch::Sender::new(false),
+            streams: AtomicUsize::new(0),
+        }))
+    }
+
+    /// The time now, by the state's clock.
+    pub fn now(&self) -> Millis {
+        (self.0.clock)()
+    }
+
+    /// Tells every open stream that the host is stopping; each closes with 1001.
+    pub fn stop(&self) {
+        self.0.stopping.send_replace(true);
+    }
+
+    /// How many streams are open now.
+    pub fn open_streams(&self) -> usize {
+        self.0.streams.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
+        self.0.stopping.subscribe()
+    }
+
+    pub(crate) fn stream_opened(&self) -> OpenStream {
+        self.0.streams.fetch_add(1, Ordering::SeqCst);
+        OpenStream(self.clone())
+    }
+}
+
+/// Counts a stream as open until it is dropped.
+pub(crate) struct OpenStream(AppState);
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.0.streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.0
+    }
+}
+
+/// Every route of the API.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/pair", post(pair))
+        .route("/v1/host", get(host))
+        .route("/v1/bots", get(bots))
+        .route("/v1/bots/{bot}", get(bot))
+        .route("/v1/bots/{bot}/pause", post(pause))
+        .route("/v1/bots/{bot}/resume", post(resume))
+        .route("/v1/cases", get(list_cases).post(new_chat))
+        .route("/v1/cases/{case}", get(case))
+        .route("/v1/cases/{case}/messages", post(message))
+        .route("/v1/cases/{case}/resolve", post(resolve))
+        .route("/v1/cases/{case}/reopen", post(reopen))
+        .route("/v1/asks", get(asks))
+        .route("/v1/asks/{ask}/answer", post(answer))
+        .route("/v1/wakes/{wake}", get(wake))
+        .route("/v1/log", get(log))
+        .route("/v1/stream", get(stream::upgrade))
+        .method_not_allowed_fallback(|| async {
+            Failure::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "That path does not take this method.",
+            )
+        })
+        .fallback(|| async { Failure::not_found("that path") })
+        .with_state(state)
+}
+
+/// An error as the API answers it: `{"error": {"code", "message"}}`.
+#[derive(Debug)]
+pub struct Failure {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Failure {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(what: &str) -> Self {
+        Failure::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("The host has no {what}."),
+        )
+    }
+
+    pub(crate) fn bad(message: impl Into<String>) -> Self {
+        Failure::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Failure::new(StatusCode::CONFLICT, code, message)
+    }
+
+    fn unauthorized() -> Self {
+        Failure::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "This request needs the token of a paired device.",
+        )
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let body = ApiError {
+            error: ErrorBody {
+                code: self.code.to_string(),
+                message: self.message,
+            },
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        eprintln!("codescope-bots: {error:#}");
+        Failure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The host could not do that; its log says why.",
+        )
+    }
+}
+
+type Answered<T> = Result<T, Failure>;
+
+/// A JSON body; a body that does not parse is a `bad_request` in the API's error shape.
+pub struct Body<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+    type Rejection = Failure;
+
+    async fn from_request(request: Request, state: &S) -> Answered<Self> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(value)) => Ok(Body(value)),
+            Err(rejection) => Err(Failure::bad(rejection.body_text())),
+        }
+    }
+}
+
+/// One segment of the path, such as `c_41`; one that does not decode is a `bad_request`.
+pub struct Segment(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for Segment {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Answered<Self> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Segment(value)),
+            Err(rejection) => Err(Failure::bad(rejection.body_text())),
+        }
+    }
+}
+
+/// A query string; one that does not parse is a `bad_request` in the API's error shape.
+pub struct Params<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Params<T> {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Answered<Self> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Params(value)),
+            Err(rejection) => Err(Failure::bad(rejection.body_text())),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Device {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Answered<Self> {
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(|token| token.trim().to_string())
+            .ok_or_else(Failure::unauthorized)?;
+        let device = state
+            .db
+            .read(move |conn| devices::by_token(conn, &token))
+            .await?
+            .ok_or_else(Failure::unauthorized)?;
+        if device.revoked {
+            return Err(Failure::new(
+                StatusCode::UNAUTHORIZED,
+                "revoked",
+                "The host signed this device out. Pair it again.",
+            ));
+        }
+        let now = state.now();
+        if device.last_used_at.is_none_or(|at| now - at >= MINUTE) {
+            let id = device.id.clone();
+            state
+                .db
+                .write(move |tx| devices::touch(tx, &id, now))
+                .await?;
+        }
+        Ok(device)
+    }
+}
+
+/// Refuses a device paired without `scope`.
+pub fn allow(device: &Device, scope: Scope) -> Answered<()> {
+    if device.scopes.contains(&scope) {
+        return Ok(());
+    }
+    Err(Failure::new(
+        StatusCode::FORBIDDEN,
+        "scope",
+        format!(
+            "This device was paired without the {} scope.",
+            scope.as_str()
+        ),
+    ))
+}
+
+async fn pair(
+    State(state): State<AppState>,
+    Body(request): Body<PairRequest>,
+) -> Answered<Json<Paired>> {
+    let now = state.now();
+    let host_name = state.repo.host.name.clone();
+    let paired = state
+        .db
+        .write(move |tx| devices::redeem(tx, &request, &host_name, now))
+        .await?;
+    paired.map(Json).ok_or_else(|| {
+        Failure::new(
+            StatusCode::FORBIDDEN,
+            "pair_refused",
+            "That code is wrong, used or expired. Make a new one with ctl pair on the host.",
+        )
+    })
+}
+
+async fn host(device: Device, State(state): State<AppState>) -> Answered<Json<HostInfo>> {
+    allow(&device, Scope::Read)?;
+    Ok(Json(HostInfo {
+        name: state.repo.host.name.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        api_version: API_VERSION,
+        features: FEATURES.iter().map(|f| f.to_string()).collect(),
+        backends: state.repo.host.backends.keys().cloned().collect(),
+    }))
+}
+
+async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<BotList>> {
+    allow(&device, Scope::Read)?;
+    let repo = state.repo.clone();
+    let bots = state.db.read(move |conn| views::bots(conn, &repo)).await?;
+    Ok(Json(BotList { bots }))
+}
+
+async fn bot(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+) -> Answered<Json<BotDetail>> {
+    allow(&device, Scope::Read)?;
+    let repo = state.repo.clone();
+    let lookup = id.clone();
+    state
+        .db
+        .read(move |conn| views::bot_detail(conn, &repo, &lookup))
+        .await?
+        .map(Json)
+        .ok_or_else(|| Failure::not_found(&format!("bot {id}")))
+}
+
+async fn pause(device: Device, state: State<AppState>, id: Segment) -> Answered<StatusCode> {
+    set_paused(device, state, id, true).await
+}
+
+async fn resume(device: Device, state: State<AppState>, id: Segment) -> Answered<StatusCode> {
+    set_paused(device, state, id, false).await
+}
+
+async fn set_paused(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+    paused: bool,
+) -> Answered<StatusCode> {
+    allow(&device, Scope::Chat)?;
+    if !state.repo.bots.contains_key(&id) {
+        return Err(Failure::not_found(&format!("bot {id}")));
+    }
+    let now = state.now();
+    state
+        .db
+        .write(move |tx| wakes::set_paused(tx, &id, paused, now))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseQuery {
+    bot: Option<String>,
+    status: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_cases(
+    device: Device,
+    State(state): State<AppState>,
+    Params(query): Params<CaseQuery>,
+) -> Answered<Json<CasePage>> {
+    allow(&device, Scope::Read)?;
+    let mut statuses = Vec::new();
+    for name in query.status.iter().flat_map(|s| s.split(',')) {
+        let status = CaseStatus::parse(name.trim())
+            .ok_or_else(|| Failure::bad(format!("{name:?} is not a case status")))?;
+        statuses.push(status);
+    }
+    let before = match query.before.as_deref() {
+        None => None,
+        Some(text) => Some(
+            parse_ref("c", text).ok_or_else(|| Failure::bad(format!("{text:?} is not a case")))?,
+        ),
+    };
+    let filter = CaseFilter {
+        bot: query.bot,
+        statuses,
+        before,
+        limit: query.limit.unwrap_or(50).clamp(1, 200),
+    };
+    let page = state
+        .db
+        .read(move |conn| views::cases(conn, &filter))
+        .await?;
+    Ok(Json(page))
+}
+
+fn case_id(text: &str) -> Answered<i64> {
+    parse_ref("c", text).ok_or_else(|| Failure::not_found(&format!("case {text}")))
+}
+
+async fn case(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+) -> Answered<Json<CaseDetail>> {
+    allow(&device, Scope::Read)?;
+    let id = case_id(&text)?;
+    let detail = state
+        .db
+        .read(move |conn| {
+            let Some(case) = views::case(conn, id)? else {
+                return Ok(None);
+            };
+            Ok(Some(CaseDetail {
+                case,
+                timeline: views::timeline(conn, id)?,
+            }))
+        })
+        .await?;
+    detail
+        .map(Json)
+        .ok_or_else(|| Failure::not_found(&format!("case {text}")))
+}
+
+fn message_text(text: &str) -> Answered<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::bad("A message needs some text."));
+    }
+    if trimmed.chars().count() > MAX_TEXT {
+        return Err(Failure::bad(format!(
+            "A message is at most {MAX_TEXT} characters."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn message_id(device: &Device, client_id: Option<&str>) -> Answered<String> {
+    let own = match client_id {
+        Some(id) => {
+            let fits = !id.is_empty()
+                && id.len() <= 100
+                && id.bytes().all(|b| b.is_ascii_graphic() && b != b'/');
+            if !fits {
+                return Err(Failure::bad(
+                    "client_id is 1 to 100 printable ASCII characters without /.",
+                ));
+            }
+            id.to_string()
+        }
+        None => devices::random_hex(8)?,
+    };
+    Ok(format!("{}/{own}", device.id))
+}
+
+fn owner_message(
+    device: &Device,
+    id: String,
+    subject: String,
+    to: Option<String>,
+    text: String,
+    now: Millis,
+) -> Event {
+    Event {
+        id,
+        connector: "codescope".into(),
+        kind: "message".into(),
+        subject,
+        actor: Some(json!({ "codescope": device.id, "device": device.name })),
+        to,
+        occurred_at: rfc3339(now),
+        title: String::new(),
+        body: text,
+        data: json!({}),
+    }
+}
+
+fn posted(conn: &Connection, event: &Event, routed: Routed, now: Millis) -> anyhow::Result<Posted> {
+    let (case, wake) = match routed {
+        Routed::Unmatched { case, .. } => (case, None),
+        Routed::Delivered { deliveries, .. } => {
+            let first = deliveries.into_iter().find_map(|d| Some((d.case?, d.wake)));
+            first.ok_or_else(|| anyhow::anyhow!("an owner's message found no case"))?
+        }
+        Routed::Duplicate => {
+            let earlier = store::optional_i64(
+                conn,
+                "SELECT ce.case_id FROM case_events ce JOIN events e ON e.id = ce.event_id
+                 WHERE e.connector = ?1 AND e.external_id = ?2 ORDER BY ce.case_id LIMIT 1",
+                params![event.connector, event.id],
+            )?;
+            let case = match earlier {
+                Some(case) => case,
+                None => cases::host_case(conn, now)?,
+            };
+            (case, None)
+        }
+    };
+    Ok(Posted {
+        case: case_ref(case),
+        wake: wake.map(wake_ref),
+    })
+}
+
+async fn new_chat(
+    device: Device,
+    State(state): State<AppState>,
+    Body(chat): Body<NewChat>,
+) -> Answered<(StatusCode, Json<Posted>)> {
+    allow(&device, Scope::Chat)?;
+    if !state.repo.bots.contains_key(&chat.bot) {
+        return Err(Failure::not_found(&format!("bot {}", chat.bot)));
+    }
+    let text = message_text(&chat.text)?;
+    let id = message_id(&device, chat.client_id.as_deref())?;
+    let now = state.now();
+    let event = owner_message(
+        &device,
+        id.clone(),
+        format!("codescope:chat/{id}"),
+        Some(chat.bot),
+        text,
+        now,
+    );
+    let repo = state.repo.clone();
+    let posted = state
+        .db
+        .write(move |tx| {
+            let routed = router::route(tx, &repo, &event, Some("codescope"), now)?;
+            posted(tx, &event, routed, now)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(posted)))
+}
+
+async fn message(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+    Body(message): Body<NewMessage>,
+) -> Answered<(StatusCode, Json<Posted>)> {
+    allow(&device, Scope::Chat)?;
+    let case = case_id(&text)?;
+    let body = message_text(&message.text)?;
+    let id = message_id(&device, message.client_id.as_deref())?;
+    let now = state.now();
+    let event = owner_message(&device, id, codescope_subject(case), None, body, now);
+    let repo = state.repo.clone();
+    let posted = state
+        .db
+        .write(move |tx| {
+            if cases::get(tx, case)?.is_none() {
+                return Ok(None);
+            }
+            let routed = router::route(tx, &repo, &event, Some("codescope"), now)?;
+            posted(tx, &event, routed, now).map(Some)
+        })
+        .await?;
+    posted
+        .map(|p| (StatusCode::ACCEPTED, Json(p)))
+        .ok_or_else(|| Failure::not_found(&format!("case {text}")))
+}
+
+fn by(device: &Device) -> String {
+    format!("codescope:{}", device.id)
+}
+
+async fn resolve(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+) -> Answered<StatusCode> {
+    allow(&device, Scope::Chat)?;
+    let id = case_id(&text)?;
+    let (by, now) = (by(&device), state.now());
+    let kind = state
+        .db
+        .write(move |tx| {
+            let Some(case) = cases::get(tx, id)? else {
+                return Ok(None);
+            };
+            if case.kind != CaseKind::Host {
+                cases::resolve(tx, id, &by, now)?;
+            }
+            Ok(Some(case.kind))
+        })
+        .await?;
+    match kind {
+        None => Err(Failure::not_found(&format!("case {text}"))),
+        Some(CaseKind::Host) => Err(Failure::conflict(
+            "host_case",
+            "The host's own case never closes.",
+        )),
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+async fn reopen(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+) -> Answered<StatusCode> {
+    allow(&device, Scope::Chat)?;
+    let id = case_id(&text)?;
+    let (by, now) = (by(&device), state.now());
+    let found = state
+        .db
+        .write(move |tx| {
+            if cases::get(tx, id)?.is_none() {
+                return Ok(false);
+            }
+            cases::reopen(tx, id, &by, now)?;
+            Ok(true)
+        })
+        .await?;
+    if found {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Failure::not_found(&format!("case {text}")))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskQuery {
+    status: Option<String>,
+    case: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn asks(
+    device: Device,
+    State(state): State<AppState>,
+    Params(query): Params<AskQuery>,
+) -> Answered<Json<AskList>> {
+    allow(&device, Scope::Read)?;
+    let status = match query.status.as_deref() {
+        None => Some(AskStatus::Open),
+        Some("all") => None,
+        Some(name) => Some(
+            AskStatus::parse(name)
+                .ok_or_else(|| Failure::bad(format!("{name:?} is not an ask status")))?,
+        ),
+    };
+    let case = match query.case.as_deref() {
+        None => None,
+        Some(text) => Some(case_id(text)?),
+    };
+    let before = match query.before.as_deref() {
+        None => None,
+        Some(text) => Some(
+            parse_ref("a", text).ok_or_else(|| Failure::bad(format!("{text:?} is not an ask")))?,
+        ),
+    };
+    let filter = AskFilter {
+        status,
+        case,
+        before,
+        limit: query.limit.unwrap_or(100).clamp(1, 500),
+    };
+    let asks: AskList = state
+        .db
+        .read(move |conn| views::asks(conn, &filter))
+        .await?;
+    Ok(Json(asks))
+}
+
+enum Answering {
+    Done,
+    Missing,
+    Closed(String),
+    UnknownOption,
+}
+
+async fn answer(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+    Body(request): Body<AnswerRequest>,
+) -> Answered<StatusCode> {
+    allow(&device, Scope::Chat)?;
+    let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
+    let answer = match (request.option, request.text) {
+        (Some(key), None) => Answer::Option(key),
+        (None, Some(words)) => Answer::Text(message_text(&words)?),
+        _ => return Err(Failure::bad("Answer with either option or text.")),
+    };
+    let (via, now) = (by(&device), state.now());
+    let outcome = state
+        .db
+        .write(move |tx| {
+            let row = tx
+                .query_row(
+                    "SELECT status, options FROM asks WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let Some((status, options)) = row else {
+                return Ok(Answering::Missing);
+            };
+            if status != AskStatus::Open.as_str() {
+                return Ok(Answering::Closed(status));
+            }
+            if let Answer::Option(key) = &answer {
+                let options: Vec<codescope_bots_proto::AskOption> = serde_json::from_str(&options)?;
+                if !options.iter().any(|o| &o.key == key) {
+                    return Ok(Answering::UnknownOption);
+                }
+            }
+            cases::answer_ask(tx, id, &answer, &via, now)?;
+            Ok(Answering::Done)
+        })
+        .await?;
+    match outcome {
+        Answering::Done => Ok(StatusCode::NO_CONTENT),
+        Answering::Missing => Err(Failure::not_found(&format!("ask {text}"))),
+        Answering::Closed(status) => Err(Failure::conflict(
+            "ask_closed",
+            format!("Ask {text} is {status} already."),
+        )),
+        Answering::UnknownOption => Err(Failure::bad(format!(
+            "That is not one of the options of ask {text}."
+        ))),
+    }
+}
+
+async fn wake(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+) -> Answered<Json<WakeView>> {
+    allow(&device, Scope::Read)?;
+    let missing = || Failure::not_found(&format!("wake {text}"));
+    let id = parse_ref("w", &text).ok_or_else(missing)?;
+    state
+        .db
+        .read(move |conn| views::wake(conn, id))
+        .await?
+        .map(Json)
+        .ok_or_else(missing)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogQuery {
+    after: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn log(
+    device: Device,
+    State(state): State<AppState>,
+    Params(query): Params<LogQuery>,
+) -> Answered<Json<LogPage>> {
+    allow(&device, Scope::Read)?;
+    let after = query.after.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200).clamp(1, 1_000);
+    let page = state
+        .db
+        .read(move |conn| views::log(conn, after, limit))
+        .await?;
+    Ok(Json(page))
+}

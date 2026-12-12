@@ -16,7 +16,9 @@ sides.
   CodeScope says it needs updating instead of failing to read a case.
 - TLS comes from the host itself (a certificate path in `host.json`) or
   from a reverse proxy in front of it. Plain HTTP is accepted only on
-  loopback, for development.
+  loopback, for development. Until the host serves TLS itself it listens
+  on `127.0.0.1` only, so a proxy, a tunnel or an SSH forward on the
+  same machine is how another machine reaches it.
 - The host listens on a private address by default, on a port that
   moves with its dev slot ([README §4.2](README.md#42-crates)).
   Connectors that need a public webhook (WhatsApp) get their own path
@@ -29,6 +31,13 @@ server$ codescope-bots ctl pair --device "Desk" --scopes read,chat,approve --pin
 Pairing code: 7KQ-4HX-29P   (valid 10 minutes, once)
 PIN for irreversible approvals: ****
 ```
+
+The code is nine characters from Crockford's base32; case, spaces and
+dashes do not matter, and `O`, `I` and `L` read as `0`, `1`, `1`. The
+host keeps only its hash. Five wrong codes in a row withdraw every open
+code, so a code cannot be guessed: after five tries there is none left.
+The count is kept in the database, so a restart does not reset it; a
+new code does.
 
 CodeScope, *Settings → Bot hosts → Add*:
 
@@ -43,17 +52,24 @@ POST /v1/pair
 
 - The token is sent as `Authorization: Bearer csb_…` and stored by
   CodeScope through `codescope_core::paths`, so a dev build pairs as a
-  device of its own.
+  device of its own. The host keeps its hash. The device is named after
+  `--device` when `ctl pair` had one, else after the body's `device`.
 - Every device is the owner's; nobody else pairs. A device acts within
-  its scopes and the CodeScope channel's trust: `read` sees bots and
+  its scopes and the CodeScope channel's trust. Scopes build on each
+  other: `read` always, `approve` only with `chat`. `read` sees bots and
   cases; `chat` adds messages, moves on a case (resolve, reopen, hand
   off), and answers to asks without a proposal; `approve` adds approvals, changes to bots
   and memory. An `irreversible` approval also needs the PIN set at
-  pairing, which the host keeps as a hash.
-- Pairing a device tells the owner on every channel of their reach.
+  pairing, which the host keeps as a hash. `--pin` comes with the
+  proposals that need it; until then `ctl pair` refuses it.
+- What a device says about itself (name, platform, app version) is kept
+  without control characters and cut at 64 characters.
+- Pairing a device tells the owner on every channel of their reach, and
+  leaves a `device` entry on the host case.
 - `codescope-bots ctl devices` lists devices with their scopes and last
-  use; `ctl devices revoke <id>` ends one at once. CodeScope shows
-  *signed out by the host* and offers to pair again.
+  use; `ctl devices revoke <id>` ends one at once: its requests get 401
+  with code `revoked`, and its stream closes with code 4401. CodeScope
+  shows *signed out by the host* and offers to pair again.
 
 ## 3. Requests
 
@@ -61,7 +77,7 @@ POST /v1/pair
 |---|---|---|
 | `GET /v1/host` | read | name, version, features, backends and their health |
 | `GET /v1/bots` | read | every bot: name, purpose, status, open cases, needs-you count |
-| `GET /v1/bots/{bot}` | read | one bot with its `bot.json`, watches and recent wakes |
+| `GET /v1/bots/{bot}` | read | one bot as the host loaded it (`bot.json` and watches, defaults filled in) and its recent wakes |
 | `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
 | `PUT /v1/bots/{bot}/files/{path}` | approve | save a file; body has the content and the commit it was based on; the host commits and pushes it, or answers 409 when the file moved on |
 | `GET /v1/bots/{bot}/memory` | read | the lines, each with date, source and whether it is pending |
@@ -71,9 +87,10 @@ POST /v1/pair
 | `POST /v1/bots/{bot}/pause` · `/resume` | chat | stop or restart a bot's wakes; running wakes finish |
 | `GET /v1/cases?bot=&status=&before=` | read | cases, newest first, paged |
 | `GET /v1/cases/{case}` | read | a case with its timeline |
-| `POST /v1/cases` | chat | `{bot, text}`: start a conversation with a bot, which is a new case of kind `chat` |
-| `POST /v1/cases/{case}/messages` | chat | `{text, attachments}`: write on a case; wakes the bot |
+| `POST /v1/cases` | chat | `{bot, text, client_id}`: start a conversation with a bot, which is a new case of kind `chat`; 201 with `{case, wake}` |
+| `POST /v1/cases/{case}/messages` | chat | `{text, client_id}`: write on a case; wakes the bot. 202 with the case that took it, a new one that follows a case resolved more than a day ago |
 | `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
+| `GET /v1/asks?status=&case=&before=&limit=` | read | asks, newest first, paged: `limit` 100 by default and at most 500, `next` for `before`; the open ones unless `status` says otherwise (`all` for every one) |
 | `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for a proposal, the hash shown, so an approval can only be of what was shown, and the PIN for `irreversible` |
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of a proposal, such as a reply with one sentence changed. The host makes it a new proposal on the same ask, with its own hash, and the next answer approves that one |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
@@ -81,11 +98,30 @@ POST /v1/pair
 | `GET /v1/usage` | read | the governor's view: plan windows, the bots' estimated share, what is held back |
 | `GET /v1/log?after=` | read | the audit log, paged |
 
+A message's `client_id` is the client's own ID for it: sending the same
+one again changes nothing, so a retry after a dropped connection does
+not write twice. A message is at most 20 000 characters. Moves that
+change nothing answer 204.
+
+The table is the whole API; a host serves what its `features` list
+names. Phase 0 serves the host, bots with pause and resume, cases with
+messages, resolve and reopen, asks and answers without a proposal,
+wakes, the log and the stream. Files, memory, proposals, connectors,
+usage, hand-off and attachments on a message come with the phases that
+need them; a request for them is a `not_found`, and a message with
+`attachments` a `bad_request`.
+
 Errors share one shape:
 
 ```json
 { "error": { "code": "proposal_changed", "message": "The proposal changed after you saw it. Read it again." } }
 ```
+
+Codes so far: `unauthorized` and `revoked` (401), `scope` and
+`pair_refused` (403), `not_found` (404), `method_not_allowed` (405),
+`bad_request` (400), `conflict` codes such as `ask_closed` and
+`host_case` (409), and `internal` (500).
+A body or query field the host does not know is a `bad_request`.
 
 ## 4. The stream
 
@@ -110,6 +146,7 @@ The host sends every change as one message:
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit, or pending facts |
 | `bot.changed` | soul, skills, watches, status |
+| `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
 | `usage.updated` | the governor's reading |
 | `resync` | the client's `after` is older than the stream replays; refetch the lists |
@@ -117,7 +154,13 @@ The host sends every change as one message:
 - `seq` is the position in the host's append-only log. A client that
   reconnects passes the last `seq` it applied and gets everything after
   it, in order; nothing is lost across a laptop lid or a restart of
-  either side.
+  either side. Without `after`, the stream starts with a `resync` that
+  carries the current `seq`: fetch the lists, then apply what follows.
+- A change made outside the server, such as `ctl devices revoke`,
+  reaches the stream within a second.
+- The host pings every 30 seconds, so a proxy keeps the socket open.
+  When it stops it closes every stream with code 1001; reconnect with
+  the last `seq`.
 - The stream replays the last seven days of the log; an older cursor
   gets `resync`. The log itself is kept longer
   ([security.md §7](security.md#7-audit)).
@@ -153,7 +196,7 @@ A timeline entry is one of:
 
 | `kind` | Carries |
 |---|---|
-| `event` | the connector event, with the host's heading (who, how verified) |
+| `event` | the connector event, with the host's heading (who, how verified), and its `body`, `actor` and `occurred_at`. A message from the owner is an event from their channel |
 | `message` | text from the bot or the owner, with the channel it came through |
 | `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured |
 | `ask` | question, options, advice, `expires_at` and `on_expiry`, the proposal if any, and who asked: the bot or the host |
@@ -164,12 +207,13 @@ A timeline entry is one of:
 | `verify` | the probe, its readings, and the verdict |
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which bot or which board issue |
+| `device` | on the host case: a device paired, with its scopes, or revoked |
 
 An ask with a proposal:
 
 ```json
 {
-  "id": "a_77", "case": "c_41", "bot": "sentinel",
+  "id": "a_77", "case": "c_41", "asker": "sentinel",
   "question": "Raise the api memory limit to 1 GB and redeploy?",
   "options": [
     { "key": "A", "label": "Apply", "detail": "check mode: 1 line changes in api's compose file", "recommended": true },
@@ -200,8 +244,14 @@ not.
 SQLite in WAL mode, one file under the host's state directory
 ([README §4.2](README.md#42-crates)): `rusqlite` with its bundled
 SQLite, the crate ADR-0025 brought in to read OpenCode's database, here
-reading and writing. Writes go through one writer task; readers use
-their own connections.
+reading and writing. The server writes through one writer task;
+`ctl` writes beside it (pairing codes, revoking a device). Each change
+takes the write lock at its start, so the two wait for each other
+instead of failing halfway, and only the server migrates: `ctl` refuses
+a database at another schema. Readers use their own connections. One
+server runs per set of folders, held by a lock file in the run
+directory. On Unix the folders are the owner's alone (0700), and so is
+the database file (0600).
 
 | Table | Rows | Written |
 |---|---|---|
@@ -223,6 +273,8 @@ their own connections.
 | `schedules` | next due time, last run, missed-run state per watch | update |
 | `bot_state` | paused or running, since when | update |
 | `devices` | paired devices: scopes, token hash, PIN hash, last use | insert, revoke |
+| `pairing_codes` | the hash of each code, its scopes and expiry, and whether it was used or withdrawn | insert, then used or burned once |
+| `host_meta` | the host's `host_id` | insert once |
 | `memory_pending` | facts waiting for the owner | insert, accept or reject |
 
 The bots repo holds what bots *are*; this database holds what *happened*.

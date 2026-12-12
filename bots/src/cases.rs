@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::config::HOST;
 use crate::origin::Origin;
 use crate::store::{self, ask_ref, case_ref};
-use crate::time::Millis;
+use crate::time::{Millis, rfc3339};
 use crate::wakes;
 
 /// One case as stored.
@@ -197,8 +197,8 @@ pub fn last_resolved(conn: &Connection, bot: &str, subject: &str) -> Result<Opti
         .optional()?)
 }
 
-/// Reopens a resolved case; it holds again the subjects it held when it was resolved, except
-/// those another open case of its bot took in the meantime.
+/// Reopens a resolved case and queues a wake for the events that waited; it holds its subjects
+/// again, less those another open case of its bot took since, but always its own CodeScope one.
 pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
     let Some(case) = get(conn, id)? else {
         bail!("no case {}", case_ref(id))
@@ -212,8 +212,16 @@ pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
         let rows = stmt.query_map(params![id, case.resolved_at], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    let own = crate::router::codescope_subject(id);
     for subject in &subjects {
-        if find_open(conn, &case.bot, subject)?.is_none() {
+        if *subject == own {
+            conn.execute(
+                "UPDATE case_subjects SET until = ?3
+                 WHERE subject = ?1 AND case_id != ?2 AND until IS NULL",
+                params![subject, id, now],
+            )?;
+            hold_subject(conn, id, subject, now)?;
+        } else if find_open(conn, &case.bot, subject)?.is_none() {
             hold_subject(conn, id, subject, now)?;
         }
     }
@@ -234,6 +242,9 @@ pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
         "case.updated",
         json!({ "case": case_ref(id), "status": "open" }),
     )?;
+    if case.bot != HOST {
+        wakes::queue_left_over(conn, id, &case.bot, now)?;
+    }
     Ok(())
 }
 
@@ -450,7 +461,7 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
         ask.case,
         "ask",
         json!({ "ask": ask_ref(id), "asker": asker, "question": ask.question,
-                "options": ask.options, "expires_at": ask.expires_at,
+                "options": ask.options, "expires_at": ask.expires_at.map(rfc3339),
                 "on_expiry": ask.on_expiry }),
         now,
     )?;

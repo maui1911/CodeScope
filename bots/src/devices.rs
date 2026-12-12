@@ -1,0 +1,517 @@
+//! Paired devices: pairing codes, tokens and their scopes. See `docs/bots/host-api.md` §2.
+
+use anyhow::{Result, anyhow, bail};
+use codescope_bots_proto::api::{PairRequest, Paired, Scope};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::cases;
+use crate::store;
+use crate::time::{MINUTE, Millis, rfc3339};
+
+/// How long a pairing code can be redeemed, once.
+pub const CODE_LIFETIME: Millis = 10 * MINUTE;
+
+/// Wrong codes in a row after which every open code is withdrawn; a new code starts the count.
+pub const WRONG_CODES: i64 = 5;
+
+/// The most characters the host keeps of a device's name, platform or app version.
+pub const LABEL_LENGTH: usize = 64;
+
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CODE_LENGTH: usize = 9;
+const TOKEN_PREFIX: &str = "csb_";
+
+/// Reads `read,chat,approve`. Scopes build on each other: `read` always, `approve` with `chat`.
+pub fn parse_scopes(text: &str) -> Result<Vec<Scope>> {
+    let mut scopes = Vec::new();
+    for name in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(scope) = Scope::parse(name) else {
+            bail!("{name:?} is not a scope; there are read, chat and approve");
+        };
+        scopes.push(scope);
+    }
+    scopes.sort();
+    scopes.dedup();
+    if !scopes.contains(&Scope::Read) {
+        bail!("a device always needs the read scope");
+    }
+    if scopes.contains(&Scope::Approve) && !scopes.contains(&Scope::Chat) {
+        bail!("the approve scope needs the chat scope too");
+    }
+    Ok(scopes)
+}
+
+fn join_scopes(scopes: &[Scope]) -> String {
+    scopes
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Makes a code that pairs one device with `scopes`; returns it as `7KQ-4HX-29P`.
+pub fn create_code(
+    conn: &Connection,
+    device: Option<&str>,
+    scopes: &str,
+    now: Millis,
+) -> Result<String> {
+    let scopes = parse_scopes(scopes)?;
+    let device = device.map(label).filter(|d| !d.is_empty());
+    set_wrong_codes(conn, 0)?;
+    let symbols: String = random_bytes(CODE_LENGTH)?
+        .iter()
+        .map(|b| char::from(ALPHABET[usize::from(b & 31)]))
+        .collect();
+    conn.execute(
+        "INSERT INTO pairing_codes (code_hash, device, scopes, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            sha256(&symbols),
+            device,
+            join_scopes(&scopes),
+            now,
+            now + CODE_LIFETIME
+        ],
+    )?;
+    store::log(
+        conn,
+        now,
+        "pair.code",
+        json!({ "device": device, "scopes": scopes,
+                "expires_at": rfc3339(now + CODE_LIFETIME) }),
+    )?;
+    Ok(format!(
+        "{}-{}-{}",
+        &symbols[0..3],
+        &symbols[3..6],
+        &symbols[6..9]
+    ))
+}
+
+fn normalize(code: &str) -> Option<String> {
+    let symbols: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        })
+        .collect();
+    let known = symbols.bytes().all(|b| ALPHABET.contains(&b));
+    (known && symbols.len() == CODE_LENGTH).then_some(symbols)
+}
+
+/// Redeems a pairing code: the device is paired and its token returned, this once. `None` for a
+/// code that is wrong, used, burned or expired; the [`WRONG_CODES`]th in a row burns the rest.
+pub fn redeem(
+    conn: &Connection,
+    request: &PairRequest,
+    host_name: &str,
+    now: Millis,
+) -> Result<Option<Paired>> {
+    let Some(code) = normalize(&request.code) else {
+        return refuse(conn, now);
+    };
+    let hash = sha256(&code);
+    let row = conn
+        .query_row(
+            "SELECT device, scopes FROM pairing_codes
+             WHERE code_hash = ?1 AND used_at IS NULL AND burned_at IS NULL AND expires_at > ?2",
+            params![hash, now],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((named, scopes)) = row else {
+        return refuse(conn, now);
+    };
+    set_wrong_codes(conn, 0)?;
+    conn.execute(
+        "UPDATE pairing_codes SET used_at = ?2 WHERE code_hash = ?1",
+        params![hash, now],
+    )?;
+    let scopes = decode_scopes(&scopes)?;
+    let name = named
+        .map(|n| label(&n))
+        .filter(|n| !n.is_empty())
+        .or_else(|| Some(label(&request.device)).filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| "A device".to_string());
+    let (platform, app_version) = (label(&request.platform), label(&request.app_version));
+    let device_id = format!("d_{}", hex(&random_bytes(6)?));
+    let token = format!("{TOKEN_PREFIX}{}", hex(&random_bytes(32)?));
+    conn.execute(
+        "INSERT INTO devices (id, name, platform, app_version, scopes, token_hash, paired_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            device_id,
+            name,
+            platform,
+            app_version,
+            join_scopes(&scopes),
+            sha256(&token),
+            now
+        ],
+    )?;
+    let host_case = cases::host_case(conn, now)?;
+    cases::timeline(
+        conn,
+        host_case,
+        "device",
+        json!({ "device": device_id, "name": name, "paired": true, "scopes": scopes,
+                "platform": platform }),
+        now,
+    )?;
+    store::log(
+        conn,
+        now,
+        "device.paired",
+        json!({ "device": device_id, "name": name, "scopes": scopes }),
+    )?;
+    Ok(Some(Paired {
+        host_id: host_id(conn)?,
+        host_name: host_name.to_string(),
+        device_id,
+        token,
+        scopes,
+    }))
+}
+
+fn refuse(conn: &Connection, now: Millis) -> Result<Option<Paired>> {
+    let wrong = store::optional_i64(
+        conn,
+        "SELECT CAST(value AS INTEGER) FROM host_meta WHERE key = 'wrong_codes'",
+        [],
+    )?
+    .unwrap_or(0)
+        + 1;
+    if wrong >= WRONG_CODES {
+        burn_codes(conn, now)?;
+        set_wrong_codes(conn, 0)?;
+    } else {
+        set_wrong_codes(conn, wrong)?;
+    }
+    Ok(None)
+}
+
+fn set_wrong_codes(conn: &Connection, count: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES ('wrong_codes', ?1)
+         ON CONFLICT (key) DO UPDATE SET value = ?1",
+        [count.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Text from a device, as the host keeps it: no control characters, at most [`LABEL_LENGTH`].
+pub fn label(text: &str) -> String {
+    let visible: String = text.chars().filter(|c| !c.is_control()).collect();
+    visible.trim().chars().take(LABEL_LENGTH).collect()
+}
+
+/// Withdraws every code not yet redeemed; returns how many there were.
+pub fn burn_codes(conn: &Connection, now: Millis) -> Result<usize> {
+    let burned = conn.execute(
+        "UPDATE pairing_codes SET burned_at = ?1
+         WHERE used_at IS NULL AND burned_at IS NULL AND expires_at > ?1",
+        [now],
+    )?;
+    if burned > 0 {
+        store::log(conn, now, "pair.burned", json!({ "codes": burned }))?;
+    }
+    Ok(burned)
+}
+
+/// A paired device, as its token shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// `d_…`.
+    pub id: String,
+    /// The name it was paired under.
+    pub name: String,
+    /// What it may do.
+    pub scopes: Vec<Scope>,
+    /// Whether `ctl devices revoke` ended it.
+    pub revoked: bool,
+    /// When it last made a request, to the minute.
+    pub last_used_at: Option<Millis>,
+}
+
+/// The device a bearer token belongs to, revoked or not.
+pub fn by_token(conn: &Connection, token: &str) -> Result<Option<Device>> {
+    if !token.starts_with(TOKEN_PREFIX) {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT id, name, scopes, revoked_at, last_used_at FROM devices WHERE token_hash = ?1",
+            [sha256(token)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<Millis>>(3)?,
+                    row.get::<_, Option<Millis>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, scopes, revoked_at, last_used_at)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Device {
+        id,
+        name,
+        scopes: decode_scopes(&scopes)?,
+        revoked: revoked_at.is_some(),
+        last_used_at,
+    }))
+}
+
+/// Notes when a device was last used.
+pub fn touch(conn: &Connection, id: &str, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE devices SET last_used_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(())
+}
+
+/// One line of `ctl devices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRow {
+    /// `d_…`.
+    pub id: String,
+    /// The name it was paired under.
+    pub name: String,
+    /// What the device said it runs on.
+    pub platform: String,
+    /// `read,chat`.
+    pub scopes: String,
+    /// When it paired.
+    pub paired_at: Millis,
+    /// When it last made a request, to the minute.
+    pub last_used_at: Option<Millis>,
+    /// When it was revoked.
+    pub revoked_at: Option<Millis>,
+}
+
+/// Every device ever paired, oldest first.
+pub fn list(conn: &Connection) -> Result<Vec<DeviceRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, platform, scopes, paired_at, last_used_at, revoked_at
+         FROM devices ORDER BY paired_at, id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(DeviceRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            platform: row.get(2)?,
+            scopes: row.get(3)?,
+            paired_at: row.get(4)?,
+            last_used_at: row.get(5)?,
+            revoked_at: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Ends a device's token at once; `false` when there is no such device, or it was revoked before.
+pub fn revoke(conn: &Connection, id: &str, now: Millis) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE devices SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+        params![id, now],
+    )? > 0;
+    if changed {
+        let host_case = cases::host_case(conn, now)?;
+        cases::timeline(
+            conn,
+            host_case,
+            "device",
+            json!({ "device": id, "revoked": true }),
+            now,
+        )?;
+        store::log(conn, now, "device.revoked", json!({ "device": id }))?;
+    }
+    Ok(changed)
+}
+
+/// The host's ID, made the first time it is asked for; it lives as long as the database.
+pub fn host_id(conn: &Connection) -> Result<String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO host_meta (key, value) VALUES ('host_id', ?1)",
+        [format!("h_{}", hex(&random_bytes(8)?))],
+    )?;
+    Ok(conn.query_row(
+        "SELECT value FROM host_meta WHERE key = 'host_id'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn decode_scopes(text: &str) -> Result<Vec<Scope>> {
+    text.split(',')
+        .map(|name| store::decode(name, Scope::parse, "scope"))
+        .collect()
+}
+
+/// `count` random bytes, written as hex.
+pub(crate) fn random_hex(count: usize) -> Result<String> {
+    Ok(hex(&random_bytes(count)?))
+}
+
+fn random_bytes(count: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; count];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("the system gave no randomness: {e}"))?;
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn request(code: &str) -> PairRequest {
+        PairRequest {
+            code: code.into(),
+            device: "laptop".into(),
+            platform: "windows".into(),
+            app_version: "0.10.0".into(),
+        }
+    }
+
+    #[test]
+    fn a_code_pairs_one_device_once() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let code = create_code(&tx, Some("Desk"), "read,chat", 1_000).unwrap();
+        assert_eq!(code.len(), 11);
+        let typed = code.to_lowercase().replace('-', " ");
+        let paired = redeem(&tx, &request(&typed), "ops", 2_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paired.scopes, [Scope::Read, Scope::Chat]);
+        assert_eq!(paired.host_name, "ops");
+        assert!(
+            redeem(&tx, &request(&code), "ops", 2_001)
+                .unwrap()
+                .is_none()
+        );
+        let device = by_token(&tx, &paired.token).unwrap().unwrap();
+        assert_eq!(device.name, "Desk", "the owner's name for it wins");
+        assert_eq!(device.id, paired.device_id);
+        assert!(!device.revoked);
+        assert_eq!(host_id(&tx).unwrap(), paired.host_id);
+    }
+
+    #[test]
+    fn a_code_expires_and_burns() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let late = create_code(&tx, None, "read", 0).unwrap();
+        assert!(
+            redeem(&tx, &request(&late), "ops", CODE_LIFETIME)
+                .unwrap()
+                .is_none()
+        );
+        let later = CODE_LIFETIME;
+        let burned = create_code(&tx, None, "read", later).unwrap();
+        assert_eq!(
+            burn_codes(&tx, later + 1).unwrap(),
+            1,
+            "the expired code is not counted"
+        );
+        assert!(
+            redeem(&tx, &request(&burned), "ops", later + 2)
+                .unwrap()
+                .is_none()
+        );
+        let fresh = create_code(&tx, None, "read", later + 3).unwrap();
+        let paired = redeem(&tx, &request(&fresh), "ops", later + 4)
+            .unwrap()
+            .unwrap();
+        let device = by_token(&tx, &paired.token).unwrap().unwrap();
+        assert_eq!(
+            device.name, "laptop",
+            "the device's own name without one from ctl"
+        );
+    }
+
+    #[test]
+    fn the_fifth_wrong_code_in_a_row_burns_the_open_one_and_a_new_code_starts_over() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let code = create_code(&tx, None, "read", 0).unwrap();
+        for _ in 0..WRONG_CODES {
+            assert!(
+                redeem(&tx, &request("000-000-000"), "ops", 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(redeem(&tx, &request(&code), "ops", 2).unwrap().is_none());
+        for _ in 0..WRONG_CODES - 1 {
+            redeem(&tx, &request("nonsense"), "ops", 3).unwrap();
+        }
+        let fresh = create_code(&tx, None, "read", 4).unwrap();
+        redeem(&tx, &request("000-000-000"), "ops", 5).unwrap();
+        assert!(redeem(&tx, &request(&fresh), "ops", 6).unwrap().is_some());
+    }
+
+    #[test]
+    fn what_a_device_says_about_itself_is_kept_short_and_printable() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let code = create_code(&tx, Some(" \u{1b}[2KDesk\n"), "read", 0).unwrap();
+        let mut sent = request(&code);
+        sent.platform = "\u{1b}[2K\rwin\ndows".into();
+        sent.app_version = "9".repeat(500);
+        redeem(&tx, &sent, "ops", 1).unwrap().unwrap();
+        let device = &list(&tx).unwrap()[0];
+        assert_eq!(device.name, "[2KDesk");
+        assert_eq!(device.platform, "[2Kwindows");
+        assert_eq!(label(&sent.app_version).chars().count(), LABEL_LENGTH);
+    }
+
+    #[test]
+    fn scopes_build_on_each_other() {
+        assert_eq!(
+            parse_scopes("approve, chat,read,chat").unwrap(),
+            [Scope::Read, Scope::Chat, Scope::Approve]
+        );
+        for bad in ["chat", "read,approve", "read,admin", ""] {
+            assert!(parse_scopes(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_revoked_token_still_names_its_device() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let code = create_code(&tx, None, "read", 0).unwrap();
+        let paired = redeem(&tx, &request(&code), "ops", 1).unwrap().unwrap();
+        assert!(revoke(&tx, &paired.device_id, 2).unwrap());
+        assert!(!revoke(&tx, &paired.device_id, 3).unwrap());
+        assert!(by_token(&tx, &paired.token).unwrap().unwrap().revoked);
+        assert!(by_token(&tx, "csb_0000").unwrap().is_none());
+        assert!(by_token(&tx, "Bearer nonsense").unwrap().is_none());
+        let kinds: Vec<String> = store::log_after(&tx, 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert!(kinds.contains(&"device.paired".to_string()));
+        assert!(kinds.contains(&"device.revoked".to_string()));
+    }
+}

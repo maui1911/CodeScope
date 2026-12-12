@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::time::{DAY, Millis, parse_duration};
 
@@ -14,7 +14,7 @@ use crate::time::{DAY, Millis, parse_duration};
 pub const HOST: &str = "host";
 
 /// `host.json`: settings of the host itself.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
     /// Shown in CodeScope next to the host's bots.
@@ -39,7 +39,7 @@ fn default_audit_days() -> u32 {
 }
 
 /// One identity, or several, on one channel.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Ids {
     /// A single identity.
@@ -66,7 +66,7 @@ impl Ids {
 }
 
 /// `owner.json`: who the owner is on each channel, and how to reach them.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerConfig {
     /// The owner's identity per channel kind (`telegram`, `email`, …); CodeScope needs none.
@@ -81,7 +81,7 @@ pub struct OwnerConfig {
 }
 
 /// How the owner is reached.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reach {
     /// Channel names, first tried first.
@@ -96,7 +96,7 @@ pub struct Reach {
 }
 
 /// Quiet hours, in the host's local time.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quiet {
     /// `HH:MM`.
@@ -109,7 +109,7 @@ pub struct Quiet {
 }
 
 /// `bot.json`: what one bot is and may do.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotConfig {
     /// Display name; the folder name is the bot's id.
@@ -140,7 +140,7 @@ fn normal() -> Priority {
 }
 
 /// Which backend a bot runs on.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackendChoice {
     /// A backend named in `host.json`.
@@ -154,7 +154,7 @@ pub struct BackendChoice {
 }
 
 /// The kind of sandbox a wake runs in.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sandbox {
     /// Only `container` exists.
@@ -170,7 +170,7 @@ impl Default for Sandbox {
 }
 
 /// The sandboxes the host knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxKind {
     /// A container per wake.
@@ -178,7 +178,7 @@ pub enum SandboxKind {
 }
 
 /// What a bot's reads may reach.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotReach {
     /// SSH host patterns.
@@ -193,7 +193,7 @@ pub struct BotReach {
 }
 
 /// A bot's limits.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budgets {
     /// Wall-clock minutes a wake may run; default 15.
@@ -230,7 +230,7 @@ fn default_parallel_wakes() -> usize {
 }
 
 /// One entry of a bot's `watches.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Watch {
     /// Unique within the bot.
@@ -261,7 +261,7 @@ pub struct Watch {
 }
 
 /// When a scheduled watch fires.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     /// Five-field cron: minute, hour, day of month, month, day of week.
@@ -274,7 +274,7 @@ pub struct Schedule {
 }
 
 /// A probe that runs before a scheduled wake; the wake runs only when it gives `expect`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Precheck {
     /// An HTTP GET; it fails without a 2xx answer.
@@ -301,7 +301,7 @@ pub enum Precheck {
 }
 
 /// The probe result that wakes the bot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Expect {
     /// Wake when the probe succeeds.
@@ -332,7 +332,7 @@ impl Watch {
 }
 
 /// The events a watch matches.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trigger {
     /// The connector's name in `connectors.json`.
@@ -343,7 +343,7 @@ pub struct Trigger {
 }
 
 /// What a watch does with an event no open case takes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaseMode {
     /// Opens a case.

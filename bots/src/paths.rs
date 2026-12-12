@@ -126,13 +126,28 @@ impl HostPaths {
         self.run_dir.join("wakes").join(wake)
     }
 
-    /// Creates the folders the host writes to.
+    /// Creates the folders the host writes to; on Unix only their owner may open them.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.config_dir)?;
-        std::fs::create_dir_all(&self.state_dir)?;
-        std::fs::create_dir_all(&self.run_dir)?;
+        for dir in [&self.config_dir, &self.state_dir, &self.run_dir] {
+            owner_only_dir(dir)?;
+        }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 fn slot_name(value: &str) -> String {
@@ -237,5 +252,20 @@ mod tests {
                 .len(),
             32
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_their_owner_can_open_the_hosts_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HostPaths::resolve(None, &Roots::under(dir.path()));
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::set_permissions(&paths.state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        paths.ensure_dirs().unwrap();
+        for folder in [&paths.config_dir, &paths.state_dir, &paths.run_dir] {
+            let mode = std::fs::metadata(folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+        }
     }
 }

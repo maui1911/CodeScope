@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod api;
+
 /// The host API's version: it rises with every change a client must know of, a new value of
 /// one of the enums below included.
 pub const API_VERSION: u32 = 1;
