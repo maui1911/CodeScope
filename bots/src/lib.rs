@@ -8,6 +8,7 @@ pub mod db;
 pub mod devices;
 pub mod door;
 pub mod hook;
+pub mod mcp;
 pub mod origin;
 pub mod paths;
 pub mod policy;
@@ -17,8 +18,11 @@ pub mod serve;
 pub mod store;
 pub mod stream;
 pub mod time;
+pub mod tools;
 pub mod views;
 pub mod wakes;
+pub mod wire;
+pub mod written;
 
 #[cfg(test)]
 mod api_tests;

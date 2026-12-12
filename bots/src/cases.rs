@@ -352,24 +352,30 @@ pub enum HostPurpose {
         /// The failed wake.
         wake: i64,
     },
+    /// The bot says the case is resolved and the host has no evidence of it; option A resolves
+    /// it, any other wakes the bot with the answer.
+    ConfirmResolved,
 }
 
 impl HostPurpose {
     fn as_str(self) -> &'static str {
         match self {
             HostPurpose::RetryWake { .. } => "retry_wake",
+            HostPurpose::ConfirmResolved => "confirm_resolved",
         }
     }
 
     fn wake(self) -> Option<i64> {
         match self {
             HostPurpose::RetryWake { wake } => Some(wake),
+            HostPurpose::ConfirmResolved => None,
         }
     }
 
     fn parse(text: &str, wake: Option<i64>) -> Option<Self> {
         match (text, wake) {
             ("retry_wake", Some(wake)) => Some(HostPurpose::RetryWake { wake }),
+            ("confirm_resolved", None) => Some(HostPurpose::ConfirmResolved),
             _ => None,
         }
     }
@@ -473,6 +479,93 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
                 "question": ask.question }),
     )?;
     Ok(id)
+}
+
+/// Where an ask stands, as a bot that wants to withdraw it needs to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskState {
+    /// The case it is on.
+    pub case: i64,
+    /// The bot that asked, or `host`.
+    pub asker: String,
+    /// Open, answered, expired or withdrawn.
+    pub status: AskStatus,
+    /// What the host does with the answer, for an ask of the host's.
+    pub purpose: Option<HostPurpose>,
+}
+
+/// Reads where an ask stands; `None` when there is no such ask.
+pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
+    let row = conn
+        .query_row(
+            "SELECT case_id, asker, status, purpose, wake_id FROM asks WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((case, asker, status, purpose, wake)) = row else {
+        return Ok(None);
+    };
+    let purpose = match purpose {
+        None => None,
+        Some(text) => Some(store::decode(
+            &text,
+            |t| HostPurpose::parse(t, wake),
+            "ask purpose",
+        )?),
+    };
+    Ok(Some(AskState {
+        case,
+        asker,
+        status: store::decode(&status, AskStatus::parse, "ask status")?,
+        purpose,
+    }))
+}
+
+/// The open ask the host put on `case` for `purpose`, if there is one.
+pub fn open_host_ask(conn: &Connection, case: i64, purpose: HostPurpose) -> Result<Option<i64>> {
+    store::optional_i64(
+        conn,
+        "SELECT id FROM asks WHERE case_id = ?1 AND status = 'open' AND asker = ?2
+         AND purpose = ?3 ORDER BY id LIMIT 1",
+        params![case, HOST, purpose.as_str()],
+    )
+}
+
+/// Sets a case's title, its summary, or both, as its bot wrote them; checking them is the
+/// caller's.
+pub fn describe(
+    conn: &Connection,
+    id: i64,
+    title: Option<&str>,
+    summary: Option<&str>,
+    now: Millis,
+) -> Result<()> {
+    if title.is_none() && summary.is_none() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE cases SET title = COALESCE(?2, title), summary = COALESCE(?3, summary),
+                          updated_at = ?4
+         WHERE id = ?1",
+        params![id, title, summary, now],
+    )?;
+    let mut change = json!({ "case": case_ref(id) });
+    if let Some(title) = title {
+        change["title"] = json!(title);
+    }
+    if let Some(summary) = summary {
+        change["summary"] = json!(summary);
+    }
+    store::log(conn, now, "case.updated", change).map(|_| ())
 }
 
 /// The open asks on a case, oldest first.
@@ -580,7 +673,7 @@ pub fn answer_ask(
         id,
         &ask,
         answer_json,
-        Origin::Owner,
+        (Origin::Owner, via),
         Priority::Urgent,
         now,
     )
@@ -614,7 +707,8 @@ pub fn expire_asks(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
             json!({ "ask": ask_ref(id), "case": case_ref(ask.case) }),
         )?;
         let priority = get(conn, ask.case)?.map_or(Priority::Normal, |c| c.priority);
-        follow_answer(conn, id, &ask, answer_json, Origin::Machine, priority, now)?;
+        let from = (Origin::Machine, "expiry");
+        follow_answer(conn, id, &ask, answer_json, from, priority, now)?;
     }
     Ok(due)
 }
@@ -691,7 +785,7 @@ fn follow_answer(
     id: i64,
     ask: &OpenAsk,
     answer: Value,
-    origin: Origin,
+    (origin, by): (Origin, &str),
     priority: Priority,
     now: Millis,
 ) -> Result<()> {
@@ -709,6 +803,12 @@ fn follow_answer(
                 wakes::retry_failed(conn, wake, now)?;
             }
             again
+        }
+        Some(HostPurpose::ConfirmResolved) => {
+            if answer["option"] == "A" {
+                return resolve(conn, case.id, by, now);
+            }
+            true
         }
     };
     if !wakes_the_bot {

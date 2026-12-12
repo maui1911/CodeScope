@@ -257,9 +257,47 @@ general `mcp__<server>__<tool>` naming on the pinned version). The
 `host` server did not connect is stopped at once, because a bot without
 its host tools can only talk to itself.
 
-Every host-tool call is recorded before it takes effect and after,
-keyed by the wake and the call's `tool_use_id`, so a wake resumed after
-a crash cannot send the same reply twice.
+The server decides nothing. It answers `initialize`, `ping`,
+`tools/list` and `tools/call` (MCP `2024-11-05` to `2025-11-25`), and
+passes each call to the door as one line,
+`{"kind": "host_tool", "name", "arguments"}`. The door answers
+`{"text", "is_error"}`, which the server hands back as the tool's
+result. A call the host does not answer within 30 seconds comes back as
+an error that says it may or may not have taken effect.
+
+A host-tool call runs only after the hook let the same call through.
+The door keeps each `mcp__host__*` call it allowed, with its input and
+`tool_use_id`, for a minute. A call from the server takes the newest
+one with the same tool and arguments, so a retry is booked under the
+retry's id. The door refuses a call the hook never saw, and drops a
+pass whose allow came too late or never reached the hook. That is also
+where the door learns the call's `tool_use_id`, which MCP does not
+carry.
+
+Every host-tool call, a refused one too, is recorded with its result in
+the transaction that makes its change, keyed by the wake and the
+`tool_use_id`, and logged as `wake.host_tool`. A call id the wake used
+before gets the earlier result and changes nothing, so a wake resumed
+after a crash cannot send the same reply twice. A tool whose effect lies
+outside the database records its intent first, then the result.
+
+So far the host has `reply`, `case_update`, `ask` and `withdraw`.
+`remember` and `forget` follow in Phase 0 with memory, `propose` and
+`act` in Phase 1 with actions, and `handoff` in Phase 2 with the board;
+`wait` and `history` have no phase yet. What a bot writes through them
+passes the checks of
+[security.md R2](security.md#r2--outside-text-is-data) and
+[R6](security.md#r6--memory-is-input): anywhere, no host marker, no
+invisible or direction-changing character, no image and nothing shaped
+like a secret; in what comes back on a later wake (a title, a summary, a
+question), no heading and no fence either, also inside a quote or a
+list.
+
+A bot has one open ask on a case at a time and three asks a wake, and an
+ask expires after ten minutes at the soonest. `case_update` with
+`resolved` asks the owner while the host has no evidence for it
+([README §5.9](README.md#59-closing-a-case)); the bot can withdraw that
+question when the case turns out not to be resolved.
 
 ### 2.5 Reading the stream
 

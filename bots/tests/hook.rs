@@ -68,12 +68,12 @@ async fn the_binary_asks_the_wakes_door_and_fails_closed_without_it() {
     let repo_dir = dir.path().join("repo");
     write_repo(&repo_dir);
     let repo = Repo::load(&repo_dir).unwrap();
-    let wake = Arc::new(Wake {
-        wake: 1,
-        case: 2,
-        bot: "sentinel".into(),
-        policy: Policy::new(&repo.bots["sentinel"], &repo, &[]),
-    });
+    let wake = Arc::new(Wake::new(
+        1,
+        2,
+        "sentinel",
+        Policy::new(&repo.bots["sentinel"], &repo, &[]),
+    ));
     let db = Db::open(&dir.path().join("host.db")).unwrap();
     let state = AppState::new(db, repo, Arc::new(|| 0));
     let socket = dir.path().join("host.sock");
