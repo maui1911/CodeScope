@@ -195,7 +195,7 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let paired: Paired = send(
-        client()?
+        client(app_version)?
             .post(format!("{url}/v1/pair"))
             .header(CONTENT_TYPE, "application/json")
             .body(body),
@@ -212,9 +212,9 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
 }
 
 /// Asks the host who it is, which also proves the token still works.
-pub fn check(host: &BotHost) -> Result<HostInfo, HostError> {
+pub fn check(host: &BotHost, app_version: &str) -> Result<HostInfo, HostError> {
     send(
-        client()?
+        client(app_version)?
             .get(format!("{}/v1/host", host.url))
             .header(AUTHORIZATION, format!("Bearer {}", host.token.secret())),
     )
@@ -237,9 +237,9 @@ pub fn computer_name() -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn client() -> Result<Client, HostError> {
+fn client(app_version: &str) -> Result<Client, HostError> {
     Client::builder()
-        .user_agent(concat!("CodeScope/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("CodeScope/{app_version}"))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(ANSWER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -405,6 +405,7 @@ mod tests {
     struct Heard {
         request_line: String,
         authorization: Option<String>,
+        user_agent: Option<String>,
         body: String,
     }
 
@@ -429,7 +430,7 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
             reader.read_line(&mut request_line).unwrap();
-            let (mut length, mut authorization) = (0, None);
+            let (mut length, mut authorization, mut user_agent) = (0, None, None);
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -440,6 +441,7 @@ mod tests {
                 match name.to_ascii_lowercase().as_str() {
                     "content-length" => length = value.trim().parse().unwrap(),
                     "authorization" => authorization = Some(value.trim().to_string()),
+                    "user-agent" => user_agent = Some(value.trim().to_string()),
                     _ => {}
                 }
             }
@@ -449,6 +451,7 @@ mod tests {
             let heard = Heard {
                 request_line: request_line.trim().to_string(),
                 authorization,
+                user_agent,
                 body: String::from_utf8(body).unwrap(),
             };
             let _ = tx.send(heard);
@@ -474,6 +477,7 @@ mod tests {
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "POST /v1/pair HTTP/1.1");
         assert_eq!(heard.authorization, None);
+        assert_eq!(heard.user_agent.as_deref(), Some("CodeScope/0.9.5"));
         let sent: PairRequest = serde_json::from_str(&heard.body).unwrap();
         assert_eq!(sent.code, "7KQ-4HX-29P");
         assert_eq!(sent.device, "DESK [dev]");
@@ -499,13 +503,14 @@ mod tests {
                 "backends":["claude"]}"#,
         ));
         let host = BotHost { url, ..ops("h_1", "csb_a") };
-        let info = check(&host).unwrap();
+        let info = check(&host, "0.9.5").unwrap();
         assert_eq!((info.name.as_str(), info.api_version), ("ops", 1));
         assert!(!needs_newer_app(&info));
         assert!(needs_newer_app(&HostInfo { api_version: API_VERSION + 1, ..info }));
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "GET /v1/host HTTP/1.1");
         assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
+        assert_eq!(heard.user_agent.as_deref(), Some("CodeScope/0.9.5"));
     }
 
     #[test]
@@ -514,11 +519,11 @@ mod tests {
             "401 Unauthorized",
             r#"{"error":{"code":"revoked","message":"This device was signed out."}}"#,
         ));
-        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
         assert_eq!(err, HostError::SignedOut);
         let (url, _) =
             answer_once(reply("401 Unauthorized", "WWW-Authenticate: Basic\r\n", ""));
-        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
         assert_eq!(err, HostError::Failed("The host answered 401 Unauthorized.".into()));
     }
 
@@ -529,7 +534,7 @@ mod tests {
             "Location: https://ops.example.com/v1/host\r\n",
             "",
         ));
-        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
         assert_eq!(
             err.to_string(),
             "The host answered 301 Moved Permanently and points to \
@@ -543,7 +548,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
-        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }).unwrap_err();
+        let err = check(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap_err();
         assert!(matches!(err, HostError::Unreachable(_)), "{err:?}");
         let said = err.to_string();
         assert!(said.starts_with("No answer: "), "{said}");

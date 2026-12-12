@@ -59,7 +59,11 @@ impl AppShell {
         self.bot_hosts.checks.insert(device.clone(), HostCheck::Checking);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let found = cx.background_spawn(async move { bot_hosts::check(&host) }).await;
+            let found = cx
+                .background_spawn(async move {
+                    bot_hosts::check(&host, env!("CARGO_PKG_VERSION"))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(check) = this.bot_hosts.checks.get_mut(&device) else { return };
                 *check = match found {
