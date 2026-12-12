@@ -112,6 +112,39 @@ pub(crate) fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
 }
 
+/// `text` cut to `max` characters, the last of them `…`.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn clip_lists(lists: &mut HostLists) {
+    let cut = |text: &mut String, max| *text = clip(text, max);
+    cut(&mut lists.host.name, 60);
+    for bot in &mut lists.bots {
+        cut(&mut bot.name, 60);
+    }
+    for case in &mut lists.cases {
+        cut(&mut case.title, 200);
+        cut(&mut case.summary, 400);
+    }
+    for ask in &mut lists.asks {
+        cut(&mut ask.question, 600);
+        for option in &mut ask.options {
+            cut(&mut option.label, 60);
+            cut(&mut option.detail, 200);
+        }
+    }
+    for connector in &mut lists.connectors {
+        cut(&mut connector.name, 60);
+        connector.problems.values_mut().for_each(|why| cut(why, 200));
+    }
+}
+
 fn touches_lists(kind: &str) -> bool {
     let lists = ["case.", "ask.", "connector."];
     matches!(
@@ -427,7 +460,8 @@ impl AppShell {
         let mut asked = Vec::new();
         let mut refused = Vec::new();
         match read {
-            Ok(lists) => {
+            Ok(mut lists) => {
+                clip_lists(&mut lists);
                 let before = live.lists.as_ref().map(|before| before.asks.as_slice());
                 asked = new_asks(before, &lists.asks, live.since)
                     .into_iter()
@@ -516,9 +550,10 @@ impl AppShell {
                 let Some(live) = this.bots.live_mut(follow) else {
                     return;
                 };
-                let state = sent.map_or_else(|why| Answering::Failed(why.to_string()), |()| {
-                    Answering::Sent
-                });
+                let state = sent.map_or_else(
+                    |why| Answering::Failed(clip(&why.to_string(), 300)),
+                    |()| Answering::Sent,
+                );
                 live.answering.insert(ask, state);
                 this.read_lists(follow, cx);
                 cx.notify();
@@ -793,6 +828,17 @@ mod tests {
         let (entries, toast) = rings("ops", (1..=4).map(ring).collect());
         assert_eq!((entries, toast), (vec![all(4)], Some(all(4))));
         assert_eq!(rings("ops", Vec::new()), (Vec::new(), None));
+    }
+
+    #[test]
+    fn host_text_is_clipped_to_its_room() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("Restart api-gateway", 8), "Restart…");
+        assert_eq!(clip("ééééé", 3), "éé…");
+        let mut read = lists(Vec::new(), vec![ask("a_1", "sentinel", "c_1", "now")]);
+        read.asks[0].question = "x".repeat(10_000);
+        clip_lists(&mut read);
+        assert_eq!(read.asks[0].question.chars().count(), 600);
     }
 
     #[test]
