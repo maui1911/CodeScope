@@ -5536,6 +5536,7 @@ impl AppShell {
                         crate::notifications::NotificationKind::SessionWaiting => signal_warn,
                         crate::notifications::NotificationKind::SessionReady => accent,
                         crate::notifications::NotificationKind::UpdateAvailable => accent,
+                        crate::notifications::NotificationKind::BotAsk => signal_warn,
                     };
                     let title = entry.title.clone();
                     let detail = entry.detail.clone();
@@ -5544,6 +5545,7 @@ impl AppShell {
                             Some(title.clone())
                         }
                         Some(crate::notifications::NotificationTarget::BoardItem { .. })
+                        | Some(crate::notifications::NotificationTarget::ControlRoom)
                         | None => None,
                     };
                     let timestamp =
@@ -5613,6 +5615,9 @@ impl AppShell {
                                     }
                                     Some(NotificationTarget::BoardItem { board_url, item_id }) => {
                                         this.open_board_item(board_url, &item_id, cx);
+                                    }
+                                    Some(NotificationTarget::ControlRoom) => {
+                                        this.set_show_control_room(true, cx);
                                     }
                                     None => {}
                                 }
@@ -5702,7 +5707,7 @@ impl AppShell {
             .pb(px(8.0))
             .text_size(px(10.5))
             .text_color(ink_dim)
-            .child("Click an entry to go to its tab or card.");
+            .child("Click an entry to go to its tab, its card or the Control room.");
 
         // Outer panel — 360 px wide, max-height 420 px, anchored
         // bottom-right above the status bar (mirroring the Popup
@@ -9651,6 +9656,10 @@ impl AppShell {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_bots(bots, cx));
     }
 
+    /// Whether CodeScope is the active window, as the last activation change left it.
+    pub(crate) fn window_active(&self) -> bool {
+        self.window_active_cached
+    }
 
     /// Active project's working directory, if any. Used by the agent
     /// action to pick `cwd` for the spawn. Returns `None` when no

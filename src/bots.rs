@@ -1,6 +1,6 @@
 //! The bots of every paired host, live (`docs/bots/README.md` §6): a thread per host follows its
 //! change stream, and each change that touches the lists has them read again. The sidebar and the
-//! Control room show what was read.
+//! Control room show what was read; an ask that appears rings the bell.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use codescope_core::bot_stream;
 use gpui::{AppContext as _, Context};
 
 use crate::app::AppShell;
+use crate::notifications::{NotificationKind, NotificationTarget};
 use crate::sidebar::{BotDot, BotsSidebar, SidebarBot, SidebarHost};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -171,6 +172,10 @@ fn start_follower(host: BotHost, follow: u64, news: flume::Sender<Heard>) -> flu
         let _ = failed.send(Heard { follow, news });
     }
     stop_sender
+}
+
+fn new_asks<'a>(before: &[AskView], now: &'a [AskView]) -> Vec<&'a AskView> {
+    now.iter().filter(|ask| before.iter().all(|old| old.id != ask.id)).collect()
 }
 
 /// The open asks of every host: those on an urgent case first, then the oldest.
@@ -350,20 +355,47 @@ impl AppShell {
             return;
         };
         live.reading = false;
+        let mut rings = Vec::new();
         match read {
             Ok(lists) => {
+                if let Some(before) = &live.lists {
+                    rings = new_asks(&before.asks, &lists.asks)
+                        .into_iter()
+                        .map(|ask| (ask.asker.clone(), ask.question.clone()))
+                        .collect();
+                }
                 live.answering.retain(|ask, _| lists.asks.iter().any(|open| open.id == *ask));
                 live.lists = Some(lists);
                 live.error = None;
             }
             Err(why) => live.error = Some(why),
         }
+        let rings: Vec<(String, String)> = rings
+            .into_iter()
+            .map(|(asker, question)| (format!("{} asks you", live.bot_name(&asker)), question))
+            .collect();
         let again = std::mem::take(&mut live.read_again);
+        for (title, question) in rings {
+            self.ring_ask(title, question, cx);
+        }
         if again {
             self.read_lists(follow, cx);
         }
         self.push_bots_sidebar(cx);
         cx.notify();
+    }
+
+    fn ring_ask(&mut self, title: String, question: String, cx: &mut Context<Self>) {
+        if !self.window_active() {
+            let (toast_title, toast_detail) = (title.clone(), question.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    crate::idle_notifier::fire_os_notification(&toast_title, &toast_detail);
+                })
+                .detach();
+        }
+        let target = Some(NotificationTarget::ControlRoom);
+        self.push_notification(NotificationKind::BotAsk, title, question, target, cx);
     }
 
     /// Answer ask `ask` of the host followed as `follow` with option `key`, one answer at a time,
@@ -577,6 +609,17 @@ mod tests {
         };
         follow_stream(open, &stop, tell, Duration::from_millis(1));
         assert!(told.is_empty());
+    }
+
+    #[test]
+    fn only_asks_the_last_read_lacked_ring() {
+        let before = [ask("a_1", "sentinel", "c_1", "2026-12-12T01:00:00Z")];
+        let now = [
+            ask("a_2", "sentinel", "c_1", "2026-12-12T02:00:00Z"),
+            ask("a_1", "sentinel", "c_1", "2026-12-12T01:00:00Z"),
+        ];
+        let ids: Vec<&str> = new_asks(&before, &now).iter().map(|ask| ask.id.as_str()).collect();
+        assert_eq!(ids, ["a_2"]);
     }
 
     #[test]
