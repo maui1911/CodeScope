@@ -275,12 +275,12 @@ pub struct HostLists {
     pub cases: Vec<CaseView>,
     /// The open asks, newest first, at most 500.
     pub asks: Vec<AskView>,
-    /// Each connector and its health, in name order.
+    /// Each connector and its health, in name order; none from a host that offers no connectors.
     pub connectors: Vec<ConnectorView>,
 }
 
-/// Reads the host, then its bots, open cases, open asks and connectors. A host whose API is newer
-/// than this build reads stops at [`HostError::NeedsNewerApp`].
+/// Reads the host, then its bots, open cases, open asks and, when it offers them, connectors. A
+/// host whose API is newer than this build reads stops at [`HostError::NeedsNewerApp`].
 pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> {
     let client = connect(Client::builder(), &host.url, app_version)?;
     let info = read_host(&client, host)?;
@@ -288,13 +288,17 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
     let bots: BotList = read(&get("/v1/bots")?)?;
     let cases: CasePage = read(&get("/v1/cases?status=open,needs_you&limit=200")?)?;
     let asks: AskList = read(&get("/v1/asks?limit=500")?)?;
-    let connectors: ConnectorList = read(&get("/v1/connectors")?)?;
+    let connectors = if info.features.iter().any(|feature| feature == "connectors") {
+        read::<ConnectorList>(&get("/v1/connectors")?)?.connectors
+    } else {
+        Vec::new()
+    };
     Ok(HostLists {
         host: info,
         bots: bots.bots,
         cases: cases.cases,
         asks: asks.asks,
-        connectors: connectors.connectors,
+        connectors,
     })
 }
 
@@ -417,6 +421,8 @@ mod tests {
 
     const HOST_INFO: &str = r#"{"name":"ops","version":"0.0.1","api_version":1,"features":[],
         "backends":["claude"]}"#;
+    const HOST_WITH_CONNECTORS: &str = r#"{"name":"ops","version":"0.0.1","api_version":1,
+        "features":["connectors"],"backends":["claude"]}"#;
 
     fn ops(host_id: &str, token: &str) -> BotHost {
         BotHost {
@@ -727,7 +733,9 @@ mod tests {
             "opened_at":"2026-12-12T03:14:05Z"}]}"#;
         let connectors = r#"{"connectors":[{"name":"kuma","type":"kuma","ok":true}]}"#;
         let (url, heard) = answer_in_turn(
-            [HOST_INFO, bots, cases, asks, connectors].map(|body| json("200 OK", body)).to_vec(),
+            [HOST_WITH_CONNECTORS, bots, cases, asks, connectors]
+                .map(|body| json("200 OK", body))
+                .to_vec(),
         );
         let lists = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
         assert_eq!(lists.host.name, "ops");
@@ -748,6 +756,19 @@ mod tests {
             ]
         );
         assert!(heard.iter().all(|h| h.authorization.as_deref() == Some("Bearer csb_a")));
+    }
+
+    #[test]
+    fn a_host_that_offers_no_connectors_is_not_asked_for_them() {
+        let (url, heard) = answer_in_turn(
+            [HOST_INFO, r#"{"bots":[]}"#, r#"{"cases":[]}"#, r#"{"asks":[]}"#]
+                .map(|body| json("200 OK", body))
+                .to_vec(),
+        );
+        let lists = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
+        assert!(lists.connectors.is_empty());
+        let asked: Vec<String> = heard.iter().take(4).map(|h| h.request_line).collect();
+        assert_eq!(asked.last().unwrap(), "GET /v1/asks?limit=500 HTTP/1.1");
     }
 
     #[test]
