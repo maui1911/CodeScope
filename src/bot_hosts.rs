@@ -1,0 +1,136 @@
+//! The bot hosts this CodeScope is paired with, as the app holds them: what `bot_hosts.json`
+//! holds and what the last check of each host found (`docs/bots/README.md` §6).
+
+use std::collections::HashMap;
+
+use codescope_bots_proto::api::HostInfo;
+use codescope_core::bot_hosts::{self, BotHost, BotHosts, HostError};
+use codescope_core::paths::AppPaths;
+use gpui::{AppContext as _, Context, Window};
+
+use crate::app::AppShell;
+use crate::dialogs::confirm::ConfirmSpec;
+
+/// What the last check of a paired host found.
+pub(crate) enum HostCheck {
+    Checking,
+    Answered(HostInfo),
+    Failed(HostError),
+}
+
+#[derive(Default)]
+pub(crate) struct BotHostsState {
+    pub hosts: BotHosts,
+    /// Why `bot_hosts.json` can't be read; the file stays as it is until the user fixes it.
+    pub error: Option<String>,
+    /// By device id, so a check of a pairing that was since replaced lands nowhere.
+    pub checks: HashMap<String, HostCheck>,
+}
+
+impl BotHostsState {
+    pub fn load(paths: &AppPaths) -> Self {
+        match BotHosts::load_from(&paths.bot_hosts_file()) {
+            Ok(hosts) => Self { hosts, ..Self::default() },
+            Err(err) => Self { error: Some(format!("{err:#}")), ..Self::default() },
+        }
+    }
+}
+
+/// How this CodeScope names itself in a host's device list: the machine, and the dev slot.
+pub(crate) fn device_name(paths: &AppPaths) -> String {
+    let computer = bot_hosts::computer_name().unwrap_or_else(|| "CodeScope".to_string());
+    match paths.dev_marker() {
+        Some(marker) => format!("{computer} {marker}"),
+        None => computer,
+    }
+}
+
+impl AppShell {
+    /// Ask every paired host who it is, which also tells whether its token still works.
+    pub(crate) fn check_bot_hosts(&mut self, cx: &mut Context<Self>) {
+        let hosts = self.bot_hosts.hosts.hosts.clone();
+        for host in hosts {
+            self.check_bot_host(host, cx);
+        }
+    }
+
+    pub(crate) fn check_bot_host(&mut self, host: BotHost, cx: &mut Context<Self>) {
+        let device = host.device_id.clone();
+        self.bot_hosts.checks.insert(device.clone(), HostCheck::Checking);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async move { bot_hosts::check(&host) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(check) = this.bot_hosts.checks.get_mut(&device) else { return };
+                *check = match found {
+                    Ok(info) => HostCheck::Answered(info),
+                    Err(err) => HostCheck::Failed(err),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Keep a new pairing in `bot_hosts.json` and check it.
+    pub(crate) fn keep_bot_host(
+        &mut self,
+        host: BotHost,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let path = self.paths_ref().bot_hosts_file();
+        let saved = BotHosts::update(&path, |hosts| hosts.add(host.clone()))
+            .map_err(|err| format!("The pairing worked, but CodeScope couldn't keep it: {err:#}"))?;
+        self.bot_hosts.hosts = saved;
+        self.bot_hosts.error = None;
+        self.check_bot_host(host, cx);
+        Ok(())
+    }
+
+    /// Drop a pairing after the user confirms; the host keeps the device until it is revoked there.
+    pub(crate) fn forget_bot_host(
+        &mut self,
+        host_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.bot_hosts.hosts.hosts.iter().find(|h| h.host_id == host_id) else {
+            return;
+        };
+        let spec = ConfirmSpec::destructive(
+            "Forget this bot host?",
+            format!(
+                "CodeScope deletes its device token for {}. The host keeps the device until you \
+                 sign it out there: codescope-bots ctl devices revoke {}",
+                host.host_name, host.device_id
+            ),
+        )
+        .with_detail(host.url.clone())
+        .with_confirm_label("Forget");
+        let answer = self.open_confirm_dialog(spec, window, cx);
+        cx.spawn(async move |this, cx| {
+            if !answer.await.unwrap_or(false) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let path = this.paths_ref().bot_hosts_file();
+                match BotHosts::update(&path, |hosts| {
+                    hosts.forget(&host_id);
+                }) {
+                    Ok(saved) => {
+                        this.bot_hosts.hosts = saved;
+                        this.bot_hosts.error = None;
+                    }
+                    Err(err) => this.push_toast(
+                        crate::app::ToastKind::Err,
+                        "Couldn't forget the bot host",
+                        Some(format!("{err:#}").into()),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

@@ -980,6 +980,7 @@ name = "codescope"
 version = "0.9.5"
 dependencies = [
  "anyhow",
+ "codescope-bots-proto",
  "codescope-core",
  "codescope-terminal",
  "embed-resource",
