@@ -1,0 +1,5 @@
+{
+  "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
+            "token": { "secret": "kuma-hook" },
+            "metrics_key": { "secret": "kuma-metrics" } }
+}

@@ -742,6 +742,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_example_repo_loads_and_its_sentinel_is_the_documented_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("example-repo");
+        let repo = Repo::load(&root).unwrap();
+        let sentinel = &repo.bots["sentinel"];
+        assert!(sentinel.config.actions.is_empty(), "Sentinel starts read-only");
+        assert_eq!(repo.owner.default_bot.as_deref(), Some("sentinel"));
+        assert!(repo.connectors.contains_key("kuma"));
+        let value = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let file = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+        for (path, doc, after) in [
+            ("reads.json", "security.md", r#"{ "id": "docker-ps""#),
+            ("bots/sentinel/bot.json", "README.md", r#""name": "Sentinel","#),
+            ("connectors.json", "README.md", r#"{ "kuma": { "type": "kuma""#),
+        ] {
+            let documented = value(&documented_json(doc, after));
+            let example = value(&file(path));
+            if path == "connectors.json" {
+                assert_eq!(example["kuma"], documented["kuma"], "{path}");
+            } else {
+                assert_eq!(example, documented, "{path} differs from {doc}");
+            }
+        }
+        let soul = file("bots/sentinel/SOUL.md");
+        assert!(soul.contains("\n## Never\n"), "the soul says it changes nothing");
+        let skill = file("bots/sentinel/skills/diagnose-container/SKILL.md");
+        assert!(crate::instructions::skill_description(&skill).starts_with("Find out why"));
+    }
+
+    #[test]
     fn the_documented_reads_fit_the_documented_bot() {
         let dir = tempfile::tempdir().unwrap();
         write_repo(dir.path());
