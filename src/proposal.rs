@@ -124,7 +124,7 @@ impl ProposalView {
             option: clip(text(data, "option"), LABEL_MAX),
             action: clip(text(data, "action"), LABEL_MAX),
             effect: Effect::parse(text(data, "effect")),
-            command: clip(&argv.join(" "), COMMAND_MAX),
+            command: clip(&command_line(&argv), COMMAND_MAX),
             target: target.map(|target| clip(&target, LABEL_MAX)),
             hash: hash.to_string(),
             standing,
@@ -144,6 +144,20 @@ impl ProposalView {
     pub fn editable(&self) -> bool {
         matches!(self.standing, Standing::Open | Standing::Checking | Standing::CheckFailed)
     }
+}
+
+/// `argv` as one line that keeps each argument whole: an argument with a space, a quote or a
+/// sign a shell reads, or an empty one, is shown in single quotes, so `production database`
+/// does not read as two.
+pub(crate) fn command_line(argv: &[&str]) -> String {
+    argv.iter()
+        .map(|arg| {
+            let plain = !arg.is_empty()
+                && arg.chars().all(|c| c.is_alphanumeric() || "-_./:=@,+%".contains(c));
+            if plain { (*arg).to_string() } else { format!("'{}'", arg.replace('\'', r"'\''")) }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// One field of an input being edited: its key, its text, and the JSON kind it was.
@@ -223,6 +237,16 @@ mod tests {
         assert_eq!(read.effect, Effect::Change);
         assert!(read.approvable() && read.editable());
         assert_eq!(read.check, None);
+    }
+
+    #[test]
+    fn a_command_keeps_each_argument_whole() {
+        assert_eq!(command_line(&["dropdb", "old"]), "dropdb old");
+        assert_eq!(
+            command_line(&["dropdb", "production database", "", "it's"]),
+            r"dropdb 'production database' '' 'it'\''s'"
+        );
+        assert_eq!(command_line(&["echo", "$HOME;rm"]), "echo '$HOME;rm'");
     }
 
     #[test]

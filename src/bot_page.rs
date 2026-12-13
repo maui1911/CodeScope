@@ -503,7 +503,7 @@ fn run_line(data: &Value) -> Line {
     }
     Line::Run {
         title: clip(&title, DETAIL_MAX),
-        command: clip(&argv.join(" "), DETAIL_MAX),
+        command: clip(&crate::proposal::command_line(&argv), DETAIL_MAX),
         output: clip(&joined, TEXT_MAX),
         cut,
         chip,
