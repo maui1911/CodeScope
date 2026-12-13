@@ -208,6 +208,36 @@ pub struct HeldWake {
     pub why: String,
 }
 
+/// `GET /v1/schedules`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScheduleList {
+    /// Every watch with a schedule, by bot, then in file order.
+    pub schedules: Vec<ScheduleView>,
+}
+
+/// One watch with a schedule, and where the host is with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleView {
+    /// The bot's id.
+    pub bot: String,
+    /// The watch's id.
+    pub watch: String,
+    /// Its five-field cron.
+    pub cron: String,
+    /// The IANA time zone the cron is read in.
+    pub tz: String,
+    /// Whether the watch is paused in the bots repo.
+    pub paused: bool,
+    /// Its precheck's kind, `http`, `tcp` or `command`; none without one.
+    pub precheck: Option<String>,
+    /// When it comes due next, RFC 3339; none while paused or when it never does.
+    pub next_due: Option<String>,
+    /// The latest occurrence the host settled, RFC 3339.
+    pub last_due: Option<String>,
+    /// How: `woke`, `skipped` (its precheck found nothing wrong) or `missed` (past its grace).
+    pub last_outcome: Option<String>,
+}
+
 /// `GET /v1/bots/{bot}`: one bot as the host loaded it, defaults filled in, and its last wakes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotDetail {

@@ -43,7 +43,7 @@ use crate::{stream, wakes};
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = codescope_bots_proto::api::MESSAGE_MAX;
 
-const FEATURES: [&str; 9] = [
+const FEATURES: [&str; 10] = [
     "bots",
     "cases",
     "asks",
@@ -53,6 +53,7 @@ const FEATURES: [&str; 9] = [
     "pause",
     "connectors",
     "usage",
+    "schedules",
 ];
 
 /// The wall clock, or a test's.
@@ -188,6 +189,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/wakes/{wake}", get(wake))
         .route("/v1/connectors", get(connectors))
         .route("/v1/usage", get(usage))
+        .route("/v1/schedules", get(schedules))
         .route("/v1/log", get(log))
         .route("/v1/stream", get(stream::upgrade))
         .method_not_allowed_fallback(|| async {
@@ -395,6 +397,16 @@ async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<Bo
     let repo = state.repo();
     let bots = state.db.read(move |conn| views::bots(conn, &repo)).await?;
     Ok(Json(BotList { bots }))
+}
+
+async fn schedules(
+    device: Device,
+    State(state): State<AppState>,
+) -> Answered<Json<codescope_bots_proto::api::ScheduleList>> {
+    allow(&device, Scope::Read)?;
+    let repo = state.repo();
+    let schedules = state.db.read(move |conn| views::schedules(conn, &repo)).await?;
+    Ok(Json(codescope_bots_proto::api::ScheduleList { schedules }))
 }
 
 async fn usage(device: Device, State(state): State<AppState>) -> Answered<Json<Usage>> {

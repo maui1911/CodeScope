@@ -332,6 +332,8 @@ struct Ended {
     forget_session: bool,
     /// The plan stopped it: the wake waits for the governor, if the plan governs its backend.
     plan: Option<Stopped>,
+    /// What the CLI says the wake cost, in US dollars, and how many turns it took.
+    spent: (Option<f64>, Option<u64>),
 }
 
 impl Ended {
@@ -342,6 +344,7 @@ impl Ended {
             refused: None,
             forget_session: false,
             plan: None,
+            spent: (None, None),
         }
     }
 
@@ -945,7 +948,11 @@ async fn watch(
         stderr: policy.redact(&exit.stderr),
         ..exit
     };
-    decide(stopping.why, ending, &exit).screened(leaked)
+    let spent = ending.as_ref().map_or((None, None), |ending| (ending.cost, ending.turns));
+    Ended {
+        spent,
+        ..decide(stopping.why, ending, &exit).screened(leaked)
+    }
 }
 
 /// Keeps what a read of the wake returned, without the host's secrets, for its evidence. A
@@ -1075,6 +1082,15 @@ fn record_end(
         }
         _ => ended.outcome.clone(),
     };
+    let (cost, turns) = ended.spent;
+    if cost.is_some() || turns.is_some() {
+        conn.execute(
+            "UPDATE wakes SET cost_usd = coalesce(cost_usd, 0) + coalesce(?2, 0),
+                 turns = coalesce(turns, 0) + coalesce(?3, 0)
+             WHERE id = ?1",
+            params![wake, cost, turns.map(|t| i64::try_from(t).unwrap_or(i64::MAX))],
+        )?;
+    }
     wakes::finish(conn, wake, &outcome, now)
 }
 

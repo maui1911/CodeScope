@@ -332,6 +332,9 @@ pub struct Watch {
     /// A probe that must say something is wrong before a schedule wakes the bot.
     #[serde(default)]
     pub precheck: Option<Precheck>,
+    /// A paused watch matches no event and its schedule never comes due.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// When a scheduled watch fires.
@@ -399,6 +402,9 @@ impl Watch {
 
     /// Whether an event of this connector and kind matches.
     pub fn matches(&self, connector: &str, kind: &str) -> bool {
+        if self.paused {
+            return false;
+        }
         self.on.as_ref().is_some_and(|on| {
             on.connector == connector && on.kind.as_deref().is_none_or(|k| k == kind)
         })
@@ -608,6 +614,9 @@ fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
         }
         match &watch.precheck {
             Some(_) if watch.schedule.is_none() => bail!("{at}: only a schedule has a precheck"),
+            Some(Precheck::Command { path, .. }) if crate::sync::is_memory(path) => {
+                bail!("{at}: a precheck command is no memory file, which a bot can write")
+            }
             Some(Precheck::Command { path, .. }) if !is_repo_path(path) => {
                 bail!("{at}: a precheck command is a relative path inside the bots repo")
             }
@@ -622,11 +631,11 @@ fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
 }
 
 fn check_schedule(at: &str, schedule: &Schedule) -> Result<()> {
-    if schedule.cron.split_whitespace().count() != 5 {
-        bail!("{at}: cron {:?} needs five fields", schedule.cron);
-    }
     if schedule.tz.trim().is_empty() {
         bail!("{at}: a schedule names its time zone");
+    }
+    if let Err(error) = crate::cron::When::parse(&schedule.cron, &schedule.tz) {
+        bail!("{at}: {error:#}");
     }
     if let Some(grace) = &schedule.grace
         && parse_duration(grace).is_none()
@@ -843,6 +852,13 @@ pub(crate) mod tests {
         assert!(soul.contains("\n## Never\n"), "the soul says it changes nothing");
         let skill = file("bots/sentinel/skills/diagnose-container/SKILL.md");
         assert!(crate::instructions::skill_description(&skill).starts_with("Find out why"));
+        let herald = &repo.bots["herald"];
+        assert!(herald.config.actions.is_empty(), "Herald starts read-only");
+        assert_eq!(herald.watches.len(), 2);
+        for watch in &herald.watches {
+            assert!(watch.schedule.is_some() && watch.paused, "{} starts paused", watch.id);
+        }
+        assert!(file("bots/herald/SOUL.md").contains("\n## Never\n"));
     }
 
     #[test]
@@ -1046,6 +1062,13 @@ pub(crate) mod tests {
                 "grace",
             ),
             (r#"{ "cron": "30 2 * * *" }"#, None, "tz"),
+            (r#"{ "cron": "61 2 * * *", "tz": "UTC" }"#, None, "outside 0 to 59"),
+            (r#"{ "cron": "30 2 * * *", "tz": "Mars/Olympus" }"#, None, "IANA time zone"),
+            (
+                r#"{ "cron": "30 2 * * *", "tz": "UTC" }"#,
+                Some(r#"{ "kind": "command", "path": "bots/x/MEMORY.md", "expect": "fail" }"#),
+                "no memory file",
+            ),
             (
                 r#"{ "cron": "30 2 * * *", "tz": "UTC" }"#,
                 Some(r#"{ "kind": "ping", "url": "x", "expect": "fail" }"#),
