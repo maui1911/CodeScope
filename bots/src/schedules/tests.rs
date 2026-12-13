@@ -61,7 +61,9 @@ impl Host {
     }
 
     fn fire(&mut self, watch: &str, at: Millis, probe: Probe, now: Millis) -> Fired {
-        let due = Due { bot: "herald".into(), watch: watch.into(), at };
+        let found = self.repo.bots["herald"].watches.iter().find(|w| w.id == watch);
+        let reads = found.map(|w| serde_json::to_string(w).unwrap()).unwrap_or_default();
+        let due = Due { bot: "herald".into(), watch: watch.into(), at, reads };
         self.with(|tx, repo| fired(tx, repo, &due, &probe, now))
     }
 
@@ -218,6 +220,23 @@ fn a_watch_that_changed_while_its_precheck_ran_does_not_fire() {
     host.due(at);
     host.watch("six-hourly").paused = true;
     assert_eq!(host.fire("six-hourly", at, Probe::None, at), Fired::Gone);
+}
+
+#[test]
+fn a_precheck_result_is_not_judged_by_an_expectation_that_changed_while_it_ran() {
+    let mut host = Host::new();
+    host.due(NOON);
+    let at = NOON + HOUR;
+    let due = host.with(|tx, repo| due(tx, repo, at));
+    let due = due.into_iter().find(|d| d.watch == "probed").unwrap();
+    if let Some(Precheck::Command { expect, .. }) = &mut host.watch("probed").precheck {
+        *expect = Expect::Ok;
+    }
+    let ok = Probe::Ok("checks/health.sh exits 0".into());
+    let settled = host.with(|tx, repo| fired(tx, repo, &due, &ok, at));
+    assert_eq!(settled, Fired::Gone, "the result answered the old expectation");
+    let again = host.due(at + MINUTE);
+    assert!(again.contains(&("probed".into(), "2026-12-13T13:00:00Z".into())), "{again:?}");
 }
 
 #[cfg(unix)]

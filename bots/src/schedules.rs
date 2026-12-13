@@ -43,6 +43,9 @@ pub struct Due {
     pub watch: String,
     /// The occurrence.
     pub at: Millis,
+    /// The watch as it read when the schedule came due; a precheck's result settles it only
+    /// while the watch still reads so.
+    pub reads: String,
 }
 
 /// What a precheck found.
@@ -169,6 +172,7 @@ pub fn due(conn: &Connection, repo: &Repo, now: Millis) -> Result<Vec<Due>> {
                 bot: bot.to_string(),
                 watch: watch.id.clone(),
                 at,
+                reads: serde_json::to_string(watch)?,
             }),
         }
     }
@@ -197,6 +201,9 @@ pub fn fired(
     let Some((bot, watch, when, _)) = found else {
         return Ok(Fired::Gone);
     };
+    if serde_json::to_string(watch)? != due.reads {
+        return Ok(Fired::Gone);
+    }
     if last_due(conn, bot, &watch.id)?.is_none_or(|last| last >= due.at) {
         return Ok(Fired::Gone);
     }

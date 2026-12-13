@@ -70,10 +70,10 @@ fn field(text: &str, low: u32, high: u32, name: &str) -> Result<u64> {
         if from > to {
             bail!("the range {from}-{to} in the {name} field runs backwards");
         }
-        let mut value = from;
-        while value <= to {
-            bits |= 1 << value;
-            value += step;
+        let mut value = Some(from);
+        while let Some(at) = value.filter(|at| *at <= to) {
+            bits |= 1 << at;
+            value = at.checked_add(step);
         }
     }
     Ok(bits)
@@ -128,19 +128,30 @@ impl When {
         // be later; start a day early and let the comparison decide.
         date = date.yesterday().ok()?;
         for _ in 0..LOOK_AHEAD_DAYS {
-            if self.cron.on(date) {
-                for hour in (0..24).filter(|h| self.cron.hours & (1 << h) != 0) {
-                    for minute in (0..60).filter(|m| self.cron.minutes & (1 << m) != 0) {
-                        let at = self.at(date.at(hour as i8, minute as i8, 0, 0))?;
-                        if at > after {
-                            return Some(at);
-                        }
-                    }
-                }
+            // A time a clock change skips lands after the gap, so it can come after a later
+            // local time of the same day, or of the next: the earliest of both days wins.
+            if let Some(first) = self.first_on(date, after) {
+                let next = date.tomorrow().ok().and_then(|next| self.first_on(next, after));
+                return Some(next.map_or(first, |next| next.min(first)));
             }
             date = date.tomorrow().ok()?;
         }
         None
+    }
+
+    /// The earliest run on the local `date` after `after`.
+    fn first_on(&self, date: Date, after: Millis) -> Option<Millis> {
+        if !self.cron.on(date) {
+            return None;
+        }
+        let hours = (0..24).filter(|h| self.cron.hours & (1 << h) != 0);
+        hours
+            .flat_map(|hour| {
+                let minutes = (0..60).filter(|m| self.cron.minutes & (1u64 << m) != 0);
+                minutes.filter_map(move |minute| self.at(date.at(hour as i8, minute as i8, 0, 0)))
+            })
+            .filter(|at| *at > after)
+            .min()
     }
 
     /// The last run at or before `at`, no earlier than `since`.
@@ -212,6 +223,24 @@ mod tests {
         let first = parse_rfc3339("2026-10-25T00:30:00Z").unwrap();
         assert_eq!(when.next_after(first - 1), Some(first));
         assert_eq!(rfc3339(when.next_after(first).unwrap()), "2026-10-26T01:30:00Z");
+    }
+
+    #[test]
+    fn a_half_hour_clock_change_keeps_the_runs_in_time_order() {
+        // 2026-10-04: Lord Howe skips 02:00-02:30, so 02:15 runs at 02:45 (+11), after 02:40.
+        let when = When::parse("15,40 2 * * *", "Australia/Lord_Howe").unwrap();
+        let before = parse_rfc3339("2026-10-03T12:00:00Z").unwrap();
+        let first = when.next_after(before).unwrap();
+        assert_eq!(rfc3339(first), "2026-10-03T15:40:00Z", "02:40 +11 comes first");
+        let second = when.next_after(first).unwrap();
+        assert_eq!(rfc3339(second), "2026-10-03T15:45:00Z", "then the skipped 02:15");
+    }
+
+    #[test]
+    fn a_step_past_the_field_sets_its_start_alone() {
+        let when = When::parse("1/4294967295 * * * *", "UTC").unwrap();
+        let noon = parse_rfc3339("2026-12-13T12:00:00Z").unwrap();
+        assert_eq!(rfc3339(when.next_after(noon).unwrap()), "2026-12-13T12:01:00Z");
     }
 
     #[test]
