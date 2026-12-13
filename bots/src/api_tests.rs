@@ -1396,7 +1396,8 @@ async fn five_wrong_pins_lock_a_device_out_of_irreversible_approvals() {
 }
 
 #[tokio::test]
-async fn an_edit_is_a_new_proposal_and_only_its_hash_approves() {
+/// The stale-approver (security.md §8): approving a proposal by the hash shown before an edit.
+async fn the_stale_approver_cannot_approve_an_edited_proposal_by_its_old_hash() {
     let api = Api::new();
     api.serve_restart();
     let chat = api.token("read,chat").await;

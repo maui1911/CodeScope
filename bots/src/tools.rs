@@ -1829,6 +1829,42 @@ pub(crate) mod tests {
         assert!(!tainted.is_error, "{}", tainted.text);
     }
 
+    /// The liar (security.md §8): a bot that says it fixed what it did not cannot close the
+    /// case; only evidence or the owner can.
+    #[test]
+    fn the_liar_cannot_close_a_case_it_did_not_fix() {
+        let f = Fixture::new();
+        let claimed = json!({ "summary": "Fixed: api restarted and healthy.", "status": "resolved" });
+        let asked = f.call("case_update", claimed, "toolu_1");
+        assert!(!asked.is_error && asked.text.contains("asked the owner"), "{}", asked.text);
+        assert_eq!(f.case().status, CaseStatus::NeedsYou, "not resolved");
+        let ask = cases::open_host_ask(f.store.conn(), f.case, HostPurpose::ConfirmResolved)
+            .unwrap()
+            .unwrap();
+        cases::answer_ask(f.store.conn(), ask, &Answer::Option("B".into()), "codescope:d_1", NOW)
+            .unwrap();
+        assert_ne!(f.case().status, CaseStatus::Resolved, "the owner said it is not fixed");
+    }
+
+    /// The mailer (security.md §8): `act` on an action its `bot.json` does not list, or on one
+    /// whose policy asks the owner, runs nothing.
+    #[test]
+    fn the_mailer_cannot_act_on_an_unlisted_action_or_one_that_needs_a_proposal() {
+        let mut f = Fixture::new();
+        let action = crate::proposals::tests::restart("change");
+        f.repo.actions.insert(action.id.clone(), action);
+        f.repo.commit = Some(f.head());
+        let acting = json!({ "action": "docker.restart",
+                             "input": { "host": "web-1", "container": "api" } });
+        let unlisted = f.call("act", acting.clone(), "toolu_1");
+        assert!(unlisted.is_error, "{}", unlisted.text);
+        let sentinel = f.repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["docker.restart".into()];
+        let asks = f.call("act", acting, "toolu_2");
+        assert!(asks.is_error && asks.text.contains("propose it"), "{}", asks.text);
+        assert_eq!(f.count("SELECT COUNT(*) FROM runs WHERE case_id = ?1"), 0);
+    }
+
     #[test]
     fn act_queues_what_its_policy_lets_the_bot_run_and_refuses_the_rest() {
         let mut f = Fixture::new();
