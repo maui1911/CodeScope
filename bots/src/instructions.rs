@@ -24,6 +24,8 @@ const SHORTEST_FENCE: usize = 4;
 const ACTOR_MAX: usize = 100;
 const NAME_MAX: usize = 100;
 const DESCRIPTION_MAX: usize = 200;
+/// The most of a host event's data the bot is told.
+const HOST_DATA_MAX: usize = 16 * 1024;
 
 /// One event that woke the wake, as stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,7 +123,7 @@ pub fn facts(conn: &Connection, wake: i64, case: i64, events: &[i64]) -> Result<
     };
     let mut arrived = Vec::with_capacity(events.len());
     for &id in events {
-        let (connector, kind, origin, actor, occurred_at, title, body): (
+        let (connector, kind, origin, actor, occurred_at, title, body, data): (
             String,
             String,
             String,
@@ -129,8 +131,9 @@ pub fn facts(conn: &Connection, wake: i64, case: i64, events: &[i64]) -> Result<
             String,
             String,
             String,
+            String,
         ) = conn.query_row(
-            "SELECT connector, kind, origin, actor, occurred_at, title, body FROM events
+            "SELECT connector, kind, origin, actor, occurred_at, title, body, data FROM events
              WHERE id = ?1",
             [id],
             |r| {
@@ -142,9 +145,18 @@ pub fn facts(conn: &Connection, wake: i64, case: i64, events: &[i64]) -> Result<
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )?;
+        // The host's own events (a run's result, a verify's readings, an answer) keep what
+        // they say in `data` and have no text: the bot reads that data, or it hears only the
+        // event's kind.
+        let body = if connector == crate::config::HOST && body.trim().is_empty() {
+            host_event_text(&data)
+        } else {
+            body
+        };
         let watch: Option<String> = conn
             .query_row(
                 "SELECT watch FROM case_events WHERE wake_id = ?1 AND event_id = ?2",
@@ -465,6 +477,24 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
         out.push_str(&fenced(&text));
     }
     out
+}
+
+/// What the host recorded for one of its own events, as indented JSON, at most [`HOST_DATA_MAX`]
+/// bytes.
+fn host_event_text(data: &str) -> String {
+    let text = serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .filter(|value| !value.is_null())
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_default();
+    if text.len() <= HOST_DATA_MAX {
+        return text;
+    }
+    let mut end = HOST_DATA_MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n(cut at {HOST_DATA_MAX} bytes)", &text[..end])
 }
 
 fn source(event: &Arrived) -> String {
@@ -845,6 +875,32 @@ mod tests {
         assert!(text.contains("open ask a_2, an earlier wake's, waiting for your owner"));
         assert!(text.contains("A. Restart — about 20 s down\n"));
         assert!(text.contains("- reply: took effect\n"));
+    }
+
+    #[test]
+    fn a_host_event_tells_the_bot_what_the_host_recorded() {
+        let store = crate::store::Store::in_memory().unwrap();
+        let conn = store.conn();
+        let (case, woke) = crate::tools::tests::case_and_wake(conn);
+        let data = serde_json::json!({ "run": "r_2", "action": "docker.restart",
+                                       "status": "failed", "exit_code": 255,
+                                       "error": "ssh: connect timed out" });
+        let event = crate::router::record_host_event(
+            conn,
+            "run/r_2/failed",
+            "action.finished",
+            &crate::router::codescope_subject(case),
+            Origin::Machine,
+            data,
+            2_000,
+        )
+        .unwrap();
+        let facts = super::facts(conn, woke, case, &[event]).unwrap();
+        let text = compose(&wake("", ""), &facts);
+        assert!(text.contains("from the host (action.finished)"), "{text}");
+        assert!(text.contains("\"status\": \"failed\""), "{text}");
+        assert!(text.contains("\"exit_code\": 255"), "{text}");
+        assert!(text.contains("ssh: connect timed out"), "{text}");
     }
 
     #[test]
