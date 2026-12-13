@@ -594,6 +594,9 @@ impl Runner for Ssh {
     }
 }
 
+/// What `bot-actor` writes to stderr just before it starts the command.
+const ACTOR_STARTED: &str = "bot-actor: running ";
+
 /// What ssh's stderr says when it failed before the server started the command: nothing ran.
 const SSH_BEFORE: &[&str] = &[
     "Connection timed out",
@@ -617,7 +620,9 @@ pub(crate) fn ssh_ended(ran: Ran) -> Ran {
     if ran.exit_code != Some(255) || ran.error.is_some() {
         return ran;
     }
-    if SSH_BEFORE.iter().any(|said| ran.output.contains(said)) {
+    // After bot-actor's sign the output may be the command's own, whatever it says.
+    let started = ran.output.contains(ACTOR_STARTED);
+    if !started && SSH_BEFORE.iter().any(|said| ran.output.contains(said)) {
         let why = "ssh could not reach the server, so nothing ran".to_string();
         return Ran { error: Some(why), ..ran };
     }

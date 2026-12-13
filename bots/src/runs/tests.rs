@@ -191,6 +191,9 @@ fn ssh_failing_after_the_command_went_out_is_an_unknown_outcome_and_before_it_a_
         assert!(ran.uncertain, "{after:?}");
         assert!(ran.error.as_deref().unwrap().contains("unknown"), "{after:?}");
     }
+    // Once bot-actor said it starts the command, what follows may be the command's own.
+    let started = ssh(255, "bot-actor: running docker.restart\nPermission denied\n");
+    assert!(started.uncertain, "the command's words are not ssh's");
     let refused = ssh(2, "bot-actor: refused: 'id' is not one action\n");
     assert!(!refused.uncertain && refused.error.is_none(), "bot-actor's own exit stays as it is");
     assert!(!ssh(0, "").uncertain);
