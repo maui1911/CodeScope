@@ -112,16 +112,22 @@ impl Wake {
         if !verdict.allow {
             entry["reason"] = json!(clip(&self.policy.redact(&verdict.reason), LOGGED_REASON));
         }
-        // A read the hook lets run is kept with its call, so its output can become evidence.
-        let read = match (&tool_use_id, verdict.allow && tool_name == "Bash") {
-            (Some(call), true) => self.policy.read_of(&tool_input).map(|read| {
+        // A read the hook lets run is kept with its call, so its output can become evidence; one
+        // of outside text taints the case, with a call id or without.
+        let template = match verdict.allow && tool_name == "Bash" {
+            true => self.policy.read_of(&tool_input),
+            false => None,
+        };
+        let outside = template.is_some_and(|read| read.outside);
+        let read = match (&tool_use_id, template) {
+            (Some(call), Some(read)) => {
                 let command = tool_input["command"].as_str().unwrap_or_default().to_string();
-                (call.clone(), read.id.clone(), command, read.outside)
-            }),
+                Some((call.clone(), read.id.clone(), command))
+            }
             _ => None,
         };
         if !self.record(db, "wake.tool", entry, now).await
-            || !self.record_read(db, read, now).await
+            || !self.record_read(db, read, outside, now).await
         {
             verdict = Verdict::deny("The host could not record this call, so it is refused.");
         }
@@ -253,12 +259,13 @@ impl Wake {
     async fn record_read(
         &self,
         db: &Db,
-        read: Option<(String, String, String, bool)>,
+        read: Option<(String, String, String)>,
+        outside: bool,
         now: Millis,
     ) -> bool {
-        let Some((call, read, command, outside)) = read else {
+        if read.is_none() && !outside {
             return true;
-        };
+        }
         let (wake, case) = (self.wake, self.case);
         let kept = db
             .write(move |tx| {
@@ -266,7 +273,12 @@ impl Wake {
                 if outside {
                     crate::cases::taint(tx, case, now)?;
                 }
-                evidence::ran(tx, wake, case, &call, &read, &command, now)
+                match read {
+                    Some((call, read, command)) => {
+                        evidence::ran(tx, wake, case, &call, &read, &command, now)
+                    }
+                    None => Ok(()),
+                }
             })
             .await;
         if let Err(error) = &kept {
@@ -542,6 +554,16 @@ mod tests {
         assert!(!tainted(&state, &wake).await, "a refused read brings in nothing");
         assert!(wake.answer(&state.db, bash("ssh web-1 docker ps"), 2).await.allow);
         assert!(tainted(&state, &wake).await);
+
+        // A call that names no tool_use_id keeps no evidence, but its output still comes in.
+        let (_dir, state, wake) = setup().await;
+        let unnamed = Question::PreToolUse {
+            tool_name: "Bash".into(),
+            tool_input: json!({ "command": "ssh web-1 docker ps" }),
+            tool_use_id: None,
+        };
+        assert!(wake.answer(&state.db, unnamed, 1).await.allow);
+        assert!(tainted(&state, &wake).await, "a read without an id taints too");
 
         let vouched = r#"[ { "id": "docker-ps", "argv": ["ssh", "{host}", "docker", "ps"],
                              "outside": false } ]"#;
