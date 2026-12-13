@@ -193,6 +193,7 @@ The host sends every change as one message:
 | `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
 | `schedule.fired`, `schedule.skipped`, `schedule.missed` | a schedule came due and woke its bot, its precheck found nothing wrong, or the host was down past its grace |
+| `attach.started`, `attach.ended` | the owner opened a case in a terminal (`codescope-bots attach`), and the session ended, with `why` |
 | `memory.tidied`, `memory.tidy_skipped` | a nightly tidy-up ended (`outcome`: `done` with its `commits`, `nothing`, or `refused` with `why`), or a bot's memory was too small or unchanged to tidy |
 | `usage.updated` | the governor's view changed: a reading moved a whole percent, a read failed or worked again, a plan limit began or ended, or the subscription signed out or in; it carries the view `GET /v1/usage` starts with |
 | `usage.limit`, `usage.signed_out`, `usage.signed_in` | a wake hit a plan limit (`until`), or the subscription signed out (`since`) or got a new token |

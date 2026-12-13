@@ -171,8 +171,9 @@ pub fn start_next(
     allows: &dyn Fn(Priority) -> bool,
     now: Millis,
 ) -> Result<Option<Started>> {
+    // The owner's attached sessions hold back their own cases only.
     let running: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM wakes WHERE status = 'running'",
+        "SELECT COUNT(*) FROM wakes WHERE status = 'running' AND purpose IS NOT 'attach'",
         [],
         |r| r.get(0),
     )?;
@@ -255,7 +256,9 @@ fn may_start(
         return Ok(false);
     }
     let bot_running: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM wakes WHERE bot = ?1 AND status = 'running'",
+        // The owner's attached session holds back its own case only.
+        "SELECT COUNT(*) FROM wakes
+         WHERE bot = ?1 AND status = 'running' AND purpose IS NOT 'attach'",
         [&wake.bot],
         |r| r.get(0),
     )?;
@@ -551,6 +554,11 @@ pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     for &id in &interrupted {
+        let attached = "SELECT 1 FROM wakes WHERE id = ?1 AND purpose = 'attach'";
+        if store::optional_i64(conn, attached, [id])?.is_some() {
+            end_attach(conn, id, "the host restarted", now)?;
+            continue;
+        }
         let row = read_wake(conn, id)?;
         if case_is_resolved(conn, row.case)? {
             drop_wake(
@@ -620,6 +628,102 @@ fn requeue(
         params![wake, priority.as_str()],
     )?;
     log_queued(conn, wake, case, bot, priority, now)
+}
+
+/// Starts the owner's attached session on `case`, or on `bot`'s case updated last: a running
+/// wake of purpose `attach`, so no other wake starts on the case while it lasts. Refuses, with a
+/// sentence for the owner, a bot or case that is not there, a resolved case, and a case a wake
+/// runs on.
+pub fn start_attach(
+    conn: &Connection,
+    repo: &Repo,
+    bot: &str,
+    case: Option<i64>,
+    now: Millis,
+) -> Result<Started> {
+    if !repo.bots.contains_key(bot) {
+        bail!("there is no bot {bot} in the bots repo");
+    }
+    let case = match case {
+        Some(id) => {
+            let Some(found) = cases::get(conn, id)? else {
+                bail!("there is no case {}", case_ref(id));
+            };
+            if found.bot != bot {
+                bail!("{} is {}'s case, not {bot}'s", case_ref(id), found.bot);
+            }
+            if found.status == CaseStatus::Resolved {
+                bail!("{} is resolved; reopen it in CodeScope first", case_ref(id));
+            }
+            id
+        }
+        None => {
+            let open = store::optional_i64(
+                conn,
+                "SELECT id FROM cases WHERE bot = ?1 AND status != 'resolved'
+                 ORDER BY updated_at DESC, id DESC LIMIT 1",
+                [bot],
+            )?;
+            let Some(id) = open else {
+                bail!("{bot} has no open case; name one");
+            };
+            id
+        }
+    };
+    let running = store::optional_i64(
+        conn,
+        "SELECT id FROM wakes WHERE case_id = ?1 AND status = 'running' ORDER BY id LIMIT 1",
+        [case],
+    )?;
+    if let Some(running) = running {
+        bail!("{} runs on {} now; attach when it ends", wake_ref(running), case_ref(case));
+    }
+    conn.execute(
+        "INSERT INTO wakes (case_id, bot, priority, status, queued_at, started_at, purpose)
+         VALUES (?1, ?2, 'urgent', 'running', ?3, ?3, 'attach')",
+        params![case, bot, now],
+    )?;
+    let wake = conn.last_insert_rowid();
+    let data = json!({ "wake": wake_ref(wake), "bot": bot, "outcome": "started" });
+    cases::timeline(conn, case, "attach", data, now)?;
+    store::log(
+        conn,
+        now,
+        "attach.started",
+        json!({ "wake": wake_ref(wake), "case": case_ref(case), "bot": bot }),
+    )?;
+    Ok(Started {
+        wake,
+        case,
+        bot: bot.to_string(),
+        priority: Priority::Urgent,
+        events: Vec::new(),
+        attempt: 1,
+        on_fallback: false,
+        tidy: false,
+    })
+}
+
+/// Ends the attached session `wake`, for `why`: it is never tried again, and what came in on
+/// its case meanwhile gets a wake.
+pub fn end_attach(conn: &Connection, wake: i64, why: &str, now: Millis) -> Result<()> {
+    let row = read_wake(conn, wake)?;
+    if row.status != "running" {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE wakes SET status = 'finished', outcome = ?2, finished_at = ?3 WHERE id = ?1",
+        params![wake, why, now],
+    )?;
+    let data = json!({ "wake": wake_ref(wake), "bot": row.bot, "outcome": "ended", "why": why });
+    cases::timeline(conn, row.case, "attach", data, now)?;
+    store::log(
+        conn,
+        now,
+        "attach.ended",
+        json!({ "wake": wake_ref(wake), "case": case_ref(row.case), "why": why }),
+    )?;
+    queue_left_over(conn, row.case, &row.bot, now)
 }
 
 /// Whether a bot's wakes are paused.

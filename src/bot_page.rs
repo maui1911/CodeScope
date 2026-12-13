@@ -456,6 +456,10 @@ pub(crate) fn lines(
                 let tone = if stops { Tone::Bad } else { Tone::Quiet };
                 note(format!("{bot} {}", text(data, "text")), tone)
             }
+            "attach" => match text(data, "outcome") {
+                "started" => note("You opened this case in a terminal".to_string(), Tone::Quiet),
+                _ => note(format!("The terminal closed: {}", text(data, "why")), Tone::Quiet),
+            },
             "tidy" => {
                 let bot = bot_name(text(data, "bot"));
                 match text(data, "outcome") {
@@ -1184,6 +1188,9 @@ mod tests {
             entry(11, "tidy", json!({ "bot": "sentinel", "outcome": "nothing" })),
             entry(12, "tidy", json!({ "bot": "sentinel", "outcome": "refused",
                 "why": "a merge takes two facts or more" })),
+            entry(13, "attach", json!({ "wake": "w_9", "bot": "sentinel", "outcome": "started" })),
+            entry(14, "attach", json!({ "wake": "w_9", "bot": "sentinel", "outcome": "ended",
+                "why": "thirty minutes passed without a message" })),
         ]);
         assert_eq!(
             read,
@@ -1210,6 +1217,11 @@ mod tests {
                 note(
                     "Sentinel's tidy-up was refused: a merge takes two facts or more",
                     Tone::Bad,
+                ),
+                note("You opened this case in a terminal", Tone::Quiet),
+                note(
+                    "The terminal closed: thirty minutes passed without a message",
+                    Tone::Quiet,
                 ),
             ]
         );

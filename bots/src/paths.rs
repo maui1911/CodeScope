@@ -165,6 +165,11 @@ impl HostPaths {
         self.config_dir.join("known_hosts")
     }
 
+    /// The socket `codescope-bots attach` asks `serve` for an attached session on.
+    pub fn attach_socket(&self) -> PathBuf {
+        self.run_dir.join("attach.sock")
+    }
+
     /// The folder of one wake: its sockets, its instructions, its MCP configuration, its SSH
     /// files and its exported bot folder. It goes when the wake ends.
     pub fn wake_dir(&self, wake: &str) -> PathBuf {

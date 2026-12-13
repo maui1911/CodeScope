@@ -67,6 +67,22 @@ impl Docker {
         format!("codescope-bots-{}-{}", self.host, wake_ref(wake))
     }
 
+    /// [`Docker::run_args`] for the owner's attached session: the container starts with a
+    /// terminal and runs on its own until `ended` removes it.
+    pub fn attach_args(
+        &self,
+        wake: &Prepared,
+        invocation: &Invocation,
+        user: (u32, u32),
+    ) -> Result<Vec<String>> {
+        let mut args = self.run_args(wake, invocation, user)?;
+        let Some(at) = args.iter().position(|arg| arg == "--rm") else {
+            bail!("docker run's arguments have no --rm to replace");
+        };
+        args.splice(at..=at, ["--detach", "--interactive", "--tty"].map(String::from));
+        Ok(args)
+    }
+
     /// The arguments of `docker run` for `wake`, its agent run as `user`; secrets stay out, as
     /// names whose values `docker` takes from its own environment.
     pub fn run_args(
@@ -193,6 +209,24 @@ impl Launcher for Docker {
 
     fn ended(&self, wake: &Prepared) {
         let _ = docker(&["rm", "--force", &self.name(wake.wake)]);
+    }
+
+    fn start_attached(&self, wake: &Prepared, invocation: &Invocation) -> Result<Vec<String>> {
+        let user = hand_over(wake)?;
+        write_accounts(&wake.dir, user)?;
+        let output = std::process::Command::new("docker")
+            .args(self.attach_args(wake, invocation, user)?)
+            .envs(invocation.env.iter().map(|(name, value)| (name, value)))
+            .output()
+            .context("running docker")?;
+        if !output.status.success() {
+            bail!("docker run: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(["docker", "attach", &self.name(wake.wake)].map(String::from).into())
+    }
+
+    fn wait_attached(&self, wake: &Prepared) {
+        let _ = docker(&["wait", &self.name(wake.wake)]);
     }
 
     fn stop_leftovers(&self) -> Result<()> {

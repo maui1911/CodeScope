@@ -952,6 +952,28 @@ Orca's mechanics, with the lab's suspicion:
   the most. From CodeScope it is one click: a remote-shell tab running
   `ssh <bot host> -t codescope-bots attach sentinel 41`.
 
+  As built: `attach` asks `serve` over `attach.sock` in the host's run
+  folder (mode 0600, so only the host's own user can attach). `serve`
+  starts a wake of purpose `attach` on the case, running from the
+  start, so no other wake starts on that case. Other cases of the bot
+  are not held back. Without a case it takes the bot's case that was
+  updated last. `attach` refuses a resolved case, a case of another
+  bot, and a case a wake runs on. The wake is prepared as any other:
+  its instructions, MCP server, hook, egress and SSH files, and the
+  case's session resumed. Its container starts detached with a
+  terminal, and `attach` joins it with `docker attach`. The claude
+  inside runs without `-p`, its turn limit or a wake line. The session
+  ends when you leave the agent, or when `attach` goes away (the
+  `ssh` drops). It also ends after thirty minutes in which the agent
+  wrote nothing to its transcript, or after four hours. Each end
+  removes the container and gives what came in on the case meanwhile
+  a wake. A host restart ends the session; the host never runs it as
+  a wake. The user who runs `attach` needs `docker`, as `serve`
+  does. CodeScope's *Open in terminal* on an open case runs
+  `ssh <target> -t codescope-bots attach <bot> c_<n>`. The target is
+  `ssh` in that host's entry of `bot_hosts.json` when set by hand,
+  else the host name of its URL.
+
 ### 5.9 Closing a case
 
 A case is closed by evidence or by you:

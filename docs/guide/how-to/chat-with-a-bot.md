@@ -33,6 +33,22 @@ Click a case to read it. Its head shows the title, the priority and what it is a
 summary, and *Resolve myself* or *Reopen*. The host's own case can't be resolved. Write in the box
 at the bottom to tell the bot something about the case; it wakes on it.
 
+### Open a case in a terminal
+
+*Open in terminal*, on an open case of the bot's, opens a tab that runs
+`ssh <host> -t codescope-bots attach <bot> c_<n>`. It lands in the bot's own agent session for the
+case, on the host, in the same sandbox and with the same tools and limits as a wake: you see what
+the bot sees and can do what it can, not more. While you are there no other wake starts on the
+case; what comes in waits, and gets a wake when you leave. Leave the agent to close it. The host
+closes it after thirty minutes without a message, after four hours, or when the connection drops.
+Clicking again while the tab is open goes back to that tab. The tab is not reopened when
+CodeScope restarts.
+
+`ssh` reaches the host by the host name in its URL. When it needs another name, such as an alias
+of your `~/.ssh/config`, add `"ssh": "<name>"` to that host's entry in `bot_hosts.json`; a new
+pairing keeps it. The button doesn't show for the host's own case, for a resolved case, or when
+the name isn't one word.
+
 ## The timeline
 
 A case reads oldest first, and goes to the bottom when something new arrives:
@@ -49,6 +65,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | An approval, an edit | *You approved p_2*, or *You on telegram approved p_4* for one from another channel; *You edited p_1; p_2 takes its place*. |
 | A memory change you settled | *You accepted m_3, to remember "…"* (green), or *You rejected m_4, to forget "…"*, on the case that taught it; see [Memory](#memory). |
 | An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
+| A terminal | *You opened this case in a terminal*, and *The terminal closed: …* with why. |
 | The plan holding a wake back | One line when it starts to: *Sentinel waiting for the plan to reset at 14:20 UTC* (red), or *Concierge background work waits for the plan's week to be below 70 %; it is at 72 %*. A wake the plan stopped reads *Sentinel's wake stopped at a plan limit: … · it waits for the plan*; see [The plan](watch-your-bots.md#the-plan). |
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,

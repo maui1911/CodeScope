@@ -223,6 +223,25 @@ pub fn without_tools(invocation: Invocation) -> Invocation {
     Invocation { args, ..invocation }
 }
 
+/// `invocation` as an interactive session, for the owner's `attach`: the same instructions, MCP
+/// server, permissions and session, without print mode, its turn limit or the wake's line.
+pub fn interactive(invocation: Invocation) -> Invocation {
+    let mut args = Vec::with_capacity(invocation.args.len());
+    let mut given = invocation.args.into_iter();
+    // The last argument is the wake's line, which the owner types instead.
+    given.next_back();
+    while let Some(arg) = given.next() {
+        match arg.as_str() {
+            "-p" | "--verbose" => {}
+            "--output-format" | "--max-turns" => {
+                given.next();
+            }
+            _ => args.push(arg),
+        }
+    }
+    Invocation { args, ..invocation }
+}
+
 /// The MCP configuration of every wake: the host's tools, over the wake's own socket.
 pub fn mcp_config() -> String {
     let config = serde_json::json!({
@@ -409,6 +428,16 @@ mod tests {
         assert_eq!(bare.args[at + 1], "", "no built-in tool either");
         assert!(joined.contains("--permission-mode dontAsk"), "{joined}");
         assert_eq!(bare.args.last().unwrap(), "w_5");
+        let resumed = Session::Resume("s-1".into());
+        let attached = interactive(invocation(&resumed, 40, Some("max"), "w_6", tok));
+        assert_eq!(
+            attached.args.join(" "),
+            "--resume s-1 --append-system-prompt-file /wake/instructions.md \
+             --system-prompt-snapshot off --mcp-config /wake/mcp.json --strict-mcp-config \
+             --setting-sources user --permission-mode dontAsk --allowedTools mcp__host__* \
+             --effort max"
+        );
+        assert_eq!(attached.env, invocation(&resumed, 1, None, "w", tok).env);
     }
 
     #[test]
