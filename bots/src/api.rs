@@ -164,6 +164,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cases/{case}/reopen", post(reopen))
         .route("/v1/asks", get(asks))
         .route("/v1/asks/{ask}/answer", post(answer))
+        .route("/v1/asks/{ask}/revise", post(revise))
         .route("/v1/wakes/{wake}", get(wake))
         .route("/v1/connectors", get(connectors))
         .route("/v1/log", get(log))
@@ -768,9 +769,112 @@ enum Answering {
     UnknownOption,
     NeedsApprove,
     NotShown,
-    NeedsPin,
+    Pin(devices::Pin),
     Expired(String),
     Unready(String, String),
+}
+
+enum Revising {
+    Done(serde_json::Value),
+    Missing,
+    Closed(String),
+    NoProposal,
+    Settled(String, String),
+    Gone(String),
+    Refused(String),
+}
+
+/// The owner's edit of the proposal on an ask: a new proposal on the same option, with its own
+/// hash, checked again for an `ansible` action, in place of the old one.
+async fn revise(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(text): Segment,
+    Body(request): Body<codescope_bots_proto::api::ReviseRequest>,
+) -> Answered<Json<serde_json::Value>> {
+    allow(&device, Scope::Approve)?;
+    let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
+    let (repo, via, now) = (state.repo(), by(&device), state.now());
+    let outcome = state
+        .db
+        .write(move |tx| {
+            let Some(asked) = cases::ask_state(tx, id)? else {
+                return Ok(Revising::Missing);
+            };
+            if asked.status != AskStatus::Open {
+                return Ok(Revising::Closed(asked.status.as_str().to_string()));
+            }
+            let Some((old, option, action_id, status)) = proposals::newest(tx, id)? else {
+                return Ok(Revising::NoProposal);
+            };
+            let name = proposals::proposal_ref(old);
+            if !matches!(status.as_str(), "open" | "checking" | "check_failed") {
+                return Ok(Revising::Settled(name, status));
+            }
+            let Some(action) = repo.actions.get(&action_id) else {
+                return Ok(Revising::Gone(action_id));
+            };
+            let resolved = match action.resolve(&request.input) {
+                Ok(resolved) => resolved,
+                Err(why) => return Ok(Revising::Refused(why)),
+            };
+            let case_id: i64 =
+                tx.query_row("SELECT case_id FROM asks WHERE id = ?1", [id], |r| r.get(0))?;
+            let Some(case) = cases::get(tx, case_id)? else {
+                return Ok(Revising::Missing);
+            };
+            let Some(bot) = repo.bots.get(&case.bot) else {
+                return Ok(Revising::Refused(format!("the bots repo has no bot {}", case.bot)));
+            };
+            let decision = crate::actions::decide(&bot.config, action, &resolved, case.tainted);
+            if decision.policy == crate::actions::Policy::Never {
+                return Ok(Revising::Refused(format!("{}, so it never runs", decision.why)));
+            }
+            let proposed = crate::tools::Proposed {
+                option,
+                action,
+                resolved,
+                bots_commit: repo.commit.as_deref(),
+                source: crate::tools::source_of(&repo, action).map(|(n, s, _)| (n, s)),
+            };
+            let put = crate::tools::put_proposal(tx, id, case.id, &case.bot, None, &proposed, now)?;
+            proposals::revise(tx, old, put.proposal, &via, now)?;
+            cases::timeline(
+                tx,
+                case.id,
+                "revision",
+                json!({ "ask": store::ask_ref(id), "from": name,
+                        "to": proposals::proposal_ref(put.proposal), "via": via,
+                        "input": request.input }),
+                now,
+            )?;
+            Ok(Revising::Done(proposals::of_ask(tx, id)?.unwrap_or_default()))
+        })
+        .await?;
+    match outcome {
+        Revising::Done(proposal) => {
+            state.sync_now();
+            Ok(Json(json!({ "proposal": proposal })))
+        }
+        Revising::Missing => Err(Failure::not_found(&format!("ask {text}"))),
+        Revising::Closed(status) => Err(Failure::conflict(
+            "ask_closed",
+            format!("Ask {text} is {status} already."),
+        )),
+        Revising::NoProposal => Err(Failure::conflict(
+            "no_proposal",
+            format!("Ask {text} carries no proposal to edit."),
+        )),
+        Revising::Settled(name, status) => Err(Failure::conflict(
+            "proposal_settled",
+            format!("{name} is {status}; only an open proposal can be edited."),
+        )),
+        Revising::Gone(action) => Err(Failure::conflict(
+            "action_gone",
+            format!("actions.json no longer has {action}, so the proposal cannot be edited."),
+        )),
+        Revising::Refused(why) => Err(Failure::bad(format!("That edit cannot run: {why}."))),
+    }
 }
 
 async fn answer(
@@ -782,6 +886,7 @@ async fn answer(
     allow(&device, Scope::Chat)?;
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
+    let (pin, device_id) = (request.pin, device.id.clone());
     let repo = state.repo();
     let answer = match (request.option, request.text) {
         (Some(key), None) => Answer::Option(key),
@@ -825,7 +930,10 @@ async fn answer(
                         return Ok(Answering::NotShown);
                     }
                     if proposal.effect == Effect::Irreversible {
-                        return Ok(Answering::NeedsPin);
+                        match devices::check_pin(tx, &device_id, pin.as_deref(), now)? {
+                            devices::Pin::Right => {}
+                            other => return Ok(Answering::Pin(other)),
+                        }
                     }
                     let name = proposals::proposal_ref(proposal.id);
                     if now > proposal.valid_until {
@@ -899,12 +1007,32 @@ async fn answer(
                  proposal on ask {text} has another. Load the ask again."
             ),
         )),
-        Answering::NeedsPin => Err(Failure::new(
+        Answering::Pin(devices::Pin::NotSet) => Err(Failure::new(
             StatusCode::FORBIDDEN,
             "pin",
-            "An irreversible action is approved only with the PIN set at pairing, which this \
-             host does not take yet. Nothing was approved.",
+            "An irreversible action is approved only with a PIN, and this device was paired \
+             without one: pair it again with ctl pair --pin. Nothing was approved.",
         )),
+        Answering::Pin(devices::Pin::Locked) => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "pin_locked",
+            "Too many wrong PINs: this device approves nothing irreversible until it is paired \
+             again. Nothing was approved.",
+        )),
+        Answering::Pin(pin) => {
+            let left = match pin {
+                devices::Pin::Wrong(left) => left,
+                _ => 0,
+            };
+            Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                "pin_wrong",
+                format!(
+                    "That is not this device's PIN; {left} more wrong and it approves nothing \
+                     irreversible until it is paired again. Nothing was approved."
+                ),
+            ))
+        }
         Answering::Expired(name) => {
             state.sync_now();
             Err(Failure::conflict(

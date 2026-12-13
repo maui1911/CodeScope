@@ -62,10 +62,28 @@ pub fn draft(
     }
 }
 
-/// The hash of a proposal's body. `serde_json` keeps an object's keys sorted, so the same bytes
-/// always give the same text.
+/// The hash of a proposal's body: of its [`canonical`] text, so the same body always gives the
+/// same hash.
 pub fn hash(body: &Value) -> String {
-    digest(&body.to_string())
+    digest(&canonical(body))
+}
+
+/// `value` as compact JSON with the keys of every object sorted. `serde_json` sorts them only
+/// while nothing in the build turns on its `preserve_order`, which `gpui` does in a workspace
+/// build; then they keep the order they were put in.
+pub fn canonical(value: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                Value::Object(entries.into_iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    sorted(value).to_string()
 }
 
 /// `sha256:` and the hex digest of `text`.
@@ -117,7 +135,7 @@ pub fn checked(
 }
 
 /// Marks proposal `id` as one that cannot be approved: its check run failed or did not run.
-pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<()> {
+pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<bool> {
     let failed = conn.execute(
         "UPDATE proposals SET status = 'check_failed' WHERE id = ?1 AND status = 'checking'",
         [id],
@@ -125,7 +143,7 @@ pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<()> {
     if failed == 1 {
         store::log(conn, now, "proposal.check_failed", json!({ "proposal": proposal_ref(id) }))?;
     }
-    Ok(())
+    Ok(failed == 1)
 }
 
 /// Where the newest proposal on option `option` of ask `ask` stands, when no one can approve it
@@ -321,6 +339,34 @@ pub fn approve(
         "proposal.approved",
         json!({ "proposal": proposal_ref(proposal.id), "hash": proposal.hash,
                 "channel": channel, "via": via }),
+    )?;
+    Ok(())
+}
+
+/// The newest proposal on ask `ask`: its id, option, action and status.
+pub fn newest(conn: &Connection, ask: i64) -> Result<Option<(i64, String, String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, option, action, status FROM proposals WHERE ask_id = ?1
+             ORDER BY id DESC LIMIT 1",
+            [ask],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?)
+}
+
+/// Marks proposal `id` revised: the owner's edit, proposal `by`, takes its place.
+pub fn revise(conn: &Connection, id: i64, by: i64, via: &str, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE proposals SET status = 'revised' WHERE id = ?1
+         AND status IN ('open', 'checking', 'check_failed')",
+        [id],
+    )?;
+    store::log(
+        conn,
+        now,
+        "proposal.revised",
+        json!({ "proposal": proposal_ref(id), "by": proposal_ref(by), "via": via }),
     )?;
     Ok(())
 }

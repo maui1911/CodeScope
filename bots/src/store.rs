@@ -257,6 +257,11 @@ CREATE TABLE verifies (
 CREATE INDEX verifies_due ON verifies (status, next_at);
 CREATE INDEX verifies_by_case ON verifies (case_id, id);
 "#,
+    r#"
+ALTER TABLE pairing_codes ADD COLUMN pin_hash TEXT;
+ALTER TABLE devices ADD COLUMN pin_hash TEXT;
+ALTER TABLE devices ADD COLUMN wrong_pins INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// The host's open database.

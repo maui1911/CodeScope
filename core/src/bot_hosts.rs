@@ -12,6 +12,7 @@ use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{
     AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
     ConnectorList, ConnectorView, HostInfo, NewChat, NewMessage, PairRequest, Paired, Posted,
+    ReviseRequest,
     Scope,
 };
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
@@ -303,14 +304,54 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
     })
 }
 
-/// Answers the ask `ask` with the option `key`, which wakes its bot.
-pub fn answer(host: &BotHost, app_version: &str, ask: &str, key: &str) -> Result<(), HostError> {
-    let request = AnswerRequest { option: Some(key.to_string()), text: None, hash: None };
+/// What choosing an option that carries a proposal sends along: the hash shown, so only what
+/// was shown is approved, and for an `irreversible` one the PIN set at pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    /// The proposal's `hash`, as the ask showed it.
+    pub hash: String,
+    /// The device's PIN, for an `irreversible` proposal.
+    pub pin: Option<String>,
+}
+
+/// Answers the ask `ask` with the option `key`, which wakes its bot; `approval` for an option
+/// that carries a proposal.
+pub fn answer(
+    host: &BotHost,
+    app_version: &str,
+    ask: &str,
+    key: &str,
+    approval: Option<&Approval>,
+) -> Result<(), HostError> {
+    let request = AnswerRequest {
+        option: Some(key.to_string()),
+        text: None,
+        hash: approval.map(|approval| approval.hash.clone()),
+        pin: approval.and_then(|approval| approval.pin.clone()),
+    };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
     let endpoint = endpoint(host, &["v1", "asks", ask, "answer"])?;
     send(signed(client.post(endpoint), host).header(CONTENT_TYPE, "application/json").body(body))?;
     Ok(())
+}
+
+/// Puts the owner's edit `input` of the proposal on ask `ask` in its place; returns the new
+/// proposal, with its own hash, as the ask shows it.
+pub fn revise(
+    host: &BotHost,
+    app_version: &str,
+    ask: &str,
+    input: &Value,
+) -> Result<Value, HostError> {
+    let request = ReviseRequest { input: input.clone() };
+    let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let endpoint = endpoint(host, &["v1", "asks", ask, "revise"])?;
+    let revised: Value = read(&send(
+        signed(client.post(endpoint), host).header(CONTENT_TYPE, "application/json").body(body),
+    )?)?;
+    Ok(revised.get("proposal").cloned().unwrap_or_default())
 }
 
 /// The cases of bot `bot`, newest first and whatever their status, at most 200.
@@ -870,11 +911,36 @@ mod tests {
     #[test]
     fn an_answer_posts_the_option_with_the_token() {
         let (url, heard) = answer_once(reply("204 No Content", "", ""));
-        answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7", "B").unwrap();
+        answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7", "B", None).unwrap();
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "POST /v1/asks/a_7/answer HTTP/1.1");
         assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
         assert_eq!(heard.body, r#"{"option":"B"}"#);
+    }
+
+    #[test]
+    fn an_approval_sends_the_hash_shown_and_the_pin() {
+        let (url, heard) = answer_once(reply("204 No Content", "", ""));
+        let approval = Approval { hash: "sha256:ab".into(), pin: Some("482913".into()) };
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        answer(&host, "0.9.5", "a_7", "A", Some(&approval)).unwrap();
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.body, r#"{"option":"A","hash":"sha256:ab","pin":"482913"}"#);
+    }
+
+    #[test]
+    fn a_revision_posts_the_input_and_reads_the_new_proposal() {
+        let (url, heard) = answer_once(json(
+            "200 OK",
+            r#"{"proposal":{"id":"p_2","hash":"sha256:cd","status":"open"}}"#,
+        ));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let input = serde_json::json!({ "container": "web" });
+        let proposal = revise(&host, "0.9.5", "a_7", &input).unwrap();
+        assert_eq!(proposal["id"], "p_2");
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/asks/a_7/revise HTTP/1.1");
+        assert_eq!(heard.body, r#"{"input":{"container":"web"}}"#);
     }
 
     #[test]
@@ -883,14 +949,15 @@ mod tests {
             "409 Conflict",
             r#"{"error":{"code":"ask_closed","message":"That ask was answered already."}}"#,
         ));
-        let err = answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7", "B").unwrap_err();
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let err = answer(&host, "0.9.5", "a_7", "B", None).unwrap_err();
         assert_eq!(err, HostError::Failed("That ask was answered already.".into()));
     }
 
     #[test]
     fn an_ask_id_stays_one_segment_of_the_path() {
         let (url, heard) = answer_once(reply("204 No Content", "", ""));
-        answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7/../x?y", "B").unwrap();
+        answer(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "a_7/../x?y", "B", None).unwrap();
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "POST /v1/asks/a_7%2F..%2Fx%3Fy/answer HTTP/1.1");
     }

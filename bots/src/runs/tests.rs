@@ -249,3 +249,18 @@ fn a_check_that_fails_or_never_ends_leaves_nothing_to_approve_and_tells_the_bot(
     assert_eq!(proposal(conn, id).0, "check_failed");
     assert_eq!(count(conn, "SELECT COUNT(*) FROM asks WHERE asker = 'host'"), 0, "no owner ask");
 }
+
+#[test]
+fn a_failed_check_of_a_proposal_edited_since_tells_no_one() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (_, id, check) = checking(conn);
+    take(conn, Some("c1"), 2_000).unwrap();
+    conn.execute("UPDATE proposals SET status = 'revised' WHERE id = ?1", [id]).unwrap();
+    let finished = "SELECT COUNT(*) FROM events WHERE kind = 'action.finished'";
+    let ran = Ran { exit_code: Some(2), output: "fatal\n".into(), ..Ran::default() };
+    finish(conn, check, &ran, 3_000).unwrap();
+    assert_eq!(status(conn, check), "failed");
+    assert_eq!(proposal(conn, id).0, "revised", "the edit's proposal stands");
+    assert_eq!(count(conn, finished), 0, "no event reaches the bot");
+}

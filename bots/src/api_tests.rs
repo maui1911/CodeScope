@@ -58,6 +58,31 @@ impl Api {
             .unwrap()
     }
 
+    /// A device paired with the approve scope and a PIN: its token and its PIN.
+    async fn token_with_pin(&self) -> (String, String) {
+        let now = self.state.now();
+        let (code, pin) = self
+            .state
+            .db
+            .write(move |tx| devices::create_code_with_pin(tx, None, "read,chat,approve", now))
+            .await
+            .unwrap();
+        let (status, paired) =
+            self.call(Method::POST, "/v1/pair", None, Some(json!({ "code": code }))).await;
+        assert_eq!(status, StatusCode::OK, "{paired}");
+        (paired["token"].as_str().unwrap().to_string(), pin)
+    }
+
+    /// Lets Sentinel run `docker.restart`, as the catalog the host serves says.
+    fn serve_restart(&self) {
+        let mut repo = (*self.state.repo()).clone();
+        let action = crate::proposals::tests::restart("change");
+        repo.actions.insert(action.id.clone(), action);
+        let sentinel = repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["docker.restart".into()];
+        self.state.accept(repo);
+    }
+
     async fn token(&self, scopes: &'static str) -> String {
         let code = self.code(scopes).await;
         let (status, paired) = self
@@ -1243,4 +1268,97 @@ async fn a_proposal_being_checked_or_whose_check_failed_cannot_be_chosen() {
     assert_eq!(body["error"]["code"], json!("proposal_check_failed"));
     let (status, _) = api.post(&path, &approve, json!({ "option": "B" })).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the other option still answers");
+}
+
+#[tokio::test]
+async fn an_irreversible_proposal_is_approved_only_with_the_devices_pin() {
+    let api = Api::new();
+    let (token, pin) = api.token_with_pin().await;
+    assert_eq!(pin.len(), 6);
+    assert!(pin.bytes().all(|b| b.is_ascii_digit()), "{pin}");
+    let (case, _) = api.chat(&token, "Hello").await;
+    let ask = api.ask(&case).await;
+    let hash = api.propose(&ask, "irreversible").await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let answer = |pin: Option<&str>| json!({ "option": "A", "hash": hash, "pin": pin });
+
+    let (status, body) = api.post(&path, &token, answer(None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], json!("pin_wrong"));
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    let (_, body) = api.post(&path, &token, answer(Some(wrong))).await;
+    assert!(body["error"]["message"].as_str().unwrap().contains("3 more wrong"), "{body}");
+    assert_eq!(api.ask_status(&token, &case, "open").await["id"], json!(ask));
+
+    let (status, body) = api.post(&path, &token, answer(Some(&pin))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let answered = api.ask_status(&token, &case, "answered").await;
+    assert_eq!(answered["answer"]["approved"], json!("p_1"));
+}
+
+#[tokio::test]
+async fn five_wrong_pins_lock_a_device_out_of_irreversible_approvals() {
+    let api = Api::new();
+    let (token, pin) = api.token_with_pin().await;
+    let (case, _) = api.chat(&token, "Hello").await;
+    let ask = api.ask(&case).await;
+    let hash = api.propose(&ask, "irreversible").await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    let answer = |pin: &str| json!({ "option": "A", "hash": hash, "pin": pin });
+    for _ in 0..4 {
+        let (_, body) = api.post(&path, &token, answer(wrong)).await;
+        assert_eq!(body["error"]["code"], json!("pin_wrong"));
+    }
+    let (_, body) = api.post(&path, &token, answer(wrong)).await;
+    assert_eq!(body["error"]["code"], json!("pin_locked"));
+    let (status, body) = api.post(&path, &token, answer(&pin)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the right PIN, too late");
+    assert_eq!(body["error"]["code"], json!("pin_locked"));
+}
+
+#[tokio::test]
+async fn an_edit_is_a_new_proposal_and_only_its_hash_approves() {
+    let api = Api::new();
+    api.serve_restart();
+    let chat = api.token("read,chat").await;
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    let old = api.propose(&ask, "change").await;
+    let path = format!("/v1/asks/{ask}/revise");
+    let edit = |container: &str| json!({ "input": { "host": "web-1", "container": container } });
+
+    let (status, _) = api.post(&path, &chat, edit("web")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "an edit needs the approve scope");
+    let (status, body) = api.post(&path, &approve, edit("-rf")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("flag"), "{body}");
+
+    let (status, body) = api.post(&path, &approve, edit("web")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["id"], json!("p_2"));
+    assert_eq!(proposal["argv"], json!(["docker", "restart", "web"]));
+    assert_eq!(proposal["status"], json!("open"));
+    let new = proposal["hash"].as_str().unwrap().to_string();
+    assert_ne!(new, old);
+
+    let answer = format!("/v1/asks/{ask}/answer");
+    let (status, body) = api.post(&answer, &approve, json!({ "option": "A", "hash": old })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the hash shown before the edit: {body}");
+    let (status, _) = api.post(&answer, &approve, json!({ "option": "A", "hash": new })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let answered = api.ask_status(&approve, &case, "answered").await;
+    assert_eq!(answered["answer"]["approved"], json!("p_2"));
+    let argv = api
+        .state
+        .db
+        .read(|conn| Ok(conn.query_row("SELECT body FROM runs", [], |r| r.get::<_, String>(0))?))
+        .await
+        .unwrap();
+    assert!(argv.contains(r#""argv":["docker","restart","web"]"#), "{argv}");
+
+    let (status, body) = api.post(&path, &approve, edit("api")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the ask is answered: {body}");
 }

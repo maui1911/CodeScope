@@ -50,7 +50,7 @@ sides.
 ```
 server$ codescope-bots ctl pair --device "Desk" --scopes read,chat,approve --pin
 Pairing code: 7KQ-4HX-29P   (valid 10 minutes, once)
-PIN for irreversible approvals: ****
+PIN for irreversible approvals: 482913   (shown this once; the host keeps only its hash)
 ```
 
 The code is nine characters from Crockford's base32; case, spaces and
@@ -85,8 +85,11 @@ POST /v1/pair
   cases; `chat` adds messages, moves on a case (resolve, reopen, hand
   off), and answers to asks without a proposal; `approve` adds approvals, changes to bots
   and memory. An `irreversible` approval also needs the PIN set at
-  pairing, which the host keeps as a hash. `--pin` comes with the
-  proposals that need it; until then `ctl pair` refuses it.
+  pairing: `--pin`, which needs the `approve` scope, makes six random
+  digits and prints them once, and the host keeps only a salted hash of
+  them on the device. Five wrong PINs in a row, a missing one counting
+  as wrong, and the device approves nothing `irreversible` until it is
+  paired again; a right one starts the count afresh.
 - What a device says about itself (name, platform, app version) is kept
   without control characters and cut at 64 characters.
 - Pairing a device tells the owner on every channel of their reach, and
@@ -116,8 +119,8 @@ POST /v1/pair
 | `POST /v1/cases/{case}/messages` | chat | `{text, client_id}`: write on a case; wakes the bot. 202 with the case that took it, a new one that follows a case resolved more than a day ago |
 | `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
 | `GET /v1/asks?status=&case=&before=&limit=` | read | asks, newest first, paged: `limit` 100 by default and at most 500, `next` for `before`; the open ones unless `status` says otherwise (`all` for every one) |
-| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and the PIN for `irreversible`. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. Until pairing takes a PIN, an `irreversible` proposal answers 403 `pin` and stays open |
-| `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of a proposal, such as a reply with one sentence changed. The host makes it a new proposal on the same ask, with its own hash, and the next answer approves that one |
+| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and `pin` for `irreversible`: 403 `pin` for a device paired without one, `pin_wrong` (saying how many tries are left) and `pin_locked`, and the ask stays open. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. A proposal still checked answers 409 `proposal_checking`, one whose check failed 409 `proposal_check_failed` |
+| `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of the newest proposal on an open ask, such as another container name. The input is checked and resolved as the bot's was, and the action's policy for it on this case must not be `never` (400 with why otherwise). The host makes it a new proposal on the same option, with its own hash and hour, checked first again for an `ansible` action; the old one becomes `revised`, so only the new hash approves. Answers 200 `{proposal}`, as the ask shows it. 409 `ask_closed`, `no_proposal`, `proposal_settled` (approved, expired, closed or revised) or `action_gone` |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook` or `reconcile`), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
 | `GET /v1/usage` | read | the governor's view: plan windows, the bots' estimated share, what is held back |
@@ -249,6 +252,7 @@ A timeline entry is one of:
 | `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
+| `revision` | the owner's edit of a proposal: the `ask`, the proposal it replaced (`from`) and the new one (`to`), the `input` as edited, and through which device |
 | `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, so it did not run) or `unknown` (the host stopped between intent and result). Each names the `action`, its `argv` and `host`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
 | `verify` | one entry per step of a verify `v_N` of run `r_N`: `waiting` with the `monitor`, how many `readings` and `first_at`/`last_at`; each reading with `reading` and `of`, its `status` (`up`, `down`, `pending`, `maintenance`, `missing` or `unreadable`, with `why`); then the verdict `held`, `failed` or `unverified` with all `readings`. A case with no monitor of the probe's connector gets one entry, `unverified` with `why`. The verdict reaches the bot as an event `verify.held`, `verify.failed` or `verify.unverified`, unless `held` closed the case its bot asked to close |
 | `wake` | start, end, outcome, cost, refusals |

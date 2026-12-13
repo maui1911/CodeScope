@@ -1234,6 +1234,8 @@ pub struct AppShell {
     pub(crate) add_board_dialog: Option<crate::dialogs::add_board::AddBoardDialogState>,
     pub(crate) bot_hosts: crate::bot_hosts::BotHostsState,
     pub(crate) add_bot_host_dialog: Option<crate::dialogs::add_bot_host::AddBotHostDialogState>,
+    /// The PIN of an irreversible approval, or the edit of a proposal.
+    pub(crate) proposal_dialog: Option<crate::dialogs::proposal::ProposalDialogState>,
     pub(crate) project_settings_dialog:
         Option<crate::dialogs::project_settings::ProjectSettingsDialogState>,
     pub(crate) decide_dialog: Option<crate::dialogs::decide::DecideDialogState>,
@@ -1951,6 +1953,7 @@ impl AppShell {
             add_board_dialog: None,
             bot_hosts: crate::bot_hosts::BotHostsState::load(&paths),
             add_bot_host_dialog: None,
+            proposal_dialog: None,
             project_settings_dialog: None,
             decide_dialog: None,
             pick_project_dialog: None,
@@ -2331,6 +2334,7 @@ impl AppShell {
         self.rename_dialog.is_some()
             || self.add_board_dialog.is_some()
             || self.add_bot_host_dialog.is_some()
+            || self.proposal_dialog.is_some()
             || self.project_settings_dialog.is_some()
             || self.decide_dialog.is_some()
             || self.settings_dialog.is_some()
@@ -9145,6 +9149,7 @@ impl Render for AppShell {
             .children(self.render_rename_dialog(window, &theme, cx))
             .children(self.render_add_board_dialog(window, &theme, cx))
             .children(self.render_add_bot_host_dialog(window, &theme, cx))
+            .children(self.render_proposal_dialog(window, &theme, cx))
             .children(self.render_project_settings_dialog(window, &theme, cx))
             .children(self.render_decide_dialog(window, &theme, cx))
             .children(self.render_pick_project_dialog(window, &theme, cx))

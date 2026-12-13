@@ -546,9 +546,12 @@ ships the stubs that attack what it builds.
 - **CodeScope's token is its user's.** Every process of the desktop
   user can read `bot_hosts.json`, the agent sessions CodeScope hosts
   included. A session steered by what it read can take the token and
-  speak to the bots as the owner, within the device's scopes. So pair
-  CodeScope with `read,chat` until the PIN guards approvals; `ctl
-  devices revoke` ends a token that got out.
+  speak to the bots as the owner, within the device's scopes. With
+  `approve` it could approve what a bot proposed, by the hash shown, up
+  to `outward`; the PIN keeps `irreversible` out of its reach, and five
+  wrong ones lock the device out of it. So give CodeScope `approve`
+  only where that is a risk you take, with `--pin`; `ctl devices
+  revoke` ends a token that got out.
 - **Signal and WhatsApp bridges** run outside their vendors' official
   bot programmes, with the account risks [connectors.md](connectors.md)
   lists per connector.

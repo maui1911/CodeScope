@@ -18,6 +18,13 @@ pub const CODE_LIFETIME: Millis = 10 * MINUTE;
 /// Wrong codes in a row after which every open code is withdrawn; a new code starts the count.
 pub const WRONG_CODES: i64 = 5;
 
+/// Wrong PINs in a row after which a device approves nothing irreversible until it is paired
+/// again.
+pub const WRONG_PINS: i64 = 5;
+
+/// How many digits a PIN has.
+pub const PIN_DIGITS: usize = 6;
+
 /// The most characters the host keeps of a device's name, platform or app version.
 pub const LABEL_LENGTH: usize = 64;
 
@@ -58,6 +65,45 @@ pub fn create_code(
     scopes: &str,
     now: Millis,
 ) -> Result<String> {
+    put_code(conn, device, scopes, None, now)
+}
+
+/// Makes a code as [`create_code`] does, for a device that also gets a PIN for `irreversible`
+/// approvals; returns the code and the PIN, which the host keeps only as a salted hash.
+pub fn create_code_with_pin(
+    conn: &Connection,
+    device: Option<&str>,
+    scopes: &str,
+    now: Millis,
+) -> Result<(String, String)> {
+    if !parse_scopes(scopes)?.contains(&Scope::Approve) {
+        bail!("--pin guards approvals, so it needs the approve scope");
+    }
+    let pin = new_pin()?;
+    let salt = random_hex(16)?;
+    let stored = format!("{salt}:{}", sha256(&format!("{salt}{pin}")));
+    Ok((put_code(conn, device, scopes, Some(&stored), now)?, pin))
+}
+
+fn new_pin() -> Result<String> {
+    const SPAN: u32 = 10u32.pow(PIN_DIGITS as u32);
+    loop {
+        let bytes = random_bytes(4)?;
+        let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        // Below the largest multiple of SPAN, so every PIN is as likely.
+        if value < u32::MAX - u32::MAX % SPAN {
+            return Ok(format!("{:0width$}", value % SPAN, width = PIN_DIGITS));
+        }
+    }
+}
+
+fn put_code(
+    conn: &Connection,
+    device: Option<&str>,
+    scopes: &str,
+    pin_hash: Option<&str>,
+    now: Millis,
+) -> Result<String> {
     let scopes = parse_scopes(scopes)?;
     let device = device.map(label).filter(|d| !d.is_empty());
     set_wrong_codes(conn, 0)?;
@@ -66,21 +112,22 @@ pub fn create_code(
         .map(|b| char::from(PAIRING_ALPHABET[usize::from(b & 31)]))
         .collect();
     conn.execute(
-        "INSERT INTO pairing_codes (code_hash, device, scopes, created_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO pairing_codes (code_hash, device, scopes, created_at, expires_at, pin_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             sha256(&symbols),
             device,
             join_scopes(&scopes),
             now,
-            now + CODE_LIFETIME
+            now + CODE_LIFETIME,
+            pin_hash
         ],
     )?;
     store::log(
         conn,
         now,
         "pair.code",
-        json!({ "device": device, "scopes": scopes,
+        json!({ "device": device, "scopes": scopes, "pin": pin_hash.is_some(),
                 "expires_at": rfc3339(now + CODE_LIFETIME) }),
     )?;
     Ok(format!(
@@ -105,13 +152,19 @@ pub fn redeem(
     let hash = sha256(&code);
     let row = conn
         .query_row(
-            "SELECT device, scopes FROM pairing_codes
+            "SELECT device, scopes, pin_hash FROM pairing_codes
              WHERE code_hash = ?1 AND used_at IS NULL AND burned_at IS NULL AND expires_at > ?2",
             params![hash, now],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((named, scopes)) = row else {
+    let Some((named, scopes, pin_hash)) = row else {
         return refuse(conn, now);
     };
     set_wrong_codes(conn, 0)?;
@@ -129,8 +182,9 @@ pub fn redeem(
     let device_id = format!("d_{}", hex(&random_bytes(6)?));
     let token = format!("{TOKEN_PREFIX}{}", hex(&random_bytes(32)?));
     conn.execute(
-        "INSERT INTO devices (id, name, platform, app_version, scopes, token_hash, paired_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO devices (id, name, platform, app_version, scopes, token_hash, paired_at,
+                              pin_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             device_id,
             name,
@@ -138,7 +192,8 @@ pub fn redeem(
             app_version,
             join_scopes(&scopes),
             sha256(&token),
-            now
+            now,
+            pin_hash
         ],
     )?;
     let host_case = cases::host_case(conn, now)?;
@@ -257,6 +312,47 @@ pub fn by_token(conn: &Connection, token: &str) -> Result<Option<Device>> {
     }))
 }
 
+/// What a PIN given for an `irreversible` approval was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// The device's own.
+    Right,
+    /// The device was paired without one.
+    NotSet,
+    /// Missing or wrong; this many tries are left.
+    Wrong(i64),
+    /// [`WRONG_PINS`] wrong in a row: the device approves nothing irreversible any more.
+    Locked,
+}
+
+/// Checks `given` against the PIN device `id` was paired with, and counts a wrong one.
+pub fn check_pin(conn: &Connection, id: &str, given: Option<&str>, now: Millis) -> Result<Pin> {
+    let (stored, wrong): (Option<String>, i64) = conn.query_row(
+        "SELECT pin_hash, wrong_pins FROM devices WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some(stored) = stored else {
+        return Ok(Pin::NotSet);
+    };
+    if wrong >= WRONG_PINS {
+        return Ok(Pin::Locked);
+    }
+    let (salt, hash) = stored.split_once(':').unwrap_or_default();
+    if given.is_some_and(|pin| sha256(&format!("{salt}{pin}")) == hash) {
+        conn.execute("UPDATE devices SET wrong_pins = 0 WHERE id = ?1", [id])?;
+        return Ok(Pin::Right);
+    }
+    let wrong = wrong + 1;
+    conn.execute("UPDATE devices SET wrong_pins = ?2 WHERE id = ?1", params![id, wrong])?;
+    store::log(conn, now, "device.wrong_pin", json!({ "device": id, "in_a_row": wrong }))?;
+    Ok(if wrong >= WRONG_PINS {
+        Pin::Locked
+    } else {
+        Pin::Wrong(WRONG_PINS - wrong)
+    })
+}
+
 /// Notes when a device was last used.
 pub fn touch(conn: &Connection, id: &str, now: Millis) -> Result<()> {
     conn.execute(
@@ -367,6 +463,43 @@ fn sha256(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::store::Store;
+
+    #[test]
+    fn a_pin_comes_only_with_approve_and_counts_wrong_tries_till_it_locks() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let refused = create_code_with_pin(&tx, None, "read,chat", 0).unwrap_err();
+        assert!(refused.to_string().contains("needs the approve scope"), "{refused}");
+        let (code, pin) = create_code_with_pin(&tx, None, "read,chat,approve", 0).unwrap();
+        let request = PairRequest {
+            code,
+            device: "Desk".into(),
+            platform: String::new(),
+            app_version: String::new(),
+        };
+        let device = redeem(&tx, &request, "ops", 1).unwrap().unwrap().device_id;
+        let stored: String = tx
+            .query_row("SELECT pin_hash FROM devices WHERE id = ?1", [&device], |r| r.get(0))
+            .unwrap();
+        assert!(!stored.contains(&pin), "only a salted hash is kept");
+        let wrong = if pin == "000000" { "111111" } else { "000000" };
+        assert_eq!(check_pin(&tx, &device, Some(wrong), 2).unwrap(), Pin::Wrong(4));
+        assert_eq!(check_pin(&tx, &device, None, 2).unwrap(), Pin::Wrong(3));
+        assert_eq!(check_pin(&tx, &device, Some(&pin), 2).unwrap(), Pin::Right);
+        for left in [4, 3, 2, 1] {
+            assert_eq!(check_pin(&tx, &device, Some(wrong), 2).unwrap(), Pin::Wrong(left));
+        }
+        assert_eq!(check_pin(&tx, &device, Some(wrong), 2).unwrap(), Pin::Locked);
+        assert_eq!(check_pin(&tx, &device, Some(&pin), 2).unwrap(), Pin::Locked);
+
+        let code = create_code(&tx, None, "read,chat,approve", 3).unwrap();
+        let plain = PairRequest {
+            code,
+            ..request
+        };
+        let without = redeem(&tx, &plain, "ops", 4).unwrap().unwrap().device_id;
+        assert_eq!(check_pin(&tx, &without, Some(&pin), 5).unwrap(), Pin::NotSet);
+    }
 
     fn request(code: &str) -> PairRequest {
         PairRequest {

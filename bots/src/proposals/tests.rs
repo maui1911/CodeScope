@@ -135,3 +135,18 @@ fn a_proposal_is_approved_once_and_closes_with_its_ask_otherwise() {
     expire(conn, &on_option(conn, late, "A").unwrap().unwrap(), 9_000_000).unwrap();
     assert_eq!(of_ask(conn, late).unwrap().unwrap()["status"], json!("expired"));
 }
+
+#[test]
+fn a_hash_is_of_the_body_with_its_keys_sorted_in_any_build() {
+    let mut body = serde_json::Map::new();
+    body.insert("option".into(), serde_json::json!("A"));
+    let mut commits = serde_json::Map::new();
+    commits.insert("infra".into(), serde_json::json!("c2"));
+    commits.insert("bots".into(), serde_json::json!("c1"));
+    body.insert("commits".into(), serde_json::Value::Object(commits));
+    body.insert("argv".into(), serde_json::json!([{ "z": 1, "a": 2 }]));
+    let body = serde_json::Value::Object(body);
+    let text = r#"{"argv":[{"a":2,"z":1}],"commits":{"bots":"c1","infra":"c2"},"option":"A"}"#;
+    assert_eq!(super::canonical(&body), text);
+    assert_eq!(super::hash(&body), super::digest(text));
+}

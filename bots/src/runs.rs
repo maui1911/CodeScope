@@ -325,7 +325,18 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
             )?;
             return Ok(());
         }
-        crate::proposals::check_failed(conn, proposal, now)?;
+        // A check of a proposal no longer checked, such as one the owner edited since, tells
+        // no one: its ask carries the edit, with a check of its own.
+        if !crate::proposals::check_failed(conn, proposal, now)? {
+            store::log(
+                conn,
+                now,
+                "run.finished",
+                json!({ "run": run_ref(id), "case": case_ref(case), "status": status,
+                        "superseded": true }),
+            )?;
+            return Ok(());
+        }
     }
     store::log(
         conn,

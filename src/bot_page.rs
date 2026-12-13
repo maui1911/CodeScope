@@ -239,6 +239,18 @@ pub(crate) enum Line {
     },
     /// What a read returned, as the host recorded it.
     Evidence { read: String, command: String, output: String, cut: bool, failed: bool },
+    /// How a run of an action ended: `r_3 · docker.restart on web-1`, its command, its output,
+    /// and for an end that is not plain `done` what that means.
+    Run {
+        title: String,
+        command: String,
+        output: String,
+        cut: bool,
+        /// `DONE`, `FAILED`, `STALE` or `UNKNOWN`.
+        chip: &'static str,
+        tone: Tone,
+        why: Option<String>,
+    },
     Note { text: String, tone: Tone },
 }
 
@@ -325,7 +337,12 @@ pub(crate) fn lines(
                 let asked = options.get(text(data, "ask"));
                 let who = capital(&by_whom(text(data, "via"), device, bot_name));
                 if let Some(option) = data.pointer("/answer/option").and_then(Value::as_str) {
-                    note(format!("{who} answered {}", option_line(asked, option)), Tone::Good)
+                    let mut said = format!("{who} answered {}", option_line(asked, option));
+                    if let Some(approved) = data.pointer("/answer/approved").and_then(Value::as_str)
+                    {
+                        said.push_str(&format!(", which approves {approved}"));
+                    }
+                    note(said, Tone::Good)
                 } else if let Some(said) = data.pointer("/answer/text").and_then(Value::as_str) {
                     note(format!("{who} answered: {said}"), Tone::Good)
                 } else if let Some(option) = data.pointer("/expired/option").and_then(Value::as_str)
@@ -400,11 +417,136 @@ pub(crate) fn lines(
                     note(format!("{name} paired · may {}", scopes.join(", ")), Tone::Quiet)
                 }
             }
+            "approval" => {
+                let who = match text(data, "via") {
+                    via if via.starts_with("codescope:") => by_whom(via, device, bot_name),
+                    _ => format!("you on {}", clip(text(data, "channel"), LABEL_MAX)),
+                };
+                note(format!("{} approved {}", capital(&who), text(data, "proposal")), Tone::Good)
+            }
+            "revision" => {
+                let who = capital(&by_whom(text(data, "via"), device, bot_name));
+                let (from, to) = (text(data, "from"), text(data, "to"));
+                note(format!("{who} edited {from}; {to} takes its place"), Tone::Quiet)
+            }
+            "action" => run_line(data),
+            "verify" => verify_line(data),
             other => note(other.to_string(), Tone::Quiet),
         };
         entries.push(Entry { at: entry.at.clone(), line });
     }
     entries
+}
+
+fn run_line(data: &Value) -> Line {
+    let note = |text: String, tone| Line::Note { text: clip(&text, NOTE_MAX), tone };
+    let run = text(data, "run");
+    let action = clip(text(data, "action"), LABEL_MAX);
+    let checks = data.get("check").and_then(Value::as_bool) == Some(true);
+    let place = match (text(data, "repo"), text(data, "host")) {
+        ("", "") => String::new(),
+        ("", host) => format!(" on {}", clip(host, LABEL_MAX)),
+        (repo, _) => format!(" from {}", clip(repo, LABEL_MAX)),
+    };
+    let what = if checks {
+        format!("{run} checks {action}{place}")
+    } else {
+        format!("{run} · {action}{place}")
+    };
+    let (chip, tone, why) = match text(data, "status") {
+        "queued" => {
+            let carries = match text(data, "proposal") {
+                "" => String::new(),
+                proposal => format!(", carrying out {proposal}"),
+            };
+            return note(format!("{what}: queued{carries}"), Tone::Quiet);
+        }
+        "running" => return note(format!("{what}: running"), Tone::Quiet),
+        "done" => ("DONE", Tone::Good, None),
+        "failed" => {
+            let error = text(data, "error");
+            ("FAILED", Tone::Bad, (!error.is_empty()).then(|| clip(error, NOTE_MAX)))
+        }
+        "stale" => (
+            "STALE",
+            Tone::Quiet,
+            Some(
+                "The bots repo or the repository moved on since it was approved, so it did not \
+                 run."
+                    .to_string(),
+            ),
+        ),
+        "unknown" => (
+            "UNKNOWN",
+            Tone::Bad,
+            Some(
+                "The host stopped while it ran, or it ran out of time: whether it changed \
+                 anything is unknown. Look before it runs again; the host asks you."
+                    .to_string(),
+            ),
+        ),
+        other => return note(format!("{what}: {other}"), Tone::Quiet),
+    };
+    let argv: Vec<&str> = data
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|argv| argv.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let output = text(data, "output");
+    let joined = output.lines().take(OUTPUT_LINES).collect::<Vec<_>>().join("\n");
+    let cut = data.get("clipped").and_then(Value::as_bool) == Some(true)
+        || output.lines().count() > OUTPUT_LINES
+        || joined.chars().count() > TEXT_MAX;
+    let mut title = what;
+    if let Some(code) = data.get("exit_code").and_then(Value::as_i64) {
+        title.push_str(&format!(" · exit {code}"));
+    }
+    Line::Run {
+        title: clip(&title, DETAIL_MAX),
+        command: clip(&crate::proposal::command_line(&argv), DETAIL_MAX),
+        output: clip(&joined, TEXT_MAX),
+        cut,
+        chip,
+        tone,
+        why,
+    }
+}
+
+fn verify_line(data: &Value) -> Line {
+    let note = |text: String, tone| Line::Note { text: clip(&text, NOTE_MAX), tone };
+    let name = match text(data, "verify") {
+        "" => text(data, "run"),
+        verify => verify,
+    };
+    let monitor = clip(text(data, "monitor"), LABEL_MAX);
+    let status = text(data, "status");
+    if let Some(count) = data.get("reading").and_then(Value::as_u64) {
+        let of = data.get("of").and_then(Value::as_u64).unwrap_or(count);
+        let why = match text(data, "why") {
+            "" => String::new(),
+            why => format!(" ({})", clip(why, LABEL_MAX)),
+        };
+        let tone = match status {
+            "up" => Tone::Good,
+            "down" => Tone::Bad,
+            _ => Tone::Quiet,
+        };
+        return note(format!("{name} reading {count} of {of}: {status}{why}"), tone);
+    }
+    match status {
+        "waiting" => {
+            let readings = data.get("readings").and_then(Value::as_u64).unwrap_or(1);
+            let run = text(data, "run");
+            note(format!("{name} watches {monitor} after {run}: {readings} readings"), Tone::Quiet)
+        }
+        "held" => note(format!("{name} held: every reading of {monitor} was up"), Tone::Good),
+        "failed" => note(format!("{name} failed: {monitor} read down"), Tone::Bad),
+        "unverified" => match text(data, "why") {
+            "" => note(format!("{name} unverified: not every reading was up"), Tone::Quiet),
+            why => note(format!("{name} unverified: {why}"), Tone::Quiet),
+        },
+        other => note(format!("{name}: {other}"), Tone::Quiet),
+    }
 }
 
 fn event_line(data: &Value, device: &str) -> Line {
@@ -982,7 +1124,7 @@ mod tests {
                 "outcome": "failed: exit 1", "retrying": true })),
             entry(4, "status", json!({ "status": "resolved", "by": "codescope:d_1" })),
             entry(5, "status", json!({ "status": "open", "by": "router" })),
-            entry(6, "approval", json!({})),
+            entry(6, "settled", json!({})),
         ]);
         assert_eq!(
             read,
@@ -992,7 +1134,78 @@ mod tests {
                 note("Sentinel's wake failed: exit 1 · trying again", Tone::Bad),
                 note("Resolved by you", Tone::Good),
                 note("Reopened by a new event", Tone::Quiet),
-                note("approval", Tone::Quiet),
+                note("settled", Tone::Quiet),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_approval_its_edit_and_its_runs_read_as_what_they_did() {
+        let read = read(&[
+            entry(1, "revision", json!({ "ask": "a_7", "from": "p_1", "to": "p_2",
+                "via": "codescope:d_1", "input": {} })),
+            entry(2, "answer", json!({ "ask": "a_7", "via": "codescope:d_1",
+                "answer": { "option": "A", "approved": "p_2", "run": "r_3" } })),
+            entry(3, "approval", json!({ "proposal": "p_2", "hash": "sha256:ab",
+                "channel": "codescope", "via": "codescope:d_1" })),
+            entry(4, "approval", json!({ "proposal": "p_4", "channel": "telegram",
+                "via": "telegram:42" })),
+            entry(5, "action", json!({ "run": "r_3", "action": "docker.restart",
+                "argv": ["docker", "restart", "api"], "host": "web-1", "status": "queued",
+                "proposal": "p_2" })),
+            entry(6, "action", json!({ "run": "r_3", "action": "docker.restart",
+                "argv": ["docker", "restart", "api"], "host": "web-1", "status": "running" })),
+            entry(7, "action", json!({ "run": "r_3", "action": "docker.restart",
+                "argv": ["docker", "restart", "api"], "host": "web-1", "status": "done",
+                "exit_code": 0, "output": "api\n", "clipped": false })),
+            entry(8, "action", json!({ "run": "r_5", "action": "ansible.site", "check": true,
+                "argv": ["ansible-playbook", "site.yml"], "repo": "infra",
+                "status": "unknown", "output": "" })),
+        ]);
+        assert_eq!(read[0], note("You edited p_1; p_2 takes its place", Tone::Quiet));
+        assert_eq!(read[1], note("You answered A, which approves p_2", Tone::Good));
+        assert_eq!(read[2], note("You approved p_2", Tone::Good));
+        assert_eq!(read[3], note("You on telegram approved p_4", Tone::Good));
+        assert_eq!(
+            read[4],
+            note("r_3 · docker.restart on web-1: queued, carrying out p_2", Tone::Quiet)
+        );
+        assert_eq!(read[5], note("r_3 · docker.restart on web-1: running", Tone::Quiet));
+        let Line::Run { title, command, output, chip, tone, why, cut } = &read[6] else {
+            panic!("{:?}", read[6])
+        };
+        assert_eq!(title, "r_3 · docker.restart on web-1 · exit 0");
+        assert_eq!((command.as_str(), output.as_str()), ("docker restart api", "api"));
+        assert_eq!((*chip, *tone, why, *cut), ("DONE", Tone::Good, &None, false));
+        let Line::Run { title, chip, tone, why, .. } = &read[7] else { panic!() };
+        assert_eq!(title, "r_5 checks ansible.site from infra");
+        assert_eq!((*chip, *tone), ("UNKNOWN", Tone::Bad));
+        assert!(why.as_deref().unwrap().contains("unknown"), "{why:?}");
+    }
+
+    #[test]
+    fn a_verify_reads_as_its_watch_its_readings_and_its_verdict() {
+        let read = read(&[
+            entry(1, "verify", json!({ "verify": "v_1", "run": "r_3",
+                "monitor": "kuma:monitor/12", "status": "waiting", "readings": 3 })),
+            entry(2, "verify", json!({ "verify": "v_1", "run": "r_3",
+                "monitor": "kuma:monitor/12", "reading": 1, "of": 3, "status": "up" })),
+            entry(3, "verify", json!({ "verify": "v_1", "run": "r_3",
+                "monitor": "kuma:monitor/12", "reading": 2, "of": 3, "status": "unreadable",
+                "why": "timed out" })),
+            entry(4, "verify", json!({ "verify": "v_1", "run": "r_3",
+                "monitor": "kuma:monitor/12", "status": "held", "readings": [] })),
+            entry(5, "verify", json!({ "run": "r_4", "status": "unverified",
+                "why": "the case has no monitor of kuma" })),
+        ]);
+        assert_eq!(
+            read,
+            [
+                note("v_1 watches kuma:monitor/12 after r_3: 3 readings", Tone::Quiet),
+                note("v_1 reading 1 of 3: up", Tone::Good),
+                note("v_1 reading 2 of 3: unreadable (timed out)", Tone::Quiet),
+                note("v_1 held: every reading of kuma:monitor/12 was up", Tone::Good),
+                note("r_4 unverified: the case has no monitor of kuma", Tone::Quiet),
             ]
         );
     }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use codescope_bots_proto::api::{AskView, CaseView, ConnectorView};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus, Priority};
 use codescope_core::Theme;
-use codescope_core::time::{secs_since, span};
+use codescope_core::bot_hosts::Approval;
+use codescope_core::time::{secs_since, secs_until, span};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -16,6 +17,7 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
+use crate::proposal::{Effect, ProposalView, Standing};
 use crate::dialogs::settings::SettingsSection;
 use crate::theme;
 
@@ -395,8 +397,10 @@ impl AppShell {
             .children(state.map(|(text, color)| quiet_line(text, color)))
     }
 
-    /// An open ask's option details, its buttons, which answer it on a single click, and a line on
-    /// where its answer stands or why it can't be given here.
+    /// An open ask's option details, with the proposal it carries, its buttons, which answer it
+    /// on a single click, and a line on where its answer stands or why it can't be given here.
+    /// The option of a proposal approves it by the hash shown, through the PIN dialog for an
+    /// `irreversible` one.
     pub(crate) fn ask_parts(
         &self,
         live: &LiveHost,
@@ -407,9 +411,9 @@ impl AppShell {
     ) -> (Vec<AnyElement>, Vec<AnyElement>, Option<(String, Hsla)>) {
         let answering = live.answering.get(ask);
         let can_answer = live.can_answer();
-        let enabled = can_answer
-            && !matches!(answering, Some(Answering::Sending | Answering::Sent));
-        let details: Vec<AnyElement> = options
+        let sending = matches!(answering, Some(Answering::Sending | Answering::Sent));
+        let proposal = live.proposal(ask);
+        let mut details: Vec<AnyElement> = options
             .iter()
             .filter(|option| !option.detail.is_empty())
             .map(|option| {
@@ -417,13 +421,35 @@ impl AppShell {
                     .into_any_element()
             })
             .collect();
-        let buttons: Vec<AnyElement> = options
+        if let Some(proposal) = &proposal {
+            details.push(proposal_block(proposal, now_secs(), theme).into_any_element());
+        }
+        let mut buttons: Vec<AnyElement> = options
             .iter()
             .map(|option| {
+                let carried = proposal.as_ref().filter(|p| p.option == option.key);
+                let enabled = !sending
+                    && match carried {
+                        Some(proposal) => live.can_approve() && proposal.approvable(),
+                        None => can_answer,
+                    };
+                let approval = carried.map(|proposal| {
+                    (proposal.hash.clone(), proposal.effect == Effect::Irreversible)
+                });
                 let (follow, id, key) = (live.follow, ask.to_string(), option.key.clone());
-                let listener = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if event.click_count == 1 {
-                        this.answer_ask(follow, id.clone(), key.clone(), cx);
+                let listener = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if event.click_count != 1 {
+                        return;
+                    }
+                    match approval.clone() {
+                        Some((hash, true)) => {
+                            this.open_pin_dialog(follow, id.clone(), key.clone(), hash, window, cx)
+                        }
+                        Some((hash, false)) => {
+                            let approval = Some(Approval { hash, pin: None });
+                            this.answer_ask(follow, id.clone(), key.clone(), approval, cx);
+                        }
+                        None => this.answer_ask(follow, id.clone(), key.clone(), None, cx),
                     }
                 });
                 let accent = theme::accent(theme);
@@ -460,9 +486,63 @@ impl AppShell {
                             .child(option.key.clone()),
                     )
                     .child(option.label.clone())
+                    .when(carried.is_some(), |s| {
+                        s.child(div().text_size(px(10.0)).opacity(0.8).child("approves"))
+                    })
                     .into_any_element()
             })
             .collect();
+        let editable = proposal.as_ref().filter(|p| p.editable() && live.can_approve());
+        if let Some(proposal) = editable
+            && !sending
+        {
+            let (follow, id, shown) = (live.follow, ask.to_string(), proposal.clone());
+            let hover = theme::frost_10(theme);
+            buttons.push(
+                div()
+                    .id(SharedString::from(format!("ask-{}-{}-edit", live.follow, ask)))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.5))
+                    .border_1()
+                    .border_color(theme::divider(theme))
+                    .text_color(theme::ink_dim(theme))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.click_count == 1 {
+                                this.open_edit_dialog(follow, id.clone(), &shown, window, cx);
+                            }
+                        }),
+                    )
+                    .child(format!("Edit {}…", proposal.id))
+                    .into_any_element(),
+            );
+        }
+        let waiting = proposal.as_ref().and_then(|proposal| {
+            if !live.can_approve() {
+                return Some(
+                    "Approving needs a pairing with approve: pair again with \
+                     --scopes read,chat,approve."
+                        .to_string(),
+                );
+            }
+            match proposal.standing {
+                Standing::Checking => Some(format!(
+                    "The host is checking {} first; it can be approved once the check is in.",
+                    proposal.id
+                )),
+                Standing::CheckFailed => Some(format!(
+                    "The check of {} failed, so it can't be approved: edit it, or choose \
+                     another option.",
+                    proposal.id
+                )),
+                _ => None,
+            }
+        });
         let state = match answering {
             Some(Answering::Sending) => Some(("Answering…".to_string(), theme::ink_dim(theme))),
             Some(Answering::Sent) => Some(("Answered.".to_string(), theme::signal_ok())),
@@ -477,10 +557,93 @@ impl AppShell {
                 "This pairing may only read: pair again with chat to answer.".to_string(),
                 theme::ink_dim(theme),
             )),
-            None => None,
+            None => waiting.map(|text| (text, theme::ink_dim(theme))),
         };
         (details, buttons, state)
     }
+}
+
+/// A proposal as an ask shows it: what it runs and where, the check the host ran first, and
+/// what choosing its option does.
+fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui::Div {
+    let effect_color = match proposal.effect {
+        Effect::Irreversible => theme::danger(),
+        Effect::Outward => theme::signal_warn(),
+        Effect::Change | Effect::Read => theme::accent(theme),
+    };
+    let word = match proposal.effect {
+        Effect::Irreversible => "IRREVERSIBLE",
+        Effect::Outward => "OUTWARD",
+        Effect::Change => "CHANGE",
+        Effect::Read => "READ",
+    };
+    let mut heading =
+        format!("{} · {} on option {}", proposal.id, proposal.action, proposal.option);
+    if let Some(target) = &proposal.target {
+        heading.push_str(&format!(" · {target}"));
+    }
+    let left = proposal
+        .valid_until
+        .as_deref()
+        .and_then(|until| secs_until(until, now))
+        .filter(|secs| *secs > 0.0)
+        .map(span);
+    let standing = match (&proposal.standing, left) {
+        (Standing::Open, Some(left)) => Some(format!(
+            "Choosing {} approves exactly this command, for another {left}{}.",
+            proposal.option,
+            if proposal.effect == Effect::Irreversible { ", with your PIN" } else { "" }
+        )),
+        (Standing::Open, None) => Some(format!(
+            "Its hour is up: choosing {} now tells the bot to look again.",
+            proposal.option
+        )),
+        (Standing::Settled(status), _) => Some(format!("It is {status}.")),
+        _ => None,
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(effect_color)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(11.0))
+                .font(theme::font_mono())
+                .text_color(theme::text_faint())
+                .child(chip(word, effect_color))
+                .child(SharedString::from(heading)),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font(theme::font_mono())
+                .text_color(theme::ink(theme))
+                .child(SharedString::from(format!("$ {}", proposal.command))),
+        )
+        .when_some(proposal.check.clone(), |s, check| {
+            s.child(quiet_line("What its check says it would change:", theme::ink_dim(theme)))
+                .child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(4.0))
+                        .bg(theme::canvas(theme))
+                        .text_size(px(12.0))
+                        .font(theme::font_mono())
+                        .child(SharedString::from(check)),
+                )
+        })
+        .when(proposal.check_cut, |s| {
+            s.child(quiet_line("The rest of the check is cut.", theme::ink_dim(theme)))
+        })
+        .children(standing.map(|text| quiet_line(text, theme::ink_dim(theme))))
 }
 
 fn case_card(

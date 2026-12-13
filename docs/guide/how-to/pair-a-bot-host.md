@@ -28,6 +28,19 @@ what this CodeScope may do: `read` sees bots and cases, `chat` adds messages and
 `approve` adds approvals. `--device "Desk"` names the device in the host's list; without it,
 CodeScope sends this machine's name, followed by `[dev …]` for a dev build.
 
+### A PIN for irreversible actions
+
+An *irreversible* action, such as dropping a database, is approved only with a PIN. Add `--pin`,
+which needs `approve`:
+
+```sh
+codescope-bots ctl pair --scopes read,chat,approve --pin
+```
+
+It prints the PIN once, six digits, under the code. The host keeps only a hash of it, and
+CodeScope keeps nothing: you type it when you approve. A device paired without `--pin` approves
+no irreversible action; pair it again to give it one.
+
 ## Add the host
 
 1. Open *Settings* with the gear in the status bar and pick *Bot hosts*.
@@ -85,7 +98,8 @@ that file. A dev build keeps its own, so it pairs as a device of its own.
 
 Every program you run can read that file, the agent sessions in CodeScope included. Pair with
 `--scopes read,chat` unless you need *approve*, and revoke a device on the host when its token may
-have got out.
+have got out. With *approve*, a program that has the token can approve what a bot proposed, but no
+irreversible action: that takes the PIN, which is in no file.
 
 CodeScope sends the token over plain `http` only to this machine, and never through a proxy there.
 It follows no redirect with it, and reads at most 1 MiB of a host's answer.
