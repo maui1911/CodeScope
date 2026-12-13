@@ -2,14 +2,16 @@
 """bot-actor: the forced command of a server's bot-actor account.
 
 The host runs an `ssh-exec` action by sending its id as the command, in
-SSH_ORIGINAL_COMMAND, and its input as one JSON object on stdin. This wrapper
-finds the action in its own copy of the bots repo's actions.json, checks every
-input against the action's types as the host does (bots/src/actions.rs),
-builds the argv from its own template and runs it with execve, no shell. It
-refuses everything else. The host never sends a command line: what runs is
-what this file's copy of the catalog says, so a host that is lied to still
-cannot make a server run more than the owner put there. See
-docs/bots/security.md §5.
+SSH_ORIGINAL_COMMAND, and on stdin one JSON object: `input`, the action's
+input, and `argv`, the command the host expects, the one the owner approved or
+the policy allowed. This wrapper finds the action in its own copy of the bots
+repo's actions.json, checks every input against the action's types as the
+host does (bots/src/actions.rs), builds the argv from its own template, and
+runs it with execve, no shell, only when it is the argv the host expects. It
+refuses everything else. What runs is what this file's copy of the catalog
+says, so a host that is lied to cannot make a server run more than the owner
+put there, and a catalog that differs from the host's runs nothing rather
+than something nobody approved. See docs/bots/security.md §5.
 
 In ~bot-actor/.ssh/authorized_keys, with the host's actor key:
 
@@ -118,11 +120,16 @@ def main():
     if len(raw) > INPUT_MAX:
         refuse("the input is too long")
     try:
-        given = json.loads(raw.decode("utf-8"))
+        sent = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        refuse("the input is not one JSON object")
+        refuse("stdin is not one JSON object")
+    if not isinstance(sent, dict) or sorted(sent) != ["argv", "input"]:
+        refuse("stdin is not one JSON object of input and argv")
+    given, expected = sent["input"], sent["argv"]
     if not isinstance(given, dict):
         refuse("the input is not one JSON object")
+    if not isinstance(expected, list) or not all(isinstance(w, str) for w in expected):
+        refuse("the argv the host expects is not a list of words")
     if sorted(given) != sorted(kinds):
         refuse(f"{wanted} takes input {', '.join(sorted(kinds)) or 'none'}, and got other names")
     for name, kind in kinds.items():
@@ -142,6 +149,11 @@ def main():
             words.append(given[slot.group(1)])
         else:
             refuse(f"{wanted} names an input it does not take")
+    if words != expected:
+        refuse(
+            f"{wanted} on this server is {' '.join(words)[:200]!r}, not the "
+            f"{' '.join(expected)[:200]!r} the host expects; the catalogs differ, so nothing ran"
+        )
     try:
         os.execvp(words[0], words)
     except OSError as error:

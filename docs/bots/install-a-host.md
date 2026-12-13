@@ -190,8 +190,9 @@ machine, since the API listens on `127.0.0.1` only. Sentinel shows in the sideba
 Optional, and only once Sentinel's reads tell you what you would have done by hand. An
 `ssh-exec` action runs on a server as the `bot-actor` account, whose forced command,
 [`bots/server/bot-actor`](../../bots/server/bot-actor), runs an action only from its own copy
-of the bots repo's `actions.json`: the host sends the action's id and its input, and the
-server builds the command itself.
+of the bots repo's `actions.json`: the host sends the action's id, its input and the command
+it expects, and the server builds the command itself and runs it only when the two agree. A
+server whose copy differs from the repo's runs nothing for that action.
 
 On the host, make the actor key:
 

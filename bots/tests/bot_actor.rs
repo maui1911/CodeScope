@@ -32,8 +32,8 @@ fn python() -> Option<std::path::PathBuf> {
     (out.status.success() && !path.is_empty()).then(|| path.into())
 }
 
-/// Runs bot-actor for action `id` with `input` on stdin: its exit code and what it printed.
-fn run(actions: &Path, id: Option<&str>, input: &str) -> (i32, String, String) {
+/// Runs bot-actor for action `id` with `stdin`: its exit code and what it printed.
+fn run(actions: &Path, id: Option<&str>, stdin: &str) -> (i32, String, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("server/bot-actor");
     let mut command = Command::new(python().unwrap());
     command
@@ -48,7 +48,7 @@ fn run(actions: &Path, id: Option<&str>, input: &str) -> (i32, String, String) {
         command.env("SSH_ORIGINAL_COMMAND", id);
     }
     let mut child = command.spawn().expect("python3 runs bot-actor");
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     (
         out.status.code().unwrap_or(-1),
@@ -66,11 +66,22 @@ fn an_action_runs_from_the_servers_own_template_with_checked_input() {
     let dir = tempfile::tempdir().unwrap();
     let actions = dir.path().join("actions.json");
     std::fs::write(&actions, ACTIONS).unwrap();
-    for (id, input, printed) in [
-        ("say.restart", r#"{"host": "web-1", "container": "api"}"#, "restart api\n"),
-        ("say.tag", r#"{"tag": "web", "unit": "nginx.service"}"#, "tag web nginx.service\n"),
+    let sent = |input: &str, argv: &str| format!(r#"{{"input": {input}, "argv": {argv}}}"#);
+    for (id, input, argv, printed) in [
+        (
+            "say.restart",
+            r#"{"host": "web-1", "container": "api"}"#,
+            r#"["echo", "restart", "api"]"#,
+            "restart api\n",
+        ),
+        (
+            "say.tag",
+            r#"{"tag": "web", "unit": "nginx.service"}"#,
+            r#"["echo", "tag", "web", "nginx.service"]"#,
+            "tag web nginx.service\n",
+        ),
     ] {
-        let (code, out, err) = run(&actions, Some(id), input);
+        let (code, out, err) = run(&actions, Some(id), &sent(input, argv));
         assert_eq!((code, out.as_str()), (0, printed), "{id} {input}: {err}");
     }
     for (id, input, says) in [
@@ -79,7 +90,6 @@ fn an_action_runs_from_the_servers_own_template_with_checked_input() {
         (Some("say.nothing"), "{}", "is not one action"),
         (Some("say.apply"), "{}", "does not run over ssh-exec"),
         (Some("say.first"), r#"{"program": "reboot"}"#, "the program is always fixed"),
-        (Some("say.restart"), "", "not one JSON object"),
         (Some("say.restart"), "[]", "not one JSON object"),
         (Some("say.restart"), r#"{"host": "web-1"}"#, "got other names"),
         (
@@ -94,9 +104,35 @@ fn an_action_runs_from_the_servers_own_template_with_checked_input() {
         (Some("say.restart"), r#"{"host": "web-1", "container": 5}"#, "not a string"),
         (Some("say.tag"), r#"{"tag": "db", "unit": "nginx.service"}"#, "not one of the words"),
     ] {
-        let (code, out, err) = run(&actions, id, input);
+        let (code, out, err) = run(&actions, id, &sent(input, r#"["echo", "restart", "api"]"#));
         assert_eq!((code, out.as_str()), (126, ""), "{id:?} {input}: {err}");
         assert!(err.starts_with("bot-actor: refused: "), "{err}");
         assert!(err.contains(says), "{id:?} {input}: {err}");
+    }
+    for (stdin, says) in [
+        ("", "stdin is not one JSON object"),
+        (r#"{"host": "web-1", "container": "api"}"#, "of input and argv"),
+        (
+            r#"{"input": {"host": "web-1", "container": "api"}, "argv": "echo restart api"}"#,
+            "not a list of words",
+        ),
+        (
+            concat!(
+                r#"{"input": {"host": "web-1", "container": "api"}, "#,
+                r#""argv": ["echo", "restart", "web"]}"#
+            ),
+            "the catalogs differ, so nothing ran",
+        ),
+        (
+            concat!(
+                r#"{"input": {"host": "web-1", "container": "api"}, "#,
+                r#""argv": ["docker", "restart", "api"]}"#
+            ),
+            "the catalogs differ, so nothing ran",
+        ),
+    ] {
+        let (code, out, err) = run(&actions, Some("say.restart"), stdin);
+        assert_eq!((code, out.as_str()), (126, ""), "{stdin}: {err}");
+        assert!(err.contains(says), "{stdin}: {err}");
     }
 }

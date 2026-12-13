@@ -45,7 +45,7 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
     assert_eq!(status(conn, run), "running", "the intent is on record before the runner starts");
     assert_eq!(take(conn, Some("c1"), 3_000).unwrap(), None, "a running run is not taken twice");
 
-    let ran = Ran { exit_code: Some(0), output: "api\n".into(), error: None };
+    let ran = Ran { exit_code: Some(0), output: "api\n".into(), error: None, uncertain: false };
     finish(conn, run, &ran, 4_000).unwrap();
     assert_eq!(status(conn, run), "done");
     let entries = timeline(conn, case);
@@ -62,9 +62,27 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
     let failing = queue(conn, case, "sentinel", None, None, &body("c1"), "ssh-exec", false, 5_000)
         .unwrap();
     take(conn, Some("c1"), 5_000).unwrap();
-    let ran = Ran { exit_code: Some(1), output: "no such container\n".into(), error: None };
+    let ran = Ran {
+        exit_code: Some(1),
+        output: "no such container\n".into(),
+        error: None,
+        uncertain: false,
+    };
     finish(conn, failing, &ran, 6_000).unwrap();
     assert_eq!(status(conn, failing), "failed");
+
+    let slow = queue(conn, case, "sentinel", None, None, &body("c1"), "ssh-exec", false, 7_000)
+        .unwrap();
+    take(conn, Some("c1"), 7_000).unwrap();
+    let ran = Ran {
+        exit_code: None,
+        output: String::new(),
+        error: Some("stopped after 5 minutes".into()),
+        uncertain: true,
+    };
+    finish(conn, slow, &ran, 8_000).unwrap();
+    assert_eq!(status(conn, slow), "unknown", "a run stopped at its limit may have taken effect");
+    assert!(cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome).unwrap().is_some());
 }
 
 #[test]

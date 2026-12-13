@@ -61,6 +61,8 @@ pub struct Ran {
     pub output: String,
     /// Why it could not be run or was stopped, when it was not run to its end.
     pub error: Option<String>,
+    /// Whether it may have taken effect though it did not end: stopped at its time limit.
+    pub uncertain: bool,
 }
 
 /// Queues `body`, the resolved action (`Resolved` with `commits`), for `bot` on `case`. A
@@ -175,6 +177,13 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
 
 /// Records what run `id` returned — the result — and wakes its bot with it.
 pub fn finish(conn: &Connection, id: i64, ran: &Ran, now: Millis) -> Result<()> {
+    if ran.uncertain {
+        let error = ran.error.as_deref();
+        end(conn, id, "unknown", ran.exit_code, &ran.output, error, now)?;
+        let case: i64 =
+            conn.query_row("SELECT case_id FROM runs WHERE id = ?1", [id], |row| row.get(0))?;
+        return ask_owner(conn, id, case, now);
+    }
     let status = if ran.error.is_none() && ran.exit_code == Some(0) {
         "done"
     } else {
@@ -360,7 +369,10 @@ impl Runner for Ssh {
             ) else {
                 return failed("the run has no host or action; nothing ran".into());
             };
-            let input = started.body["input"].to_string();
+            // bot-actor builds the command from its own template, and runs it only when that
+            // is the argv the host expects: the one approved or allowed.
+            let input = json!({ "input": started.body["input"], "argv": started.body["argv"] })
+                .to_string();
             let mut command = tokio::process::Command::new("ssh");
             command
                 .args(ssh_args(&key, &known_hosts, host, action))
@@ -370,17 +382,20 @@ impl Runner for Ssh {
                 .kill_on_drop(true);
             match tokio::time::timeout(TIMEOUT, run_child(command, input)).await {
                 Ok(ran) => ran,
-                Err(_) => failed(format!(
-                    "stopped after {} minutes; whether it took effect is unknown",
-                    TIMEOUT.as_secs() / 60
-                )),
+                Err(_) => Ran {
+                    uncertain: true,
+                    ..failed(format!(
+                        "stopped after {} minutes; whether it took effect is unknown",
+                        TIMEOUT.as_secs() / 60
+                    ))
+                },
             }
         })
     }
 }
 
 /// The words after `ssh`: no agent, no password, only the known host keys, the actor account,
-/// and the action's id as the command; its input goes on stdin.
+/// and the action's id as the command; its input and the argv the host expects go on stdin.
 pub fn ssh_args(
     key: &std::path::Path,
     known_hosts: &std::path::Path,
@@ -410,6 +425,7 @@ fn failed(error: String) -> Ran {
         exit_code: None,
         output: String::new(),
         error: Some(error),
+        uncertain: false,
     }
 }
 
@@ -444,6 +460,7 @@ async fn run_child(mut command: tokio::process::Command, input: String) -> Ran {
         exit_code: status.code(),
         output,
         error: None,
+        uncertain: false,
     }
 }
 
@@ -459,8 +476,17 @@ pub async fn serve(
 ) {
     loop {
         loop {
-            let (now, commit) = (state.now(), state.repo().commit.clone());
-            let taken = state.db.write(move |tx| take(tx, commit.as_deref(), now)).await;
+            if *stopping.borrow() {
+                return;
+            }
+            let now = state.now();
+            let taken = state
+                .db
+                .write(move |tx| {
+                    let commit = crate::sync::accepted(tx)?;
+                    take(tx, commit.as_deref(), now)
+                })
+                .await;
             let started = match taken {
                 Ok(Some(started)) => started,
                 Ok(None) => break,

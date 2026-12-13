@@ -1107,6 +1107,7 @@ impl crate::runs::Runner for Fake {
                     started.body["input"]["container"].as_str().unwrap_or_default()
                 ),
                 error: None,
+                uncertain: false,
             }
         })
     }
