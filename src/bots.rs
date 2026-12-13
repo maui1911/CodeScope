@@ -74,6 +74,18 @@ impl LiveHost {
         self.host.scopes.contains(&Scope::Chat)
     }
 
+    /// Whether this pairing may approve proposals and edit them.
+    pub fn can_approve(&self) -> bool {
+        self.host.scopes.contains(&Scope::Approve)
+    }
+
+    /// The proposal on open ask `ask`, as the last read of the lists showed it.
+    pub fn proposal(&self, ask: &str) -> Option<crate::proposal::ProposalView> {
+        let lists = self.lists.as_ref()?;
+        let asked = lists.asks.iter().find(|asked| asked.id == ask)?;
+        crate::proposal::ProposalView::read(asked.proposal.as_ref()?)
+    }
+
     /// The display name of bot `id`; the id itself for `host` and for a bot the lists lack.
     pub fn bot_name<'a>(&'a self, id: &'a str) -> &'a str {
         let lists = self.lists.as_ref();
@@ -98,6 +110,11 @@ pub(crate) struct BotsState {
 impl BotsState {
     fn live_mut(&mut self, follow: u64) -> Option<&mut LiveHost> {
         self.hosts.iter_mut().find(|live| live.follow == follow)
+    }
+
+    /// The host followed as `follow`, while it still is.
+    pub(crate) fn live(&self, follow: u64) -> Option<&LiveHost> {
+        self.hosts.iter().find(|live| live.follow == follow)
     }
 }
 
@@ -457,7 +474,7 @@ impl AppShell {
         }
     }
 
-    fn read_lists(&mut self, follow: u64, cx: &mut Context<Self>) {
+    pub(crate) fn read_lists(&mut self, follow: u64, cx: &mut Context<Self>) {
         let Some(live) = self.bots.live_mut(follow) else {
             return;
         };
@@ -552,12 +569,14 @@ impl AppShell {
     }
 
     /// Answer ask `ask` of the host followed as `follow` with option `key`, one answer at a time,
-    /// then read the lists again, whatever the host said.
+    /// then read the lists again, whatever the host said; `approval` for an option that carries
+    /// a proposal.
     pub(crate) fn answer_ask(
         &mut self,
         follow: u64,
         ask: String,
         key: String,
+        approval: Option<bot_hosts::Approval>,
         cx: &mut Context<Self>,
     ) {
         let Some(live) = self.bots.live_mut(follow) else {
@@ -573,7 +592,9 @@ impl AppShell {
         cx.spawn(async move |this, cx| {
             let asked = ask.clone();
             let sent = cx
-                .background_spawn(async move { bot_hosts::answer(&host, VERSION, &asked, &key) })
+                .background_spawn(async move {
+                    bot_hosts::answer(&host, VERSION, &asked, &key, approval.as_ref())
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(live) = this.bots.live_mut(follow) else {

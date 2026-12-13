@@ -645,6 +645,54 @@ impl AppShell {
                     s.child(quiet_line("The rest is cut.", theme::ink_dim(theme)))
                 })
                 .into_any_element(),
+            Line::Run { title, command, output, cut, chip: word, tone, why } => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(match tone {
+                    Tone::Bad => theme::danger(),
+                    _ => theme::divider(theme),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(11.0))
+                        .font(theme::font_mono())
+                        .text_color(theme::text_faint())
+                        .child(chip(word, tone_color(*tone)))
+                        .child(SharedString::from(title.clone()))
+                        .child(div().flex_grow())
+                        .child(when_line(&entry.at, now)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font(theme::font_mono())
+                        .text_color(theme::ink_dim(theme))
+                        .child(SharedString::from(format!("$ {command}"))),
+                )
+                .children(why.clone().map(|why| quiet_line(why, tone_color(*tone))))
+                .when(!output.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(theme::elevated(theme))
+                            .text_size(px(12.0))
+                            .font(theme::font_mono())
+                            .child(SharedString::from(output.clone())),
+                    )
+                })
+                .when(*cut, |s| {
+                    s.child(quiet_line("The rest is cut.", theme::ink_dim(theme)))
+                })
+                .into_any_element(),
             Line::Ask { id, asker, question, options, expires } => {
                 let open = case.open_asks.iter().any(|open| open == id);
                 let (details, buttons, state) = if open {

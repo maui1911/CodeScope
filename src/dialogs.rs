@@ -11,5 +11,6 @@ pub mod new_project;
 pub mod new_worktree;
 pub mod pick_project;
 pub mod project_settings;
+pub mod proposal;
 pub mod rename;
 pub mod settings;

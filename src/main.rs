@@ -37,6 +37,7 @@ mod guide;
 mod idle_notifier;
 mod notifications;
 mod overview;
+mod proposal;
 mod sidebar;
 mod single_instance;
 mod taskbar_badge;
