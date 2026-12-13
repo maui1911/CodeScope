@@ -390,6 +390,11 @@ pub(crate) fn lines(
                     Some("interrupted") => {
                         note(format!("{bot}'s wake was interrupted{again}"), Tone::Bad)
                     }
+                    Some(outcome) if outcome.starts_with("waits: ") => {
+                        let why = &outcome["waits: ".len()..];
+                        let waits = "it waits for the plan";
+                        note(format!("{bot}'s wake stopped at {why} · {waits}"), Tone::Bad)
+                    }
                     Some(outcome) => note(format!("{bot}'s wake {outcome}{again}"), Tone::Bad),
                 }
             }
@@ -445,6 +450,12 @@ pub(crate) fn lines(
             }
             "action" => run_line(data),
             "verify" => verify_line(data),
+            "governor" => {
+                let bot = bot_name(text(data, "bot"));
+                let stops = matches!(text(data, "why"), "plan_limit" | "signed_out");
+                let tone = if stops { Tone::Bad } else { Tone::Quiet };
+                note(format!("{bot} {}", text(data, "text")), tone)
+            }
             other => note(other.to_string(), Tone::Quiet),
         };
         entries.push(Entry { at: entry.at.clone(), line });
@@ -1146,6 +1157,13 @@ mod tests {
             entry(4, "status", json!({ "status": "resolved", "by": "codescope:d_1" })),
             entry(5, "status", json!({ "status": "open", "by": "router" })),
             entry(6, "settled", json!({})),
+            entry(7, "governor", json!({ "wake": "w_3", "bot": "sentinel", "why": "plan_limit",
+                "text": "waiting for the plan to reset at 14:20 UTC" })),
+            entry(8, "governor", json!({ "wake": "w_4", "bot": "sentinel", "why": "ceiling",
+                "text": "background work waits for the plan's week to be below 70 %; it is at \
+                         72 %" })),
+            entry(9, "wake", json!({ "wake": "w_3", "bot": "sentinel",
+                "outcome": "waits: a plan limit: You've hit your limit", "retrying": true })),
         ]);
         assert_eq!(
             read,
@@ -1156,6 +1174,17 @@ mod tests {
                 note("Resolved by you", Tone::Good),
                 note("Reopened by a new event", Tone::Quiet),
                 note("settled", Tone::Quiet),
+                note("Sentinel waiting for the plan to reset at 14:20 UTC", Tone::Bad),
+                note(
+                    "Sentinel background work waits for the plan's week to be below 70 %; it is \
+                     at 72 %",
+                    Tone::Quiet,
+                ),
+                note(
+                    "Sentinel's wake stopped at a plan limit: You've hit your limit · it waits \
+                     for the plan",
+                    Tone::Bad,
+                ),
             ]
         );
     }

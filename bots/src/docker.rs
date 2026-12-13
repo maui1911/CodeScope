@@ -363,7 +363,7 @@ mod tests {
             40,
             Some("high"),
             "wake 7 on case 3",
-            "sk-ant-oat01-secret",
+            claude::Credential::Subscription("sk-ant-oat01-secret"),
         );
         let args = docker
             .run_args(&prepared(), &invocation, (10001, 10001))
@@ -467,7 +467,8 @@ mod tests {
         let docker = docker_of("h_1");
         let mut wake = prepared();
         wake.work = PathBuf::from("/var/lib/work/c_3,target=/etc");
-        let invocation = claude::invocation(&claude::Session::New("x".into()), 1, None, "w", "t");
+        let token = claude::Credential::Subscription("t");
+        let invocation = claude::invocation(&claude::Session::New("x".into()), 1, None, "w", token);
         assert!(docker.run_args(&wake, &invocation, (1, 1)).is_err());
     }
 

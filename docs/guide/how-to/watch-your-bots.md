@@ -110,6 +110,26 @@ down; the host's version and what this pairing may do; then each connector with 
 the host knows of no problem), its type, when it last reconciled, its problems, and how long ago its
 last event arrived. A host that offers no connectors has no connector list.
 
+## The plan
+
+Bots run on the same Claude plan as your own sessions, and the host holds back what may not start
+now: background work below 60 % of the 5-hour window and 70 % of the week, normal work below 85 %
+and 90 %, urgent work always. Under the connectors, *PLAN* shows what the host knows:
+
+| Line | What it means |
+|---|---|
+| *5-hour 42 %, resets in 2 h · week 63 %, resets in 3 d* | The last reading, at most 15 minutes old. Orange from 85 % on. |
+| *No plan reading (…): background work waits.* | The host can't read the plan, and says why if it knows. Normal and urgent work still run. |
+| *Plan limit: wakes on the subscription wait until it resets in 2 h.* | A wake hit the plan's limit. Every wake on the subscription waits, urgent ones too. |
+| *Signed out: no bot on the subscription runs until the host has a new token.* | Claude Code found no valid sign-in. The host asks on its own case: run `claude setup-token` and put the token in the host's secret `claude-oauth-token`. It starts again by itself once the new token is in, or when you answer *It's in*. |
+| *Bots' share of this 5-hour window: sentinel 5 %* | An estimate: what the window rose by during each bot's wakes, which also counts what you did in the same minutes. |
+| *2 wakes wait on the plan.* | Queued wakes the plan holds back. |
+
+When the plan stops an urgent case, the host asks you on that case: *Sentinel cannot run until
+14:20 UTC (plan limit)*, with *Run it on claude-api now* when the bot's `fallback` is a backend on
+an API key, *Wait*, and *I'll look myself*, which drops the wake. The ask goes away by itself when
+the wake can run again. A host that offers no usage has no *PLAN*.
+
 ## The bell
 
 An ask that appears rings the bell with *`<bot>` asks you* and the question. The asks a host

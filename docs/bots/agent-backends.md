@@ -133,8 +133,9 @@ every wake
 
 ```
 CLAUDE_CODE_OAUTH_TOKEN=<from the host's secret store>    # subscription mode
-ANTHROPIC_BASE_URL=<a gateway of the host's>             # api-key mode, not built
+ANTHROPIC_BASE_URL=http://127.0.0.1:8081                 # api-key mode: the gateway
 ANTHROPIC_AUTH_TOKEN=<a token for this wake only>          # api-key mode
+NO_PROXY=127.0.0.1                                         # api-key mode, and no_proxy
 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 CLAUDE_CONFIG_DIR=/agent          # the host's agents/claude/<bot>/<case>
@@ -169,8 +170,14 @@ such as `PATH`, and its host name ([security.md §5](security.md#5-the-sandbox))
   only, and the gateway adds the key on the way out — the gateway setup
   Claude Code documents for organisations that keep their keys central.
   The relay on `127.0.0.1:8080` only tunnels `CONNECT`, end to end, so
-  that gateway needs a way into the sandbox of its own that speaks
-  plain HTTP; Phase 0 builds subscription mode only.
+  the gateway has a way in of its own that speaks plain HTTP: the relay
+  also listens on `127.0.0.1:8081` and carries it to the wake's
+  `gateway.sock`, which the host opens only for a wake on a backend on
+  an API key. The gateway takes one request per connection, on a `/v1/`
+  path with the wake's token and a body of a stated length, drops the
+  token, adds `x-api-key` from the secret `anthropic-api-key`, and
+  streams the API's answer back. `NO_PROXY` keeps the CLI from sending
+  that plain HTTP to the proxy.
 - **Auto memory off.** The bot's memory is the host's; the CLI's own
   auto memory would load notes the host never checked.
 - **Nonessential traffic off.** No telemetry, error reports or update

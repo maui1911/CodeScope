@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use codescope_bots_proto::api::{AskView, CaseView, ConnectorView};
+use codescope_bots_proto::api::{AskView, CaseView, ConnectorView, Usage, UsageWindow};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus, Priority};
 use codescope_core::Theme;
 use codescope_core::bot_hosts::Approval;
@@ -730,6 +730,8 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
     let version = live.lists.as_ref().map(|lists| format!("v{}", lists.host.version));
     let scopes: Vec<&str> = live.host.scopes.iter().map(|scope| scope.as_str()).collect();
     let connectors = live.lists.as_ref().map(|lists| lists.connectors.as_slice()).unwrap_or(&[]);
+    let plan = live.lists.as_ref().and_then(|lists| lists.usage.as_ref());
+    let plan = plan.map(|usage| plan_lines(usage, now)).unwrap_or_default();
     div()
         .flex()
         .flex_col()
@@ -770,6 +772,80 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
             s.child(quiet_line("It has no connectors.", theme::ink_dim(theme)))
         })
         .children(connectors.iter().map(|connector| connector_row(connector, now, theme)))
+        .when(!plan.is_empty(), |s| s.child(label("PLAN", None).pt(px(8.0))))
+        .children(plan.into_iter().map(|(text, tone)| {
+            let color = match tone {
+                Tone::Plain => theme::ink_dim(theme),
+                Tone::Warn => theme::signal_warn(),
+                Tone::Danger => theme::danger(),
+            };
+            quiet_line(text, color)
+        }))
+}
+
+/// How a line about the plan reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Plain,
+    Warn,
+    Danger,
+}
+
+/// What the Control room says about the plan the host's bots share: what stops them, how full
+/// each window is, each bot's share of the 5-hour window, and how many wakes wait on it.
+fn plan_lines(usage: &Usage, now: f64) -> Vec<(String, Tone)> {
+    let mut lines = Vec::new();
+    if usage.signed_out.is_some() {
+        let text = "Signed out: no bot on the subscription runs until the host has a new token.";
+        lines.push((text.to_string(), Tone::Danger));
+    }
+    if let Some(until) = usage.limit_until.as_deref() {
+        let left = secs_until(until, now).map_or_else(String::new, |s| format!(" in {}", span(s)));
+        let text = format!("Plan limit: wakes on the subscription wait until it resets{left}.");
+        lines.push((text, Tone::Danger));
+    }
+    let window = |name: &str, window: &Option<UsageWindow>| {
+        let window = window.as_ref()?;
+        let resets = window.resets_at.as_deref().and_then(|at| secs_until(at, now));
+        let resets = resets.map_or_else(String::new, |s| format!(", resets in {}", span(s)));
+        Some((format!("{name} {:.0} %{resets}", window.percent), window.percent))
+    };
+    let windows: Vec<(String, f64)> = [
+        window("5-hour", &usage.five_hour),
+        window("week", &usage.seven_day),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if usage.fresh && !windows.is_empty() {
+        let fullest = windows.iter().map(|(_, percent)| *percent).fold(0.0, f64::max);
+        let tone = if fullest >= 85.0 { Tone::Warn } else { Tone::Plain };
+        let text: Vec<&str> = windows.iter().map(|(text, _)| text.as_str()).collect();
+        lines.push((text.join(" · "), tone));
+    } else {
+        let why = usage.unread.as_deref().map_or_else(String::new, |why| format!(" ({why})"));
+        let text = format!("No plan reading{why}: background work waits.");
+        lines.push((text, Tone::Warn));
+    }
+    let shares: Vec<String> = usage
+        .bots
+        .iter()
+        .filter(|share| share.five_hour > 0.0)
+        .map(|share| match share.five_hour {
+            points if points < 0.5 => format!("{} <1 %", share.bot),
+            points => format!("{} {points:.0} %", share.bot),
+        })
+        .collect();
+    if !shares.is_empty() {
+        let text = format!("Bots' share of this 5-hour window: {}", shares.join(", "));
+        lines.push((text, Tone::Plain));
+    }
+    match usage.held.len() {
+        0 => {}
+        1 => lines.push(("1 wake waits on the plan.".to_string(), Tone::Plain)),
+        n => lines.push((format!("{n} wakes wait on the plan."), Tone::Plain)),
+    }
+    lines
 }
 
 fn connector_row(connector: &ConnectorView, now: f64, theme: &Arc<Theme>) -> impl IntoElement {
@@ -824,6 +900,67 @@ fn connector_row(connector: &ConnectorView, now: f64, theme: &Arc<Theme>) -> imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_says_what_stops_the_bots_how_full_it_is_and_who_used_it() {
+        use codescope_bots_proto::api::{HeldWake, UsageShare};
+
+        let now = codescope_core::time::parse_iso8601_secs("2026-12-13T12:00:00Z").unwrap();
+        let window = |percent, resets_at: &str| {
+            Some(UsageWindow { percent, resets_at: Some(resets_at.to_string()) })
+        };
+        let mut usage = Usage {
+            five_hour: window(42.4, "2026-12-13T14:20:00Z"),
+            seven_day: window(63.0, "2026-12-16T12:00:00Z"),
+            fresh: true,
+            ..Usage::default()
+        };
+        assert_eq!(
+            plan_lines(&usage, now),
+            [("5-hour 42 %, resets in 2 h · week 63 %, resets in 3 d".to_string(), Tone::Plain)]
+        );
+        usage.five_hour = window(91.0, "2026-12-13T14:20:00Z");
+        usage.limit_until = Some("2026-12-13T14:20:00Z".into());
+        let share =
+            |bot: &str, five_hour| UsageShare { bot: bot.into(), five_hour, seven_day: 1.0 };
+        usage.bots = vec![share("sentinel", 4.6), share("concierge", 0.2)];
+        usage.held = vec![
+            HeldWake {
+                wake: "w_9".into(),
+                case: "c_4".into(),
+                bot: "sentinel".into(),
+                priority: Priority::Urgent,
+                why: "plan_limit".into(),
+            };
+            2
+        ];
+        let lines = plan_lines(&usage, now);
+        let texts: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Plan limit: wakes on the subscription wait until it resets in 2 h.",
+                "5-hour 91 %, resets in 2 h · week 63 %, resets in 3 d",
+                "Bots' share of this 5-hour window: sentinel 5 %, concierge <1 %",
+                "2 wakes wait on the plan.",
+            ]
+        );
+        assert_eq!(lines[0].1, Tone::Danger);
+        assert_eq!(lines[1].1, Tone::Warn, "a window past 85 % warns");
+        let unread = Usage {
+            unread: Some("https://api.anthropic.com/api/oauth/usage answers 401".into()),
+            signed_out: Some("2026-12-13T11:00:00Z".into()),
+            ..Usage::default()
+        };
+        let lines = plan_lines(&unread, now);
+        assert_eq!(lines[0].1, Tone::Danger);
+        assert!(lines[0].0.starts_with("Signed out:"));
+        assert_eq!(
+            lines[1].0,
+            "No plan reading (https://api.anthropic.com/api/oauth/usage answers 401): background \
+             work waits."
+        );
+    }
 
     #[test]
     fn an_age_reads_now_under_a_minute_and_nothing_for_a_bad_time() {

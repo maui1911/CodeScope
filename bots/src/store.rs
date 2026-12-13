@@ -262,6 +262,15 @@ ALTER TABLE pairing_codes ADD COLUMN pin_hash TEXT;
 ALTER TABLE devices ADD COLUMN pin_hash TEXT;
 ALTER TABLE devices ADD COLUMN wrong_pins INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+ALTER TABLE wakes ADD COLUMN plan_hold TEXT;
+ALTER TABLE wakes ADD COLUMN plan_asked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE wakes ADD COLUMN on_fallback INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE wakes ADD COLUMN plan_before REAL;
+ALTER TABLE wakes ADD COLUMN week_before REAL;
+ALTER TABLE wakes ADD COLUMN plan_used REAL;
+ALTER TABLE wakes ADD COLUMN week_used REAL;
+"#,
 ];
 
 /// The host's open database.

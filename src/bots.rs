@@ -170,6 +170,13 @@ fn clip_lists(lists: &mut HostLists) {
         cut(&mut connector.name, 60);
         connector.problems.values_mut().for_each(|why| cut(why, 200));
     }
+    if let Some(usage) = &mut lists.usage {
+        if let Some(why) = &mut usage.unread {
+            cut(why, 200);
+        }
+        usage.bots.truncate(20);
+        usage.bots.iter_mut().for_each(|share| cut(&mut share.bot, 60));
+    }
 }
 
 /// What an event of `kind` changes that only a bot's page shows: a timeline, or a memory.
@@ -191,6 +198,7 @@ fn touches_lists(kind: &str) -> bool {
             | "wake.started"
             | "wake.finished"
             | "wake.interrupted"
+            | "usage.updated"
     ) || lists.iter().any(|prefix| kind.starts_with(prefix))
 }
 
@@ -735,6 +743,7 @@ mod tests {
             cases: vec![case("c_1", "normal"), case("c_2", "urgent")],
             asks,
             connectors: Vec::new(),
+            usage: None,
         }
     }
 
@@ -773,10 +782,11 @@ mod tests {
         }
         for kind in [
             "wake.delta", "wake.queued", "wake.tool", "timeline.appended", "event.received",
-            "usage.updated", "memory.changed", "device.paired",
+            "memory.changed", "device.paired",
         ] {
             assert!(!touches_lists(kind), "{kind}");
         }
+        assert!(touches_lists("usage.updated"), "the Control room shows the plan");
         assert_eq!(page_news("timeline.appended"), Some(News::Timeline));
         for kind in ["memory.changed", "memory.reverted", "memory.rejected"] {
             assert_eq!(page_news(kind), Some(News::Memory), "{kind}");

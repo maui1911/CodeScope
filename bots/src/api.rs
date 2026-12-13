@@ -16,7 +16,7 @@ use codescope_bots_proto::api::{
     MemoryHistory, MemoryView, PendingRequest, PendingResults, RevertRequest,
     AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
     ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted,
-    Scope, WakeView,
+    Scope, WakeView, Usage, UsageShare, HeldWake,
 };
 use codescope_bots_proto::{API_VERSION, AskStatus, CaseKind, CaseStatus, Event};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -43,7 +43,7 @@ use crate::{stream, wakes};
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = codescope_bots_proto::api::MESSAGE_MAX;
 
-const FEATURES: [&str; 8] = [
+const FEATURES: [&str; 9] = [
     "bots",
     "cases",
     "asks",
@@ -52,6 +52,7 @@ const FEATURES: [&str; 8] = [
     "stream",
     "pause",
     "connectors",
+    "usage",
 ];
 
 /// The wall clock, or a test's.
@@ -71,6 +72,7 @@ pub struct Shared {
     stopping: watch::Sender<bool>,
     streams: AtomicUsize,
     sync: Notify,
+    plan: Notify,
     /// The connectors' health.
     pub connectors: Health,
 }
@@ -85,6 +87,7 @@ impl AppState {
             stopping: watch::Sender::new(false),
             streams: AtomicUsize::new(0),
             sync: Notify::new(),
+            plan: Notify::new(),
             connectors: Health::default(),
         }))
     }
@@ -107,6 +110,15 @@ impl AppState {
 
     pub(crate) async fn sync_asked(&self) {
         self.0.sync.notified().await;
+    }
+
+    /// Has the usage governor read the plan now rather than at its next turn.
+    pub fn read_plan_now(&self) {
+        self.0.plan.notify_one();
+    }
+
+    pub(crate) async fn plan_asked(&self) {
+        self.0.plan.notified().await;
     }
 
     /// The time now, by the state's clock.
@@ -175,6 +187,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/asks/{ask}/revise", post(revise))
         .route("/v1/wakes/{wake}", get(wake))
         .route("/v1/connectors", get(connectors))
+        .route("/v1/usage", get(usage))
         .route("/v1/log", get(log))
         .route("/v1/stream", get(stream::upgrade))
         .method_not_allowed_fallback(|| async {
@@ -382,6 +395,35 @@ async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<Bo
     let repo = state.repo();
     let bots = state.db.read(move |conn| views::bots(conn, &repo)).await?;
     Ok(Json(BotList { bots }))
+}
+
+async fn usage(device: Device, State(state): State<AppState>) -> Answered<Json<Usage>> {
+    allow(&device, Scope::Read)?;
+    let now = state.now();
+    let usage = state
+        .db
+        .read(move |conn| {
+            let governor = crate::governor::load(conn)?;
+            let view = crate::governor::view(&governor, now);
+            let mut usage: Usage = serde_json::from_value(view)?;
+            usage.bots = crate::governor::shares(conn, governor.reading.as_ref())?
+                .into_iter()
+                .map(|(bot, five_hour, seven_day)| UsageShare { bot, five_hour, seven_day })
+                .collect();
+            usage.held = crate::governor::held(conn)?
+                .into_iter()
+                .map(|held| HeldWake {
+                    wake: wake_ref(held.wake),
+                    case: case_ref(held.case),
+                    bot: held.bot,
+                    priority: held.priority,
+                    why: held.why,
+                })
+                .collect();
+            Ok(usage)
+        })
+        .await?;
+    Ok(Json(usage))
 }
 
 async fn connectors(

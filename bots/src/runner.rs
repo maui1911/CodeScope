@@ -19,6 +19,7 @@ use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
 use crate::config::{Bot, Repo};
 use crate::door;
 use crate::egress;
+use crate::governor::{self, Stopped};
 use crate::evidence;
 use crate::git::Git;
 use crate::instructions::{self, Facts};
@@ -271,10 +272,14 @@ pub async fn serve_wakes(host: Host, until: impl Future<Output = ()>) {
         loop {
             let repo = host.state.repo();
             let now = host.state.now();
+            let token_at = governor::token_written(&host.paths.secrets_dir());
             let next = host
                 .state
                 .db
-                .write(move |tx| wakes::start_next(tx, &repo, &|_| true, now))
+                .write(move |tx| {
+                    governor::tend(tx, &repo, token_at, now)?;
+                    wakes::start_next(tx, &repo, &|_| true, now)
+                })
                 .await;
             match next {
                 Ok(Some(started)) => {
@@ -314,7 +319,9 @@ pub async fn run(host: &Host, started: Started) -> Result<()> {
     host.state
         .db
         .write(move |tx| record_end(tx, wake, case, &bot, &ended, now))
-        .await
+        .await?;
+    host.state.read_plan_now();
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -323,6 +330,8 @@ struct Ended {
     message: Option<String>,
     refused: Option<String>,
     forget_session: bool,
+    /// The plan stopped it: the wake waits for the governor, if the plan governs its backend.
+    plan: Option<Stopped>,
 }
 
 impl Ended {
@@ -332,11 +341,19 @@ impl Ended {
             message: None,
             refused: None,
             forget_session: false,
+            plan: None,
         }
     }
 
     fn failed(why: String) -> Self {
         Ended::new(Outcome::Failed(clip(&why, REASON_MAX)))
+    }
+
+    fn stopped(why: String, plan: Stopped) -> Self {
+        Ended {
+            plan: Some(plan),
+            ..Ended::failed(why)
+        }
     }
 
     fn screened(mut self, leaked: bool) -> Self {
@@ -361,25 +378,31 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let Some(bot) = repo.bots.get(&started.bot).cloned() else {
         bail!("{} is no longer in the bots repo", started.bot);
     };
-    if bot.config.backend.agent != BACKEND {
+    let Some(backend) = governor::backend_of(&bot, started.on_fallback) else {
+        bail!("{} has no fallback backend in its bot.json", bot.id);
+    };
+    if backend != BACKEND && backend != claude::API_BACKEND {
         bail!(
-            "the {:?} backend cannot run wakes yet; only {BACKEND:?} can",
-            bot.config.backend.agent
+            "the {backend:?} backend cannot run wakes yet; only {BACKEND:?} and {:?} can",
+            claude::API_BACKEND
         );
     }
+    let on_key = !governor::governs(&repo, backend);
     let effort = claude::checked_effort(bot.config.backend.effort.as_deref())?;
     let secrets = read_secrets(&host.paths.secrets_dir())?;
+    let (secret, what) = if on_key {
+        (claude::API_KEY_SECRET, "an Anthropic API key")
+    } else {
+        (claude::TOKEN_SECRET, "the Claude token `claude setup-token` prints")
+    };
     let Some(token) = secrets
         .iter()
-        .find(|(name, _)| name == claude::TOKEN_SECRET)
-        .map(|(_, value)| value.clone())
+        .find(|(name, _)| name == secret)
+        .map(|(_, value)| value.trim().to_string())
     else {
         bail!(
-            "the host has no Claude token: put the one `claude setup-token` prints in {}",
-            host.paths
-                .secrets_dir()
-                .join(claude::TOKEN_SECRET)
-                .display()
+            "the host has no secret {secret}: put {what} in {}",
+            host.paths.secrets_dir().join(secret).display()
         );
     };
     let (wake, case) = (started.wake, started.case);
@@ -405,17 +428,33 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
         prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce)
     })
     .await??;
-    let values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
+    let wake_token = match on_key {
+        true => Some(instructions::nonce()? + &instructions::nonce()?),
+        false => None,
+    };
+    let mut values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
+    values.extend(wake_token.clone());
     let policy = Policy::new(&bot, &repo, &values);
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
     let _door = open_door(host, &prepared, door_wake.clone())?;
     let allowed = egress::Allowed::for_bot(&bot.config.reach);
     let _egress = open_egress(host, &prepared, allowed)?;
+    let _gateway = match &wake_token {
+        Some(wake_token) => Some(open_gateway(&prepared, wake_token, &token)?),
+        None => None,
+    };
+    let credential = match &wake_token {
+        Some(wake_token) => claude::Credential::Gateway(wake_token),
+        None => claude::Credential::Subscription(&token),
+    };
     let turns = bot.config.budgets.turns;
-    let invocation = claude::invocation(&session, turns, effort, &line, &token);
+    let invocation = claude::invocation(&session, turns, effort, &line, credential);
     let agent = host.launcher.launch(&prepared, &invocation)?;
     let budget = host.minute * bot.config.budgets.wake_minutes;
-    let ended = watch(host, agent, &door_wake, budget, &session, &prepared).await;
+    let mut ended = watch(host, agent, &door_wake, budget, &session, &prepared).await;
+    if on_key {
+        ended.plan = None;
+    }
     let (launcher, gone) = (host.launcher.clone(), prepared.clone());
     tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
     Ok(ended)
@@ -434,6 +473,26 @@ fn open_egress(
 ) -> Result<egress::Egress> {
     let path = prepared.dir.join(egress::SOCKET_NAME);
     egress::open(&path, allowed, host.state.clone(), prepared.wake)
+}
+
+#[cfg(unix)]
+fn open_gateway(
+    prepared: &Prepared,
+    wake_token: &str,
+    key: &str,
+) -> Result<crate::gateway::Gateway> {
+    use crate::gateway::{Keys, SOCKET_NAME, UPSTREAM, open};
+    let keys = Keys {
+        token: wake_token.to_string(),
+        key: key.to_string(),
+        upstream: UPSTREAM.to_string(),
+    };
+    open(&prepared.dir.join(SOCKET_NAME), keys)
+}
+
+#[cfg(not(unix))]
+fn open_gateway(_prepared: &Prepared, _wake_token: &str, _key: &str) -> Result<NoDoor> {
+    bail!("a wake's API gateway is a Unix socket, so wakes run on Linux only")
 }
 
 #[cfg(not(unix))]
@@ -932,7 +991,7 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
     match why {
         Some(Why::Asked) => return Ended::new(Outcome::Done),
         Some(Why::Overran) => return Ended::new(Outcome::Overran),
-        Some(Why::SignedOut) => return failed(signed_out()),
+        Some(Why::SignedOut) => return Ended::stopped(signed_out(), Stopped::SignedOut),
         Some(Why::NoHostTools) => return failed("the host's tools did not connect".into()),
         Some(Why::KeptRetrying) => return failed("the API kept failing; the host stopped".into()),
         None => {}
@@ -948,10 +1007,11 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
         return ended;
     };
     if ending.signed_out() {
-        return failed(signed_out());
+        return Ended::stopped(signed_out(), Stopped::SignedOut);
     }
     if ending.hit_a_limit() {
-        return failed(format!("a plan limit: {}", clip(&ending.text, 300)));
+        let why = format!("a plan limit: {}", clip(&ending.text, 300));
+        return Ended::stopped(why, Stopped::Limit);
     }
     if ending.subtype == "error_max_turns" {
         return Ended::new(Outcome::Overran);
@@ -1008,7 +1068,14 @@ fn record_end(
             json!({ "wake": wake_ref(wake), "case": case_ref(case), "bot": bot, "reason": why }),
         )?;
     }
-    wakes::finish(conn, wake, &ended.outcome, now)
+    let outcome = match (ended.plan, &ended.outcome) {
+        (Some(plan), Outcome::Failed(why)) => {
+            governor::stopped(conn, plan, now)?;
+            Outcome::Waits(why.clone())
+        }
+        _ => ended.outcome.clone(),
+    };
+    wakes::finish(conn, wake, &outcome, now)
 }
 
 #[cfg(all(test, unix))]

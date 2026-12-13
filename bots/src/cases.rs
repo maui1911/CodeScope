@@ -361,6 +361,14 @@ pub enum HostPurpose {
     SyncStopped,
     /// A run started and the host stopped before its result; any answer wakes the bot with it.
     UnknownOutcome,
+    /// The plan stops an urgent wake: A runs it on the bot's fallback, B lets it wait, C drops
+    /// it.
+    PlanWait {
+        /// The waiting wake.
+        wake: i64,
+    },
+    /// The subscription is signed out; the governor reads the answer itself.
+    SignedOut,
 }
 
 impl HostPurpose {
@@ -370,15 +378,18 @@ impl HostPurpose {
             HostPurpose::ConfirmResolved => "confirm_resolved",
             HostPurpose::SyncStopped => "sync_stopped",
             HostPurpose::UnknownOutcome => "unknown_outcome",
+            HostPurpose::PlanWait { .. } => "plan_wait",
+            HostPurpose::SignedOut => "signed_out",
         }
     }
 
     fn wake(self) -> Option<i64> {
         match self {
-            HostPurpose::RetryWake { wake } => Some(wake),
+            HostPurpose::RetryWake { wake } | HostPurpose::PlanWait { wake } => Some(wake),
             HostPurpose::ConfirmResolved
             | HostPurpose::SyncStopped
-            | HostPurpose::UnknownOutcome => None,
+            | HostPurpose::UnknownOutcome
+            | HostPurpose::SignedOut => None,
         }
     }
 
@@ -388,6 +399,8 @@ impl HostPurpose {
             ("confirm_resolved", None) => Some(HostPurpose::ConfirmResolved),
             ("sync_stopped", None) => Some(HostPurpose::SyncStopped),
             ("unknown_outcome", None) => Some(HostPurpose::UnknownOutcome),
+            ("plan_wait", Some(wake)) => Some(HostPurpose::PlanWait { wake }),
+            ("signed_out", None) => Some(HostPurpose::SignedOut),
             _ => None,
         }
     }
@@ -552,9 +565,16 @@ pub fn open_host_ask(conn: &Connection, case: i64, purpose: HostPurpose) -> Resu
     store::optional_i64(
         conn,
         "SELECT id FROM asks WHERE case_id = ?1 AND status = 'open' AND asker = ?2
-         AND purpose = ?3 ORDER BY id LIMIT 1",
-        params![case, HOST, purpose.as_str()],
+         AND purpose = ?3 AND wake_id IS ?4 ORDER BY id LIMIT 1",
+        params![case, HOST, purpose.as_str(), purpose.wake()],
     )
+}
+
+/// An ask's status, `open`, `answered`, `expired` or `withdrawn`; `None` for no such ask.
+pub fn ask_status(conn: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT status FROM asks WHERE id = ?1", [id], |row| row.get(0))
+        .optional()?)
 }
 
 /// Sets a case's title, its summary, or both, as its bot wrote them; checking them is the
@@ -849,8 +869,11 @@ fn follow_answer(
             }
             true
         }
-        Some(HostPurpose::SyncStopped) => return Ok(()),
+        Some(HostPurpose::SyncStopped | HostPurpose::SignedOut) => return Ok(()),
         Some(HostPurpose::UnknownOutcome) => true,
+        Some(HostPurpose::PlanWait { wake }) => {
+            return crate::governor::answered(conn, wake, &answer, now);
+        }
     };
     if !wakes_the_bot {
         return wakes::queue_left_over(conn, case.id, &case.bot, now);
