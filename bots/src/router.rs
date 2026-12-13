@@ -378,7 +378,7 @@ pub fn record_host_event(
         subject: subject.to_string(),
         actor: None,
         to: None,
-        occurred_at: String::new(),
+        occurred_at: crate::time::rfc3339(now),
         title: String::new(),
         body: String::new(),
         data,

@@ -897,7 +897,7 @@ mod tests {
         .unwrap();
         let facts = super::facts(conn, woke, case, &[event]).unwrap();
         let text = compose(&wake("", ""), &facts);
-        assert!(text.contains("from the host (action.finished)"), "{text}");
+        assert!(text.contains("from the host (action.finished), 1970-01-01T00:00:02"), "{text}");
         assert!(text.contains("\"status\": \"failed\""), "{text}");
         assert!(text.contains("\"exit_code\": 255"), "{text}");
         assert!(text.contains("ssh: connect timed out"), "{text}");
