@@ -375,6 +375,14 @@ pub struct Posted {
     pub wake: Option<String>,
 }
 
+/// `POST /v1/asks/{ask}/revise`: the owner's edit of the proposal on an ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviseRequest {
+    /// The proposal's input as the owner edited it.
+    pub input: serde_json::Value,
+}
+
 /// `POST /v1/asks/{ask}/answer`: exactly one of the two.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,6 +397,9 @@ pub struct AnswerRequest {
     /// what was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    /// For an `irreversible` proposal: the PIN set when the device was paired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 /// The close code that ends the stream of a device the host signed out.

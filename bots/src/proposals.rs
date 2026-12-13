@@ -325,6 +325,34 @@ pub fn approve(
     Ok(())
 }
 
+/// The newest proposal on ask `ask`: its id, option, action and status.
+pub fn newest(conn: &Connection, ask: i64) -> Result<Option<(i64, String, String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, option, action, status FROM proposals WHERE ask_id = ?1
+             ORDER BY id DESC LIMIT 1",
+            [ask],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?)
+}
+
+/// Marks proposal `id` revised: the owner's edit, proposal `by`, takes its place.
+pub fn revise(conn: &Connection, id: i64, by: i64, via: &str, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE proposals SET status = 'revised' WHERE id = ?1
+         AND status IN ('open', 'checking', 'check_failed')",
+        [id],
+    )?;
+    store::log(
+        conn,
+        now,
+        "proposal.revised",
+        json!({ "proposal": proposal_ref(id), "by": proposal_ref(by), "via": via }),
+    )?;
+    Ok(())
+}
+
 /// Marks `proposal` expired: an answer came after it could be approved.
 pub fn expire(conn: &Connection, proposal: &Open, now: Millis) -> Result<()> {
     conn.execute(

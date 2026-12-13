@@ -13,14 +13,20 @@ fn open(paths: &HostPaths) -> Result<Store> {
     Store::open_beside_host(&paths.database_file())
 }
 
-/// `ctl pair [--device NAME] [--scopes read,chat,approve]`: prints a pairing code.
+/// `ctl pair [--device NAME] [--scopes read,chat,approve] [--pin]`: prints a pairing code, and
+/// with `--pin` the PIN the device approves `irreversible` actions with.
 pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
     let mut device = None;
     let mut scopes = "read,chat";
+    let mut pin = false;
     let mut rest = args.iter();
     while let Some(&flag) = rest.next() {
+        if flag == "--pin" {
+            pin = true;
+            continue;
+        }
         if !matches!(flag, "--device" | "--scopes") {
-            bail!("ctl pair takes --device and --scopes, not {flag}");
+            bail!("ctl pair takes --device, --scopes and --pin, not {flag}");
         }
         let Some(&value) = rest.next() else {
             bail!("{flag} needs a value");
@@ -33,12 +39,24 @@ pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
     }
     let mut store = open(paths)?;
     let tx = store.begin()?;
-    let code = devices::create_code(&tx, device, scopes, time::now())?;
+    let (code, pin) = if pin {
+        let (code, pin) = devices::create_code_with_pin(&tx, device, scopes, time::now())?;
+        (code, Some(pin))
+    } else {
+        (devices::create_code(&tx, device, scopes, time::now())?, None)
+    };
     tx.commit()?;
-    Ok(format!(
+    let mut said = format!(
         "Pairing code: {code}   (valid {} minutes, once)",
         CODE_LIFETIME / MINUTE
-    ))
+    );
+    if let Some(pin) = pin {
+        said.push_str(&format!(
+            "\nPIN for irreversible approvals: {pin}   (shown this once; the host keeps only its \
+             hash)"
+        ));
+    }
+    Ok(said)
 }
 
 /// `ctl devices`: every device ever paired.
@@ -95,10 +113,10 @@ mod tests {
     fn pair_names_the_flag_it_does_not_take() {
         let dir = tempfile::tempdir().unwrap();
         let paths = HostPaths::resolve(None, &Roots::under(dir.path()));
-        let error = pair(&paths, &["--pin"]).unwrap_err();
+        let error = pair(&paths, &["--code"]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "ctl pair takes --device and --scopes, not --pin"
+            "ctl pair takes --device, --scopes and --pin, not --code"
         );
         let error = pair(&paths, &["--device"]).unwrap_err();
         assert_eq!(error.to_string(), "--device needs a value");

@@ -573,17 +573,65 @@ struct ProposalArgs {
 }
 
 /// An action resolved for one option of the ask about to open.
-struct Proposed<'a> {
-    option: String,
-    action: &'a Action,
-    resolved: Resolved,
-    bots_commit: Option<&'a str>,
+/// A proposal to put on an ask: the action, resolved, on one option.
+pub(crate) struct Proposed<'a> {
+    /// The option it rides on.
+    pub option: String,
+    /// The action.
+    pub action: &'a Action,
+    /// Its input, resolved into what the runner executes.
+    pub resolved: Resolved,
+    /// The bots repo's commit, for the policy.
+    pub bots_commit: Option<&'a str>,
     /// For an `ansible` action: its repository, as `host.json` names it.
-    source: Option<(&'a str, &'a crate::config::RepoSource)>,
+    pub source: Option<(&'a str, &'a crate::config::RepoSource)>,
+}
+
+/// A proposal put on an ask.
+pub(crate) struct Put {
+    /// Its id.
+    pub proposal: i64,
+    /// Its check run, for an `ansible` action: the proposal is `checking` till it ends.
+    pub check: Option<i64>,
+    /// What it carries, and until when it can be approved, unless it is checked first.
+    pub draft: proposals::Draft,
+}
+
+/// Puts `proposed` on ask `ask` of `case`, held by `bot`; an `ansible` action's is `checking`
+/// till its check run, queued here, ends.
+pub(crate) fn put_proposal(
+    conn: &Connection,
+    ask: i64,
+    case: i64,
+    bot: &str,
+    wake: Option<i64>,
+    proposed: &Proposed,
+    now: Millis,
+) -> Result<Put> {
+    let mut draft = proposals::draft(
+        proposed.action,
+        &proposed.resolved,
+        &proposed.option,
+        proposed.bots_commit,
+        now,
+    );
+    let Some((name, source)) = proposed.source else {
+        let proposal = proposals::insert(conn, ask, &proposed.action.id, &draft, now)?;
+        return Ok(Put { proposal, check: None, draft });
+    };
+    let check_first = matches!(
+        proposed.action.runner,
+        crate::actions::Runner::Ansible { check_first: true, .. }
+    );
+    crate::ansible::add_source(&mut draft.body, name, source, check_first);
+    let proposal = proposals::insert_checking(conn, ask, &proposed.action.id, &draft, now)?;
+    let check =
+        crate::runs::queue_check(conn, case, bot, wake, proposal, &draft.body, "ansible", now)?;
+    Ok(Put { proposal, check: Some(check), draft })
 }
 
 /// The repository an `ansible` action runs from, and whether it checks first.
-fn source_of<'a>(
+pub(crate) fn source_of<'a>(
     repo: &'a Repo,
     action: &Action,
 ) -> Option<(&'a str, &'a crate::config::RepoSource, bool)> {
@@ -836,32 +884,12 @@ fn open_bot_ask(
         now,
     )?;
     if let Some(proposed) = proposed {
-        let draft = proposals::draft(
-            proposed.action,
-            &proposed.resolved,
-            &proposed.option,
-            proposed.bots_commit,
-            now,
-        );
-        if let Some((name, source)) = proposed.source {
-            let crate::actions::Runner::Ansible { check_first, .. } = &proposed.action.runner
-            else {
-                unreachable!("only an ansible action has a repository");
-            };
-            let mut draft = draft;
-            crate::ansible::add_source(&mut draft.body, name, source, *check_first);
-            let proposal = proposals::insert_checking(conn, id, &proposed.action.id, &draft, now)?;
-            let check = crate::runs::queue_check(
-                conn,
-                caller.case,
-                caller.bot,
-                Some(caller.wake),
-                proposal,
-                &draft.body,
-                "ansible",
-                now,
-            )?;
-            let what = if *check_first {
+        let wake = Some(caller.wake);
+        let put = put_proposal(conn, id, caller.case, caller.bot, wake, &proposed, now)?;
+        let (proposal, draft) = (put.proposal, put.draft);
+        if let (Some((name, _)), Some(check)) = (proposed.source, put.check) {
+            let checks = draft.body["check_first"] == json!(true);
+            let what = if checks {
                 format!("pins {name}'s commit and runs the playbook in check mode")
             } else {
                 format!("pins {name}'s commit")
@@ -877,7 +905,6 @@ fn open_bot_ask(
                 crate::runs::run_ref(check)
             )));
         }
-        let proposal = proposals::insert(conn, id, &proposed.action.id, &draft, now)?;
         return Ok(ToolResult::done(format!(
             "Asked the owner as {}, with {} on option {}: {}. Choosing it approves that command \
              and nothing else, until {}. Asking ends the wake: stop here. Their answer wakes you \
