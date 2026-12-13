@@ -127,7 +127,7 @@ struct Heard {
 enum News {
     Live,
     Changed,
-    /// Something new on a case's timeline, which only a bot's page shows.
+    /// Something new on a case's timeline or in a bot's memory, which only a bot's page shows.
     Timeline,
     Down(HostError),
 }
@@ -170,6 +170,11 @@ fn clip_lists(lists: &mut HostLists) {
     }
 }
 
+/// Whether an event of `kind` changes what only a bot's page shows: a timeline or a memory.
+fn touches_page(kind: &str) -> bool {
+    kind == "timeline.appended" || kind.starts_with("memory.")
+}
+
 fn touches_lists(kind: &str) -> bool {
     let lists = ["case.", "ask.", "connector."];
     matches!(
@@ -209,7 +214,7 @@ fn follow_stream<S>(
                             let news = if touches_lists(&change.kind) {
                                 Some(News::Changed)
                             } else {
-                                (change.kind == "timeline.appended").then_some(News::Timeline)
+                                touches_page(&change.kind).then_some(News::Timeline)
                             };
                             if news.is_some_and(|news| !tell(news)) {
                                 return;
@@ -759,6 +764,10 @@ mod tests {
         ] {
             assert!(!touches_lists(kind), "{kind}");
         }
+        for kind in ["timeline.appended", "memory.changed", "memory.reverted", "memory.rejected"] {
+            assert!(touches_page(kind), "{kind}");
+        }
+        assert!(!touches_page("wake.delta"));
     }
 
     #[test]

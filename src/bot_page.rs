@@ -33,6 +33,7 @@ const DRAWN_MAX: usize = 200;
 pub(crate) enum BotTab {
     Chat,
     Cases,
+    Memory,
 }
 
 /// Which conversation the Chat tab shows.
@@ -93,6 +94,8 @@ pub(crate) struct BotPage {
     pub send_error: Option<String>,
     /// A resolve or reopen is on its way.
     pub moving: bool,
+    /// The Memory tab.
+    pub memory: crate::bot_memory::MemoryPage,
     reading: bool,
     read_again: bool,
 }
@@ -133,6 +136,7 @@ fn shown_case(
     cases: Option<&[CaseView]>,
 ) -> Option<String> {
     match (tab, chat) {
+        (BotTab::Memory, _) => None,
         (BotTab::Cases, _) => selected.map(str::to_string),
         (BotTab::Chat, ChatOn::New) => None,
         (BotTab::Chat, ChatOn::Case(case)) => Some(case.clone()),
@@ -147,6 +151,7 @@ fn destination(
     cases: Option<&[CaseView]>,
 ) -> Option<Destination> {
     match (tab, chat) {
+        (BotTab::Memory, _) => None,
         (BotTab::Cases, _) => selected.map(|case| Destination::Case(case.to_string())),
         (BotTab::Chat, ChatOn::New) => Some(Destination::NewChat),
         (BotTab::Chat, ChatOn::Case(case)) => Some(Destination::Case(case.clone())),
@@ -429,6 +434,15 @@ pub(crate) fn lines(
                 let (from, to) = (text(data, "from"), text(data, "to"));
                 note(format!("{who} edited {from}; {to} takes its place"), Tone::Quiet)
             }
+            "memory" => {
+                let who = capital(&by_whom(text(data, "via"), device, bot_name));
+                let accepted = data.get("accepted").and_then(Value::as_bool) == Some(true);
+                let verb = if accepted { "accepted" } else { "rejected" };
+                let change = if text(data, "change") == "forget" { "forget" } else { "remember" };
+                let (id, fact) = (text(data, "pending"), clip(text(data, "fact"), NOTE_MAX));
+                let tone = if accepted { Tone::Good } else { Tone::Quiet };
+                note(format!("{who} {verb} {id}, to {change} \"{fact}\""), tone)
+            }
             "action" => run_line(data),
             "verify" => verify_line(data),
             other => note(other.to_string(), Tone::Quiet),
@@ -606,6 +620,7 @@ impl AppShell {
                 sending: None,
                 send_error: None,
                 moving: false,
+                memory: Default::default(),
                 reading: false,
                 read_again: false,
             });
@@ -615,6 +630,8 @@ impl AppShell {
         self.set_show_board(false, cx);
         self.set_show_control_room(false, cx);
         self.read_bot_page(cx);
+        // Its waiting changes count on the Memory tab's label whichever tab is open.
+        self.read_bot_memory(cx);
         self.push_bots_sidebar(cx);
         cx.notify();
     }
@@ -671,8 +688,12 @@ impl AppShell {
         self.bot_page_host().is_some_and(|live| live.follow == follow)
     }
 
-    /// Read the bot's cases, then the case on show with its timeline; one read at a time.
+    /// Read the bot's cases, then the case on show with its timeline; one read at a time. On
+    /// the Memory tab, read its memory instead.
     pub(crate) fn read_bot_page(&mut self, cx: &mut Context<Self>) {
+        if self.bot_page.as_ref().is_some_and(|page| page.tab == BotTab::Memory) {
+            return self.read_bot_memory(cx);
+        }
         let Some(host) = self.bot_page_host().map(|live| live.host.clone()) else {
             return;
         };
@@ -1163,6 +1184,18 @@ mod tests {
                 "status": "unknown", "output": "" })),
         ]);
         assert_eq!(read[0], note("You edited p_1; p_2 takes its place", Tone::Quiet));
+        let memory = self::read(&[
+            entry(1, "memory", json!({ "pending": "m_3", "change": "remember",
+                "file": "MEMORY.md", "fact": "the portal is slow", "accepted": true,
+                "via": "codescope:d_1", "commit": "ab12" })),
+            entry(2, "memory", json!({ "pending": "m_4", "change": "forget",
+                "file": "MEMORY.md", "fact": "web-3 is retired", "accepted": false,
+                "via": "codescope:d_1", "commit": null })),
+        ]);
+        let accepted = "You accepted m_3, to remember \"the portal is slow\"";
+        assert_eq!(memory[0], note(accepted, Tone::Good));
+        let rejected = "You rejected m_4, to forget \"web-3 is retired\"";
+        assert_eq!(memory[1], note(rejected, Tone::Quiet));
         assert_eq!(read[1], note("You answered A, which approves p_2", Tone::Good));
         assert_eq!(read[2], note("You approved p_2", Tone::Good));
         assert_eq!(read[3], note("You on telegram approved p_4", Tone::Good));
