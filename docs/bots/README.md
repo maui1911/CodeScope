@@ -879,12 +879,15 @@ Orca's mechanics, with the lab's suspicion:
   are live at once. This is the middle between the lab (every
   note approved, which nobody keeps up) and Orca (nothing approved, so a
   customer can teach your bot). A fact forgotten in a tainted case waits
-  the same way, and one wake leaves ten changes waiting at most. Until
-  CodeScope can accept them (Phase 1), held changes stay in the host's
-  database and memory stays as it is.
+  the same way, and one wake leaves ten changes waiting at most. Held
+  changes stay in the host's database, and memory stays as it is, until
+  you accept or reject them on the bot's *Memory* tab.
 - A nightly tidy-up, without tools, proposes merges and retirements;
-  the host checks them against hard limits (a fifth of the lines at
-  most, owner lines untouched) and commits them.
+  the host checks them against hard limits (a fifth of the facts dropped
+  at most, owner lines untouched, a merged fact checked as a remembered
+  one) and commits them; a retired fact moves to `memory/archive.md`.
+  The limits and the commit are built; the nightly start comes with the
+  schedules (part 9 of Phase 1).
 
 ### 5.8 Handing off
 

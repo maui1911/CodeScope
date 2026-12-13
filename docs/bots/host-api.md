@@ -109,9 +109,9 @@ POST /v1/pair
 | `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
 | `PUT /v1/bots/{bot}/files/{path}` | approve | save a file; body has the content and the commit it was based on; the host commits and pushes it, or answers 409 when the file moved on |
 | `GET /v1/bots/{bot}/memory` | read | the facts of `MEMORY.md` and the topic notes, each with date and source, and the changes held for the owner, each with its `m_<id>`, `remember` or `forget`, the fact, the case and the wake |
-| `GET /v1/bots/{bot}/memory/history` | read | the memory commits, each with its diff and the wake that made it |
-| `POST /v1/bots/{bot}/memory/revert` | approve | `{commit}`: revert one memory commit, refusing lines a later commit touched |
-| `POST /v1/bots/{bot}/memory/accept` | approve | `{pending: ["m_3", …]}`: make held changes take effect, as commits; `/reject` drops them |
+| `GET /v1/bots/{bot}/memory/history` | read | the newest 50 commits that changed the bot's memory, each with its author, first line, the lines it added and removed (40 at most), and, from its message, the case and wake that made it, the device that accepted or reverted it (`by`), the commit it `reverts`, and the commit that reverted it (`reverted_by`) |
+| `POST /v1/bots/{bot}/memory/revert` | approve | `{commit}`: revert one memory commit, as a commit of the owner's: its lines go, the lines it dropped come back. 200 with `{commit}`, `null` when it was reverted already; 404 for a commit that is not in the history; 409 `not_memory` for a merge or a commit that changes more than this bot's memory, and `changed_since` when a later commit changed a line it added, so the revert would undo that too |
+| `POST /v1/bots/{bot}/memory/accept` | approve | `{pending: ["m_3", …]}`, 1 to 50: make held changes take effect, each as a commit of the bot's that names the device in `Accepted-By:`; `/reject` drops them. 200 with a result per id: `committed` (with `commit`), `unchanged`, `rejected`, `refused` (with `why`: memory refuses it now, as a fact already forgotten; it stays held) or `gone` (no change of this bot waits under that id). Each accept or reject is a `memory` entry on the case that taught it |
 | `POST /v1/bots/{bot}/pause` · `/resume` | chat | stop or restart a bot's wakes; running wakes finish |
 | `GET /v1/cases?bot=&status=&before=` | read | cases, newest first, paged |
 | `GET /v1/cases/{case}` | read | a case with its timeline |
@@ -187,6 +187,7 @@ The host sends every change as one message:
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
+| `memory.reverted`, `memory.rejected` | the owner reverted a memory commit (`reverts`, the new `commit`), or rejected a held change (`pending`); the bot and the device (`via`) |
 | `bot.changed` | soul, skills, watches, status |
 | `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
@@ -342,7 +343,7 @@ the database file (0600).
 | `devices` | paired devices: scopes, token hash, PIN hash, last use | insert, revoke |
 | `pairing_codes` | the hash of each code, its scopes and expiry, and whether it was used or withdrawn | insert, then used or burned once |
 | `host_meta` | the host's `host_id` | insert once |
-| `memory_pending` | what a wake on a tainted case remembered or forgot, waiting for the owner | insert; accept or reject from Phase 1 |
+| `memory_pending` | what a wake on a tainted case remembered or forgot, waiting for the owner | insert; then accepted or rejected once |
 
 The bots repo holds what bots *are*; this database holds what *happened*.
 Deleting the database loses history but no bot; deleting the repo loses
