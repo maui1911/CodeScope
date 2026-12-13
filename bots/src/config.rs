@@ -37,6 +37,55 @@ pub struct HostConfig {
     /// Where hooks are heard besides the API's port; read when the host starts.
     #[serde(default)]
     pub hooks: Option<HooksConfig>,
+    /// The repositories an `ansible` action runs from, by the name its `runner.repo` gives.
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoSource>,
+}
+
+/// One of `host.json`'s `repos`: where the host fetches it, with the key `repo-<name>-key` of
+/// its secret store when there is one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoSource {
+    /// What `git fetch` takes: `git@github.com:me/infra.git`, or a path.
+    pub url: String,
+    /// The branch the host runs from; default `main`.
+    #[serde(default = "default_branch")]
+    pub branch: String,
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+
+/// Whether `name` may name one of `host.json`'s `repos`: lowercase letters, digits and `-`,
+/// a letter first, and not `bots`, which a proposal's `commits` gives the bots repo's commit.
+pub fn is_repo_name(name: &str) -> bool {
+    name != "bots"
+        && name.len() <= 64
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn check_repos(host: &HostConfig) -> Result<()> {
+    for (name, source) in &host.repos {
+        if !is_repo_name(name) {
+            bail!("host.json: repos {name:?} is no repository name");
+        }
+        let url = &source.url;
+        if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+            bail!("host.json: repos.{name}.url {url:?} is no place to fetch from");
+        }
+        let branch = &source.branch;
+        let fits = branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+        if branch.is_empty() || branch.starts_with(['-', '/']) || branch.contains("..") || !fits
+        {
+            bail!("host.json: repos.{name}.branch {branch:?} is no branch name");
+        }
+    }
+    Ok(())
 }
 
 /// `host.json`'s `hooks`.
@@ -430,12 +479,23 @@ impl Repo {
         }
         docker::image_for(&host)?;
         hooks::address(&host)?;
+        check_repos(&host)?;
         let owner: OwnerConfig = read_json(root, "owner.json")?;
         check_owner(&owner)?;
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
         let reads = reads::load(root)?;
         let connectors = connectors::load(root)?;
         let actions = actions::load(root, &connectors)?;
+        for action in actions.values() {
+            if let actions::Runner::Ansible { repo, .. } = &action.runner
+                && !host.repos.contains_key(repo)
+            {
+                bail!(
+                    "actions.json: {}: runner.repo {repo:?} is not one of host.json's repos",
+                    action.id
+                );
+            }
+        }
         let mut bots = BTreeMap::new();
         let bots_dir = root.join("bots");
         if bots_dir.is_dir() {
@@ -854,6 +914,37 @@ pub(crate) mod tests {
         fs::write(dir.path().join("owner.json"), "{}").unwrap();
         fs::write(dir.path().join("host.json"), text).unwrap();
         assert!(Repo::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn an_ansible_action_runs_only_from_a_repository_host_json_names() {
+        let catalog = r#"[{ "id": "infra.apply", "description": "Apply.",
+            "runner": { "kind": "ansible", "repo": "infra", "playbook": "site.yml",
+                        "args": ["--limit", "{host}"] },
+            "input": { "host": "host" }, "hosts": ["web-*"], "effect": "change",
+            "policy": { "default": "ask" } }]"#;
+        let with_repos = |repos: &str| {
+            let repos = repos.to_string();
+            load_error(move |root| {
+                std::fs::write(root.join("actions.json"), catalog).unwrap();
+                let host = std::fs::read_to_string(root.join("host.json")).unwrap();
+                let mut host: serde_json::Value = serde_json::from_str(&host).unwrap();
+                host["repos"] = serde_json::from_str(&repos).unwrap();
+                std::fs::write(root.join("host.json"), host.to_string()).unwrap();
+            })
+        };
+        let error = with_repos("{}");
+        assert!(error.contains("runner.repo \"infra\" is not one of host.json's repos"), "{error}");
+        for (repos, says) in [
+            (r#"{ "bots": { "url": "x" } }"#, "no repository name"),
+            (r#"{ "infra": { "url": "-oProxyCommand=x" } }"#, "no place to fetch from"),
+            (r#"{ "infra": { "url": "x", "branch": "../main" } }"#, "no branch name"),
+            (r#"{ "infra": { "url": "x", "branch": "-f" } }"#, "no branch name"),
+            (r#"{ "infra": { "url": "x", "ref": "main" } }"#, "unknown field"),
+        ] {
+            let error = with_repos(repos);
+            assert!(error.contains(says), "{repos}: {error}");
+        }
     }
 
     fn load_error(change: impl FnOnce(&Path)) -> String {

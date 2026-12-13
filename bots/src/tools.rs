@@ -558,6 +558,25 @@ struct Proposed<'a> {
     action: &'a Action,
     resolved: Resolved,
     bots_commit: Option<&'a str>,
+    /// For an `ansible` action: its repository, as `host.json` names it.
+    source: Option<(&'a str, &'a crate::config::RepoSource)>,
+}
+
+/// The repository an `ansible` action runs from, and whether it checks first.
+fn source_of<'a>(
+    repo: &'a Repo,
+    action: &Action,
+) -> Option<(&'a str, &'a crate::config::RepoSource, bool)> {
+    let crate::actions::Runner::Ansible {
+        repo: name,
+        check_first,
+        ..
+    } = &action.runner
+    else {
+        return None;
+    };
+    let (name, source) = repo.host.repos.get_key_value(name)?;
+    Some((name.as_str(), source, *check_first))
 }
 
 fn propose(
@@ -602,6 +621,7 @@ fn propose(
         action,
         resolved,
         bots_commit: repo.commit.as_deref(),
+        source: source_of(repo, action).map(|(name, source, _)| (name, source)),
     };
     open_bot_ask(conn, caller, ask, Some(proposed), now)
 }
@@ -645,6 +665,10 @@ fn act(
     }
     let mut body = serde_json::to_value(&resolved)?;
     body["commits"] = json!({ "bots": repo.commit });
+    if let Some((name, source, _)) = source_of(repo, action) {
+        // Allowed without an ask, so without a check: it runs at the commit it finds.
+        crate::ansible::add_source(&mut body, name, source, false);
+    }
     let run = crate::runs::queue(
         conn,
         caller.case,
@@ -799,6 +823,40 @@ fn open_bot_ask(
             proposed.bots_commit,
             now,
         );
+        if let Some((name, source)) = proposed.source {
+            let crate::actions::Runner::Ansible { check_first, .. } = &proposed.action.runner
+            else {
+                unreachable!("only an ansible action has a repository");
+            };
+            let mut draft = draft;
+            crate::ansible::add_source(&mut draft.body, name, source, *check_first);
+            let proposal = proposals::insert_checking(conn, id, &proposed.action.id, &draft, now)?;
+            let check = crate::runs::queue_check(
+                conn,
+                caller.case,
+                caller.bot,
+                Some(caller.wake),
+                proposal,
+                &draft.body,
+                "ansible",
+                now,
+            )?;
+            let what = if *check_first {
+                format!("pins {name}'s commit and runs the playbook in check mode")
+            } else {
+                format!("pins {name}'s commit")
+            };
+            return Ok(ToolResult::done(format!(
+                "Asked the owner as {}, with {} on option {}: {}. Before anyone can approve it, \
+                 the host {what} ({}); the ask shows the result, and you hear only if it fails. \
+                 Asking ends the wake: stop here. Their answer wakes you again.",
+                ask_ref(id),
+                proposals::proposal_ref(proposal),
+                proposed.option,
+                proposed.resolved.argv.join(" "),
+                crate::runs::run_ref(check)
+            )));
+        }
         let proposal = proposals::insert(conn, id, &proposed.action.id, &draft, now)?;
         return Ok(ToolResult::done(format!(
             "Asked the owner as {}, with {} on option {}: {}. Choosing it approves that command \
@@ -1738,5 +1796,50 @@ pub(crate) mod tests {
         assert!(tainted.is_error, "{}", tainted.text);
         assert!(tainted.text.contains("outside text"), "{}", tainted.text);
         assert_eq!(f.count("SELECT COUNT(*) FROM runs WHERE case_id = ?1"), 1);
+    }
+
+    #[test]
+    fn propose_of_a_playbook_puts_it_on_the_ask_and_checks_it_before_anyone_can_approve() {
+        let mut f = Fixture::new();
+        let action = crate::proposals::tests::apply_role();
+        f.repo.actions.insert(action.id.clone(), action);
+        f.repo.commit = Some(f.head());
+        f.repo.host.repos.insert(
+            "infra".into(),
+            crate::config::RepoSource {
+                url: "git@example.com:infra.git".into(),
+                branch: "main".into(),
+            },
+        );
+        let sentinel = f.repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["infra.apply".into()];
+        let arguments = json!({
+            "question": "Apply the web role to web-1?",
+            "options": [{ "label": "Apply" }, { "label": "Leave it" }],
+            "proposal": { "option": "A", "action": "infra.apply", "input": { "host": "web-1" } }
+        });
+        let proposed = f.call("propose", arguments, "toolu_1");
+        assert!(!proposed.is_error, "{}", proposed.text);
+        assert!(proposed.text.contains("Before anyone can approve it"), "{}", proposed.text);
+        let says = "runs the playbook in check mode (r_1)";
+        assert!(proposed.text.contains(says), "{}", proposed.text);
+        let (status, hash): (String, String) = f
+            .store
+            .conn()
+            .query_row("SELECT status, hash FROM proposals", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), hash.as_str()), ("checking", ""));
+        let (kind, body): (String, String) = f
+            .store
+            .conn()
+            .query_row("SELECT kind, body FROM runs", [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(kind, "check");
+        assert_eq!(body["repo"]["url"], json!("git@example.com:infra.git"));
+        assert_eq!(body["check_first"], json!(true));
+        assert_eq!(body["argv"], json!(["ansible-playbook", "site.yml", "--limit", "web-1"]));
     }
 }

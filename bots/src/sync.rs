@@ -31,7 +31,7 @@ const POLICY_FILES: [&str; 5] = [
     "connectors.json",
     "host.json",
 ];
-const SSH_OPTIONS: &str =
+pub(crate) const SSH_OPTIONS: &str =
     "-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 const STOP_ASK: &str = "sync_ask";
 const STOPPED_AT: &str = "sync_stopped_at";

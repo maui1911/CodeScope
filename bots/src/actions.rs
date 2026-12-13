@@ -589,17 +589,21 @@ fn check(
             args,
             check_first,
         } => {
-            if !repo.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-                || !repo.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
+            if !crate::config::is_repo_name(&repo) {
                 return Err(format!("runner.repo {repo:?} is no repository name"));
             }
             let inside = reads::resolve(&format!("/r/{playbook}"))
                 .is_some_and(|p| reads::inside(&p, "/r"));
-            if playbook.is_empty() || playbook.starts_with('/') || !inside || playbook.contains('{')
+            let yaml = playbook.ends_with(".yml") || playbook.ends_with(".yaml");
+            if playbook.is_empty()
+                || playbook.starts_with('/')
+                || !inside
+                || playbook.contains('{')
+                || !yaml
             {
                 return Err(format!(
-                    "runner.playbook {playbook:?} is no path inside the repository"
+                    "runner.playbook {playbook:?} is no .yml or .yaml path inside the \
+                     repository"
                 ));
             }
             Runner::Ansible {

@@ -249,7 +249,7 @@ A timeline entry is one of:
 | `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
-| `action` | one entry per step of a run `r_N`: `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, so it did not run) or `unknown` (the host stopped between intent and result). Each names the `action`, its `argv` and `host`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
+| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, so it did not run) or `unknown` (the host stopped between intent and result). Each names the `action`, its `argv` and `host`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
 | `verify` | the probe, its readings, and the verdict |
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which bot or which board issue |
@@ -274,7 +274,9 @@ An ask with a proposal:
     "input": { "host": "web-2", "tags": "api" },
     "argv": ["ansible-playbook", "site.yml", "--limit", "web-2", "--tags", "api"],
     "commits": { "infra": "4be1c09", "bots": "a71f3d2" },
-    "check": { "kind": "ansible-diff", "text": "--- api/compose.yml\n+++ api/compose.yml\n-      memory: 512m\n+      memory: 1g\n" },
+    "repo": { "name": "infra", "url": "git@github.com:me/infra.git", "branch": "main" },
+    "check_first": true,
+    "check": { "output": "TASK [api : compose file] ***\n--- before: /srv/api/compose.yml\n+++ after: /srv/api/compose.yml\n-      memory: 512m\n+      memory: 1g\n", "clipped": false, "digest": "sha256:9be0d4…" },
     "valid_until": "2026-12-09T04:14:05Z",
     "hash": "sha256:3f9a1c…",
     "status": "open"
@@ -286,10 +288,17 @@ An ask with a proposal:
 
 `hash` covers everything in the proposal but `id`, `status` and itself:
 `sha256:` and the hex digest of those fields as compact JSON, keys
-sorted. `host` is there for an `ssh-exec` action. `status` is `open`,
-`approved`, `expired`, or `closed` when the ask closed another way; an
-answer to an approved proposal carries `approved` with its id, so the
-bot knows. `on_expiry` must
+sorted. `host` is there for an `ssh-exec` action. An `ansible` action's
+proposal has `repo` (`name`, `url`, `branch`), `check_first`, the commit
+its check run pinned under `commits`, and `check`: the check's
+`output`, secrets out and cut at 16 000 characters, `clipped`, and
+`digest`, `sha256:` of all of it, which the check just before the run
+must match. `status` is `checking` while that check run goes (`hash` is
+empty, and choosing the option answers 409 `proposal_checking`),
+`check_failed` when it failed (409 `proposal_check_failed`; the bot
+hears why), `open`, `approved`, `expired`, or `closed` when the ask
+closed another way; an answer to an approved proposal carries `approved`
+with its id and `run` with its run's, so the bot knows. `on_expiry` must
 name an option without a proposal; the host refuses an ask that does
 not.
 

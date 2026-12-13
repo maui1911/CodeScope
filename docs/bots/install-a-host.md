@@ -225,6 +225,34 @@ shown; with `auto` for an input, the bot runs it itself and tells you. Either wa
 lands on the case. If the host stops while an action runs, the case asks you whether it took
 effect, and the host does not run it again by itself unless the action says `idempotent`.
 
+### Ansible
+
+An `ansible` action runs `ansible-playbook` on the host itself, from a repository of yours
+that `host.json` names:
+
+```json
+"repos": { "infra": { "url": "git@github.com:me/infra.git", "branch": "main" } }
+```
+
+Install `ansible-core` on the host, give the repository a read-only deploy key, and put the
+keys in the secret store:
+
+```sh
+sudo install -m 0600 ~/.ssh/infra-deploy /etc/codescope-bots/secrets/repo-infra-key
+sudo install -m 0600 ~/.ssh/ansible /etc/codescope-bots/secrets/ansible-key
+```
+
+`ansible-key` is the key the playbook logs in to the servers with, as the user your inventory
+or `ansible.cfg` names; it never leaves the host. The host keeps its clone and the trees it
+runs from under `/var/lib/codescope-bots/repos`, runs the playbook from the tree with no
+environment but its own, and checks the servers' host keys against
+`/etc/codescope-bots/known_hosts`.
+
+A proposed `ansible` action shows on its ask as *checking* first: the host runs the playbook
+in check mode, and the ask shows what it would change. It refuses a playbook with a task that
+sets `check_mode` to anything but true. When you approve, it runs the check again and runs
+the playbook only when the check shows the same at the same commit.
+
 ## Check it works
 
 Stop a container a monitor watches (`docker stop api` on `web-1`). Within a few minutes
@@ -247,4 +275,3 @@ If nothing comes:
 - The example's Sentinel has no actions; step 8 gives a bot one.
 - CodeScope shows a proposal's ask but cannot approve it yet: its answer does not send the
   hash the host asks for. Until it does, an action runs only where its policy is `auto`.
-- `ansible` actions are read but not run yet; `ssh-exec` ones are.

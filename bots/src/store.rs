@@ -233,6 +233,10 @@ CREATE TABLE runs (
 );
 CREATE INDEX runs_by_status ON runs (status, id);
 "#,
+    r#"
+ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'action';
+ALTER TABLE runs ADD COLUMN pinned TEXT;
+"#,
 ];
 
 /// The host's open database.

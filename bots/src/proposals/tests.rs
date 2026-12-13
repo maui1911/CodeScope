@@ -24,6 +24,23 @@ pub(crate) fn restart(effect: &str) -> Action {
     crate::actions::load(dir.path(), &BTreeMap::new()).unwrap()["docker.restart"].clone()
 }
 
+/// `infra.apply`: the infra repo's `site.yml` on one web server, checked first.
+pub(crate) fn apply_role() -> Action {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = serde_json::json!([{
+        "id": "infra.apply",
+        "description": "Apply the infra playbook to one web server.",
+        "runner": { "kind": "ansible", "repo": "infra", "playbook": "site.yml",
+                    "args": ["--limit", "{host}"] },
+        "input": { "host": "host" },
+        "hosts": ["web-*"],
+        "effect": "change",
+        "policy": { "default": "ask" }
+    }]);
+    std::fs::write(dir.path().join("actions.json"), catalog.to_string()).unwrap();
+    crate::actions::load(dir.path(), &BTreeMap::new()).unwrap()["infra.apply"].clone()
+}
+
 /// An open ask with options A and B on a fresh case; returns the ask.
 pub(crate) fn open_ask(conn: &Connection) -> i64 {
     let (case, _) = case_and_wake(conn);

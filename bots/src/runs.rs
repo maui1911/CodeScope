@@ -50,10 +50,12 @@ pub struct Started {
     pub body: Value,
     /// The runner's kind, from the catalog the run was queued under.
     pub runner: String,
+    /// `action`, or `check`: the run that pins a proposal's repository and runs its check.
+    pub kind: String,
 }
 
 /// What a runner returned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ran {
     /// The exit code; `None` when the run did not finish on its own.
     pub exit_code: Option<i32>,
@@ -63,6 +65,28 @@ pub struct Ran {
     pub error: Option<String>,
     /// Whether it may have taken effect though it did not end: stopped at its time limit.
     pub uncertain: bool,
+    /// The commit of the action's repository it ran from, for an `ansible` run.
+    pub pinned: Option<String>,
+    /// Whether the runner found it is no longer what was approved, so ran nothing.
+    pub stale: bool,
+}
+
+/// What a check run puts on its proposal: the check's output, cut as a case shows it, and the
+/// digest of all of it, which the check just before the run must match.
+pub fn check_view(output: &str) -> Value {
+    json!({ "output": clip(output, evidence::OUTPUT_MAX),
+            "clipped": output.chars().count() > evidence::OUTPUT_MAX,
+            "digest": crate::proposals::digest(output) })
+}
+
+/// `output` without the host's `secrets` and without a line shaped like a secret: what a case
+/// and a check's digest see.
+pub fn redact(output: &str, secrets: &[String]) -> String {
+    let output = secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .fold(output.to_string(), |output, secret| output.replace(secret.as_str(), "[secret]"));
+    evidence::without_secret_shapes(&output)
 }
 
 /// Queues `body`, the resolved action (`Resolved` with `commits`), for `bot` on `case`. A
@@ -79,10 +103,49 @@ pub fn queue(
     idempotent: bool,
     now: Millis,
 ) -> Result<i64> {
+    let ids = Ids { case, bot, wake, proposal };
+    put(conn, "action", &ids, body, runner, idempotent, now)
+}
+
+/// Queues the check run of proposal `proposal`, which is `checking` till it ends: it pins the
+/// commit of the action's repository and, when the action checks first, runs the check. Nothing
+/// it does changes a server, so a restart starts it again.
+#[allow(clippy::too_many_arguments)]
+pub fn queue_check(
+    conn: &Connection,
+    case: i64,
+    bot: &str,
+    wake: Option<i64>,
+    proposal: i64,
+    body: &Value,
+    runner: &str,
+    now: Millis,
+) -> Result<i64> {
+    let ids = Ids { case, bot, wake, proposal: Some(proposal) };
+    put(conn, "check", &ids, body, runner, true, now)
+}
+
+struct Ids<'a> {
+    case: i64,
+    bot: &'a str,
+    wake: Option<i64>,
+    proposal: Option<i64>,
+}
+
+fn put(
+    conn: &Connection,
+    kind: &str,
+    ids: &Ids,
+    body: &Value,
+    runner: &str,
+    idempotent: bool,
+    now: Millis,
+) -> Result<i64> {
+    let Ids { case, bot, wake, proposal } = *ids;
     conn.execute(
         "INSERT INTO runs (case_id, bot, wake_id, proposal_id, action, body, runner, idempotent,
-                           status, queued_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9)",
+                           status, queued_at, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10)",
         params![
             case,
             bot,
@@ -92,11 +155,12 @@ pub fn queue(
             body.to_string(),
             runner,
             idempotent,
-            now
+            now,
+            kind
         ],
     )?;
     let id = conn.last_insert_rowid();
-    let mut entry = summary(id, body, "queued");
+    let mut entry = summary(id, kind, body, "queued");
     if let Some(proposal) = proposal {
         entry["proposal"] = json!(crate::proposals::proposal_ref(proposal));
     }
@@ -110,11 +174,17 @@ pub fn queue(
     Ok(id)
 }
 
-fn summary(id: i64, body: &Value, status: &str) -> Value {
+fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
     let mut entry = json!({ "run": run_ref(id), "action": body["action"], "argv": body["argv"],
                             "status": status });
     if let Some(host) = body.get("host") {
         entry["host"] = host.clone();
+    }
+    if let Some(repo) = body["repo"]["name"].as_str() {
+        entry["repo"] = json!(repo);
+    }
+    if kind == "check" {
+        entry["check"] = json!(true);
     }
     entry
 }
@@ -126,7 +196,7 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
     loop {
         let row = conn
             .query_row(
-                "SELECT id, case_id, body, runner FROM runs WHERE status = 'queued'
+                "SELECT id, case_id, body, runner, kind FROM runs WHERE status = 'queued'
                  ORDER BY id LIMIT 1",
                 [],
                 |row| {
@@ -135,11 +205,12 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, case, body, runner)) = row else {
+        let Some((id, case, body, runner, kind)) = row else {
             return Ok(None);
         };
         let body: Value = serde_json::from_str(&body)?;
@@ -151,7 +222,7 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
                 queued_under.unwrap_or("no commit"),
                 commit.unwrap_or("no commit")
             );
-            end(conn, id, "stale", None, "", Some(&why), now)?;
+            end(conn, id, "stale", &refused(why), now)?;
             continue;
         }
         conn.execute(
@@ -159,7 +230,7 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
              WHERE id = ?1",
             params![id, now],
         )?;
-        cases::timeline(conn, case, "action", summary(id, &body, "running"), now)?;
+        cases::timeline(conn, case, "action", summary(id, &kind, &body, "running"), now)?;
         store::log(
             conn,
             now,
@@ -171,57 +242,91 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
             case,
             body,
             runner,
+            kind,
         }));
     }
 }
 
 /// Records what run `id` returned — the result — and wakes its bot with it.
 pub fn finish(conn: &Connection, id: i64, ran: &Ran, now: Millis) -> Result<()> {
+    let ended = ran.error.is_none() && ran.exit_code == Some(0) && !ran.stale && !ran.uncertain;
+    let kind: String = conn.query_row("SELECT kind FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+    if kind == "check" {
+        // A check changes nothing, so a check that did not end is one that failed.
+        return end(conn, id, if ended { "done" } else { "failed" }, ran, now);
+    }
     if ran.uncertain {
-        let error = ran.error.as_deref();
-        end(conn, id, "unknown", ran.exit_code, &ran.output, error, now)?;
+        end(conn, id, "unknown", ran, now)?;
         let case: i64 =
             conn.query_row("SELECT case_id FROM runs WHERE id = ?1", [id], |row| row.get(0))?;
         return ask_owner(conn, id, case, now);
     }
-    let status = if ran.error.is_none() && ran.exit_code == Some(0) {
-        "done"
-    } else {
-        "failed"
+    let status = match (ran.stale, ended) {
+        (true, _) => "stale",
+        (false, true) => "done",
+        (false, false) => "failed",
     };
-    end(conn, id, status, ran.exit_code, &ran.output, ran.error.as_deref(), now)
+    end(conn, id, status, ran, now)
 }
 
-fn end(
-    conn: &Connection,
-    id: i64,
-    status: &str,
-    exit_code: Option<i32>,
-    output: &str,
-    error: Option<&str>,
-    now: Millis,
-) -> Result<()> {
-    let clipped = output.chars().count() > evidence::OUTPUT_MAX;
-    let output = clip(output, evidence::OUTPUT_MAX);
+fn refused(why: String) -> Ran {
+    Ran {
+        error: Some(why),
+        ..Ran::default()
+    }
+}
+
+fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Result<()> {
+    let Ran {
+        exit_code,
+        output: full,
+        error,
+        pinned,
+        ..
+    } = ran;
+    let clipped = full.chars().count() > evidence::OUTPUT_MAX;
+    let output = clip(full, evidence::OUTPUT_MAX);
     conn.execute(
-        "UPDATE runs SET status = ?2, finished_at = ?3, exit_code = ?4, output = ?5, error = ?6
+        "UPDATE runs SET status = ?2, finished_at = ?3, exit_code = ?4, output = ?5, error = ?6,
+                         pinned = ?7
          WHERE id = ?1",
-        params![id, status, now, exit_code, output, error],
+        params![id, status, now, exit_code, output, error, pinned],
     )?;
-    let (case, bot, body): (i64, String, String) = conn.query_row(
-        "SELECT case_id, bot, body FROM runs WHERE id = ?1",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    let (case, bot, body, kind, proposal): (i64, String, String, String, Option<i64>) = conn
+        .query_row(
+            "SELECT case_id, bot, body, kind, proposal_id FROM runs WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?;
     let body: Value = serde_json::from_str(&body)?;
-    let mut entry = summary(id, &body, status);
+    let mut entry = summary(id, &kind, &body, status);
     entry["exit_code"] = json!(exit_code);
     entry["output"] = json!(output);
     entry["clipped"] = json!(clipped);
     if let Some(error) = error {
         entry["error"] = json!(error);
     }
+    if let Some(pinned) = pinned {
+        entry["pinned"] = json!(pinned);
+    }
     cases::timeline(conn, case, "action", entry.clone(), now)?;
+    if kind == "check"
+        && let Some(proposal) = proposal
+    {
+        if let (true, Some(pinned)) = (status == "done", pinned) {
+            // The check is on the ask now, for the owner; the bot has nothing to do till then.
+            let check = (body["check_first"] == json!(true)).then(|| check_view(full));
+            crate::proposals::checked(conn, proposal, pinned, check, now)?;
+            store::log(
+                conn,
+                now,
+                "run.finished",
+                json!({ "run": run_ref(id), "case": case_ref(case), "status": status }),
+            )?;
+            return Ok(());
+        }
+        crate::proposals::check_failed(conn, proposal, now)?;
+    }
     store::log(
         conn,
         now,
@@ -259,18 +364,18 @@ fn wake_with(
 /// tell. An idempotent one starts again, [`ATTEMPTS`] times at most; any other is an *unknown
 /// outcome*, and the host asks the owner on its case. Returns the runs queued again.
 pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
-    let interrupted: Vec<(i64, i64, bool, i64)> = {
+    let interrupted: Vec<(i64, i64, bool, i64, String)> = {
         let mut stmt = conn.prepare(
-            "SELECT id, case_id, idempotent, attempts FROM runs WHERE status = 'running'
+            "SELECT id, case_id, idempotent, attempts, kind FROM runs WHERE status = 'running'
              ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     let mut again = Vec::new();
-    for (id, case, idempotent, attempts) in interrupted {
+    for (id, case, idempotent, attempts, kind) in interrupted {
         if idempotent && attempts < ATTEMPTS {
             conn.execute("UPDATE runs SET status = 'queued' WHERE id = ?1", [id])?;
             store::log(
@@ -287,7 +392,11 @@ pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
         } else {
             "the host stopped while it ran, and running it again might do it twice".to_string()
         };
-        end(conn, id, "unknown", None, "", Some(&why), now)?;
+        if kind == "check" {
+            end(conn, id, "failed", &refused(why), now)?;
+            continue;
+        }
+        end(conn, id, "unknown", &refused(why), now)?;
         ask_owner(conn, id, case, now)?;
     }
     Ok(again)
@@ -420,19 +529,15 @@ pub fn ssh_args(
     args
 }
 
-fn failed(error: String) -> Ran {
-    Ran {
-        exit_code: None,
-        output: String::new(),
-        error: Some(error),
-        uncertain: false,
-    }
+pub(crate) fn failed(error: String) -> Ran {
+    refused(error)
 }
 
-async fn run_child(mut command: tokio::process::Command, input: String) -> Ran {
+/// Runs `command`, `input` on its stdin, and reads at most a MiB of each of its pipes.
+pub(crate) async fn run_child(mut command: tokio::process::Command, input: String) -> Ran {
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return failed(format!("could not start ssh: {error}; nothing ran")),
+        Err(error) => return failed(format!("could not start the runner: {error}; nothing ran")),
     };
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.as_bytes()).await;
@@ -452,15 +557,19 @@ async fn run_child(mut command: tokio::process::Command, input: String) -> Ran {
     tokio::join!(read_out, read_err);
     let status = match child.wait().await {
         Ok(status) => status,
-        Err(error) => return failed(format!("waiting for ssh: {error}")),
+        Err(error) => {
+            return Ran {
+                uncertain: true,
+                ..failed(format!("waiting for the runner: {error}"))
+            };
+        }
     };
     let mut output = String::from_utf8_lossy(&out).into_owned();
     output.push_str(&String::from_utf8_lossy(&err));
     Ran {
         exit_code: status.code(),
         output,
-        error: None,
-        uncertain: false,
+        ..Ran::default()
     }
 }
 
@@ -497,11 +606,7 @@ pub async fn serve(
             };
             let id = started.id;
             let mut ran = runner.run(started).await;
-            let output = secrets()
-                .iter()
-                .filter(|secret| !secret.is_empty())
-                .fold(ran.output, |output, secret| output.replace(secret.as_str(), "[secret]"));
-            ran.output = evidence::without_secret_shapes(&output);
+            ran.output = redact(&ran.output, &secrets());
             let now = state.now();
             if let Err(error) = state.db.write(move |tx| finish(tx, id, &ran, now)).await {
                 eprintln!("codescope-bots: recording {}: {error:#}", run_ref(id));
