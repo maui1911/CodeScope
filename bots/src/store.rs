@@ -302,7 +302,8 @@ CREATE TABLE drafts (
     text         TEXT NOT NULL,
     updated_at   INTEGER NOT NULL,
     mirrored_at  INTEGER,
-    mirror_error TEXT
+    mirror_error TEXT,
+    run_id       INTEGER
 );
 "#,
 ];

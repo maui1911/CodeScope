@@ -67,7 +67,13 @@ pub fn reply_of(
         };
         let data: Value = serde_json::from_str(&data).unwrap_or_default();
         let text = |field: &str| data[field].as_str().map(str::to_string);
-        let to = text("reply_to").or_else(|| text("from"));
+        // Who sent it decides whether it is one to answer; where it asks replies to go only
+        // decides where the answer goes.
+        let from = text("from");
+        if from.as_deref().is_none_or(|from| from.eq_ignore_ascii_case(address)) {
+            continue;
+        }
+        let to = text("reply_to").or(from);
         let Some(to) = to.filter(|to| !to.eq_ignore_ascii_case(address)) else {
             continue;
         };
@@ -150,10 +156,12 @@ pub struct Saved {
     pub message_id: String,
 }
 
-/// Saves `text` as `case`'s draft, replacing the one before as its next version.
+/// Saves `text` as `case`'s draft, replacing the one before as its next version, made by run
+/// `run`.
 pub fn save(
     conn: &Connection,
     case: i64,
+    run: i64,
     reply: &Reply,
     domain: &str,
     text: &str,
@@ -165,10 +173,12 @@ pub fn save(
     let version = before.unwrap_or(0) + 1;
     let message_id = format!("cs-draft-c{case}-v{version}@{domain}");
     conn.execute(
-        "INSERT INTO drafts (case_id, connector, version, message_id, reply, text, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO drafts (case_id, connector, version, message_id, reply, text, updated_at,
+                             run_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (case_id) DO UPDATE SET connector = ?2, version = ?3, message_id = ?4,
-             reply = ?5, text = ?6, updated_at = ?7, mirrored_at = NULL, mirror_error = NULL",
+             reply = ?5, text = ?6, updated_at = ?7, mirrored_at = NULL, mirror_error = NULL,
+             run_id = ?8",
         params![
             case,
             reply.connector,
@@ -176,10 +186,27 @@ pub fn save(
             message_id,
             serde_json::to_string(reply)?,
             text,
-            now
+            now,
+            run
         ],
     )?;
     Ok(Saved { version, message_id })
+}
+
+/// The draft run `run` saved on `case`, while it is still the case's draft.
+fn saved_by(conn: &Connection, case: i64, run: i64) -> Result<Option<(Reply, Saved)>> {
+    let row: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT version, message_id, reply FROM drafts WHERE case_id = ?1 AND run_id = ?2",
+            params![case, run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((version, message_id, reply)) = row else {
+        return Ok(None);
+    };
+    let reply: Reply = serde_json::from_str(&reply)?;
+    Ok(Some((reply, Saved { version, message_id })))
 }
 
 /// Records how the copy of `version` of `case`'s draft fared, unless a newer version replaced
@@ -229,18 +256,29 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
     let Some(text) = started.body["input"]["text"].as_str().map(str::to_string) else {
         return failed("the run has no text".into());
     };
-    let (repo, case, now) = (state.repo(), started.case, state.now());
+    let (repo, case, run, now) = (state.repo(), started.case, started.id, state.now());
     let made = state
         .db
         .write(move |tx| {
+            // A run retried after a restart finishes the draft it saved, to whom it saved it:
+            // its text was written for that mail, whatever came in since.
+            if let Some((reply, saved)) = saved_by(tx, case, run)? {
+                let Some(Connector::Mail(mailbox)) = repo.connectors.get(&reply.connector) else {
+                    return Ok(Err(format!("mailbox {} is gone from connectors.json",
+                                          reply.connector)));
+                };
+                let from = mailbox.address.clone().unwrap_or_default();
+                let bytes = message(&from, &reply, &text, &saved.message_id, now)?;
+                return Ok(Ok((reply, mailbox.clone(), saved, bytes)));
+            }
             let (reply, mailbox) = match reply_of(tx, &repo, case)? {
                 Ok(found) => found,
                 Err(why) => return Ok(Err(why)),
             };
-            // SAFETY of the unwrap: reply_of answers only for a mailbox with an address.
+            // reply_of answers only for a mailbox with an address.
             let from = mailbox.address.clone().unwrap_or_default();
             let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d).to_string();
-            let saved = save(tx, case, &reply, &domain, &text, now)?;
+            let saved = save(tx, case, run, &reply, &domain, &text, now)?;
             let bytes = message(&from, &reply, &text, &saved.message_id, now)?;
             Ok(Ok((reply, mailbox, saved, bytes)))
         })
@@ -294,11 +332,35 @@ pub async fn mirror(
         .await?
         .with_context(|| format!("appending to {folder:?}"))?;
     within(session.select(&folder)).await??;
-    let search = |pattern: String| format!("HEADER Message-ID \"{pattern}\"");
-    let every = within(session.uid_search(search(format!("cs-draft-c{case}-")))).await??;
-    let this = within(session.uid_search(search(format!("cs-draft-c{case}-v{version}@"))))
+    // HEADER matches a part of the field, so a match is only a candidate: each one's whole
+    // Message-ID must be one this host made for an earlier version of this case's draft.
+    let search = format!("HEADER Message-ID \"cs-draft-c{case}-v\"");
+    let candidates = within(session.uid_search(search)).await??;
+    let domain = message_id(bytes).and_then(|id| id.rsplit_once('@').map(|(_, d)| d.to_string()));
+    let mut stale = Vec::new();
+    if let (Some(domain), false) = (domain, candidates.is_empty()) {
+        let set: Vec<String> = candidates.iter().map(u32::to_string).collect();
+        let query = "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+        let headers = within(async {
+            let mut found = Vec::new();
+            let mut fetched = session.uid_fetch(set.join(","), query).await?;
+            while let Some(message) = fetched.next().await {
+                let message = message?;
+                if let (Some(uid), Some(header)) = (message.uid, message.header()) {
+                    found.push((uid, header.to_vec()));
+                }
+            }
+            Ok::<_, async_imap::error::Error>(found)
+        })
         .await??;
-    let stale: Vec<String> = every.difference(&this).map(u32::to_string).collect();
+        for (uid, header) in headers {
+            if let Some(earlier) = message_id(&header).and_then(|id| version_of(&id, case, &domain))
+                && earlier != version
+            {
+                stale.push(uid.to_string());
+            }
+        }
+    }
     if !stale.is_empty() {
         let set = stale.join(",");
         let uidplus = within(session.capabilities()).await??.has_str("UIDPLUS");
@@ -319,6 +381,20 @@ pub async fn mirror(
     }
     let _ = within(session.logout()).await;
     Ok(folder)
+}
+
+/// The Message-ID of the message or header block `bytes`.
+fn message_id(bytes: &[u8]) -> Option<String> {
+    let parsed = mail_parser::MessageParser::default().parse_headers(bytes)?;
+    parsed.message_id().map(str::to_string)
+}
+
+/// The version `id` names when it is exactly `cs-draft-c<case>-v<version>@<domain>`.
+fn version_of(id: &str, case: i64, domain: &str) -> Option<i64> {
+    let rest = id.strip_prefix(&format!("cs-draft-c{case}-v"))?;
+    let (version, at) = rest.split_once('@')?;
+    let digits = !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit());
+    (digits && at.eq_ignore_ascii_case(domain)).then(|| version.parse().ok())?
 }
 
 async fn drain<S, T>(
@@ -494,6 +570,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mail_the_mailbox_sent_itself_is_not_answered_whatever_its_reply_to_says() {
+        let customer = json!({ "from": "ann@customer.example", "message_id": "1@c",
+                               "subject": "s" });
+        let own = json!({ "from": "support@example.com", "reply_to": "bob@elsewhere.example",
+                          "message_id": "2@example.com", "subject": "Re: s" });
+        let reply = reply(&host(), vec![("support", customer), ("support", own)]).await.unwrap();
+        assert_eq!(reply.to, "ann@customer.example");
+        assert_eq!(reply.in_reply_to.as_deref(), Some("1@c"));
+    }
+
+    #[tokio::test]
     async fn without_a_mail_or_an_address_to_send_from_there_is_no_draft() {
         let none = reply(&host(), vec![]).await.unwrap_err();
         assert!(none.contains("no mail"), "{none}");
@@ -520,7 +607,7 @@ mod tests {
             "address": "support@example.com", "authserv_id": "mx.example.com"
         }))
         .unwrap();
-        let case = 1_000 + i64::try_from(std::process::id()).unwrap();
+        let case = 1_000 + i64::from(std::process::id());
         let reply = Reply {
             connector: "support".into(),
             to: "ann@customer.example".into(),
@@ -528,6 +615,13 @@ mod tests {
             in_reply_to: Some("1@c".into()),
             references: vec!["1@c".into()],
         };
+        // Someone else's draft, whose Message-ID holds this case's pattern.
+        let foreign = format!(
+            "Message-ID: <other-cs-draft-c{case}-v1@example.com>\r\nSubject: mine\r\n\r\nx\r\n"
+        );
+        let mut session = imap::login(dir.path(), &mailbox).await.unwrap();
+        session.append("Drafts", Some("(\\Draft)"), None, foreign).await.unwrap();
+        session.logout().await.unwrap();
         for version in 1..=2 {
             let id = format!("cs-draft-c{case}-v{version}@example.com");
             let bytes = message("support@example.com", &reply, "words", &id, 0).unwrap();
@@ -540,8 +634,31 @@ mod tests {
         let left = session.uid_search(every).await.unwrap();
         let second = format!("HEADER Message-ID \"cs-draft-c{case}-v2@\"");
         let second = session.uid_search(second).await.unwrap();
-        assert_eq!(left, second, "only the second version's copy is left");
-        assert_eq!(left.len(), 1);
+        let ours = |uids: &std::collections::HashSet<u32>| {
+            uids.is_subset(&left) && !uids.is_empty()
+        };
+        assert!(ours(&second), "the second version's copy is there");
+        let foreign = format!("HEADER Message-ID \"<other-cs-draft-c{case}-v1@\"");
+        let foreign = session.uid_search(foreign).await.unwrap();
+        assert!(ours(&foreign), "someone else's draft is left alone");
+        assert_eq!(left.len(), 2, "the first version's copy is gone");
+    }
+
+    #[test]
+    fn only_a_message_id_this_host_made_for_the_case_names_a_version() {
+        assert_eq!(version_of("cs-draft-c41-v3@example.com", 41, "example.com"), Some(3));
+        assert_eq!(version_of("cs-draft-c41-v3@EXAMPLE.com", 41, "example.com"), Some(3));
+        for other in [
+            "other-cs-draft-c41-v1@example.com",
+            "cs-draft-c41-v1@example.com.evil",
+            "cs-draft-c41-v1x@example.com",
+            "cs-draft-c41-v@example.com",
+            "cs-draft-c410-v1@example.com",
+        ] {
+            assert_eq!(version_of(other, 41, "example.com"), None, "{other}");
+        }
+        let header = b"Message-ID: <cs-draft-c41-v3@example.com>\r\n\r\n";
+        assert_eq!(message_id(header).as_deref(), Some("cs-draft-c41-v3@example.com"));
     }
 
     #[test]
@@ -603,10 +720,42 @@ mod tests {
         assert_eq!(ran.exit_code, Some(0), "{ran:?}");
         assert!(ran.output.contains("Saved draft 1 of the reply to ann@customer.example"));
         assert!(ran.output.contains("The copy in Drafts failed"), "{}", ran.output);
-        let ran = hands.run(started("Better words.")).await;
+        let mut second = started("Better words.");
+        second.id = 2;
+        let ran = hands.run(second).await;
         assert!(ran.output.contains("Saved draft 2"), "{}", ran.output);
         let draft = host.state.db.read(|conn| of(conn, 1)).await.unwrap().unwrap();
         assert_eq!(draft["version"], 2);
+
+        // The host stopped after run 2 saved; meanwhile someone else mailed on the case. Run 2
+        // again, as a restart retries it, keeps the reply it made: its text was for Ann.
+        let other = json!({ "from": "bob@other.example", "message_id": "9@o", "subject": "x" });
+        host.state
+            .db
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO events (connector, external_id, kind, subject, origin,
+                                         occurred_at, received_at, title, body, data)
+                     VALUES ('support', 'uid/1/9', 'mail.received', 'support:thread/o',
+                             'outsider', '', 0, 't', 'b', ?1)",
+                    [other.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO case_events (case_id, bot, event_id, priority)
+                     VALUES (1, 'sentinel', last_insert_rowid(), 'normal')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut again = started("Better words.");
+        again.id = 2;
+        let ran = hands.run(again).await;
+        assert!(ran.output.contains("Saved draft 2 of the reply to ann@"), "{}", ran.output);
+        let draft = host.state.db.read(|conn| of(conn, 1)).await.unwrap().unwrap();
+        assert_eq!((draft["version"].as_i64(), draft["reply"]["to"].as_str()),
+                   (Some(2), Some("ann@customer.example")));
         assert_eq!(draft["text"], "Better words.");
         assert_eq!(draft["reply"]["to"], "ann@customer.example");
         assert!(draft["mirror_error"].as_str().is_some(), "{draft}");
