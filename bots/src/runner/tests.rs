@@ -279,6 +279,7 @@ impl Fixture {
             events: vec![],
             attempt: 1,
             on_fallback: false,
+            tidy: false,
         }
     }
 
@@ -523,6 +524,58 @@ async fn a_wake_on_the_fallback_runs_through_the_gateway_and_the_key_stays_on_th
     assert_eq!(state.limit_until, None, "the key's limits are not the plan's");
     let dir = f.host.paths.wake_dir(&crate::store::wake_ref(wake));
     assert!(!dir.join(crate::gateway::SOCKET_NAME).exists());
+}
+
+#[tokio::test]
+async fn a_tidy_up_runs_without_tools_and_the_host_commits_its_plan() {
+    let plan = r#"{"retire": [{"file": "MEMORY.md", "fact": "fact 1"}]}"#;
+    let f = Fixture::new(
+        // Claude Code lists no MCP server when it is given none.
+        says(&[
+            json!({ "type": "system", "subtype": "init", "session_id": "{session}",
+                    "mcp_servers": [] })
+            .to_string(),
+            result("success", false, plan),
+        ]),
+        Duration::from_secs(60),
+    );
+    let root = f.host.paths.repo_dir();
+    let mut memory = "- api runs on web-1\n".to_string();
+    for n in 1..=5 {
+        memory.push_str(&format!("- fact {n} · 2026-12-01 · from: c_{n}\n"));
+    }
+    std::fs::write(root.join("bots/sentinel/MEMORY.md"), memory).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&root).args(args).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    git(&["-c", "user.name=o", "-c", "user.email=o@example.invalid", "commit", "-qam", "m"]);
+    let started = Started { tidy: true, ..f.started(None).await };
+    let case = started.case;
+    run(&f.host, started).await.unwrap();
+    {
+        let seen = f.fake.seen.lock().unwrap();
+        let args = &seen[0].invocation.args;
+        let at = args.iter().position(|arg| arg == "--tools").unwrap();
+        assert_eq!(args[at + 1], "", "no tool at all");
+        assert!(!args.join(" ").contains("mcp.json"), "no host tool either");
+        assert!(args.join(" ").contains("--max-turns 2"));
+        let told = &seen[0].instructions;
+        assert!(told.contains(": memory tidy-up]\n"), "{told}");
+        assert!(told.contains("- fact 1 (from c_1)\n"), "{told}");
+        assert!(told.contains("- api runs on web-1 (your owner's: leave it)\n"), "{told}");
+    }
+    let kept = git(&["show", "HEAD:bots/sentinel/MEMORY.md"]);
+    assert!(!kept.contains("fact 1 "), "{kept}");
+    let archive = git(&["show", "HEAD:bots/sentinel/memory/archive.md"]);
+    assert!(archive.contains("fact 1"), "{archive}");
+    assert!(f.messages(case).await.is_empty(), "the plan is no message to the owner");
+    let sql = "SELECT data FROM timeline WHERE case_id = ?1 AND kind = 'tidy'";
+    let tidied: Vec<String> = f.query(sql, case, |row| row.get(0)).await;
+    assert!(tidied[0].contains(r#""outcome":"done""#), "{tidied:?}");
+    let sql = "SELECT status FROM cases WHERE id = ?1";
+    let status: Vec<String> = f.query(sql, case, |row| row.get(0)).await;
+    assert_eq!(status, ["resolved"]);
 }
 
 #[tokio::test]

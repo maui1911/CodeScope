@@ -67,6 +67,13 @@ uses, then its topic files. Each fact shows the day it was remembered and whose 
 a line you wrote, *from c_41* for one a case taught. *RETIRED* is `memory/archive.md`, where a
 tidy-up moves facts that no longer hold.
 
+Each night (03:30 UTC unless the host's `host.json` says `tidy`), a bot whose memory changed and
+holds ten facts or more tidies it, on its own *Memory tidy-up* case: it may merge facts that say
+one thing and retire facts that no longer hold, never a line you wrote, and at most a fifth of the
+facts. The case ends with *Sentinel tidied its memory: 2 files* (green), *Sentinel's memory needed
+no tidying*, or *Sentinel's tidy-up was refused: …* (red) when the plan broke a limit, and none of
+it landed.
+
 **WAITING FOR YOU** lists what a bot remembered or forgot on a case with outside text, such as a
 customer's mail: *Remember: …* or *Forget: …*, with its id (*m_3*), its file, the case and how long
 ago. None of it counts until you accept it. *Accept* commits it as the bot's, noting your device;

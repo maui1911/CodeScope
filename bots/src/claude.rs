@@ -203,6 +203,26 @@ pub fn invocation(
     }
 }
 
+/// `invocation` for a wake that may use no tool at all, such as a memory tidy-up: no MCP server,
+/// no host tool, and no built-in tool (`--tools ""`).
+pub fn without_tools(invocation: Invocation) -> Invocation {
+    let mut args = Vec::with_capacity(invocation.args.len());
+    let mut given = invocation.args.into_iter();
+    while let Some(arg) = given.next() {
+        match arg.as_str() {
+            "--mcp-config" => {
+                given.next();
+            }
+            "--allowedTools" => {
+                given.next();
+                args.extend(["--tools".to_string(), String::new()]);
+            }
+            _ => args.push(arg),
+        }
+    }
+    Invocation { args, ..invocation }
+}
+
 /// The MCP configuration of every wake: the host's tools, over the wake's own socket.
 pub fn mcp_config() -> String {
     let config = serde_json::json!({
@@ -381,6 +401,14 @@ mod tests {
         assert_eq!(later.args[4..6], ["--resume", "s-1"]);
         assert!(!later.args.contains(&"--session-id".to_string()));
         assert!(later.args.join(" ").ends_with("--max-turns 40 --effort max w_4"));
+        let bare = without_tools(invocation(&Session::New("s-2".into()), 2, None, "w_5", tok));
+        let joined = bare.args.join(" ");
+        assert!(!joined.contains("mcp.json") && !joined.contains("mcp__host"), "{joined}");
+        assert!(joined.contains("--strict-mcp-config"), "{joined}");
+        let at = bare.args.iter().position(|arg| arg == "--tools").unwrap();
+        assert_eq!(bare.args[at + 1], "", "no built-in tool either");
+        assert!(joined.contains("--permission-mode dontAsk"), "{joined}");
+        assert_eq!(bare.args.last().unwrap(), "w_5");
     }
 
     #[test]

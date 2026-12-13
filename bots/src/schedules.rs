@@ -125,7 +125,7 @@ fn last_due(conn: &Connection, bot: &str, watch: &str) -> Result<Option<Millis>>
         .optional()?)
 }
 
-fn mark(
+pub(crate) fn mark(
     conn: &Connection,
     bot: &str,
     watch: &str,
@@ -152,31 +152,17 @@ pub fn due(conn: &Connection, repo: &Repo, now: Millis) -> Result<Vec<Due>> {
     let mut due = Vec::new();
     for (bot, watch, when, grace) in scheduled(repo) {
         known.push((bot.to_string(), watch.id.clone()));
-        let next = when.next_after(now);
-        let Some(last) = last_due(conn, bot, &watch.id)? else {
-            mark(conn, bot, &watch.id, now, next, None, now)?;
-            continue;
-        };
-        match when.last_by(last + 1, now) {
-            None => mark(conn, bot, &watch.id, last, next, None, now)?,
-            Some(at) if now - at > grace => {
-                mark(conn, bot, &watch.id, at, next, Some("missed"), now)?;
-                store::log(
-                    conn,
-                    now,
-                    "schedule.missed",
-                    json!({ "bot": bot, "watch": watch.id, "due": at, "grace": grace }),
-                )?;
-            }
-            Some(at) => due.push(Due {
+        if let Some(at) = come_due(conn, bot, &watch.id, &when, grace, now)? {
+            due.push(Due {
                 bot: bot.to_string(),
                 watch: watch.id.clone(),
                 at,
                 reads: serde_json::to_string(watch)?,
-            }),
+            });
         }
     }
-    let mut rows = conn.prepare("SELECT bot, watch FROM schedules")?;
+    // The host's own schedules, such as the nightly tidy-up (`~tidy`), are no watch's.
+    let mut rows = conn.prepare("SELECT bot, watch FROM schedules WHERE watch NOT LIKE '~%'")?;
     let stored: Vec<(String, String)> = rows
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -187,6 +173,37 @@ pub fn due(conn: &Connection, repo: &Repo, now: Millis) -> Result<Vec<Due>> {
         )?;
     }
     Ok(due)
+}
+
+/// The occurrence of schedule `key` of `bot` that is due by `now`, if one is: a schedule seen
+/// for the first time starts from now, and one past its `grace` is marked missed and logged.
+pub(crate) fn come_due(
+    conn: &Connection,
+    bot: &str,
+    key: &str,
+    when: &When,
+    grace: Millis,
+    now: Millis,
+) -> Result<Option<Millis>> {
+    let next = when.next_after(now);
+    let Some(last) = last_due(conn, bot, key)? else {
+        mark(conn, bot, key, now, next, None, now)?;
+        return Ok(None);
+    };
+    match when.last_by(last + 1, now) {
+        None => mark(conn, bot, key, last, next, None, now)?,
+        Some(at) if now - at > grace => {
+            mark(conn, bot, key, at, next, Some("missed"), now)?;
+            store::log(
+                conn,
+                now,
+                "schedule.missed",
+                json!({ "bot": bot, "watch": key, "due": at, "grace": grace }),
+            )?;
+        }
+        Some(at) => return Ok(Some(at)),
+    }
+    Ok(None)
 }
 
 /// Settles `due` with what its precheck found: wakes the bot through the watch, or skips.
@@ -384,6 +401,8 @@ pub async fn round(state: &AppState, git: &Git, client: &reqwest::Client) -> Res
         let now = state.now();
         settled.push(state.db.write(move |tx| fired(tx, &repo, &due, &probe, now)).await?);
     }
+    let (repo, git, now) = (state.repo(), git.clone(), state.now());
+    state.db.write(move |tx| crate::memory::nightly::due(tx, &repo, &git, now)).await?;
     Ok(settled)
 }
 

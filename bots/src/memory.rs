@@ -13,6 +13,7 @@ use crate::time::{self, Millis};
 use crate::{wire, written};
 
 pub mod owner;
+pub mod nightly;
 pub mod tidy;
 
 /// The longest fact, in characters.

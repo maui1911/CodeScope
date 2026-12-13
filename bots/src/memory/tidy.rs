@@ -2,8 +2,8 @@
 //! plan of merges and retirements, and the host holds it to hard limits before it commits it. A
 //! plan touches no line the owner wrote and drops a fifth of the facts at most (a merge of three
 //! drops two); a merged fact passes what a remembered one does; a retired fact moves to
-//! `memory/archive.md`, kept for the record and counted as no fact. Nothing starts a tidy-up yet:
-//! a nightly one needs the schedules of Phase 1's part 9.
+//! `memory/archive.md`, kept for the record and counted as no fact. [`super::nightly`] starts
+//! one each night.
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -227,7 +227,7 @@ pub fn apply(git: &Git, bot: &str, name: &str, plan: &Plan, now: Millis) -> Resu
 }
 
 /// The memory files of `bot` at `commit` whose facts a wake loads: the archive is not one.
-fn memory_files(git: &Git, commit: &str, bot: &str) -> Result<Vec<String>> {
+pub(crate) fn memory_files(git: &Git, commit: &str, bot: &str) -> Result<Vec<String>> {
     let archive = format!("bots/{bot}/{ARCHIVE}");
     let mut paths = vec![format!("bots/{bot}/MEMORY.md")];
     paths.extend(
