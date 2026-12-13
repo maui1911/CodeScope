@@ -60,6 +60,40 @@ and a toast keeps the host's reason.
 A pairing without `chat` can only read. Its cards say so; pair again with `--scopes read,chat` to
 answer.
 
+## Approve a proposal
+
+A bot that wants to change something proposes an action from the host's catalog on one of an
+ask's options. The card then shows the proposal under the options:
+
+- a chip with what the action does to the world: *READ*, *CHANGE*, *OUTWARD* (amber) or
+  *IRREVERSIBLE* (red), then the proposal's id, the action, the option it rides on, and where it
+  runs: *on web-1*, or *from infra @ 0123456789ab* for a playbook, with the commit the host pinned;
+- the exact command, `$ docker restart api`;
+- for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
+  host ran before anyone could approve it;
+- how long it can still be approved.
+
+The option's button says *approves*. Clicking it approves exactly what the card shows: CodeScope
+sends the proposal's hash with the answer, so when the proposal changed in the meantime the host
+refuses and the card says why. After its hour, the host does not approve it and the bot looks
+again.
+
+The button is dimmed, with a line that says why, while the host still checks the proposal, when
+its check failed, and for a pairing without `approve`.
+
+An *irreversible* proposal asks for your PIN first: the six digits `ctl pair --pin` printed for
+this device (see [Pair with a bot host](pair-a-bot-host.md#a-pin-for-irreversible-actions)). Type
+them and click *Approve*. A wrong PIN leaves the ask open and the card says how many tries are
+left; five wrong in a row, and this device approves nothing irreversible until you pair it again.
+
+### Edit a proposal
+
+*Edit p_2…* opens the proposal's input, a field per value, such as `host` and `container`. Change
+what you want and click *Propose the edit*. The host checks your edit as it checks the bot's, and
+puts it on the ask as a new proposal with its own hash; a playbook's is checked again first. The
+old one can no longer be approved, and the case's timeline says *You edited p_1; p_2 takes its
+place*. When the host refuses the edit, the dialog says why and keeps what you typed.
+
 ## Open cases
 
 *OPEN CASES* lists the cases that are open or need you: those that need you first, then urgent

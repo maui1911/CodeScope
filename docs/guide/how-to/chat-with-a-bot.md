@@ -43,8 +43,11 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | The bot's message | A bubble on the left with the bot's name. |
 | An event | A card with its source, such as *kuma · monitor.down*, its title and its text. *OUTSIDE TEXT* marks text someone outside wrote, such as a customer's mail. |
 | Evidence | A card for a read command the bot cited: *EVIDENCE*, the read's name, the command it ran and the first 40 lines of what it returned, as the host recorded it, not as the bot retells it. *FAILED* marks a read that failed. The bot's message after it says what it concluded. |
-| An ask | A card with the question and its options. While it is open, its buttons answer it as in the [Control room](watch-your-bots.md#answer-an-ask), and a line says which option counts when no answer comes in time. |
-| An answer, a status, a wake | One line each: *You answered A · Restart*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
+| An ask | A card with the question and its options. While it is open, its buttons answer it as in the [Control room](watch-your-bots.md#answer-an-ask), and a line says which option counts when no answer comes in time. An ask with a proposal shows it, with *Edit*, as in [Approve a proposal](watch-your-bots.md#approve-a-proposal). |
+| A run | One line while it is queued and runs, *r_3 · docker.restart on web-1: running*; then a card with *DONE*, *FAILED*, *STALE* or *UNKNOWN*, the command, its exit code and the first 40 lines of its output, secrets hidden by the host. *STALE*: the bots repo or the playbook's repository moved on since you approved it, so it did not run. *UNKNOWN* (red): the host stopped, or the run ran out of time, between starting it and hearing back, so nobody knows whether it changed anything; the host asks you what to do. A playbook's check reads *r_5 checks ansible.site from infra*. |
+| A verify | One line each: the watch the host keeps after a run, *v_1 watches kuma:monitor/12 after r_3: 3 readings*, each reading (*up* green, *down* red), and the verdict: *held* (green), *failed* (red) or *unverified*. |
+| An approval, an edit | *You approved p_2*, or *You on telegram approved p_4* for one from another channel; *You edited p_1; p_2 takes its place*. |
+| An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,
 a question at 600. A long timeline shows its last 200 entries.
