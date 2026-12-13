@@ -42,6 +42,7 @@ mod proposal;
 mod sidebar;
 mod single_instance;
 mod taskbar_badge;
+mod text_area;
 mod text_field;
 mod theme;
 mod update;

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::app::AppShell;
 use crate::bots::clip;
-use crate::text_field::TextField;
+use crate::text_area::TextArea;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -86,7 +86,7 @@ pub(crate) struct BotPage {
     pub detail: Option<CaseDetail>,
     /// Why the last read failed.
     pub error: Option<String>,
-    pub composer: TextField,
+    pub composer: TextArea,
     pub focus: FocusHandle,
     /// The timeline's; it goes to the bottom when the timeline shown grows or changes.
     pub scroll: ScrollHandle,
@@ -644,7 +644,7 @@ impl AppShell {
                 cases: None,
                 detail: None,
                 error: None,
-                composer: TextField::new(),
+                composer: TextArea::new(),
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
                 sending: None,
@@ -803,7 +803,7 @@ impl AppShell {
     pub(crate) fn edit_bot_composer(
         &mut self,
         cx: &mut Context<Self>,
-        edit: impl FnOnce(&mut TextField) -> bool,
+        edit: impl FnOnce(&mut TextArea) -> bool,
     ) {
         let Some(page) = self.bot_page.as_mut() else {
             return;
