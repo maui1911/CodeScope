@@ -44,6 +44,7 @@ fn queued_wake(conn: &Connection, case: i64, bot: &str) -> Result<Option<(i64, P
     let row: Option<(i64, String)> = conn
         .query_row(
             "SELECT id, priority FROM wakes WHERE case_id = ?1 AND bot = ?2 AND status = 'queued'
+                 AND purpose IS NULL
              ORDER BY id LIMIT 1",
             params![case, bot],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -111,6 +112,8 @@ pub struct Started {
     pub attempt: u32,
     /// Whether it runs on the bot's fallback, as the owner chose when the plan stopped it.
     pub on_fallback: bool,
+    /// Whether it is the nightly tidy-up of the bot's memory: a wake without tools.
+    pub tidy: bool,
 }
 
 struct Queued {
@@ -119,6 +122,40 @@ struct Queued {
     bot: String,
     priority: Priority,
     on_fallback: bool,
+    tidy: bool,
+}
+
+/// Queues the tidy-up of `bot`'s memory on `case`, carrying `event`; returns the wake, or the
+/// tidy-up already queued there.
+pub fn enqueue_tidy(
+    conn: &Connection,
+    case: i64,
+    bot: &str,
+    event: i64,
+    now: Millis,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO case_events (case_id, bot, event_id, priority, watch)
+         VALUES (?1, ?2, ?3, 'background', NULL)",
+        params![case, bot, event],
+    )?;
+    let queued = store::optional_i64(
+        conn,
+        "SELECT id FROM wakes WHERE case_id = ?1 AND bot = ?2 AND status = 'queued'
+             AND purpose = 'tidy'",
+        params![case, bot],
+    )?;
+    if let Some(id) = queued {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO wakes (case_id, bot, priority, status, queued_at, purpose)
+         VALUES (?1, ?2, 'background', 'queued', ?3, 'tidy')",
+        params![case, bot, now],
+    )?;
+    let id = conn.last_insert_rowid();
+    log_queued(conn, id, case, bot, Priority::Background, now)?;
+    Ok(id)
 }
 
 /// Starts the most urgent queued wake that may run, oldest first: not while its case, bot or host
@@ -138,10 +175,10 @@ pub fn start_next(
     if running as usize >= repo.host.max_wakes {
         return Ok(None);
     }
-    let rows: Vec<(i64, i64, String, String, Millis, bool)> = {
+    let rows: Vec<(i64, i64, String, String, Millis, bool, bool)> = {
         let mut stmt = conn.prepare(
-            "SELECT id, case_id, bot, priority, queued_at, on_fallback FROM wakes
-             WHERE status = 'queued' AND plan_hold IS NULL ORDER BY id",
+            "SELECT id, case_id, bot, priority, queued_at, on_fallback, purpose IS 'tidy'
+             FROM wakes WHERE status = 'queued' AND plan_hold IS NULL ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -151,12 +188,13 @@ pub fn start_next(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     let mut queued = Vec::with_capacity(rows.len());
-    for (id, case, bot, priority, at, on_fallback) in rows {
+    for (id, case, bot, priority, at, on_fallback, tidy) in rows {
         let priority = store::decode(&priority, Priority::parse, "priority")?;
         queued.push((
             Queued {
@@ -165,6 +203,7 @@ pub fn start_next(
                 bot,
                 priority,
                 on_fallback,
+                tidy,
             },
             at,
         ));
@@ -292,6 +331,7 @@ fn start(conn: &Connection, wake: &Queued, now: Millis) -> Result<Started> {
         events,
         attempt,
         on_fallback: wake.on_fallback,
+        tidy: wake.tidy,
     })
 }
 

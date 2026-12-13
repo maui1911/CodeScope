@@ -22,6 +22,8 @@ use crate::egress;
 use crate::governor::{self, Stopped};
 use crate::evidence;
 use crate::git::Git;
+use crate::memory::nightly;
+use crate::memory::tidy::{self, Tidied};
 use crate::instructions::{self, Facts};
 use crate::paths::HostPaths;
 use crate::policy::Policy;
@@ -51,6 +53,8 @@ const STDERR_KEPT: usize = 4_096;
 const REASON_MAX: usize = 600;
 const MESSAGE_MAX: usize = 20_000;
 const TICK: Duration = Duration::from_secs(1);
+/// A tidy-up answers in one turn; the second is room for a model that thinks aloud first.
+const TIDY_TURNS: u32 = 2;
 
 /// Starts a wake's agent inside its sandbox.
 pub trait Launcher: Send + Sync {
@@ -334,6 +338,8 @@ struct Ended {
     plan: Option<Stopped>,
     /// What the CLI says the wake cost, in US dollars, and how many turns it took.
     spent: (Option<f64>, Option<u64>),
+    /// What a tidy-up came to, and its bot's newest memory commit after it.
+    tidied: Option<(Tidied, Option<String>)>,
 }
 
 impl Ended {
@@ -345,6 +351,7 @@ impl Ended {
             forget_session: false,
             plan: None,
             spent: (None, None),
+            tidied: None,
         }
     }
 
@@ -419,16 +426,18 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
             Ok((facts, session_of(conn, case, &bot_id)?))
         })
         .await?;
+    // A tidy-up starts afresh each night: it reads memory, not the case's talk.
     let session = match known {
-        Some(id) => Session::Resume(id),
-        None => Session::New(claude::new_session()?),
+        Some(id) if !started.tidy => Session::Resume(id),
+        _ => Session::New(claude::new_session()?),
     };
     let line = instructions::wake_line(wake, &facts);
     let nonce = instructions::nonce()?;
     let (paths, of_bot) = (host.paths.clone(), bot.clone());
     let of_repo = repo.clone();
+    let tidy = started.tidy;
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce)
+        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, tidy)
     })
     .await??;
     let wake_token = match on_key {
@@ -450,16 +459,43 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
         Some(wake_token) => claude::Credential::Gateway(wake_token),
         None => claude::Credential::Subscription(&token),
     };
-    let turns = bot.config.budgets.turns;
-    let invocation = claude::invocation(&session, turns, effort, &line, credential);
+    let turns = if tidy { TIDY_TURNS } else { bot.config.budgets.turns };
+    let mut invocation = claude::invocation(&session, turns, effort, &line, credential);
+    if tidy {
+        invocation = claude::without_tools(invocation);
+    }
     let agent = host.launcher.launch(&prepared, &invocation)?;
     let budget = host.minute * bot.config.budgets.wake_minutes;
     let mut ended = watch(host, agent, &door_wake, budget, &session, &prepared).await;
     if on_key {
         ended.plan = None;
     }
+    if tidy {
+        ended = tidy_up(host, &repo, &bot, ended).await?;
+    }
     let (launcher, gone) = (host.launcher.clone(), prepared.clone());
     tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
+    Ok(ended)
+}
+
+/// Holds the plan in a finished tidy-up's last message to the limits and commits it; the
+/// message itself goes on no timeline.
+async fn tidy_up(host: &Host, repo: &Repo, bot: &Bot, mut ended: Ended) -> Result<Ended> {
+    if ended.outcome != Outcome::Done {
+        return Ok(ended);
+    }
+    let text = ended.message.take().unwrap_or_default();
+    let git = Git::new(&repo.root);
+    let (id, name, now) = (bot.id.clone(), bot.config.name.clone(), host.state.now());
+    let tidied = tokio::task::spawn_blocking(move || -> Result<(Tidied, Option<String>)> {
+        let tidied = match nightly::plan_of(&text) {
+            Ok(plan) => tidy::apply(&git, &id, &name, &plan, now)?,
+            Err(why) => Tidied::Refused(why),
+        };
+        Ok((tidied, nightly::newest(&git, &id)?))
+    })
+    .await??;
+    ended.tidied = Some(tidied);
     Ok(ended)
 }
 
@@ -564,6 +600,7 @@ fn prepare(
     bot: &Bot,
     wake: i64,
     nonce: &str,
+    tidy: bool,
 ) -> Result<Prepared> {
     let dir = paths.wake_dir(&wake_ref(wake));
     match std::fs::remove_dir_all(&dir) {
@@ -598,21 +635,25 @@ fn prepare(
         .iter()
         .filter_map(|id| Some((id.clone(), repo.actions.get(id)?.summary())))
         .collect();
-    let text = instructions::compose(
-        &instructions::Wake {
-            wake,
-            name: &bot.config.name,
-            nonce,
-            soul: &soul,
-            memory: &memory,
-            watches: &bot.watches,
-            reads: &reads,
-            reach: &bot.config.reach,
-            skills: &skills,
-            actions: &actions,
-        },
-        facts,
-    );
+    let text = if tidy {
+        nightly::instructions(&git, &head, &bot.id, &bot.config.name, nonce)?
+    } else {
+        instructions::compose(
+            &instructions::Wake {
+                wake,
+                name: &bot.config.name,
+                nonce,
+                soul: &soul,
+                memory: &memory,
+                watches: &bot.watches,
+                reads: &reads,
+                reach: &bot.config.reach,
+                skills: &skills,
+                actions: &actions,
+            },
+            facts,
+        )
+    };
     std::fs::write(dir.join("instructions.md"), text)?;
     std::fs::write(dir.join("mcp.json"), claude::mcp_config())?;
     if !bot.config.reach.ssh.is_empty() {
@@ -1082,6 +1123,9 @@ fn record_end(
         }
         _ => ended.outcome.clone(),
     };
+    if let Some((tidied, newest)) = &ended.tidied {
+        nightly::record(conn, wake, case, bot, tidied, newest.as_deref(), now)?;
+    }
     let (cost, turns) = ended.spent;
     if cost.is_some() || turns.is_some() {
         conn.execute(

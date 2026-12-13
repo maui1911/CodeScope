@@ -284,6 +284,9 @@ CREATE TABLE schedules (
 ALTER TABLE wakes ADD COLUMN cost_usd REAL;
 ALTER TABLE wakes ADD COLUMN turns INTEGER;
 "#,
+    r#"
+ALTER TABLE wakes ADD COLUMN purpose TEXT;
+"#,
 ];
 
 /// The host's open database.

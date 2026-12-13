@@ -40,6 +40,9 @@ pub struct HostConfig {
     /// The repositories an `ansible` action runs from, by the name its `runner.repo` gives.
     #[serde(default)]
     pub repos: BTreeMap<String, RepoSource>,
+    /// When each bot's memory is tidied; 03:30 UTC every night when absent.
+    #[serde(default)]
+    pub tidy: Option<Schedule>,
 }
 
 /// One of `host.json`'s `repos`: where the host fetches it, with the key `repo-<name>-key` of
@@ -483,6 +486,9 @@ impl Repo {
         if host.max_wakes == 0 {
             bail!("host.json: max_wakes must be at least 1");
         }
+        if let Some(tidy) = &host.tidy {
+            check_schedule("host.json: tidy", tidy)?;
+        }
         docker::image_for(&host)?;
         hooks::address(&host)?;
         check_repos(&host)?;
@@ -597,6 +603,9 @@ fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
         let at = format!("bots/{id}/watches.json: watch {:?}", watch.id);
         if !seen.insert(watch.id.as_str()) {
             bail!("{at} appears twice");
+        }
+        if watch.id.starts_with('~') {
+            bail!("{at}: an id that starts with ~ is the host's");
         }
         if watch.on.is_some() == watch.schedule.is_some() {
             bail!("{at} needs exactly one of \"on\" and \"schedule\"");
