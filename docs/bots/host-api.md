@@ -249,7 +249,7 @@ A timeline entry is one of:
 | `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
-| `action` | intent, then result, with its idempotency key |
+| `action` | one entry per step of a run `r_N`: `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, so it did not run) or `unknown` (the host stopped between intent and result). Each names the `action`, its `argv` and `host`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
 | `verify` | the probe, its readings, and the verdict |
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which bot or which board issue |

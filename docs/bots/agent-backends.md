@@ -316,9 +316,9 @@ before gets the earlier result and changes nothing, so a wake resumed
 after a crash cannot send the same reply twice. A tool whose effect lies
 outside the database records its intent first, then the result.
 
-So far the host has `reply`, `case_update`, `ask`, `propose`,
-`withdraw`, `remember` and `forget`. `act` follows in Phase 1 with
-running actions, and `handoff` in Phase 2 with the board; `wait` and `history`
+So far the host has `reply`, `case_update`, `ask`, `propose`, `act`,
+`withdraw`, `remember` and `forget`; `handoff` follows in Phase 2 with the
+board; `wait` and `history`
 have no phase yet. What a bot writes through them
 passes the checks of
 [security.md R2](security.md#r2--outside-text-is-data) and

@@ -185,6 +185,45 @@ Follow [Pair with a bot host](../guide/how-to/pair-a-bot-host.md): `codescope-bo
 --scopes read,chat` on the host, and an SSH forward or a reverse proxy with TLS from your
 machine, since the API listens on `127.0.0.1` only. Sentinel shows in the sidebar.
 
+## 8. Give a bot hands
+
+Optional, and only once Sentinel's reads tell you what you would have done by hand. An
+`ssh-exec` action runs on a server as the `bot-actor` account, whose forced command,
+[`bots/server/bot-actor`](../../bots/server/bot-actor), runs an action only from its own copy
+of the bots repo's `actions.json`: the host sends the action's id and its input, and the
+server builds the command itself.
+
+On the host, make the actor key:
+
+```sh
+sudo sh -c 'umask 077 && cd /etc/codescope-bots/secrets &&
+  ssh-keygen -q -t ed25519 -N "" -C bot-actor -f bot-actor-key'
+```
+
+On each server, with `bot-actor`, `actions.json` and `bot-actor-key.pub` copied there as for
+step 5:
+
+```sh
+sudo useradd --system --create-home --shell /bin/sh bot-actor
+sudo install -m 0755 bot-actor /usr/local/bin/bot-actor
+sudo install -d /etc/bot-actor && sudo install -m 0644 actions.json /etc/bot-actor/actions.json
+sudo install -d -m 0700 -o bot-actor -g bot-actor ~bot-actor/.ssh
+echo 'restrict,command="/usr/local/bin/bot-actor" '"$(cat bot-actor-key.pub)" |
+  sudo tee ~bot-actor/.ssh/authorized_keys
+sudo chown bot-actor: ~bot-actor/.ssh/authorized_keys
+```
+
+Give the account what its actions need and no more: `docker` for `docker restart`, a
+`sudoers` line for one `systemctl restart` unit. A server's `actions.json` may hold fewer
+actions than the repo's, never more.
+
+Then declare the action in the bots repo's `actions.json` ([README
+§5.4](README.md#54-actions-the-hosts-hands)) and list it in the bot's `bot.json`. With
+`"policy": { "default": "ask" }` the bot proposes it and it runs once you approve the command
+shown; with `auto` for an input, the bot runs it itself and tells you. Either way the result
+lands on the case. If the host stops while an action runs, the case asks you whether it took
+effect, and the host does not run it again by itself unless the action says `idempotent`.
+
 ## Check it works
 
 Stop a container a monitor watches (`docker stop api` on `web-1`). Within a few minutes
@@ -204,5 +243,7 @@ If nothing comes:
 - The host does not serve TLS itself; the API stays on loopback behind a proxy or tunnel.
 - Scheduled watches (`schedule`, such as a nightly look) are read but not run yet, so the
   example has none.
-- Sentinel has no actions. Giving it one, such as restarting a named container, is a
-  commit to its `bot.json` and the action catalog, in a later phase.
+- The example's Sentinel has no actions; step 8 gives a bot one.
+- CodeScope shows a proposal's ask but cannot approve it yet: its answer does not send the
+  hash the host asks for. Until it does, an action runs only where its policy is `auto`.
+- `ansible` actions are read but not run yet; `ssh-exec` ones are.

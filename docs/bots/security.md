@@ -433,9 +433,13 @@ on stdin and builds the argv from its own copy of the action's template.
 Both are set up by a configuration-management role alongside the rest of
 the server, so the read and act surfaces are reviewed like any other
 server change. The hook's templates and the server's wrapper are two
-independent locks on the same door. The wrapper is
-[`bots/server/bot-read`](../../bots/server/bot-read), set up as in
-[install-a-host.md §5](install-a-host.md#5-let-sentinel-read-the-servers).
+independent locks on the same door. The wrappers are
+[`bots/server/bot-read`](../../bots/server/bot-read) and
+[`bots/server/bot-actor`](../../bots/server/bot-actor), set up as in
+[install-a-host.md §5](install-a-host.md#5-let-sentinel-read-the-servers) and
+[§8](install-a-host.md#8-give-a-bot-hands). The actor key is the host's
+alone: no wake holds it, and the host sends a server an action's id and
+input, never a command line.
 
 ## 6. Secrets
 
