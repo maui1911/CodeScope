@@ -172,13 +172,20 @@ fn a_reading_is_the_monitors_status_in_metrics() {
         status,
         labels: Default::default(),
     };
-    let metrics = Ok(vec![monitor(12, 1.0), monitor(13, 0.0), monitor(14, 2.0), monitor(15, 3.0)]);
+    let metrics = Ok(vec![
+        monitor(12, 1.0),
+        monitor(13, 0.0),
+        monitor(14, 2.0),
+        monitor(15, 3.0),
+        monitor(17, 1.5),
+    ]);
     for (subject, reading) in [
         ("kuma:monitor/12", Reading::Up),
         ("kuma:monitor/13", Reading::Down),
         ("kuma:monitor/14", Reading::Pending),
         ("kuma:monitor/15", Reading::Maintenance),
         ("kuma:monitor/16", Reading::Missing),
+        ("kuma:monitor/17", Reading::Unreadable("Kuma gave monitor_status 1.5".into())),
         ("kuma:monitor/x", Reading::Missing),
     ] {
         assert_eq!(reading_of(&metrics, subject), reading, "{subject}");
@@ -188,4 +195,64 @@ fn a_reading_is_the_monitors_status_in_metrics() {
         reading_of(&failed, "kuma:monitor/12"),
         Reading::Unreadable("kuma.lan refuses the metrics key".into())
     );
+}
+
+/// A second action run on `case` that ended `done`.
+fn ran_again(conn: &Connection, case: i64) -> i64 {
+    let body =
+        json!({ "action": "docker.restart", "argv": ["docker"], "commits": { "bots": "c1" } });
+    let run = runs::queue(conn, case, "sentinel", None, None, &body, "ssh-exec", false, 20_000)
+        .unwrap();
+    runs::take(conn, Some("c1"), 20_000).unwrap();
+    run
+}
+
+#[test]
+fn readings_held_are_no_evidence_once_a_later_action_ran_without_holding() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, first) = ran(conn);
+    for _ in 0..4 {
+        record(conn, first, &Reading::Up, 70_000).unwrap();
+    }
+    assert_eq!(evidence(conn, case).unwrap(), Evidence::Held(first));
+    let later = ran_again(conn, case);
+    let failed = Ran {
+        exit_code: Some(1),
+        ..Ran::default()
+    };
+    runs::finish(conn, later, &failed, 30_000).unwrap();
+    assert_eq!(evidence(conn, case).unwrap(), Evidence::None, "a later run failed");
+
+    let (case, first) = ran(conn);
+    resolve_when_held(conn, first).unwrap();
+    let later = ran_again(conn, case);
+    runs::finish(conn, later, &Ran { exit_code: Some(0), ..Ran::default() }, 30_000).unwrap();
+    let second = schedule(conn, later, &spec(), 30_000).unwrap().unwrap();
+    record(conn, second, &Reading::Down, 90_000).unwrap();
+    for _ in 0..4 {
+        record(conn, first, &Reading::Up, 100_000).unwrap();
+    }
+    assert_eq!(status(conn, first), "held");
+    assert_ne!(case_status(conn, case), CaseStatus::Resolved, "the newer verify failed");
+}
+
+#[test]
+fn a_case_reopened_or_that_let_its_monitor_go_has_no_evidence_from_before() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, verify) = ran(conn);
+    resolve_when_held(conn, verify).unwrap();
+    cases::resolve(conn, case, "codescope:d_1", 20_000).unwrap();
+    cases::reopen(conn, case, "codescope:d_1", 30_000).unwrap();
+    assert_eq!(status(conn, verify), "dropped");
+    assert_eq!(due(conn, 10_000_000).unwrap(), []);
+    assert_eq!(evidence(conn, case).unwrap(), Evidence::None);
+
+    let (case, verify) = ran(conn);
+    for _ in 0..4 {
+        record(conn, verify, &Reading::Up, 70_000).unwrap();
+    }
+    conn.execute("UPDATE case_subjects SET until = 80000 WHERE case_id = ?1", [case]).unwrap();
+    assert_eq!(evidence(conn, case).unwrap(), Evidence::None, "it holds no monitor now");
 }

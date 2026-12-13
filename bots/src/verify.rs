@@ -75,9 +75,7 @@ pub fn schedule(conn: &Connection, run: i64, verify: &Verify, now: Millis) -> Re
         )
         .optional()?;
     let Some(subject) = subject else {
-        let why = format!("the case holds no monitor of {connector} to read");
-        let entry = json!({ "run": run_ref(run), "status": "unverified", "why": why });
-        cases::timeline(conn, case, "verify", entry, now)?;
+        unverifiable(conn, run, &format!("the case holds no monitor of {connector} to read"), now)?;
         return Ok(None);
     };
     let readings = 1 + i64::from(verify.then);
@@ -101,6 +99,15 @@ pub fn schedule(conn: &Connection, run: i64, verify: &Verify, now: Millis) -> Re
         json!({ "verify": verify_ref(id), "run": run_ref(run), "case": case_ref(case) }),
     )?;
     Ok(Some(id))
+}
+
+/// Says on the case of run `run` that the host cannot verify it, and why.
+pub fn unverifiable(conn: &Connection, run: i64, why: &str, now: Millis) -> Result<()> {
+    let case: i64 =
+        conn.query_row("SELECT case_id FROM runs WHERE id = ?1", [run], |row| row.get(0))?;
+    let entry = json!({ "run": run_ref(run), "status": "unverified", "why": why });
+    cases::timeline(conn, case, "verify", entry, now)?;
+    Ok(())
 }
 
 /// A verify with a reading due.
@@ -155,7 +162,9 @@ pub fn record(conn: &Connection, id: i64, reading: &Reading, now: Millis) -> Res
     let Some((run, case, bot, subject, readings, every, taken, resolve)) = row else {
         return Ok(());
     };
-    if cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved) {
+    if cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved)
+        || !holds(conn, case, &subject)?
+    {
         conn.execute(
             "UPDATE verifies SET status = 'dropped', finished_at = ?2 WHERE id = ?1",
             params![id, now],
@@ -203,7 +212,7 @@ pub fn record(conn: &Connection, id: i64, reading: &Reading, now: Millis) -> Res
         "verify.finished",
         json!({ "verify": verify_ref(id), "case": case_ref(case), "status": verdict }),
     )?;
-    if verdict == "held" && resolve {
+    if verdict == "held" && resolve && evidence(conn, case)? == Evidence::Held(id) {
         return cases::resolve(conn, case, &format!("host:verify {}", verify_ref(id)), now);
     }
     let external_id = format!("verify/{}/{verdict}", verify_ref(id));
@@ -222,30 +231,45 @@ pub enum Evidence {
     None,
 }
 
-/// The evidence the newest verify of case `case` gives.
+/// The evidence the newest verify of case `case` gives: none when a later action ran on the
+/// case without one, or the case no longer holds its monitor.
 pub fn evidence(conn: &Connection, case: i64) -> Result<Evidence> {
     let newest = conn
         .query_row(
-            "SELECT id, status, subject, finished_at, next_at, readings, every, taken
+            "SELECT id, status, subject, finished_at, next_at, readings, every, taken, run_id
              FROM verifies WHERE case_id = ?1 ORDER BY id DESC LIMIT 1",
             [case],
             |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<Millis>>(3)?,
-                    row.get::<_, Millis>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, Millis>(6)?,
-                    row.get::<_, String>(7)?,
+                    (
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<Millis>>(3)?,
+                    ),
+                    (
+                        row.get::<_, Millis>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Millis>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ),
                 ))
             },
         )
         .optional()?;
-    let Some((id, status, subject, finished, next, readings, every, taken)) = newest else {
+    let Some(((id, status, subject, finished), (next, readings, every, taken, run))) = newest
+    else {
         return Ok(Evidence::None);
     };
+    let last_run: Option<i64> = conn.query_row(
+        "SELECT MAX(id) FROM runs WHERE case_id = ?1 AND kind = 'action'",
+        [case],
+        |row| row.get(0),
+    )?;
+    if last_run != Some(run) || !holds(conn, case, &subject)? {
+        return Ok(Evidence::None);
+    }
     match status.as_str() {
         "waiting" => {
             let left = readings - serde_json::from_str::<Vec<Value>>(&taken)?.len() as i64;
@@ -265,6 +289,26 @@ pub fn evidence(conn: &Connection, case: i64) -> Result<Evidence> {
     }
 }
 
+fn holds(conn: &Connection, case: i64, subject: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM case_subjects WHERE case_id = ?1 AND subject = ?2
+         AND until IS NULL)",
+        params![case, subject],
+        |row| row.get(0),
+    )?)
+}
+
+/// Stops the verifies of case `case` and voids what they showed: it was resolved and opened
+/// again, so its readings were of another time.
+pub fn void(conn: &Connection, case: i64, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE verifies SET status = 'dropped', finished_at = COALESCE(finished_at, ?2)
+         WHERE case_id = ?1 AND status IN ('waiting', 'held')",
+        params![case, now],
+    )?;
+    Ok(())
+}
+
 /// Has the host close case `case` once verify `id` holds.
 pub fn resolve_when_held(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("UPDATE verifies SET resolve_when_held = 1 WHERE id = ?1", [id])?;
@@ -281,11 +325,11 @@ pub fn reading_of(monitors: &Result<Vec<crate::kuma::Monitor>, String>, subject:
     let Some(monitor) = id.and_then(|id| monitors.iter().find(|m| m.id == id)) else {
         return Reading::Missing;
     };
-    match monitor.status as i64 {
-        0 => Reading::Down,
-        1 => Reading::Up,
-        2 => Reading::Pending,
-        3 => Reading::Maintenance,
+    match monitor.status {
+        0.0 => Reading::Down,
+        1.0 => Reading::Up,
+        2.0 => Reading::Pending,
+        3.0 => Reading::Maintenance,
         other => Reading::Unreadable(format!("Kuma gave monitor_status {other}")),
     }
 }

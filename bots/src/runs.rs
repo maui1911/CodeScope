@@ -605,11 +605,16 @@ pub async fn serve(
                 }
             };
             let id = started.id;
-            // How to verify it, from the catalog it was taken under.
-            let verify = (started.kind == "action")
-                .then(|| started.body["action"].as_str())
-                .flatten()
-                .and_then(|action| state.repo().actions.get(action)?.verify.clone());
+            // How to verify it, from the catalog it was taken under: the host may serve
+            // another by now, and then it cannot say.
+            let repo = state.repo();
+            let verify = match started.body["action"].as_str() {
+                _ if started.kind != "action" => Ok(None),
+                _ if repo.commit.as_deref() != started.body["commits"]["bots"].as_str() => Err(()),
+                Some(action) => Ok(repo.actions.get(action).and_then(|a| a.verify.clone())),
+                None => Ok(None),
+            };
+            drop(repo);
             let mut ran = runner.run(started).await;
             ran.output = redact(&ran.output, &secrets());
             let now = state.now();
@@ -617,8 +622,18 @@ pub async fn serve(
                 finish(tx, id, &ran, now)?;
                 let status: String =
                     tx.query_row("SELECT status FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
-                if let (Some(verify), "done") = (&verify, status.as_str()) {
-                    crate::verify::schedule(tx, id, verify, now)?;
+                match (&verify, status.as_str()) {
+                    (Ok(Some(verify)), "done") => {
+                        crate::verify::schedule(tx, id, verify, now)?;
+                    }
+                    (Err(()), "done") => crate::verify::unverifiable(
+                        tx,
+                        id,
+                        "the bots repo moved on while it ran, so the host cannot say how to \
+                         verify it",
+                        now,
+                    )?,
+                    _ => {}
                 }
                 Ok(())
             });
