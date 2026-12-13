@@ -57,6 +57,7 @@ mod unix {
         mut stopping: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut sessions = tokio::task::JoinSet::new();
+        let ends = stopping.clone();
         let listener = match bind(&socket) {
             Ok(listener) => listener,
             Err(error) => {
@@ -68,7 +69,7 @@ mod unix {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        sessions.spawn(serve_one(host.clone(), stream, stopping.clone()));
+                        sessions.spawn(serve_one(host.clone(), stream, ends.clone()));
                     }
                     Err(error) => eprintln!("codescope-bots: attach: {error}"),
                 },
