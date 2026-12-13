@@ -771,7 +771,17 @@ and how it runs. The effect says how far it reaches:
   connector can see the first try took effect.
 - **Verify after.** The host checks the action held: a monitor stays
   up, a probe answers, a mail left the outbox. The result is evidence on
-  the case. A fix that does not hold wakes the bot with that fact.
+  the case. A fix that does not hold wakes the bot with that fact. For
+  `kuma.monitor.status`, once a run ends `done` the host reads the
+  monitor the case holds (`<connector>:monitor/<id>`) from that
+  connector's `/metrics`, `first_after` the run and `then` more times
+  `every` apart, each reading a `verify` entry on the case. A reading of
+  *down* ends it at once as `failed` and wakes the bot. Readings that
+  are all *up* end it `held`. Any other reading — pending, maintenance,
+  a monitor `/metrics` does not list, or a read that failed — ends it
+  `unverified`: a reading that could not be taken is not an empty one.
+  `held` closes the case if its bot asked to close it, and otherwise
+  wakes the bot; the other two always wake it.
 
 The bot never sees an action's credentials. The deploy key, the SMTP
 password, the ticket API token belong to the host.
@@ -905,7 +915,9 @@ A case is closed by evidence or by you:
 - You resolve it, in CodeScope or on any channel.
 - The bot asks for it with `case_update`, and the host closes the case
   only on evidence that fits it: for an incident, the verify readings
-  after the fix, or readings that show it is well again if nothing was
+  after the fix (the newest verify `held`, and its monitor not down
+  since; while its readings are still to come, the host closes the case
+  when they hold), or readings that show it is well again if nothing was
   done; for a support case, the sent reply or the ticket closed on the
   other side. A chat with nothing to prove closes after a day of quiet.
 - A bot that says *fixed* without that evidence gets an ask to the
