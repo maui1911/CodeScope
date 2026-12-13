@@ -530,6 +530,12 @@ fn prepare(
         .iter()
         .filter_map(|id| Some((id.clone(), repo.reads.get(id)?.display())))
         .collect();
+    let actions: Vec<(String, String)> = bot
+        .config
+        .actions
+        .iter()
+        .filter_map(|id| Some((id.clone(), repo.actions.get(id)?.summary())))
+        .collect();
     let text = instructions::compose(
         &instructions::Wake {
             wake,
@@ -541,6 +547,7 @@ fn prepare(
             reads: &reads,
             reach: &bot.config.reach,
             skills: &skills,
+            actions: &actions,
         },
         facts,
     );

@@ -272,7 +272,11 @@ pub fn asks(conn: &Connection, filter: &AskFilter) -> Result<AskList> {
     )?;
     let mut asks = Vec::new();
     for row in rows {
-        asks.push(ask_view(row?)?);
+        let row = row?;
+        let id = row.0;
+        let mut view = ask_view(row)?;
+        view.proposal = crate::proposals::of_ask(conn, id)?;
+        asks.push(view);
     }
     let next = (asks.len() == filter.limit)
         .then(|| asks.last().map(|a: &AskView| a.id.clone()))
@@ -321,6 +325,7 @@ fn ask_view(row: AskRow) -> Result<AskView> {
         opened_at: rfc3339(opened),
         expires_at: expires.map(rfc3339),
         on_expiry,
+        proposal: None,
     })
 }
 
