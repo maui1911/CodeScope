@@ -252,7 +252,10 @@ header whose authserv-id is your own receiving server's (`authserv_id`
 in `connectors.json`). That server adds it, and removes copies with its
 own ID that a sender brought (RFC 8601 §5; check that yours does). A mail
 counts as the owner's only when that header shows `dmarc=pass`, or a
-DKIM pass whose `header.d` is the domain of the From address. SPF alone
+DKIM pass whose `header.d` is the domain of the From address; a DMARC
+result counts only when its `header.from` names that domain, and a mail
+with two From headers, or two addresses in one, has no From the host can
+tie a result to, so nothing in it counts. SPF alone
 does not count: it vouches for the envelope sender, not for the From
 address. Every other mail is from an outsider, even one from the owner's
 address.

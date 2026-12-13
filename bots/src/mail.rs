@@ -61,7 +61,16 @@ pub fn parse(raw: &[u8], authserv_id: &str) -> Option<Mail> {
         .and_then(|from| from.first())
         .and_then(|address| address.address())
         .map(str::to_ascii_lowercase);
+    // The server's results are about the one From it judged. With two From headers, or two
+    // addresses in one, the host cannot tell which, so nothing vouches for either.
+    let from_headers = message
+        .headers_raw()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("From"))
+        .count();
+    let addresses = message.from().map_or(0, |from| from.clone().into_list().len());
+    let single = from_headers == 1 && addresses == 1;
     let domain = from.as_deref().and_then(|from| from.rsplit_once('@')).map(|(_, d)| d);
+    let domain = domain.filter(|_| single);
     let results = message
         .headers_raw()
         .filter(|(name, _)| name.eq_ignore_ascii_case("Authentication-Results"))
@@ -150,9 +159,10 @@ pub fn authentication<'a>(
             let outcome = outcome.to_ascii_lowercase();
             match method.to_ascii_lowercase().as_str() {
                 "dmarc" => {
-                    // A result for another domain than the From's is no result for this mail.
+                    // A result that names another domain than the From's, or none, is no
+                    // result for this mail.
                     let about = property("header.from");
-                    if about.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(domain)) {
+                    if about.is_some_and(|d| d.eq_ignore_ascii_case(domain)) {
                         auth.dmarc = Some(outcome);
                     }
                 }
@@ -328,6 +338,22 @@ mod tests {
             "Authentication-Results: (mx.example.com) mx.evil.example; dmarc=pass\r\n{from_me}"
         );
         assert_eq!(origin_of(&mail(&hidden, "x")), Origin::Outsider);
+    }
+
+    #[test]
+    fn a_pass_counts_only_for_one_from_address_the_result_names() {
+        let passed = "Authentication-Results: mx.example.com; dmarc=pass header.from=example.com";
+        // The server judged one From; the host must not read another.
+        let two_headers = format!("{passed}\r\nFrom: a@evil.example\r\nFrom: me@example.com");
+        assert_eq!(origin_of(&mail(&two_headers, "x")), Origin::Outsider);
+        let two_addresses = format!("{passed}\r\nFrom: me@example.com, a@evil.example");
+        assert_eq!(origin_of(&mail(&two_addresses, "x")), Origin::Outsider);
+        // A DMARC result that names no domain is no result for this From.
+        let unnamed = "Authentication-Results: mx.example.com; dmarc=pass\r\nFrom: me@example.com";
+        assert_eq!(origin_of(&mail(unnamed, "x")), Origin::Outsider);
+        // One From, one address, named: the owner.
+        let one = format!("{passed}\r\nFrom: me@example.com");
+        assert_eq!(origin_of(&mail(&one, "x")), Origin::Owner);
     }
 
     #[test]
