@@ -443,6 +443,135 @@ pub struct ErrorBody {
     pub message: String,
 }
 
+/// `GET /v1/bots/{bot}/memory`: a bot's memory files at the bots repo's `HEAD`, and the changes
+/// held for the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryView {
+    /// `MEMORY.md` first, then the topics of `memory/` in name order.
+    pub files: Vec<MemoryFile>,
+    /// The changes waiting for the owner, oldest first.
+    pub pending: Vec<PendingChange>,
+}
+
+/// One memory file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFile {
+    /// `MEMORY.md` or `memory/<topic>.md`, in the bot's folder.
+    pub file: String,
+    /// Its facts, in file order.
+    pub facts: Vec<MemoryFact>,
+    /// How many lines it has, of the most it may hold.
+    pub lines: usize,
+}
+
+/// One fact of a memory file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFact {
+    /// What it says.
+    pub text: String,
+    /// The day it was remembered, `2026-12-11`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// `owner`, or the case that taught it, `c_41`; absent on a bare line the owner wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// A change of memory a wake on a tainted case left for the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingChange {
+    /// `m_3`.
+    pub id: String,
+    /// `remember` or `forget`.
+    pub change: String,
+    /// The file it goes to.
+    pub file: String,
+    /// The fact.
+    pub fact: String,
+    /// The case that taught it.
+    pub case: String,
+    /// The wake that made it.
+    pub wake: String,
+    /// RFC 3339, UTC.
+    pub at: String,
+}
+
+/// `GET /v1/bots/{bot}/memory/history`: the commits that changed a bot's memory, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHistory {
+    /// At most 50.
+    pub commits: Vec<MemoryCommit>,
+}
+
+/// One commit of a bot's memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCommit {
+    /// Its full id.
+    pub commit: String,
+    /// RFC 3339, UTC.
+    pub at: String,
+    /// Its author: the bot's name, `Owner`, or whoever committed it to the bots repo.
+    pub author: String,
+    /// Its message's first line.
+    pub subject: String,
+    /// The case that taught it, for a bot's commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<String>,
+    /// The wake that made it, for a bot's commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+    /// The device that accepted or reverted it, `codescope:d_1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The commit it reverts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverts: Option<String>,
+    /// The commit that reverted it, among those listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_by: Option<String>,
+    /// Its lines added (`+`) and removed (`-`), in its memory files.
+    pub diff: Vec<String>,
+}
+
+/// `POST /v1/bots/{bot}/memory/revert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevertRequest {
+    /// The commit to revert, as the history lists it.
+    pub commit: String,
+}
+
+/// `POST /v1/bots/{bot}/memory/accept` and `/reject`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingRequest {
+    /// The changes, `m_3`.
+    pub pending: Vec<String>,
+}
+
+/// What became of each change an accept or reject named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingResults {
+    /// In the order asked.
+    pub results: Vec<PendingResult>,
+}
+
+/// What became of one change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingResult {
+    /// `m_3`.
+    pub id: String,
+    /// `committed`, `unchanged`, `rejected`, `refused` (it stays pending, with `why`) or
+    /// `gone` (no change of this bot waits under that id).
+    pub outcome: String,
+    /// The commit, for `committed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Why, for `refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

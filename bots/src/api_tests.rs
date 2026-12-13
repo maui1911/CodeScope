@@ -1362,3 +1362,78 @@ async fn an_edit_is_a_new_proposal_and_only_its_hash_approves() {
     let (status, body) = api.post(&path, &approve, edit("api")).await;
     assert_eq!(status, StatusCode::CONFLICT, "the ask is answered: {body}");
 }
+
+#[tokio::test]
+async fn the_owner_reads_a_bots_memory_accepts_what_waits_and_reverts_a_commit() {
+    let api = Api::new();
+    let repo_dir = api.dir.path().join("repo");
+    let memory = "# Sentinel\n\n- api runs on web-1 · 2026-11-02 · from: owner\n";
+    std::fs::write(repo_dir.join("bots/sentinel/MEMORY.md"), memory).unwrap();
+    let git = crate::git::tests::commit_all(&repo_dir);
+    let root = git.head().unwrap();
+    let reader = api.token("read,chat").await;
+    let approver = api.token("read,chat,approve").await;
+    let (case, wake) = api.chat(&reader, "remember the portal").await;
+    let (case, wake) = (parse_ref("c", &case).unwrap(), parse_ref("w", &wake).unwrap());
+    let held = api
+        .state
+        .db
+        .write(move |tx| {
+            let by = crate::memory::Writer {
+                bot: "sentinel", name: "Sentinel", case, wake, tainted: true, call: None,
+                owner: None,
+            };
+            let git = crate::git::Git::new(&repo_dir);
+            crate::memory::remember(tx, &git, &by, None, "the portal is slow on Mondays", 1)
+        })
+        .await
+        .unwrap();
+    let crate::memory::Outcome::Held(held) = held else { panic!("{held:?}") };
+    let held = crate::memory::pending_ref(held);
+
+    let (status, view) = api.get("/v1/bots/sentinel/memory", &reader).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["files"][0]["file"], "MEMORY.md");
+    assert_eq!(view["files"][0]["facts"][0]["text"], "api runs on web-1");
+    assert_eq!(view["pending"][0]["id"], held.as_str());
+    let (status, _) = api.get("/v1/bots/nobody/memory", &reader).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let accept = json!({ "pending": [held] });
+    let (status, _) = api.post("/v1/bots/sentinel/memory/accept", &reader, accept.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "accepting needs approve");
+    let (status, _) =
+        api.post("/v1/bots/sentinel/memory/accept", &approver, json!({ "pending": [] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = api.post("/v1/bots/sentinel/memory/accept", &approver, accept).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["outcome"], "committed", "{body}");
+    let accepted = body["results"][0]["commit"].as_str().unwrap().to_string();
+
+    let (status, history) = api.get("/v1/bots/sentinel/memory/history", &reader).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let newest = &history["commits"][0];
+    assert_eq!(newest["commit"], accepted.as_str());
+    assert!(newest["by"].as_str().unwrap().starts_with("codescope:d_"), "{newest}");
+    assert_eq!(history["commits"][1]["commit"], root.as_str());
+
+    let revert = |commit: &str| json!({ "commit": commit });
+    let path = "/v1/bots/sentinel/memory/revert";
+    let (status, _) = api.post(path, &reader, revert(&accepted)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "reverting needs approve");
+    let (status, body) = api.post(path, &approver, revert(&accepted)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["commit"].is_string(), "{body}");
+    let (status, body) = api.post(path, &approver, revert(&accepted)).await;
+    assert_eq!((status, &body["commit"]), (StatusCode::OK, &Value::Null), "undone already");
+    let (status, body) = api.post(path, &approver, revert(&root)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_memory");
+    let (status, _) = api.post(path, &approver, revert("0123456789abcdef")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, view) = api.get("/v1/bots/sentinel/memory", &reader).await;
+    assert_eq!(view["pending"], json!([]));
+    let facts = view["files"][0]["facts"].as_array().unwrap().len();
+    assert_eq!(facts, 1, "the accepted fact is reverted: {view}");
+}
