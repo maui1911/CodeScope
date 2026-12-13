@@ -1,0 +1,146 @@
+use super::*;
+
+use crate::cases::Answer;
+use crate::store::Store;
+use crate::tools::tests::case_and_wake;
+
+fn body(commit: &str) -> Value {
+    json!({ "action": "docker.restart", "input": { "host": "web-1", "container": "api" },
+            "host": "web-1", "argv": ["docker", "restart", "api"],
+            "commits": { "bots": commit } })
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn status(conn: &Connection, run: i64) -> String {
+    conn.query_row("SELECT status FROM runs WHERE id = ?1", [run], |row| row.get(0))
+        .unwrap()
+}
+
+fn timeline(conn: &Connection, case: i64) -> Vec<Value> {
+    let mut stmt = conn
+        .prepare("SELECT data FROM timeline WHERE case_id = ?1 AND kind = 'action' ORDER BY id")
+        .unwrap();
+    let rows = stmt.query_map([case], |row| row.get::<_, String>(0)).unwrap();
+    rows.map(|data| serde_json::from_str(&data.unwrap()).unwrap()).collect()
+}
+
+const QUEUED_WAKES: &str = "SELECT COUNT(*) FROM wakes WHERE status = 'queued'";
+const CASE_EVENTS: &str = "SELECT COUNT(*) FROM case_events";
+
+#[test]
+fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, wake) = case_and_wake(conn);
+    let run = queue(conn, case, "sentinel", Some(wake), None, &body("c1"), "ssh-exec", false, 2_000)
+        .unwrap();
+    assert_eq!(status(conn, run), "queued");
+
+    let started = take(conn, Some("c1"), 3_000).unwrap().unwrap();
+    assert_eq!((started.id, started.case, started.runner.as_str()), (run, case, "ssh-exec"));
+    assert_eq!(started.body["argv"], json!(["docker", "restart", "api"]));
+    assert_eq!(status(conn, run), "running", "the intent is on record before the runner starts");
+    assert_eq!(take(conn, Some("c1"), 3_000).unwrap(), None, "a running run is not taken twice");
+
+    let ran = Ran { exit_code: Some(0), output: "api\n".into(), error: None };
+    finish(conn, run, &ran, 4_000).unwrap();
+    assert_eq!(status(conn, run), "done");
+    let entries = timeline(conn, case);
+    let states: Vec<&str> = entries.iter().map(|e| e["status"].as_str().unwrap()).collect();
+    assert_eq!(states, ["queued", "running", "done"]);
+    assert_eq!(entries[2]["output"], json!("api\n"));
+    assert_eq!(entries[2]["host"], json!("web-1"));
+    assert_eq!(count(conn, QUEUED_WAKES), 1, "the result wakes the bot");
+    let event: String = conn
+        .query_row("SELECT kind FROM events ORDER BY id DESC LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(event, "action.finished");
+
+    let failing = queue(conn, case, "sentinel", None, None, &body("c1"), "ssh-exec", false, 5_000)
+        .unwrap();
+    take(conn, Some("c1"), 5_000).unwrap();
+    let ran = Ran { exit_code: Some(1), output: "no such container\n".into(), error: None };
+    finish(conn, failing, &ran, 6_000).unwrap();
+    assert_eq!(status(conn, failing), "failed");
+}
+
+#[test]
+fn a_run_queued_under_another_commit_of_the_bots_repo_does_not_start() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, _) = case_and_wake(conn);
+    let stale = queue(conn, case, "sentinel", None, None, &body("old"), "ssh-exec", false, 2_000)
+        .unwrap();
+    let fresh = queue(conn, case, "sentinel", None, None, &body("new"), "ssh-exec", false, 2_000)
+        .unwrap();
+    let started = take(conn, Some("new"), 3_000).unwrap().unwrap();
+    assert_eq!(started.id, fresh);
+    assert_eq!(status(conn, stale), "stale");
+    let entry = &timeline(conn, case)[2];
+    assert_eq!(entry["status"], json!("stale"));
+    assert!(entry["error"].as_str().unwrap().contains("moved on from old to new"), "{entry}");
+    assert_eq!(count(conn, QUEUED_WAKES), 1, "the bot hears it did not run");
+}
+
+#[test]
+fn after_a_restart_an_idempotent_run_starts_again_and_any_other_asks_the_owner() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, _) = case_and_wake(conn);
+    let again = queue(conn, case, "sentinel", None, None, &body("c1"), "ssh-exec", true, 2_000)
+        .unwrap();
+    take(conn, Some("c1"), 3_000).unwrap();
+    assert_eq!(recover(conn, 4_000).unwrap(), [again]);
+    assert_eq!(status(conn, again), "queued");
+    for at in [5_000, 6_000] {
+        take(conn, Some("c1"), at).unwrap();
+        recover(conn, at).unwrap();
+    }
+    assert_eq!(status(conn, again), "unknown", "three tries, then the owner");
+
+    let once = queue(conn, case, "sentinel", None, None, &body("c1"), "ssh-exec", false, 7_000)
+        .unwrap();
+    take(conn, Some("c1"), 7_000).unwrap();
+    assert_eq!(recover(conn, 8_000).unwrap(), Vec::<i64>::new());
+    assert_eq!(status(conn, once), "unknown");
+    let entry = timeline(conn, case).pop().unwrap();
+    assert!(entry["error"].as_str().unwrap().contains("might do it twice"), "{entry}");
+
+    let ask = cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome)
+        .unwrap()
+        .expect("the host asks the owner");
+    let question: String = conn
+        .query_row("SELECT question FROM asks WHERE id = ?1", [ask], |row| row.get(0))
+        .unwrap();
+    assert!(question.contains("docker restart api"), "{question}");
+    assert_eq!(count(conn, "SELECT COUNT(*) FROM asks WHERE status = 'open'"), 1, "one ask");
+    let before = count(conn, CASE_EVENTS);
+    cases::answer_ask(conn, ask, &Answer::Option("B".into()), "codescope:d_1", 9_000).unwrap();
+    assert_eq!(count(conn, CASE_EVENTS), before + 1, "the answer goes to the bot");
+    assert_eq!(count(conn, QUEUED_WAKES), 1, "in the wake already waiting");
+}
+
+#[test]
+fn an_action_goes_to_bot_actor_as_its_id_with_only_known_hosts_and_no_agent() {
+    let args = ssh_args(
+        std::path::Path::new("/etc/codescope-bots/secrets/bot-actor-key"),
+        std::path::Path::new("/etc/codescope-bots/known_hosts"),
+        "web-1",
+        "docker.restart",
+    );
+    let line = args.join(" ");
+    for part in [
+        "-i /etc/codescope-bots/secrets/bot-actor-key",
+        "-o BatchMode=yes",
+        "-o StrictHostKeyChecking=yes",
+        "-o UserKnownHostsFile=/etc/codescope-bots/known_hosts",
+        "-o ForwardAgent=no",
+        "-l bot-actor -- web-1 docker.restart",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+    assert!(line.ends_with("-- web-1 docker.restart"), "the input goes on stdin: {line}");
+}

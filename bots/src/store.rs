@@ -211,6 +211,28 @@ CREATE TABLE approvals (
     at          INTEGER NOT NULL
 );
 "#,
+    r#"
+CREATE TABLE runs (
+    id          INTEGER PRIMARY KEY,
+    case_id     INTEGER NOT NULL REFERENCES cases (id),
+    bot         TEXT NOT NULL,
+    wake_id     INTEGER REFERENCES wakes (id),
+    proposal_id INTEGER REFERENCES proposals (id),
+    action      TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    runner      TEXT NOT NULL,
+    idempotent  INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    queued_at   INTEGER NOT NULL,
+    started_at  INTEGER,
+    finished_at INTEGER,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    exit_code   INTEGER,
+    output      TEXT,
+    error       TEXT
+);
+CREATE INDEX runs_by_status ON runs (status, id);
+"#,
 ];
 
 /// The host's open database.

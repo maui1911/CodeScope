@@ -1033,7 +1033,10 @@ async fn an_option_with_a_proposal_is_approved_only_with_the_scope_and_the_hash_
     let (status, _) = api.post(&path, &approve, json!({ "option": "A", "hash": hash })).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let answered = api.ask_status(&chat, &case, "answered").await;
-    assert_eq!(answered["answer"], json!({ "option": "A", "approved": "p_1" }));
+    assert_eq!(
+        answered["answer"],
+        json!({ "option": "A", "approved": "p_1", "run": "r_1" })
+    );
     assert_eq!(answered["proposal"]["status"], json!("approved"));
     let approval = api
         .state
@@ -1085,4 +1088,95 @@ async fn a_late_or_irreversible_approval_runs_nothing_and_another_option_closes_
         .await
         .unwrap();
     assert_eq!(approvals, 0);
+}
+
+/// A runner that says what it would have restarted, and prints a secret of the host's and a line
+/// shaped like a key.
+struct Fake;
+
+impl crate::runs::Runner for Fake {
+    fn run(
+        &self,
+        started: crate::runs::Started,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::runs::Ran> + Send>> {
+        Box::pin(async move {
+            crate::runs::Ran {
+                exit_code: Some(0),
+                output: format!(
+                    "restarted {} with s3cr3t-value\napi_key=Zx81kLq0Pz93mWv7Tt5Rb2Yc\n",
+                    started.body["input"]["container"].as_str().unwrap_or_default()
+                ),
+                error: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_approved_proposal_runs_once_and_its_output_keeps_no_secret() {
+    let api = Api::new();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    let (ask_id, now) = (parse_ref("a", &ask).unwrap(), api.state.now());
+    let commit = api.state.repo().commit.clone();
+    let hash = api
+        .state
+        .db
+        .write(move |tx| {
+            let action = crate::proposals::tests::restart("change");
+            let input = json!({ "host": "web-1", "container": "api" });
+            let resolved = action.resolve(&input).unwrap();
+            let draft = crate::proposals::draft(&action, &resolved, "A", commit.as_deref(), now);
+            crate::proposals::insert(tx, ask_id, &action.id, &draft, now)?;
+            Ok(draft.hash)
+        })
+        .await
+        .unwrap();
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, _) = api.post(&path, &approve, json!({ "option": "A", "hash": hash })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let answered = api.ask_status(&approve, &case, "answered").await;
+    assert_eq!(answered["answer"]["run"], json!("r_1"));
+
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let serving = tokio::spawn(crate::runs::serve(
+        api.state.clone(),
+        Arc::new(Fake),
+        || vec!["s3cr3t-value".to_string()],
+        stopping,
+        Duration::from_millis(10),
+    ));
+    let read = |state: AppState| async move {
+        state
+            .db
+            .read(|conn| {
+                Ok(conn.query_row("SELECT status, output FROM runs", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?)
+            })
+            .await
+            .unwrap()
+    };
+    let mut ran = read(api.state.clone()).await;
+    for _ in 0..200 {
+        if ran.0 == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        ran = read(api.state.clone()).await;
+    }
+    let _ = stop.send(true);
+    serving.await.unwrap();
+    assert_eq!(ran.0, "done");
+    let output = ran.1.unwrap();
+    assert!(output.starts_with("restarted api with [secret]\n"), "{output}");
+    assert!(!output.contains("s3cr3t-value") && !output.contains("Zx81kLq0"), "{output}");
+    let runs = api
+        .state
+        .db
+        .read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0))?))
+        .await
+        .unwrap();
+    assert_eq!(runs, 1, "one approval, one run");
 }

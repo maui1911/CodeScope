@@ -142,6 +142,16 @@ pub enum Runner {
     },
 }
 
+impl Runner {
+    /// Its `kind` in `actions.json`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Runner::SshExec { .. } => "ssh-exec",
+            Runner::Ansible { .. } => "ansible",
+        }
+    }
+}
+
 /// When and how the host checks that an action held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verify {

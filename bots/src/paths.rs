@@ -12,6 +12,9 @@ pub const DEPLOY_KEY: &str = "bots-repo-key";
 /// The secret store's file of the servers' `bot-reader` key.
 pub const READER_KEY: &str = "bot-reader-key";
 
+/// The secret that holds the private key of the servers' `bot-actor` account.
+pub const ACTOR_KEY: &str = "bot-actor-key";
+
 /// One resolved set of the host's folders, decided once at start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPaths {
@@ -136,6 +139,12 @@ impl HostPaths {
     /// The private key of the servers' `bot-reader` account, a secret like the others.
     pub fn reader_key_file(&self) -> PathBuf {
         self.secrets_dir().join(READER_KEY)
+    }
+
+    /// The private key of the servers' `bot-actor` account, which runs `ssh-exec` actions; a
+    /// secret like the others, and never in a wake.
+    pub fn actor_key_file(&self) -> PathBuf {
+        self.secrets_dir().join(ACTOR_KEY)
     }
 
     /// The host keys of the servers bots may read, as `ssh` takes them.

@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ const RECHECK: Duration = Duration::from_secs(60);
 const EXPIRY_TICK: Duration = Duration::from_secs(15);
 const LOG_TICK: Duration = Duration::from_secs(1);
 const CLOSING: Duration = Duration::from_secs(2);
+const RUNS_TICK: Duration = Duration::from_secs(2);
 
 /// Reads the bots repo at `HEAD`, picks up the wakes a stop interrupted, runs wakes, syncs the
 /// bots repo, and serves the API on loopback until Ctrl-C or SIGTERM, which stops the running
@@ -72,6 +73,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             if let Some((head, why)) = &noted {
                 sync::refuse(tx, head, &commit, why, now)?;
             }
+            crate::runs::recover(tx, now)?;
             wakes::recover(tx, now)
         })
         .await?;
@@ -100,9 +102,29 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
     let (stop_syncing, syncing) = tokio::sync::watch::channel(false);
+    let syncing_stop = syncing.clone();
     let refused = refused.map(|(commit, _)| commit);
     let sync = tokio::spawn(sync::run(state.clone(), places, refused, syncing));
     let wakes = start_wakes(paths, &state);
+    let runner = Arc::new(crate::runs::Ssh {
+        key: paths.actor_key_file(),
+        known_hosts: paths.known_hosts_file(),
+    });
+    let secrets_dir = paths.secrets_dir();
+    let read_secrets = move || {
+        let places = Places {
+            key: PathBuf::new(),
+            secrets: secrets_dir.clone(),
+        };
+        places.secrets().unwrap_or_default()
+    };
+    let runs = tokio::spawn(crate::runs::serve(
+        state.clone(),
+        runner,
+        read_secrets,
+        syncing_stop.clone(),
+        RUNS_TICK,
+    ));
     eprintln!(
         "codescope-bots: {name} serves on http://{address}; {} interrupted wakes queued again",
         recovered.len()
@@ -118,6 +140,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     wakes.stop().await;
     let _ = stop_syncing.send(true);
     let _ = tokio::time::timeout(CLOSING, sync).await;
+    let _ = tokio::time::timeout(CLOSING, runs).await;
     let deadline = tokio::time::Instant::now() + CLOSING;
     while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;

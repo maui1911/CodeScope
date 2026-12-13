@@ -358,6 +358,8 @@ pub enum HostPurpose {
     /// Syncing the bots repo stopped at a commit it cannot put on the remote's; option B drops
     /// the clone's own commits, any other syncs again. The sync reads the answer itself.
     SyncStopped,
+    /// A run started and the host stopped before its result; any answer wakes the bot with it.
+    UnknownOutcome,
 }
 
 impl HostPurpose {
@@ -366,13 +368,16 @@ impl HostPurpose {
             HostPurpose::RetryWake { .. } => "retry_wake",
             HostPurpose::ConfirmResolved => "confirm_resolved",
             HostPurpose::SyncStopped => "sync_stopped",
+            HostPurpose::UnknownOutcome => "unknown_outcome",
         }
     }
 
     fn wake(self) -> Option<i64> {
         match self {
             HostPurpose::RetryWake { wake } => Some(wake),
-            HostPurpose::ConfirmResolved | HostPurpose::SyncStopped => None,
+            HostPurpose::ConfirmResolved
+            | HostPurpose::SyncStopped
+            | HostPurpose::UnknownOutcome => None,
         }
     }
 
@@ -381,6 +386,7 @@ impl HostPurpose {
             ("retry_wake", Some(wake)) => Some(HostPurpose::RetryWake { wake }),
             ("confirm_resolved", None) => Some(HostPurpose::ConfirmResolved),
             ("sync_stopped", None) => Some(HostPurpose::SyncStopped),
+            ("unknown_outcome", None) => Some(HostPurpose::UnknownOutcome),
             _ => None,
         }
     }
@@ -842,6 +848,7 @@ fn follow_answer(
             true
         }
         Some(HostPurpose::SyncStopped) => return Ok(()),
+        Some(HostPurpose::UnknownOutcome) => true,
     };
     if !wakes_the_bot {
         return wakes::queue_left_over(conn, case.id, &case.bot, now);
