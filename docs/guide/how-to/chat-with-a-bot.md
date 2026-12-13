@@ -8,8 +8,8 @@ workspace* goes back to your tabs. The words *bot*, *case* and *ask* are those o
 while the host's stream is live.
 
 The header shows the bot's name, what it is for, and whether it is *quiet*, *working*, *paused* or
-*needs you*. Two tabs follow: **Chat** and **Cases**, with the count of its cases that aren't
-resolved.
+*needs you*. Three tabs follow: **Chat**, **Cases**, with the count of its cases that aren't
+resolved, and **Memory**, with the count of the changes to its memory that wait for you.
 
 ## Chat
 
@@ -47,6 +47,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | A run | One line while it is queued and runs, *r_3 · docker.restart on web-1: running*; then a card with *DONE*, *FAILED*, *STALE* or *UNKNOWN*, the command, its exit code and the first 40 lines of its output, secrets hidden by the host. *STALE*: the bots repo or the playbook's repository moved on since you approved it, so it did not run. *UNKNOWN* (red): the host stopped, or the run ran out of time, between starting it and hearing back, so nobody knows whether it changed anything; the host asks you what to do. A playbook's check reads *r_5 checks ansible.site from infra*. |
 | A verify | One line each: the watch the host keeps after a run, *v_1 watches kuma:monitor/12 after r_3: 3 readings*, each reading (*up* green, *down* red), and the verdict: *held* (green), *failed* (red) or *unverified*. |
 | An approval, an edit | *You approved p_2*, or *You on telegram approved p_4* for one from another channel; *You edited p_1; p_2 takes its place*. |
+| A memory change you settled | *You accepted m_3, to remember "…"* (green), or *You rejected m_4, to forget "…"*, on the case that taught it; see [Memory](#memory). |
 | An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,
@@ -54,3 +55,31 @@ a question at 600. A long timeline shows its last 200 entries.
 
 A pairing without `chat` can only read: the box says so, an ask's buttons are dimmed, and *Resolve
 myself* doesn't show. Pair again with `--scopes read,chat` to write.
+
+## Memory
+
+*Memory* shows what the bot remembers, as the bots repo holds it now, and how it got there. See
+[the bots design](../../bots/README.md#57-memory) for the rules the host keeps.
+
+On the left, each memory file: `MEMORY.md` first, with how many of the 200 lines a wake loads it
+uses, then its topic files. Each fact shows the day it was remembered and whose it is: *yours* for
+a line you wrote, *from c_41* for one a case taught. *RETIRED* is `memory/archive.md`, where a
+tidy-up moves facts that no longer hold.
+
+**WAITING FOR YOU** lists what a bot remembered or forgot on a case with outside text, such as a
+customer's mail: *Remember: …* or *Forget: …*, with its id (*m_3*), its file, the case and how long
+ago. None of it counts until you accept it. *Accept* commits it as the bot's, noting your device;
+*Reject* drops it. *Accept all* and *Reject all* settle every one. A green line says what landed; a
+change memory refuses now, such as a fact to forget that is gone already, stays waiting, and a red
+line says why.
+
+On the right, **HISTORY** lists the newest 50 commits that changed the bot's memory: what each did,
+who made it, the case, the device that accepted or undid it, how long ago, and its first lines
+added (green) and removed (red). *Undo* reverts one commit, as a commit of yours: the lines it
+added go and the lines it dropped come back. An undone commit is dimmed, with *undone by …*; an
+undo can itself be undone. The host refuses an undo when a later commit changed a line the commit
+added, as an edit of yours in the bots repo, so that undoing it doesn't undo that too; revert it
+in git instead.
+
+Accepting, rejecting and undoing need a pairing with `approve`; without it the tab only reads, and
+says so.

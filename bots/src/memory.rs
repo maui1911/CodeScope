@@ -12,6 +12,9 @@ use crate::store::{self, case_ref, wake_ref};
 use crate::time::{self, Millis};
 use crate::{wire, written};
 
+pub mod owner;
+pub mod tidy;
+
 /// The longest fact, in characters.
 pub const FACT_MAX: usize = 300;
 
@@ -40,6 +43,8 @@ pub struct Writer<'a> {
     pub tainted: bool,
     /// The host-tool call, when it has an id.
     pub call: Option<&'a str>,
+    /// The owner's device that accepted a held change, `codescope:d_1`, when one did.
+    pub owner: Option<&'a str>,
 }
 
 /// What a change of memory came to.
@@ -354,6 +359,9 @@ fn commit(git: &Git, by: &Writer, edit: &Edit, now: Millis) -> Result<String> {
         message.push_str(&line);
         message.push('\n');
     }
+    if let Some(owner) = by.owner {
+        message.push_str(&format!("Accepted-By: {owner}\n"));
+    }
     let shown: String = by
         .name
         .chars()
@@ -450,6 +458,7 @@ mod tests {
                 wake: self.wake,
                 tainted,
                 call: Some(call),
+                owner: None,
             }
         }
 

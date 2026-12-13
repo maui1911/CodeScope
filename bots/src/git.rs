@@ -120,6 +120,22 @@ impl Git {
             .map(Some)
     }
 
+    /// The files under `folder` in `commit`, every folder down, as paths from the repo's root.
+    pub fn files(&self, commit: &str, folder: &str) -> Result<Vec<String>> {
+        let listed =
+            self.output(&["ls-tree", "-r", "-z", "--name-only", commit, "--", folder], None, &[])?;
+        Ok(names(&listed))
+    }
+
+    /// The newest `limit` commits up to `to` that change any of `paths`, newest first.
+    pub fn log(&self, to: &str, paths: &[&str], limit: usize) -> Result<Vec<String>> {
+        let limit = limit.to_string();
+        let mut args = vec!["log", "-n", &limit, "--format=%H", to, "--"];
+        args.extend(paths);
+        let listed = self.run(&args, None, &[])?;
+        Ok(listed.lines().map(str::to_string).collect())
+    }
+
     /// Writes the files of `folder` at `commit`, or all of them for `""`, under `dest`, a folder
     /// that is not there yet, and returns how many. Links and submodules stay out: a link could
     /// point anywhere on the host.
@@ -663,6 +679,25 @@ pub(crate) mod tests {
         ("GIT_COMMITTER_NAME", "owner"),
         ("GIT_COMMITTER_EMAIL", "owner@example.invalid"),
     ];
+
+    #[test]
+    fn files_and_log_list_what_a_folder_holds_and_who_changed_it() {
+        let (_dir, git) = clone_with(&[
+            ("bots/sentinel/MEMORY.md", "- a\n"),
+            ("bots/sentinel/memory/api.md", "- b\n"),
+            ("bots/other/MEMORY.md", "- c\n"),
+        ]);
+        let first = git.head().unwrap();
+        let mut listed = git.files(&first, "bots/sentinel/memory").unwrap();
+        listed.sort();
+        assert_eq!(listed, ["bots/sentinel/memory/api.md"]);
+        assert!(git.files(&first, "bots/none").unwrap().is_empty());
+        let second = git.commit(&change(&first, "- a\n- d\n", "two")).unwrap();
+        let paths = ["bots/sentinel/MEMORY.md", "bots/sentinel/memory"];
+        assert_eq!(git.log(&second, &paths, 10).unwrap(), [second.clone(), first.clone()]);
+        assert_eq!(git.log(&second, &paths, 1).unwrap(), [second]);
+        assert_eq!(git.log(&first, &["bots/none"], 10).unwrap(), Vec::<String>::new());
+    }
 
     /// A clone with one commit by the owner holding `files`.
     pub(crate) fn clone_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Git) {

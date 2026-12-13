@@ -129,6 +129,8 @@ enum News {
     Changed,
     /// Something new on a case's timeline, which only a bot's page shows.
     Timeline,
+    /// A bot's memory changed, or a change of it waits: the Memory tab and its count.
+    Memory,
     Down(HostError),
 }
 
@@ -167,6 +169,15 @@ fn clip_lists(lists: &mut HostLists) {
     for connector in &mut lists.connectors {
         cut(&mut connector.name, 60);
         connector.problems.values_mut().for_each(|why| cut(why, 200));
+    }
+}
+
+/// What an event of `kind` changes that only a bot's page shows: a timeline, or a memory.
+fn page_news(kind: &str) -> Option<News> {
+    match kind {
+        "timeline.appended" => Some(News::Timeline),
+        _ if kind.starts_with("memory.") => Some(News::Memory),
+        _ => None,
     }
 }
 
@@ -209,7 +220,7 @@ fn follow_stream<S>(
                             let news = if touches_lists(&change.kind) {
                                 Some(News::Changed)
                             } else {
-                                (change.kind == "timeline.appended").then_some(News::Timeline)
+                                page_news(&change.kind)
                             };
                             if news.is_some_and(|news| !tell(news)) {
                                 return;
@@ -449,6 +460,13 @@ impl AppShell {
             News::Timeline => {
                 if self.bot_page_on(heard.follow) {
                     self.read_bot_page(cx);
+                }
+                return;
+            }
+            // Read whichever tab is open: the Memory tab's label counts what waits.
+            News::Memory => {
+                if self.bot_page_on(heard.follow) {
+                    self.read_bot_memory(cx);
                 }
                 return;
             }
@@ -759,6 +777,11 @@ mod tests {
         ] {
             assert!(!touches_lists(kind), "{kind}");
         }
+        assert_eq!(page_news("timeline.appended"), Some(News::Timeline));
+        for kind in ["memory.changed", "memory.reverted", "memory.rejected"] {
+            assert_eq!(page_news(kind), Some(News::Memory), "{kind}");
+        }
+        assert_eq!(page_news("wake.delta"), None);
     }
 
     #[test]
@@ -771,6 +794,7 @@ mod tests {
                 Ok(change("wake.delta")),
                 Ok(change("ask.opened")),
                 Ok(change("timeline.appended")),
+                Ok(change("memory.changed")),
                 Err(unreachable("closed")),
             ]),
             Ok(vec![Err(HostError::SignedOut)]),
@@ -783,6 +807,7 @@ mod tests {
                 News::Changed,
                 News::Changed,
                 News::Timeline,
+                News::Memory,
                 News::Down(unreachable("closed")),
                 News::Live,
                 News::Down(HostError::SignedOut),

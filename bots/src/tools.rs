@@ -1007,6 +1007,7 @@ fn change_memory(
         wake: caller.wake,
         tainted: case.tainted,
         call,
+        owner: None,
     };
     let git = Git::new(&repo.root);
     let topic = args.topic.as_deref();

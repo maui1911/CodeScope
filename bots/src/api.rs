@@ -13,6 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use codescope_bots_proto::api::{
+    MemoryHistory, MemoryView, PendingRequest, PendingResults, RevertRequest,
     AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
     ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted,
     Scope, WakeView,
@@ -30,6 +31,8 @@ use crate::config::Repo;
 use crate::connectors::{Connector, Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device};
+use crate::git::Git;
+use crate::memory::{self, owner::Reverted};
 use crate::proposals;
 use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
@@ -157,6 +160,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/bots/{bot}", get(bot))
         .route("/v1/bots/{bot}/pause", post(pause))
         .route("/v1/bots/{bot}/resume", post(resume))
+        .route("/v1/bots/{bot}/memory", get(memory_view))
+        .route("/v1/bots/{bot}/memory/history", get(memory_history))
+        .route("/v1/bots/{bot}/memory/revert", post(memory_revert))
+        .route("/v1/bots/{bot}/memory/accept", post(memory_accept))
+        .route("/v1/bots/{bot}/memory/reject", post(memory_reject))
         .route("/v1/cases", get(list_cases).post(new_chat))
         .route("/v1/cases/{case}", get(case))
         .route("/v1/cases/{case}/messages", post(message))
@@ -875,6 +883,147 @@ async fn revise(
         )),
         Revising::Refused(why) => Err(Failure::bad(format!("That edit cannot run: {why}."))),
     }
+}
+
+/// The bot `id` of the accepted bots repo, or a 404.
+fn memory_bot(state: &AppState, id: &str) -> Result<(Arc<Repo>, String), Failure> {
+    let repo = state.repo();
+    let Some(bot) = repo.bots.get(id) else {
+        return Err(Failure::not_found(&format!("bot {id}")));
+    };
+    let name = bot.config.name.clone();
+    Ok((repo, name))
+}
+
+async fn memory_view(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+) -> Answered<Json<MemoryView>> {
+    allow(&device, Scope::Read)?;
+    let (repo, _) = memory_bot(&state, &id)?;
+    let view = state
+        .db
+        .read(move |conn| memory::owner::view(conn, &Git::new(&repo.root), &id))
+        .await?;
+    Ok(Json(view))
+}
+
+async fn memory_history(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+) -> Answered<Json<MemoryHistory>> {
+    allow(&device, Scope::Read)?;
+    let (repo, _) = memory_bot(&state, &id)?;
+    let history = state
+        .db
+        .read(move |_| memory::owner::history(&Git::new(&repo.root), &id))
+        .await?;
+    Ok(Json(history))
+}
+
+async fn memory_revert(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+    Body(request): Body<RevertRequest>,
+) -> Answered<Json<serde_json::Value>> {
+    allow(&device, Scope::Approve)?;
+    let (repo, _) = memory_bot(&state, &id)?;
+    let (via, now, bot) = (by(&device), state.now(), id.clone());
+    let asked = request.commit.clone();
+    let reverted = state
+        .db
+        .write(move |tx| {
+            let git = Git::new(&repo.root);
+            let reverted = memory::owner::revert(&git, &bot, &asked, &via, now)?;
+            if let Reverted::Done(commit) = &reverted {
+                store::log(
+                    tx,
+                    now,
+                    "memory.reverted",
+                    json!({ "bot": bot, "reverts": asked, "commit": commit, "via": via }),
+                )?;
+            }
+            Ok(reverted)
+        })
+        .await?;
+    let commit: String = request.commit.chars().take(12).collect();
+    match reverted {
+        Reverted::Done(done) => {
+            state.sync_now();
+            Ok(Json(json!({ "commit": done })))
+        }
+        Reverted::Unchanged => Ok(Json(json!({ "commit": null }))),
+        Reverted::Missing => Err(Failure::not_found(&format!("memory commit {commit}"))),
+        Reverted::NotMemory => Err(Failure::conflict(
+            "not_memory",
+            format!("{commit} changes more than {id}'s memory, or is a merge; revert it in git."),
+        )),
+        Reverted::Touched(line) => Err(Failure::conflict(
+            "changed_since",
+            format!(
+                "A later commit changed a line {commit} added, so undoing it alone would undo \
+                 that too: {:?}",
+                line.strip_prefix("- ").unwrap_or(&line)
+            ),
+        )),
+    }
+}
+
+async fn memory_accept(
+    device: Device,
+    state: State<AppState>,
+    id: Segment,
+    request: Body<PendingRequest>,
+) -> Answered<Json<PendingResults>> {
+    settle_pending(device, state, id, request, true).await
+}
+
+async fn memory_reject(
+    device: Device,
+    state: State<AppState>,
+    id: Segment,
+    request: Body<PendingRequest>,
+) -> Answered<Json<PendingResults>> {
+    settle_pending(device, state, id, request, false).await
+}
+
+/// The most changes one accept or reject names.
+const PENDING_MAX: usize = 50;
+
+async fn settle_pending(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+    Body(request): Body<PendingRequest>,
+    accept: bool,
+) -> Answered<Json<PendingResults>> {
+    allow(&device, Scope::Approve)?;
+    if request.pending.is_empty() || request.pending.len() > PENDING_MAX {
+        return Err(Failure::bad(format!("Name 1 to {PENDING_MAX} pending changes.")));
+    }
+    let (repo, name) = memory_bot(&state, &id)?;
+    let (via, now) = (by(&device), state.now());
+    // One transaction per change: an accepted one is a commit in git at once, so a later one
+    // that fails must not roll back the record of it.
+    let mut results = Vec::new();
+    for pending in request.pending {
+        let (repo, id, name, via) = (repo.clone(), id.clone(), name.clone(), via.clone());
+        let result = state
+            .db
+            .write(move |tx| {
+                let git = Git::new(&repo.root);
+                memory::owner::settle(tx, &git, &id, &name, &pending, accept, &via, now)
+            })
+            .await?;
+        results.push(result);
+    }
+    if results.iter().any(|r| r.commit.is_some()) {
+        state.sync_now();
+    }
+    Ok(Json(PendingResults { results }))
 }
 
 async fn answer(

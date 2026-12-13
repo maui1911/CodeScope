@@ -1,5 +1,5 @@
-//! Draws a bot's page (see [`crate::bot_page`]): a header, the Chat and Cases tabs, a timeline
-//! and the composer that writes on it.
+//! Draws a bot's page (see [`crate::bot_page`]): a header, the Chat, Cases and Memory tabs (the
+//! last in [`crate::bot_memory`]), a timeline and the composer that writes on it.
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use crate::control_room::{age, badge, chip, column, label, quiet_line};
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
 use crate::theme;
 
-fn button(
+pub(crate) fn button(
     id: impl Into<SharedString>,
     text: impl Into<SharedString>,
     theme: &Arc<Theme>,
@@ -102,6 +102,7 @@ impl AppShell {
         let body = match page.tab {
             BotTab::Chat => self.bot_chat(page, live, theme, window, cx),
             BotTab::Cases => self.bot_cases(page, live, theme, window, cx),
+            BotTab::Memory => self.bot_memory(page, live, theme, cx),
         };
         room.child(body).into_any_element()
     }
@@ -232,6 +233,7 @@ impl AppShell {
             .border_color(theme::divider(theme))
             .child(tab("bot-tab-chat", "Chat".to_string(), BotTab::Chat, cx))
             .child(tab("bot-tab-cases", cases, BotTab::Cases, cx))
+            .child(tab("bot-tab-memory", crate::bot_memory::tab_title(page), BotTab::Memory, cx))
     }
 
     fn bot_chat(
