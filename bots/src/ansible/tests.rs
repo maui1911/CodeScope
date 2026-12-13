@@ -192,3 +192,37 @@ async fn a_playbook_that_turns_check_mode_off_is_never_checked() {
     assert_eq!(pinned.exit_code, Some(0), "pinning alone runs no playbook: {pinned:?}");
     assert!(lab.calls().is_empty());
 }
+
+/// With a real `ansible-playbook` (`CODESCOPE_BOTS_ANSIBLE=<path>`): a check, the same check
+/// again before the run, then the run, on this machine over a local connection.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs ansible-playbook, named by CODESCOPE_BOTS_ANSIBLE"]
+async fn a_real_playbook_checks_the_same_twice_and_then_applies() {
+    let program = std::env::var("CODESCOPE_BOTS_ANSIBLE").expect("CODESCOPE_BOTS_ANSIBLE");
+    let mut lab = Lab::new();
+    lab.ansible.program = PathBuf::from(program);
+    let target = lab.dir.path().join("nginx.conf");
+    std::fs::write(&target, "worker_processes 2;\n").unwrap();
+    lab.commit(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n\
+         \x20   - name: nginx workers\n      ansible.builtin.copy:\n\
+         \x20       dest: \"{{ target }}\"\n        content: \"worker_processes 4;\\n\"\n",
+    );
+    let mut body = lab.body();
+    let words = ["ansible-playbook", "site.yml", "--limit", "localhost", "-e"];
+    let mut argv: Vec<Value> = words.iter().map(|w| json!(w)).collect();
+    argv.push(json!(format!("target={}", target.display())));
+    body["argv"] = json!(argv);
+
+    let check = lab.run("check", body.clone()).await;
+    assert_eq!(check.exit_code, Some(0), "{}", check.output);
+    assert!(check.output.contains("+worker_processes 4;"), "{}", check.output);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "worker_processes 2;\n");
+
+    body["commits"]["infra"] = json!(check.pinned);
+    body["check"] = crate::runs::check_view(&(lab.ansible.redact)(&check.output));
+    let ran = lab.run("action", body).await;
+    assert!(!ran.stale && ran.exit_code == Some(0), "{ran:?}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "worker_processes 4;\n");
+}
