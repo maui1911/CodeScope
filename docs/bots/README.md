@@ -560,7 +560,9 @@ the clone's own config names for it (`origin` by default), so
    for the answer (§5.5).
 5. **It may taint the case.** The first event on a case that someone
    outside wrote — a customer's mail, a ticket, a form — marks the case
-   *tainted*, for good. In a tainted case, what the bot learns waits for
+   *tainted*, for good. So does a read whose output can hold a
+   stranger's words, a log or a fetched page, unless its template says
+   `"outside": false` ([security.md R6](security.md#r6--memory-is-input)). In a tainted case, what the bot learns waits for
    you (§5.7), and actions that would run straight away ask first
    (§5.4).
 

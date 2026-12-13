@@ -144,6 +144,9 @@ pub struct ReadTemplate {
     pub id: String,
     /// The command's words, the program first.
     pub words: Vec<Word>,
+    /// Whether what it prints can hold text from outside, such as a log line or a fetched
+    /// page: running it taints the case (`security.md` R6). True unless the owner says not.
+    pub outside: bool,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +154,7 @@ pub struct ReadTemplate {
 struct RawTemplate {
     id: String,
     argv: Vec<String>,
+    outside: Option<bool>,
 }
 
 /// Why a command does not fit a template.
@@ -245,6 +249,7 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, ReadTemplate>> {
         let parsed = ReadTemplate {
             id: template.id.clone(),
             words,
+            outside: template.outside.unwrap_or(true),
         };
         for word in &parsed.words {
             let Word::Literal(text) = word else { continue };
@@ -520,6 +525,7 @@ mod tests {
         ReadTemplate {
             id: "t".into(),
             words: argv.iter().map(|w| parse_word(w).unwrap()).collect(),
+            outside: true,
         }
     }
 
@@ -761,6 +767,16 @@ mod tests {
         load(root.path())
             .map(|mut t| t.remove("t").unwrap())
             .map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn a_read_brings_in_outside_text_unless_the_owner_says_it_does_not() {
+        let logs = load_one(r#"["ssh", "{host}", "docker", "logs", "{container}"]"#).unwrap();
+        assert!(logs.outside, "a template that says nothing");
+        let ps = load_one(r#"["ssh", "{host}", "docker", "ps"], "outside": false"#).unwrap();
+        assert!(!ps.outside);
+        let said = load_one(r#"["free", "-m"], "outside": "no""#).unwrap_err();
+        assert!(said.contains("outside") || said.contains("boolean"), "{said}");
     }
 
     #[test]
