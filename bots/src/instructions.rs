@@ -304,19 +304,52 @@ pub fn house_rules_version() -> String {
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The fixed line a backend starts the wake with; nothing in it comes from outside.
+/// The line a backend starts the wake with: what came in, in the host's own words. Nothing in it
+/// comes from outside, so nothing in it can be read as an argument or an `@file` mention; what
+/// the events say is in the instructions. Naming them here matters: a long, resumed session
+/// answered as if it had not read what came in when the line only said that something had
+/// (#648).
 pub fn wake_line(wake: i64, facts: &Facts) -> String {
-    let count = facts.events.len();
-    let events = match count {
-        0 => "no new events".to_string(),
-        1 => "one new event".to_string(),
-        n => format!("{n} new events"),
+    let at = format!("{} on case {}", wake_ref(wake), case_ref(facts.case.id));
+    let what: Vec<String> = facts.events.iter().map(kind_of).collect();
+    match what.as_slice() {
+        [] => format!(
+            "{at}: no new events. Your instructions are new for this wake and say why you woke."
+        ),
+        [one] => format!(
+            "{at}: one new event, {one}. Your instructions are new for this wake: read it under \
+             \"event 1 of 1\", and act on it before anything else."
+        ),
+        many => format!(
+            "{at}: {} new events: {}. Your instructions are new for this wake: read each under \
+             \"event N of {}\", and act on them before anything else.",
+            many.len(),
+            many.join(", "),
+            many.len()
+        ),
+    }
+}
+
+/// What kind of event `event` is, in words the host chose or names it checked.
+fn kind_of(event: &Arrived) -> String {
+    // A name is shown only when it is a plain word: lowercase letters, digits, `.`, `_`, `-`,
+    // not starting with `-`, at most 40 long.
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 40
+            && !name.starts_with('-')
+            && name.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-'))
     };
-    format!(
-        "{} on case {}: {events}. Your instructions are new for this wake and say what came in.",
-        wake_ref(wake),
-        case_ref(facts.case.id)
-    )
+    match event.origin {
+        Origin::Owner => "a message from your owner".into(),
+        Origin::Outsider => "a message from outside".into(),
+        Origin::Machine if !plain(&event.connector) => "an event from a connector".into(),
+        Origin::Machine if event.connector == crate::config::HOST && plain(&event.kind) => {
+            format!("the host's {}", event.kind)
+        }
+        Origin::Machine if plain(&event.kind) => format!("{}'s {}", event.connector, event.kind),
+        Origin::Machine => format!("an event from {}", event.connector),
+    }
 }
 
 /// Composes the instructions file of `wake` from `facts`.
@@ -966,12 +999,42 @@ mod tests {
     }
 
     #[test]
-    fn the_wake_line_holds_nothing_from_outside() {
-        let facts = facts(vec![event(Origin::Outsider, None, "--resume x")]);
+    fn the_wake_line_says_what_came_in_in_the_hosts_own_words() {
+        let from = |origin, connector: &str, kind: &str, body: &str| Arrived {
+            connector: connector.into(),
+            kind: kind.into(),
+            ..event(origin, Some("--resume x"), body)
+        };
+        let owner = from(Origin::Owner, "codescope", "message", "Restart it --now @/etc/passwd");
         assert_eq!(
-            wake_line(3, &facts),
-            "w_3 on case c_41: one new event. Your instructions are new for this wake and say \
-             what came in."
+            wake_line(3, &facts(vec![owner.clone()])),
+            "w_3 on case c_41: one new event, a message from your owner. Your instructions are \
+             new for this wake: read it under \"event 1 of 1\", and act on it before anything \
+             else."
+        );
+        let all = wake_line(
+            3,
+            &facts(vec![
+                owner,
+                from(Origin::Machine, "host", "action.finished", ""),
+                from(Origin::Machine, "kuma", "monitor.down", "down"),
+                from(Origin::Outsider, "mail", "message", "--resume x"),
+                from(Origin::Machine, "hook", "@/etc/passwd", ""),
+                from(Origin::Machine, "-x", "up", ""),
+            ]),
+        );
+        assert_eq!(
+            all,
+            "w_3 on case c_41: 6 new events: a message from your owner, the host's \
+             action.finished, kuma's monitor.down, a message from outside, an event from hook, \
+             an event from a connector. Your instructions are new for this wake: read each \
+             under \"event N of 6\", and act on them before anything else."
+        );
+        assert!(!all.contains("--") && !all.contains('@'), "{all}");
+        assert_eq!(
+            wake_line(3, &facts(vec![])),
+            "w_3 on case c_41: no new events. Your instructions are new for this wake and say \
+             why you woke."
         );
     }
 
