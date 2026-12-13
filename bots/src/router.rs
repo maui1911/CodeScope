@@ -263,11 +263,16 @@ fn case_title(event: &Event) -> String {
 }
 
 fn timeline_entry(id: i64, event: &Event, origin: Origin, unmatched: bool) -> Value {
-    json!({
+    let mut entry = json!({
         "event": id, "connector": event.connector, "kind": event.kind,
         "subject": event.subject, "title": event.title, "origin": origin.as_str(),
         "unmatched": unmatched,
-    })
+    });
+    // The host's own words, such as what a schedule's precheck found, show on the timeline.
+    if event.connector == HOST_CONNECTOR && !event.body.is_empty() {
+        entry["body"] = json!(event.body);
+    }
+    entry
 }
 
 fn insert_event(

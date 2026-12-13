@@ -13,8 +13,7 @@ use codescope_bots_proto::api::{
     AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
     ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewChat, NewMessage,
     PairRequest, Paired, PendingRequest, PendingResult, PendingResults, Posted, RevertRequest,
-    ReviseRequest, Usage,
-    Scope,
+    ReviseRequest, ScheduleList, ScheduleView, Scope, Usage,
 };
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
@@ -282,6 +281,8 @@ pub struct HostLists {
     pub connectors: Vec<ConnectorView>,
     /// The usage governor's view of the plan; none from a host that offers no usage.
     pub usage: Option<Usage>,
+    /// Every watch with a schedule; none from a host that offers no schedules.
+    pub schedules: Vec<ScheduleView>,
 }
 
 /// Reads the host, then its bots, open cases, open asks and, when it offers them, connectors and
@@ -300,6 +301,11 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
         Vec::new()
     };
     let usage = if offers("usage") { Some(read::<Usage>(&get("/v1/usage")?)?) } else { None };
+    let schedules = if offers("schedules") {
+        read::<ScheduleList>(&get("/v1/schedules")?)?.schedules
+    } else {
+        Vec::new()
+    };
     Ok(HostLists {
         host: info,
         bots: bots.bots,
@@ -307,6 +313,7 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
         asks: asks.asks,
         connectors,
         usage,
+        schedules,
     })
 }
 
@@ -917,9 +924,13 @@ mod tests {
         let usage = r#"{"five_hour":{"percent":42.0,"resets_at":"2026-12-12T05:00:00Z"},
             "fresh":true,"held":[{"wake":"w_9","case":"c_4","bot":"sentinel",
             "priority":"background","why":"ceiling"}]}"#;
-        let host = HOST_WITH_CONNECTORS.replace(r#"["connectors"]"#, r#"["connectors","usage"]"#);
+        let schedules = r#"{"schedules":[{"bot":"herald","watch":"weekday-briefing",
+            "cron":"0 7 * * 1-5","tz":"Europe/Amsterdam","paused":false,"precheck":null,
+            "next_due":"2026-12-14T06:00:00Z","last_due":null,"last_outcome":null}]}"#;
+        let features = r#"["connectors","usage","schedules"]"#;
+        let host = HOST_WITH_CONNECTORS.replace(r#"["connectors"]"#, features);
         let (url, heard) = answer_in_turn(
-            [host.as_str(), bots, cases, asks, connectors, usage]
+            [host.as_str(), bots, cases, asks, connectors, usage, schedules]
                 .map(|body| json("200 OK", body))
                 .to_vec(),
         );
@@ -932,7 +943,8 @@ mod tests {
         let usage = lists.usage.unwrap();
         assert_eq!(usage.five_hour.unwrap().percent, 42.0);
         assert_eq!(usage.held[0].why, "ceiling");
-        let heard: Vec<_> = heard.iter().take(6).collect();
+        assert_eq!(lists.schedules[0].next_due.as_deref(), Some("2026-12-14T06:00:00Z"));
+        let heard: Vec<_> = heard.iter().take(7).collect();
         let lines: Vec<_> = heard.iter().map(|h| h.request_line.as_str()).collect();
         assert_eq!(
             lines,
@@ -943,6 +955,7 @@ mod tests {
                 "GET /v1/asks?limit=500 HTTP/1.1",
                 "GET /v1/connectors HTTP/1.1",
                 "GET /v1/usage HTTP/1.1",
+                "GET /v1/schedules HTTP/1.1",
             ]
         );
         assert!(heard.iter().all(|h| h.authorization.as_deref() == Some("Bearer csb_a")));
@@ -958,6 +971,7 @@ mod tests {
         let lists = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
         assert!(lists.connectors.is_empty());
         assert_eq!(lists.usage, None);
+        assert!(lists.schedules.is_empty());
         let asked: Vec<String> = heard.iter().take(4).map(|h| h.request_line).collect();
         assert_eq!(asked.last().unwrap(), "GET /v1/asks?limit=500 HTTP/1.1");
     }

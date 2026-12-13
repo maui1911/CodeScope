@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use codescope_bots_proto::api::{AskView, CaseView, ConnectorView, Usage, UsageWindow};
+use codescope_bots_proto::api::{
+    AskView, BotView, CaseView, ConnectorView, ScheduleView, Usage, UsageWindow,
+};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus, Priority};
 use codescope_core::Theme;
 use codescope_core::bot_hosts::Approval;
@@ -732,6 +734,11 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
     let connectors = live.lists.as_ref().map(|lists| lists.connectors.as_slice()).unwrap_or(&[]);
     let plan = live.lists.as_ref().and_then(|lists| lists.usage.as_ref());
     let plan = plan.map(|usage| plan_lines(usage, now)).unwrap_or_default();
+    let schedules = live
+        .lists
+        .as_ref()
+        .map(|lists| schedule_lines(&lists.schedules, &lists.bots, now))
+        .unwrap_or_default();
     div()
         .flex()
         .flex_col()
@@ -781,6 +788,53 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
             };
             quiet_line(text, color)
         }))
+        .when(!schedules.is_empty(), |s| {
+            s.child(label("SCHEDULES", Some(schedules.len())).pt(px(8.0)))
+        })
+        .children(schedules.into_iter().map(|(text, tone)| {
+            let color = match tone {
+                Tone::Plain => theme::ink_dim(theme),
+                Tone::Warn => theme::signal_warn(),
+                Tone::Danger => theme::danger(),
+            };
+            quiet_line(text, color)
+        }))
+}
+
+/// One line per watch with a schedule: whose it is, when it comes due next, and how its last
+/// time went. A time missed while the host was down reads as a warning.
+fn schedule_lines(
+    schedules: &[ScheduleView],
+    bots: &[BotView],
+    now: f64,
+) -> Vec<(String, Tone)> {
+    schedules
+        .iter()
+        .map(|schedule| {
+            let bot = bots.iter().find(|bot| bot.id == schedule.bot);
+            let name = bot.map_or(schedule.bot.as_str(), |bot| bot.name.as_str());
+            let head = format!("{name} · {}", schedule.watch);
+            if schedule.paused {
+                return (format!("{head}: paused"), Tone::Plain);
+            }
+            let next = schedule.next_due.as_deref().and_then(|at| secs_until(at, now));
+            let next = next.map_or_else(|| "not due again".to_string(), |s| {
+                format!("next in {}", span(s))
+            });
+            let last = schedule.last_due.as_deref().map(|at| age(at, now));
+            let (last, tone) = match (schedule.last_outcome.as_deref(), last) {
+                (Some("woke"), Some(at)) => (format!(" · last {at}: woke the bot"), Tone::Plain),
+                (Some("skipped"), Some(at)) => {
+                    (format!(" · last {at}: its precheck found nothing wrong"), Tone::Plain)
+                }
+                (Some("missed"), Some(at)) => {
+                    (format!(" · missed {at}: the host was down past its grace"), Tone::Warn)
+                }
+                _ => (String::new(), Tone::Plain),
+            };
+            (format!("{head}: {next}{last}"), tone)
+        })
+        .collect()
 }
 
 /// How a line about the plan reads.
@@ -900,6 +954,66 @@ fn connector_row(connector: &ConnectorView, now: f64, theme: &Arc<Theme>) -> imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_schedule_says_when_it_comes_due_and_how_its_last_time_went() {
+        let now = codescope_core::time::parse_iso8601_secs("2026-12-13T12:00:00Z").unwrap();
+        let schedule = |watch: &str, paused, outcome: Option<&str>| ScheduleView {
+            bot: "herald".into(),
+            watch: watch.into(),
+            cron: "0 7 * * 1-5".into(),
+            tz: "Europe/Amsterdam".into(),
+            paused,
+            precheck: None,
+            next_due: Some("2026-12-14T06:00:00Z".into()),
+            last_due: outcome.map(|_| "2026-12-13T06:00:00Z".into()),
+            last_outcome: outcome.map(str::to_string),
+        };
+        let bots = [BotView {
+            id: "herald".into(),
+            name: "Herald".into(),
+            purpose: String::new(),
+            paused: false,
+            working: false,
+            open_cases: 0,
+            needs_you: 0,
+        }];
+        let lines = schedule_lines(
+            &[
+                schedule("briefing", false, None),
+                schedule("woke", false, Some("woke")),
+                schedule("quiet", false, Some("skipped")),
+                schedule("late", false, Some("missed")),
+                schedule("week", true, Some("woke")),
+            ],
+            &bots,
+            now,
+        );
+        let ago = age("2026-12-13T06:00:00Z", now);
+        let next = "next in 18 h";
+        assert_eq!(
+            lines,
+            [
+                ("Herald · briefing: next in 18 h".to_string(), Tone::Plain),
+                (format!("Herald · woke: next in 18 h · last {ago}: woke the bot"), Tone::Plain),
+                (
+                    format!(
+                        "Herald · quiet: {next} · last {ago}: its precheck found nothing \
+                         wrong"
+                    ),
+                    Tone::Plain
+                ),
+                (
+                    format!(
+                        "Herald · late: {next} · missed {ago}: the host was down past its \
+                         grace"
+                    ),
+                    Tone::Warn
+                ),
+                ("Herald · week: paused".to_string(), Tone::Plain),
+            ]
+        );
+    }
 
     #[test]
     fn the_plan_says_what_stops_the_bots_how_full_it_is_and_who_used_it() {

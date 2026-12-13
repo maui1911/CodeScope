@@ -163,6 +163,17 @@ fn a_precheck_that_finds_nothing_wrong_costs_no_wake_and_one_that_cannot_run_wak
         )
         .unwrap();
     assert!(body.contains("could not run (checks/health.sh: no such file)"), "{body}");
+    let entry: String = host
+        .store
+        .conn()
+        .query_row(
+            "SELECT data FROM timeline WHERE case_id = ?1 AND kind = 'event'",
+            [delivery.case.unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let entry: Value = serde_json::from_str(&entry).unwrap();
+    assert_eq!(entry["body"], body, "the timeline says what the precheck found");
     assert!(Probe::Fail("x".into()).wakes(Some(Expect::Fail)));
     assert!(!Probe::Fail("x".into()).wakes(Some(Expect::Ok)));
     assert!(Probe::Ok("x".into()).wakes(Some(Expect::Ok)));
