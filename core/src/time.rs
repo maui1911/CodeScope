@@ -201,6 +201,12 @@ pub fn secs_since(earlier: &str, now: f64) -> Option<f64> {
     parse_iso8601_secs(earlier).map(|then| (now - then).max(0.0))
 }
 
+/// Seconds from `now` until `later`, an ISO-8601 time; 0 once it has passed, `None` when it
+/// does not parse.
+pub fn secs_until(later: &str, now: f64) -> Option<f64> {
+    parse_iso8601_secs(later).map(|then| (then - now).max(0.0))
+}
+
 /// `secs` in the largest unit that fits, rounded down: "under a minute", "6 min", "3 h", and
 /// days from 48 hours on.
 pub fn span(secs: f64) -> String {
@@ -236,6 +242,14 @@ mod tests {
         assert_eq!(secs_since("2026-11-27T10:00:00Z", now), Some(390.0));
         assert_eq!(secs_since("2026-11-27T10:07:00Z", now), Some(0.0));
         assert_eq!(secs_since("yesterday", now), None);
+    }
+
+    #[test]
+    fn seconds_until_a_moment_count_down_to_zero() {
+        let now = parse_iso8601_secs("2026-11-27T10:06:30Z").unwrap();
+        assert_eq!(secs_until("2026-11-27T11:06:30Z", now), Some(3600.0));
+        assert_eq!(secs_until("2026-11-27T10:00:00Z", now), Some(0.0));
+        assert_eq!(secs_until("tomorrow", now), None);
     }
 
     #[test]

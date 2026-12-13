@@ -8,7 +8,7 @@ use codescope_bots_proto::api::{AskView, CaseView, ConnectorView};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus, Priority};
 use codescope_core::Theme;
 use codescope_core::bot_hosts::Approval;
-use codescope_core::time::{secs_since, span};
+use codescope_core::time::{secs_since, secs_until, span};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -585,8 +585,7 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
     let left = proposal
         .valid_until
         .as_deref()
-        .and_then(|until| secs_since(until, now))
-        .map(|secs| -secs)
+        .and_then(|until| secs_until(until, now))
         .filter(|secs| *secs > 0.0)
         .map(span);
     let standing = match (&proposal.standing, left) {

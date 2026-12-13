@@ -701,8 +701,7 @@ impl AppShell {
                     (Vec::new(), Vec::new(), None)
                 };
                 let expiry = expires.as_ref().filter(|_| open).map(|(at, fallback)| {
-                    let left = codescope_core::time::secs_since(at, now)
-                        .map(|secs| -secs)
+                    let left = codescope_core::time::secs_until(at, now)
                         .filter(|secs| *secs > 0.0)
                         .map(codescope_core::time::span);
                     match left {
