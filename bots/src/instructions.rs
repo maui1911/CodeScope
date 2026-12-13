@@ -206,6 +206,9 @@ pub struct Wake<'a> {
     pub reach: &'a BotReach,
     /// Its skills: each folder's name and what its `SKILL.md` says it is for.
     pub skills: &'a [(String, String)],
+    /// The actions its `bot.json` lists: each id and a line on what it does, how far it reaches,
+    /// what it takes and its policy.
+    pub actions: &'a [(String, String)],
 }
 
 /// The most skills the instructions list.
@@ -339,6 +342,20 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
         "your read commands, from reads.json: run one with Bash, word for word, filling its slots",
     ));
     out.push_str(&reads_section(wake));
+    if !wake.actions.is_empty() {
+        out.push('\n');
+        out.push_str(&heading(
+            "your actions, from actions.json: propose one, and the owner approves the exact \
+             command",
+        ));
+        for (id, line) in wake.actions {
+            out.push_str(&format!(
+                "- {}: {}\n",
+                one_line(id, NAME_MAX),
+                one_line(line, DESCRIPTION_MAX * 2)
+            ));
+        }
+    }
     if !wake.skills.is_empty() {
         out.push('\n');
         out.push_str(&heading(
@@ -627,6 +644,7 @@ mod tests {
             reads: &[],
             reach: &NO_REACH,
             skills: &[],
+            actions: &[],
         }
     }
 
@@ -642,11 +660,13 @@ mod tests {
             ("http-get".to_string(), "curl -sS --max-time 10 {url}".to_string()),
         ];
         let skills = [("diagnose-container".to_string(), "When a container restarts.".into())];
+        let actions = [("docker.restart".to_string(), "Restart one container.".to_string())];
         let text = compose(
             &Wake {
                 reads: &reads,
                 reach: &reach,
                 skills: &skills,
+                actions: &actions,
                 ..wake("", "")
             },
             &facts(vec![]),
@@ -659,7 +679,11 @@ mod tests {
             "your skills, in /bot/skills: read one's SKILL.md before you follow it]\n\
              - diagnose-container: When a container restarts.\n"
         ));
+        assert!(text.contains(
+            "the owner approves the exact command]\n- docker.restart: Restart one container.\n"
+        ));
         let none = compose(&wake("", ""), &facts(vec![]));
+        assert!(!none.contains("your actions"));
         assert!(none.contains("You have no read commands"));
         assert!(!none.contains("your skills, in /bot/skills"));
     }

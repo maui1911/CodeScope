@@ -268,6 +268,35 @@ impl Action {
         })
     }
 
+    /// One line for the bot: what it does, how far it reaches, what it takes, and its policy.
+    pub fn summary(&self) -> String {
+        let mut line = if self.description.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", self.description)
+        };
+        let effect = serde_json::to_value(self.effect).unwrap_or_default();
+        line.push_str(&format!(
+            "(effect {}; input {}",
+            effect.as_str().unwrap_or_default(),
+            self.input_names()
+        ));
+        if !self.hosts.is_empty() {
+            line.push_str(&format!("; host one of {}", self.hosts.join(", ")));
+        }
+        for (name, kind) in &self.input {
+            if let Input::OneOf(words) = kind {
+                line.push_str(&format!("; {name} one of {}", words.join(", ")));
+            }
+        }
+        line.push_str(&format!("; policy {}", self.default.name()));
+        if !self.rules.is_empty() {
+            line.push_str(", narrower for some inputs");
+        }
+        line.push(')');
+        line
+    }
+
     fn input_names(&self) -> String {
         if self.input.is_empty() {
             "none".into()

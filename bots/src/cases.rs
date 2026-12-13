@@ -654,16 +654,32 @@ pub fn answer_ask(
     via: &str,
     now: Millis,
 ) -> Result<()> {
+    answer_ask_noting(conn, id, answer, None, via, now)
+}
+
+/// [`answer_ask`], with `note`'s fields added to the answer the bot reads, such as the proposal
+/// the answer approved.
+pub fn answer_ask_noting(
+    conn: &Connection,
+    id: i64,
+    answer: &Answer,
+    note: Option<Value>,
+    via: &str,
+    now: Millis,
+) -> Result<()> {
     let ask = read_open_ask(conn, id)?;
     if let Answer::Option(key) = answer
         && !ask.options.iter().any(|o| &o.key == key)
     {
         bail!("{key:?} is not an option of ask {}", ask_ref(id));
     }
-    let answer_json = match answer {
+    let mut answer_json = match answer {
         Answer::Option(key) => json!({ "option": key }),
         Answer::Text(text) => json!({ "text": text }),
     };
+    if let (Some(Value::Object(note)), Some(fields)) = (note, answer_json.as_object_mut()) {
+        fields.extend(note);
+    }
     close_ask(conn, id, AskStatus::Answered, Some(&answer_json), now)?;
     timeline(
         conn,
@@ -753,6 +769,11 @@ fn close_ask(
     conn.execute(
         "UPDATE asks SET status = ?2, answer = ?3, closed_at = ?4 WHERE id = ?1",
         params![id, status.as_str(), answer.map(Value::to_string), now],
+    )?;
+    // A proposal lives as long as its ask; one approved stays approved.
+    conn.execute(
+        "UPDATE proposals SET status = 'closed' WHERE ask_id = ?1 AND status = 'open'",
+        [id],
     )?;
     let case = store::optional_i64(conn, "SELECT case_id FROM asks WHERE id = ?1", [id])?
         .unwrap_or_default();

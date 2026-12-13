@@ -263,6 +263,11 @@ pub struct AskView {
     /// The option that counts after `expires_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_expiry: Option<String>,
+    /// The action on one of its options: `option`, `action`, `effect`, `input`, `host`, `argv`,
+    /// `commits`, `valid_until`, then `id`, `hash` and `status` (`open`, `approved`, `expired`,
+    /// `closed`). See `docs/bots/host-api.md` §5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Value>,
 }
 
 /// `GET /v1/asks`: newest first.
@@ -380,6 +385,10 @@ pub struct AnswerRequest {
     /// Free text instead of an option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// For an option that carries a proposal: the hash shown, so an approval is only ever of
+    /// what was shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
 }
 
 /// The close code that ends the stream of a device the host signed out.

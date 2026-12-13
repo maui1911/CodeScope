@@ -116,7 +116,7 @@ POST /v1/pair
 | `POST /v1/cases/{case}/messages` | chat | `{text, client_id}`: write on a case; wakes the bot. 202 with the case that took it, a new one that follows a case resolved more than a day ago |
 | `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
 | `GET /v1/asks?status=&case=&before=&limit=` | read | asks, newest first, paged: `limit` 100 by default and at most 500, `next` for `before`; the open ones unless `status` says otherwise (`all` for every one) |
-| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for a proposal, the hash shown, so an approval can only be of what was shown, and the PIN for `irreversible` |
+| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and the PIN for `irreversible`. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. Until pairing takes a PIN, an `irreversible` proposal answers 403 `pin` and stays open |
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of a proposal, such as a reply with one sentence changed. The host makes it a new proposal on the same ask, with its own hash, and the next answer approves that one |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook` or `reconcile`), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
@@ -267,21 +267,29 @@ An ask with a proposal:
     { "key": "C", "label": "Leave it", "detail": "I keep watching and tell you if it gets worse" }
   ],
   "proposal": {
+    "id": "p_12",
     "option": "A",
     "action": "infra.apply-role",
+    "effect": "change",
     "input": { "host": "web-2", "tags": "api" },
     "argv": ["ansible-playbook", "site.yml", "--limit", "web-2", "--tags", "api"],
     "commits": { "infra": "4be1c09", "bots": "a71f3d2" },
     "check": { "kind": "ansible-diff", "text": "--- api/compose.yml\n+++ api/compose.yml\n-      memory: 512m\n+      memory: 1g\n" },
     "valid_until": "2026-12-09T04:14:05Z",
-    "hash": "sha256:3f9a1c…"
+    "hash": "sha256:3f9a1c…",
+    "status": "open"
   },
   "expires_at": "2026-12-09T04:14:05Z",
   "on_expiry": "C"
 }
 ```
 
-`hash` covers everything in the proposal but itself. `on_expiry` must
+`hash` covers everything in the proposal but `id`, `status` and itself:
+`sha256:` and the hex digest of those fields as compact JSON, keys
+sorted. `host` is there for an `ssh-exec` action. `status` is `open`,
+`approved`, `expired`, or `closed` when the ask closed another way; an
+answer to an approved proposal carries `approved` with its id, so the
+bot knows. `on_expiry` must
 name an option without a proposal; the host refuses an ask that does
 not.
 

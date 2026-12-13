@@ -982,3 +982,107 @@ async fn the_connectors_show_their_health_and_their_last_event() {
     let (_, host) = api.get("/v1/host", &token).await;
     assert!(host["features"].as_array().unwrap().contains(&json!("connectors")), "{host}");
 }
+
+impl Api {
+    /// Puts a `docker.restart` of `api` with `effect` on option A of `ask`; returns its hash.
+    async fn propose(&self, ask: &str, effect: &'static str) -> String {
+        let (ask, now) = (parse_ref("a", ask).unwrap(), self.state.now());
+        self.state
+            .db
+            .write(move |tx| {
+                let action = crate::proposals::tests::restart(effect);
+                let input = json!({ "host": "web-1", "container": "api" });
+                let resolved = action.resolve(&input).unwrap();
+                let draft = crate::proposals::draft(&action, &resolved, "A", Some("a71f3d2"), now);
+                crate::proposals::insert(tx, ask, &action.id, &draft, now)?;
+                Ok(draft.hash)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn ask_status(&self, token: &str, case: &str, status: &str) -> Value {
+        let path = format!("/v1/asks?status={status}&case={case}");
+        let (_, asks) = self.get(&path, token).await;
+        asks["asks"][0].clone()
+    }
+}
+
+#[tokio::test]
+async fn an_option_with_a_proposal_is_approved_only_with_the_scope_and_the_hash_shown() {
+    let api = Api::new();
+    let chat = api.token("read,chat").await;
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&chat, "Hello").await;
+    let ask = api.ask(&case).await;
+    let hash = api.propose(&ask, "change").await;
+    let shown = api.ask_status(&chat, &case, "open").await;
+    assert_eq!(shown["proposal"]["hash"], json!(hash));
+    assert_eq!(shown["proposal"]["argv"], json!(["docker", "restart", "api"]));
+    assert_eq!(shown["proposal"]["status"], json!("open"));
+
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, error) = api.post(&path, &chat, json!({ "option": "A", "hash": hash })).await;
+    assert_eq!((status, code_of(&error)), (StatusCode::FORBIDDEN, "scope"));
+    for named in [json!({ "option": "A" }), json!({ "option": "A", "hash": "sha256:00" })] {
+        let (status, error) = api.post(&path, &approve, named).await;
+        assert_eq!((status, code_of(&error)), (StatusCode::CONFLICT, "proposal_changed"));
+    }
+    assert_eq!(api.ask_status(&chat, &case, "open").await["id"], json!(ask));
+
+    let (status, _) = api.post(&path, &approve, json!({ "option": "A", "hash": hash })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let answered = api.ask_status(&chat, &case, "answered").await;
+    assert_eq!(answered["answer"], json!({ "option": "A", "approved": "p_1" }));
+    assert_eq!(answered["proposal"]["status"], json!("approved"));
+    let approval = api
+        .state
+        .db
+        .read(|conn| {
+            Ok(conn.query_row("SELECT hash, channel, via FROM approvals", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((approval.0.as_str(), approval.1.as_str()), (hash.as_str(), "codescope"));
+    assert!(approval.2.starts_with("codescope:d_"), "{}", approval.2);
+}
+
+#[tokio::test]
+async fn a_late_or_irreversible_approval_runs_nothing_and_another_option_closes_the_proposal() {
+    let api = Api::new();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+
+    let ask = api.ask(&case).await;
+    let hash = api.propose(&ask, "irreversible").await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, error) = api.post(&path, &approve, json!({ "option": "A", "hash": hash })).await;
+    assert_eq!((status, code_of(&error)), (StatusCode::FORBIDDEN, "pin"));
+    let (status, _) = api.post(&path, &approve, json!({ "option": "B" })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let answered = api.ask_status(&approve, &case, "answered").await;
+    assert_eq!(answered["answer"], json!({ "option": "B" }));
+    assert_eq!(answered["proposal"]["status"], json!("closed"));
+
+    let ask = api.ask(&case).await;
+    let hash = api.propose(&ask, "change").await;
+    api.advance(61 * MINUTE);
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, error) = api.post(&path, &approve, json!({ "option": "A", "hash": hash })).await;
+    assert_eq!((status, code_of(&error)), (StatusCode::CONFLICT, "proposal_expired"));
+    let answered = api.ask_status(&approve, &case, "answered").await;
+    assert_eq!(answered["id"], json!(ask));
+    assert_eq!(answered["answer"], json!({ "option": "A", "expired": "p_2" }));
+    assert_eq!(answered["proposal"]["status"], json!("expired"));
+    let approvals = api
+        .state
+        .db
+        .read(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get::<_, i64>(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(approvals, 0);
+}

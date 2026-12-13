@@ -24,11 +24,13 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::sync::{Notify, watch};
 
+use crate::actions::Effect;
 use crate::cases::{self, Answer};
 use crate::config::Repo;
 use crate::connectors::{Connector, Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device};
+use crate::proposals;
 use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
 use crate::time::{MINUTE, Millis, rfc3339};
@@ -764,6 +766,10 @@ enum Answering {
     Missing,
     Closed(String),
     UnknownOption,
+    NeedsApprove,
+    NotShown,
+    NeedsPin,
+    Expired(String),
 }
 
 async fn answer(
@@ -774,6 +780,7 @@ async fn answer(
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
+    let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
     let answer = match (request.option, request.text) {
         (Some(key), None) => Answer::Option(key),
         (None, Some(words)) => Answer::Text(message_text(&words)?),
@@ -801,6 +808,30 @@ async fn answer(
                 if !options.iter().any(|o| &o.key == key) {
                     return Ok(Answering::UnknownOption);
                 }
+                // Choosing an option that carries a proposal approves it: only with the approve
+                // scope, and only the bytes whose hash the device was shown.
+                if let Some(proposal) = proposals::on_option(tx, id, key)? {
+                    if !approves {
+                        return Ok(Answering::NeedsApprove);
+                    }
+                    if hash.as_deref() != Some(proposal.hash.as_str()) {
+                        return Ok(Answering::NotShown);
+                    }
+                    if proposal.effect == Effect::Irreversible {
+                        return Ok(Answering::NeedsPin);
+                    }
+                    let name = proposals::proposal_ref(proposal.id);
+                    if now > proposal.valid_until {
+                        proposals::expire(tx, &proposal, now)?;
+                        let note = json!({ "expired": name });
+                        cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
+                        return Ok(Answering::Expired(name));
+                    }
+                    proposals::approve(tx, &proposal, "codescope", &via, now)?;
+                    let note = json!({ "approved": name });
+                    cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
+                    return Ok(Answering::Done);
+                }
             }
             cases::answer_ask(tx, id, &answer, &via, now)?;
             Ok(Answering::Done)
@@ -819,6 +850,35 @@ async fn answer(
         Answering::UnknownOption => Err(Failure::bad(format!(
             "That is not one of the options of ask {text}."
         ))),
+        Answering::NeedsApprove => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "scope",
+            "That option approves a proposal, and this device was paired without the approve \
+             scope.",
+        )),
+        Answering::NotShown => Err(Failure::conflict(
+            "proposal_changed",
+            format!(
+                "That option approves a proposal; the answer must name the hash shown, and the \
+                 proposal on ask {text} has another. Load the ask again."
+            ),
+        )),
+        Answering::NeedsPin => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "pin",
+            "An irreversible action is approved only with the PIN set at pairing, which this \
+             host does not take yet. Nothing was approved.",
+        )),
+        Answering::Expired(name) => {
+            state.sync_now();
+            Err(Failure::conflict(
+                "proposal_expired",
+                format!(
+                    "{name} could no longer be approved, so nothing runs; the bot is told and \
+                     looks again."
+                ),
+            ))
+        }
     }
 }
 

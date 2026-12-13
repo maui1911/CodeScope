@@ -33,6 +33,7 @@ pub mod memory;
 pub mod origin;
 pub mod paths;
 pub mod policy;
+pub mod proposals;
 pub mod reads;
 pub mod router;
 pub mod runner;

@@ -1079,14 +1079,15 @@ Phase 1 is built as a stack of pull requests, each on the one before:
    `auto_when_tainted`), a `bot.json` that lists an action the catalog
    lacks refused, and the policy decision: `auto`, `ask` or `never` for
    one bot, one resolved input and one case, tainted or not.
-2. Proposals and approval: the `propose` and `act` host tools, a
-   proposal on an ask's option with its bytes and their hash, its
-   expiry, approval only from an answer that carries the hash shown
-   (and the PIN for `irreversible`), and `revise`.
-3. Running an action: the intent before and the result after, an
-   intent with no result after a restart as an *unknown outcome* that
-   needs the owner, a retry only for `idempotent`, and the `ssh-exec`
-   runner with the servers' `bot-actor`.
+2. Proposals and approval: the `propose` host tool, a proposal on an
+   ask's option with its bytes and their hash, its expiry, approval only
+   from an answer with the *approve* scope that carries the hash shown,
+   and a wake told its actions.
+3. Running an action: `act` for an `auto` policy, the intent before and
+   the result after, an intent with no result after a restart as an
+   *unknown outcome* that needs the owner, a retry only for
+   `idempotent`, and the `ssh-exec` runner with the servers'
+   `bot-actor`.
 4. The `ansible` runner: the playbook's repository pinned at a commit,
    check mode first with its diff on the proposal, a task marked
    `check_mode: false` refused, secrets stripped from the diff, and the
@@ -1095,7 +1096,8 @@ Phase 1 is built as a stack of pull requests, each on the one before:
    evidence, a case closed on them, and a fix that did not hold waking
    the bot.
 6. CodeScope: a proposal in its ask, with its bytes, *Approve* and
-   *Edit*; an unknown outcome; the guide.
+   *Edit* (`revise`); the PIN set at pairing, for `irreversible`; an
+   unknown outcome; the guide.
 7. Memory in CodeScope: history and undo, pending facts accepted or
    rejected, and the nightly tidy-up.
 8. The usage governor: the plan's two windows read, the ceilings per

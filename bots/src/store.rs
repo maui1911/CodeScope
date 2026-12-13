@@ -188,6 +188,29 @@ CREATE TABLE reads (
 );
 CREATE INDEX reads_by_case ON reads (case_id, argv);
 "#,
+    r#"
+CREATE TABLE proposals (
+    id          INTEGER PRIMARY KEY,
+    ask_id      INTEGER NOT NULL REFERENCES asks (id),
+    option      TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    effect      TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    hash        TEXT NOT NULL,
+    made_at     INTEGER NOT NULL,
+    valid_until INTEGER NOT NULL,
+    status      TEXT NOT NULL
+);
+CREATE INDEX proposals_by_ask ON proposals (ask_id, option);
+CREATE TABLE approvals (
+    id          INTEGER PRIMARY KEY,
+    proposal_id INTEGER NOT NULL REFERENCES proposals (id),
+    hash        TEXT NOT NULL,
+    channel     TEXT NOT NULL,
+    via         TEXT NOT NULL,
+    at          INTEGER NOT NULL
+);
+"#,
 ];
 
 /// The host's open database.

@@ -9,11 +9,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::actions::{self, Action, Policy, Resolved};
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::evidence;
 use crate::git::Git;
 use crate::memory::{self, Outcome};
+use crate::proposals;
 use crate::reads::clip;
 use crate::store::{self, ask_ref, case_ref, wake_ref};
 use crate::time::Millis;
@@ -25,7 +27,8 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 6] = ["reply", "case_update", "ask", "withdraw", "remember", "forget"];
+pub const NAMES: [&str; 7] =
+    ["reply", "case_update", "ask", "propose", "withdraw", "remember", "forget"];
 
 const REPLY_MAX: usize = 20_000;
 const TITLE_MAX: usize = 120;
@@ -150,6 +153,54 @@ pub fn catalog() -> Value {
             }
         },
         {
+            "name": "propose",
+            "description": "Ask the owner, as ask does, with one of the options carrying an \
+                action from your actions: the host resolves its input to the exact command it \
+                will run and shows the owner those bytes. Choosing that option approves them, \
+                and only them; the host runs nothing before. Asking ends the wake. An action your \
+                bot.json does not list, or whose policy is never for this input, is refused. \
+                on_expiry never names the option with the action: silence approves nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "maxLength": QUESTION_MAX },
+                    "options": {
+                        "type": "array", "minItems": FEWEST_OPTIONS, "maxItems": MOST_OPTIONS,
+                        "description": "Lettered A, B, C… in this order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string", "maxLength": LABEL_MAX },
+                                "detail": { "type": "string", "maxLength": DETAIL_MAX },
+                                "recommended": { "type": "boolean" }
+                            },
+                            "required": ["label"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "proposal": {
+                        "type": "object",
+                        "properties": {
+                            "option": { "type": "string",
+                                        "description": "The letter whose choice approves it." },
+                            "action": { "type": "string",
+                                        "description": "The action's id, from your actions." },
+                            "input": { "type": "object",
+                                       "additionalProperties": { "type": "string" },
+                                       "description": "Each of the action's inputs, by name." }
+                        },
+                        "required": ["option", "action", "input"],
+                        "additionalProperties": false
+                    },
+                    "expires_in_minutes": { "type": "integer", "minimum": SHORTEST_EXPIRY_MINUTES,
+                                            "maximum": LONGEST_EXPIRY_MINUTES },
+                    "on_expiry": { "type": "string" }
+                },
+                "required": ["question", "options", "proposal"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "withdraw",
             "description": "Take back an open ask of yours on this case that events overtook, \
                 or the host's question whether this case is resolved, when it is not after all.",
@@ -232,6 +283,7 @@ pub fn run(
         "reply" => reply(conn, caller, arguments, now)?,
         "case_update" => case_update(conn, caller, arguments, now)?,
         "ask" => ask(conn, caller, arguments, now)?,
+        "propose" => propose(conn, repo, caller, arguments, now)?,
         "withdraw" => withdraw(conn, caller, arguments, now)?,
         "remember" | "forget" => change_memory(conn, repo, caller, name, arguments, call, now)?,
         other => ToolResult::refused(format!(
@@ -457,6 +509,90 @@ struct OptionArgs {
 
 fn ask(conn: &Connection, caller: Caller, arguments: &Value, now: Millis) -> Result<ToolResult> {
     let args: AskArgs = checked!(parse("ask", arguments));
+    open_bot_ask(conn, caller, args, None, now)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeArgs {
+    question: String,
+    options: Vec<OptionArgs>,
+    proposal: ProposalArgs,
+    #[serde(default)]
+    expires_in_minutes: Option<u32>,
+    #[serde(default)]
+    on_expiry: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalArgs {
+    option: String,
+    action: String,
+    input: Value,
+}
+
+/// An action resolved for one option of the ask about to open.
+struct Proposed<'a> {
+    option: String,
+    action: &'a Action,
+    resolved: Resolved,
+    bots_commit: Option<&'a str>,
+}
+
+fn propose(
+    conn: &Connection,
+    repo: &Repo,
+    caller: Caller,
+    arguments: &Value,
+    now: Millis,
+) -> Result<ToolResult> {
+    let args: ProposeArgs = checked!(parse("propose", arguments));
+    let Some(bot) = repo.bots.get(caller.bot) else {
+        return Ok(refusal(format!("The bots repo has no bot {}", caller.bot)));
+    };
+    let listed = || {
+        if bot.config.actions.is_empty() {
+            "your bot.json lists none".to_string()
+        } else {
+            format!("yours are {}", bot.config.actions.join(", "))
+        }
+    };
+    let Some(action) = repo.actions.get(&args.proposal.action) else {
+        return Ok(refusal(format!(
+            "actions.json has no action {:?}; {}",
+            clip(&args.proposal.action, 64),
+            listed()
+        )));
+    };
+    let resolved = checked!(action.resolve(&args.proposal.input).map_err(refusal));
+    let case = checked!(held_case(conn, caller, false)?);
+    let decision = actions::decide(&bot.config, action, &resolved, case.tainted);
+    if decision.policy == Policy::Never {
+        return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
+    }
+    let ask = AskArgs {
+        question: args.question,
+        options: args.options,
+        expires_in_minutes: args.expires_in_minutes,
+        on_expiry: args.on_expiry,
+    };
+    let proposed = Proposed {
+        option: args.proposal.option,
+        action,
+        resolved,
+        bots_commit: repo.commit.as_deref(),
+    };
+    open_bot_ask(conn, caller, ask, Some(proposed), now)
+}
+
+fn open_bot_ask(
+    conn: &Connection,
+    caller: Caller,
+    args: AskArgs,
+    proposed: Option<Proposed>,
+    now: Millis,
+) -> Result<ToolResult> {
     checked!(written::block(&args.question, "The question", QUESTION_MAX).map_err(refusal));
     let count = args.options.len();
     if !(FEWEST_OPTIONS..=MOST_OPTIONS).contains(&count) {
@@ -489,6 +625,22 @@ fn ask(conn: &Connection, caller: Caller, arguments: &Value, now: Millis) -> Res
     }
     if options.iter().filter(|o| o.recommended).count() > 1 {
         return Ok(refusal("Recommend one option at most".into()));
+    }
+    if let Some(proposed) = &proposed {
+        if !options.iter().any(|o| o.key == proposed.option) {
+            return Ok(refusal(format!(
+                "proposal.option {:?} is not one of the letters A to {}",
+                clip(&proposed.option, 8),
+                options.last().map_or("A", |o| o.key.as_str())
+            )));
+        }
+        if args.on_expiry.as_deref() == Some(proposed.option.as_str()) {
+            return Ok(refusal(
+                "on_expiry names the option with the action; silence never approves anything, \
+                 so the ask falls back to an option without one"
+                    .into(),
+            ));
+        }
     }
     let expires_at = match (args.expires_in_minutes, args.on_expiry.as_deref()) {
         (None, None) => None,
@@ -561,6 +713,26 @@ fn ask(conn: &Connection, caller: Caller, arguments: &Value, now: Millis) -> Res
         },
         now,
     )?;
+    if let Some(proposed) = proposed {
+        let draft = proposals::draft(
+            proposed.action,
+            &proposed.resolved,
+            &proposed.option,
+            proposed.bots_commit,
+            now,
+        );
+        let proposal = proposals::insert(conn, id, &proposed.action.id, &draft, now)?;
+        return Ok(ToolResult::done(format!(
+            "Asked the owner as {}, with {} on option {}: {}. Choosing it approves that command \
+             and nothing else, until {}. Asking ends the wake: stop here. Their answer wakes you \
+             again.",
+            ask_ref(id),
+            proposals::proposal_ref(proposal),
+            proposed.option,
+            proposed.resolved.argv.join(" "),
+            crate::time::rfc3339(draft.valid_until)
+        )));
+    }
     let expiry = match &args.on_expiry {
         Some(key) => format!(", or its expiry to {key}"),
         None => String::new(),
@@ -1364,5 +1536,85 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(kept, "null", "a refused call's arguments are not kept");
+    }
+
+    fn proposing(container: &str, option: &str) -> Value {
+        json!({
+            "question": "Restart the api container on web-1?",
+            "options": [{ "label": "Restart" }, { "label": "Leave it" }],
+            "proposal": { "option": option, "action": "docker.restart",
+                          "input": { "host": "web-1", "container": container } }
+        })
+    }
+
+    #[test]
+    fn propose_puts_the_exact_command_on_one_option_and_refuses_what_may_not_run() {
+        let mut f = Fixture::new();
+        let mut action = crate::proposals::tests::restart("change");
+        action.rules.push(crate::actions::Rule {
+            when: [("container".to_string(), vec!["db".to_string()])].into(),
+            policy: Policy::Never,
+        });
+        f.repo.actions.insert(action.id.clone(), action);
+        f.repo.commit = Some(f.head());
+
+        let unlisted = f.call("propose", proposing("api", "A"), "toolu_1");
+        assert!(unlisted.is_error, "{}", unlisted.text);
+        assert!(unlisted.text.contains("does not list docker.restart"), "{}", unlisted.text);
+
+        let sentinel = f.repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["docker.restart".into()];
+        for arguments in [
+            (proposing("db", "A"), "is never, so it is never proposed"),
+            (proposing("--all", "A"), "would be read as a flag"),
+            (proposing("api", "C"), "proposal.option \"C\" is not one of the letters A to B"),
+            (
+                {
+                    let mut late = proposing("api", "A");
+                    late["expires_in_minutes"] = json!(30);
+                    late["on_expiry"] = json!("A");
+                    late
+                },
+                "silence never approves anything",
+            ),
+            (
+                {
+                    let mut other = proposing("api", "A");
+                    other["proposal"]["action"] = json!("docker.prune");
+                    other
+                },
+                "actions.json has no action \"docker.prune\"; yours are docker.restart",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (index, (arguments, says)) = arguments;
+            let refused = f.call("propose", arguments.clone(), &format!("toolu_2{index}"));
+            assert!(refused.is_error, "{arguments}: {}", refused.text);
+            assert!(refused.text.contains(says), "{arguments}: {}", refused.text);
+        }
+        assert_eq!(f.count("SELECT COUNT(*) FROM asks WHERE case_id = ?1"), 0);
+
+        let made = f.call("propose", proposing("api", "A"), "toolu_3");
+        assert!(!made.is_error, "{}", made.text);
+        assert!(made.text.contains("docker restart api"), "{}", made.text);
+        let ask = f.count("SELECT id FROM asks WHERE case_id = ?1");
+        let proposal = crate::proposals::of_ask(f.store.conn(), ask).unwrap().unwrap();
+        assert_eq!(proposal["option"], json!("A"));
+        assert_eq!(proposal["argv"], json!(["docker", "restart", "api"]));
+        assert_eq!(proposal["commits"]["bots"], json!(f.head()));
+        assert_eq!(proposal["status"], json!("open"));
+        let mut body = proposal.clone();
+        for shown in ["id", "hash", "status"] {
+            body.as_object_mut().unwrap().remove(shown);
+        }
+        assert_eq!(proposal["hash"], json!(crate::proposals::hash(&body)));
+
+        // A tainted case still proposes: approving is the owner's.
+        cases::taint(f.store.conn(), f.case, NOW).unwrap();
+        cases::withdraw_ask(f.store.conn(), ask, "sentinel", NOW).unwrap();
+        let tainted = f.call("propose", proposing("api", "A"), "toolu_4");
+        assert!(!tainted.is_error, "{}", tainted.text);
     }
 }

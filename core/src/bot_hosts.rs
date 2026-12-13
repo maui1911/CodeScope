@@ -305,7 +305,7 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
 
 /// Answers the ask `ask` with the option `key`, which wakes its bot.
 pub fn answer(host: &BotHost, app_version: &str, ask: &str, key: &str) -> Result<(), HostError> {
-    let request = AnswerRequest { option: Some(key.to_string()), text: None };
+    let request = AnswerRequest { option: Some(key.to_string()), text: None, hash: None };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
     let endpoint = endpoint(host, &["v1", "asks", ask, "answer"])?;
