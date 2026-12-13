@@ -585,7 +585,7 @@ async fn attached(
     let why = match started {
         Ok(join) => {
             let _ = joined.send(Ok(join));
-            stay_attached(host, &ready, gone).await
+            stay_attached(host, &ready.prepared, gone).await
         }
         Err(error) => {
             let _ = joined.send(Err(format!("{error:#}")));
@@ -604,23 +604,23 @@ async fn attached(
 
 async fn stay_attached(
     host: &Host,
-    ready: &Ready,
+    prepared: &Prepared,
     gone: impl std::future::Future<Output = ()>,
 ) -> Result<&'static str> {
-    let (launcher, prepared) = (host.launcher.clone(), ready.prepared.clone());
-    let mut ended = tokio::task::spawn_blocking(move || launcher.wait_attached(&prepared));
+    let (launcher, waits) = (host.launcher.clone(), prepared.clone());
+    let mut ended = tokio::task::spawn_blocking(move || launcher.wait_attached(&waits));
     tokio::pin!(gone);
     let idle = host.minute * ATTACH_IDLE_MINUTES;
     let most = host.minute * ATTACH_MOST_MINUTES;
     let since = tokio::time::Instant::now();
-    let (mut active, mut seen) = (since, last_change(&ready.prepared.agent));
+    let (mut active, mut seen) = (since, last_change(&prepared.agent));
     let check = host.minute.min(idle);
     Ok(loop {
         tokio::select! {
             _ = &mut ended => break "the session ended",
             _ = &mut gone => break "you detached",
             _ = tokio::time::sleep(check) => {
-                let changed = last_change(&ready.prepared.agent);
+                let changed = last_change(&prepared.agent);
                 if changed != seen {
                     (active, seen) = (tokio::time::Instant::now(), changed);
                 }
