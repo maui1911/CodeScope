@@ -197,7 +197,7 @@ fn a_reading_is_the_monitors_status_in_metrics() {
     );
 }
 
-/// A second action run on `case` that ended `done`.
+/// A second action run on `case`, started and not yet ended.
 fn ran_again(conn: &Connection, case: i64) -> i64 {
     let body =
         json!({ "action": "docker.restart", "argv": ["docker"], "commits": { "bots": "c1" } });

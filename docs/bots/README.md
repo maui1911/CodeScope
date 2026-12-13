@@ -915,9 +915,11 @@ A case is closed by evidence or by you:
 - You resolve it, in CodeScope or on any channel.
 - The bot asks for it with `case_update`, and the host closes the case
   only on evidence that fits it: for an incident, the verify readings
-  after the fix (the newest verify `held`, and its monitor not down
-  since; while its readings are still to come, the host closes the case
-  when they hold), or readings that show it is well again if nothing was
+  after the fix (the verify of the newest action on the case `held`,
+  of a monitor the case still holds and that has not gone down since,
+  and not from before the case was last reopened; while its readings
+  are still to come, the host closes the case when they hold, if they
+  are still the newest then), or readings that show it is well again if nothing was
   done; for a support case, the sent reply or the ticket closed on the
   other side. A chat with nothing to prove closes after a day of quiet.
 - A bot that says *fixed* without that evidence gets an ask to the
