@@ -1,0 +1,703 @@
+//! The action catalog: `actions.json`, read strictly, the input a bot gives an action checked and
+//! resolved to the argv its runner will execute, and the policy that says whether a bot may run it
+//! by itself, must ask, or may not. See `docs/bots/README.md` §5.4.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::BotConfig;
+use crate::connectors::Connector;
+use crate::reads::{self, Slot};
+use crate::time::{Millis, parse_duration};
+
+const ID_MAX: usize = 64;
+const DESCRIPTION_MAX: usize = 300;
+const VALUE_MAX: usize = 256;
+const VERIFY_READINGS_MAX: u32 = 20;
+
+/// How far an action reaches, from least to most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    /// Changes nothing: a probe, a status query.
+    Read,
+    /// A message to the owner.
+    Notify,
+    /// Changes a system the owner runs, and can be undone.
+    Change,
+    /// Speaks to someone outside, in the owner's name.
+    Outward,
+    /// Cannot be undone.
+    Irreversible,
+}
+
+/// Whether a bot may run an action by itself, must ask, or may not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    /// `act` runs it.
+    Auto,
+    /// `propose` puts it on an ask; it runs on the owner's approval.
+    Ask,
+    /// Never runs.
+    Never,
+}
+
+impl Policy {
+    fn name(self) -> &'static str {
+        match self {
+            Policy::Auto => "auto",
+            Policy::Ask => "ask",
+            Policy::Never => "never",
+        }
+    }
+}
+
+/// What one input of an action takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// A host name that one of the action's `hosts` patterns matches.
+    Host,
+    /// A container name: `[a-z0-9][a-z0-9_.-]*`.
+    Container,
+    /// A systemd unit name.
+    Unit,
+    /// One of these words, exactly.
+    OneOf(Vec<String>),
+}
+
+impl Input {
+    /// Checks `value` against the input's type; `Err` says why it does not fit.
+    fn check(&self, value: &str, hosts: &[String]) -> std::result::Result<(), String> {
+        if value.is_empty() {
+            return Err("is empty".into());
+        }
+        if value.starts_with('-') {
+            return Err("starts with '-', so it would be read as a flag".into());
+        }
+        if value.len() > VALUE_MAX || value.chars().any(char::is_control) {
+            return Err("is too long or holds a control character".into());
+        }
+        let none = crate::config::BotReach::default();
+        match self {
+            Input::Host => {
+                // A host name alone: `web-1:db-1` or `web-*` would match `web-*` as text, and
+                // Ansible reads either as a pattern of several hosts.
+                if !reads::is_host_name(value) {
+                    return Err("is not a host name in lower case".into());
+                }
+                if hosts.iter().any(|pattern| reads::host_matches(pattern, value)) {
+                    Ok(())
+                } else {
+                    Err(format!("is not a host this action's hosts ({}) name", hosts.join(", ")))
+                }
+            }
+            Input::Container => Slot::Container.check(value, &none),
+            Input::Unit => Slot::Unit.check(value, &none),
+            Input::OneOf(words) => {
+                if words.iter().any(|word| word == value) {
+                    Ok(())
+                } else {
+                    Err(format!("is not one of {}", words.join(", ")))
+                }
+            }
+        }
+    }
+}
+
+/// One word of a runner's template: the same text every time, or an input's value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Word {
+    /// This text.
+    Literal(String),
+    /// The value of this input.
+    Input(String),
+}
+
+/// How an action runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Runner {
+    /// Over SSH to `bot-actor` on the server, which builds `argv` from its own copy of the template
+    /// and runs it without a shell.
+    SshExec {
+        /// The server.
+        host: Word,
+        /// The command, the program first.
+        argv: Vec<Word>,
+    },
+    /// `ansible-playbook`, from a repository the host pinned at a commit.
+    Ansible {
+        /// The repository's name.
+        repo: String,
+        /// The playbook, a path inside the repository.
+        playbook: String,
+        /// The words after the playbook.
+        args: Vec<Word>,
+        /// Whether a check-mode run comes first, its diff on the proposal.
+        check_first: bool,
+    },
+}
+
+/// When and how the host checks that an action held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verify {
+    /// The probe: `<connector>.monitor.status`.
+    pub probe: String,
+    /// What it probes: the case's subject.
+    pub of: String,
+    /// How long after the action the first reading is taken.
+    pub first_after: Millis,
+    /// How many readings follow the first.
+    pub then: u32,
+    /// How far apart they are.
+    pub every: Millis,
+}
+
+/// One action from `actions.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    /// What a bot's `actions` calls it.
+    pub id: String,
+    /// One line on what it does; the bot is told it.
+    pub description: String,
+    /// How it runs.
+    pub runner: Runner,
+    /// Its inputs, by name.
+    pub input: BTreeMap<String, Input>,
+    /// Where a `host` input may point.
+    pub hosts: Vec<String>,
+    /// How far it reaches.
+    pub effect: Effect,
+    /// The policy when no rule matches.
+    pub default: Policy,
+    /// Narrower policies, the first whose inputs all match winning.
+    pub rules: Vec<Rule>,
+    /// How the host checks it held.
+    pub verify: Option<Verify>,
+    /// Whether running it twice is the same as once, so the host may retry it by itself.
+    pub idempotent: bool,
+    /// Whether `auto` holds on a tainted case too.
+    pub auto_when_tainted: bool,
+}
+
+/// A narrower policy: `policy` when every named input has one of the given values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// Input name to the values that match.
+    pub when: BTreeMap<String, Vec<String>>,
+    /// The policy then.
+    pub policy: Policy,
+}
+
+/// An action's input, checked, and what its runner will execute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resolved {
+    /// The action.
+    pub action: String,
+    /// Every input's value.
+    pub input: BTreeMap<String, String>,
+    /// The server, for `ssh-exec`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The command the runner executes, the program first.
+    pub argv: Vec<String>,
+}
+
+/// Whether a bot may run an action, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    /// The policy that holds.
+    pub policy: Policy,
+    /// Where it comes from, in a line the bot and the owner can read.
+    pub why: String,
+}
+
+impl Action {
+    /// Checks a bot's `input` and resolves the argv; `Err` says what is wrong, for the bot.
+    pub fn resolve(&self, input: &Value) -> std::result::Result<Resolved, String> {
+        let Some(given) = input.as_object() else {
+            return Err(format!("{}'s input is an object of strings", self.id));
+        };
+        let mut values = BTreeMap::new();
+        for (name, value) in given {
+            let Some(kind) = self.input.get(name) else {
+                return Err(format!(
+                    "{} takes no input {:?}; it takes {}",
+                    self.id,
+                    reads::clip(name, 40),
+                    self.input_names()
+                ));
+            };
+            let Some(text) = value.as_str() else {
+                return Err(format!("{}'s input {name} is a string", self.id));
+            };
+            kind.check(text, &self.hosts)
+                .map_err(|why| {
+                    format!("{}'s input {name}: {:?} {why}", self.id, reads::clip(text, 80))
+                })?;
+            values.insert(name.clone(), text.to_string());
+        }
+        if let Some(missing) = self.input.keys().find(|name| !values.contains_key(*name)) {
+            return Err(format!(
+                "{} needs input {missing}; it takes {}",
+                self.id,
+                self.input_names()
+            ));
+        }
+        let fill = |word: &Word| match word {
+            Word::Literal(text) => text.clone(),
+            Word::Input(name) => values[name].clone(),
+        };
+        let (host, argv) = match &self.runner {
+            Runner::SshExec { host, argv } => (Some(fill(host)), argv.iter().map(fill).collect()),
+            Runner::Ansible { playbook, args, .. } => {
+                let mut argv = vec!["ansible-playbook".to_string(), playbook.clone()];
+                argv.extend(args.iter().map(fill));
+                (None, argv)
+            }
+        };
+        Ok(Resolved {
+            action: self.id.clone(),
+            input: values,
+            host,
+            argv,
+        })
+    }
+
+    fn input_names(&self) -> String {
+        if self.input.is_empty() {
+            "none".into()
+        } else {
+            self.input.keys().cloned().collect::<Vec<_>>().join(", ")
+        }
+    }
+}
+
+/// Whether `bot` may run `resolved` of `action` on a case, tainted or not. A bot runs only the
+/// actions its `bot.json` lists; on a tainted case `auto` holds only for an action that says
+/// `auto_when_tainted`, and is `ask` otherwise.
+pub fn decide(bot: &BotConfig, action: &Action, resolved: &Resolved, tainted: bool) -> Decision {
+    if !bot.actions.contains(&action.id) {
+        return Decision {
+            policy: Policy::Never,
+            why: format!("{}'s bot.json does not list {}", bot.name, action.id),
+        };
+    }
+    let matched = action.rules.iter().enumerate().find(|(_, rule)| {
+        rule.when.iter().all(|(name, values)| {
+            resolved.input.get(name).is_some_and(|value| values.contains(value))
+        })
+    });
+    let (policy, from) = match matched {
+        Some((index, rule)) => (
+            rule.policy,
+            format!("actions.json: {}'s rule {}", action.id, index + 1),
+        ),
+        None => (action.default, format!("actions.json: {}'s default", action.id)),
+    };
+    if policy == Policy::Auto && tainted && !action.auto_when_tainted {
+        return Decision {
+            policy: Policy::Ask,
+            why: format!("{from} is auto, but this case has outside text in it, so it asks"),
+        };
+    }
+    Decision {
+        policy,
+        why: format!("{from} is {}", policy.name()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAction {
+    id: String,
+    #[serde(default)]
+    description: String,
+    runner: RawRunner,
+    #[serde(default)]
+    input: BTreeMap<String, RawInput>,
+    #[serde(default)]
+    hosts: Vec<String>,
+    effect: Effect,
+    policy: RawPolicy,
+    #[serde(default)]
+    verify: Option<RawVerify>,
+    #[serde(default)]
+    idempotent: bool,
+    #[serde(default)]
+    auto_when_tainted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum RawRunner {
+    SshExec {
+        host: String,
+        argv: Vec<String>,
+    },
+    Ansible {
+        repo: String,
+        playbook: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default = "yes")]
+        check_first: bool,
+    },
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawInput {
+    Named(String),
+    OneOf(OneOf),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OneOf {
+    one_of: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    default: Policy,
+    #[serde(default)]
+    rules: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    when: BTreeMap<String, OneOrMany>,
+    policy: Policy,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVerify {
+    probe: String,
+    of: String,
+    first_after: String,
+    #[serde(default)]
+    then: u32,
+    #[serde(default)]
+    every: Option<String>,
+}
+
+/// Reads `actions.json`, if the repo has one; the first problem fails it, naming the action.
+pub fn load(
+    root: &Path,
+    connectors: &BTreeMap<String, Connector>,
+) -> Result<BTreeMap<String, Action>> {
+    if !root.join("actions.json").exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw: Vec<RawAction> = crate::config::read_json(root, "actions.json")?;
+    let mut actions = BTreeMap::new();
+    for action in raw {
+        let at = format!("actions.json: action {:?}", reads::clip(&action.id, ID_MAX));
+        let id = action.id.clone();
+        let action = check(action, connectors).map_err(|why| anyhow::anyhow!("{at}: {why}"))?;
+        if actions.insert(id, action).is_some() {
+            bail!("{at} appears twice");
+        }
+    }
+    Ok(actions)
+}
+
+fn is_action_id(id: &str) -> bool {
+    let first = id.bytes().next();
+    first.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && id.len() <= ID_MAX
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+}
+
+fn is_input_name(name: &str) -> bool {
+    name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn check(
+    raw: RawAction,
+    connectors: &BTreeMap<String, Connector>,
+) -> std::result::Result<Action, String> {
+    if !is_action_id(&raw.id) {
+        return Err(format!(
+            "an id takes lowercase letters, digits, '.' and '-', starts with a letter or digit, \
+             and is {ID_MAX} characters at most"
+        ));
+    }
+    if raw.description.len() > DESCRIPTION_MAX || raw.description.chars().any(char::is_control) {
+        return Err(format!("description is one line of {DESCRIPTION_MAX} characters at most"));
+    }
+    let mut input = BTreeMap::new();
+    for (name, kind) in raw.input {
+        if !is_input_name(&name) {
+            return Err(format!(
+                "input {name:?}: a name takes lowercase letters, digits and '_', starting \
+                 with a letter"
+            ));
+        }
+        let kind = match kind {
+            RawInput::Named(named) => match named.as_str() {
+                "host" => Input::Host,
+                "container" => Input::Container,
+                "unit" => Input::Unit,
+                other => {
+                    return Err(format!(
+                        "input {name}: {other:?} is no input type; one is host, container, unit \
+                         or {{\"one_of\": [...]}}"
+                    ));
+                }
+            },
+            RawInput::OneOf(OneOf { one_of }) => {
+                if one_of.is_empty() {
+                    return Err(format!("input {name}: one_of names no word"));
+                }
+                if let Some(bad) = one_of.iter().find(|word| !is_plain_word(word)) {
+                    return Err(format!(
+                        "input {name}: {bad:?} is no plain word; one_of takes letters, digits and \
+                         ._/:=@%+,- only, not starting with '-'"
+                    ));
+                }
+                Input::OneOf(one_of)
+            }
+        };
+        input.insert(name, kind);
+    }
+    if let Some(bad) = raw.hosts.iter().find(|p| !reads::is_host_pattern(p)) {
+        return Err(format!(
+            "hosts holds {bad:?}; a host pattern is a lowercase name whose first label alone may \
+             hold * or ?"
+        ));
+    }
+    let takes_host = input.values().any(|kind| *kind == Input::Host);
+    if takes_host && raw.hosts.is_empty() {
+        return Err("an input of type host needs hosts: the patterns it may take".into());
+    }
+    if !takes_host && !raw.hosts.is_empty() {
+        return Err("hosts is for an input of type host, and the action has none".into());
+    }
+    let word = |text: &str| -> std::result::Result<Word, String> {
+        if let Some(name) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+            return if input.contains_key(name) {
+                Ok(Word::Input(name.to_string()))
+            } else {
+                Err(format!("{text} names no input of this action"))
+            };
+        }
+        if text.is_empty() || text.contains(['{', '}']) || text.chars().any(char::is_control) {
+            return Err(format!(
+                "{text:?} is no word: a word is plain text or exactly one {{input}}"
+            ));
+        }
+        Ok(Word::Literal(text.to_string()))
+    };
+    let words = |texts: &[String]| {
+        texts
+            .iter()
+            .map(|t| word(t))
+            .collect::<std::result::Result<Vec<_>, _>>()
+    };
+    let runner = match raw.runner {
+        RawRunner::SshExec { host, argv } => {
+            let host = word(&host)?;
+            match &host {
+                Word::Input(name) if input[name] != Input::Host => {
+                    return Err(format!(
+                        "runner.host takes an input of type host, and {name} is not"
+                    ));
+                }
+                Word::Literal(name)
+                    if !reads::is_host_pattern(name) || name.contains(['*', '?']) =>
+                {
+                    return Err(format!("runner.host {name:?} is no host name"));
+                }
+                _ => {}
+            }
+            let argv = words(&argv)?;
+            match argv.first() {
+                None => return Err("runner.argv has no words".into()),
+                Some(Word::Input(_)) => {
+                    return Err(
+                        "runner.argv starts with an input; the program is always fixed".into(),
+                    );
+                }
+                Some(Word::Literal(_)) => {}
+            }
+            Runner::SshExec { host, argv }
+        }
+        RawRunner::Ansible {
+            repo,
+            playbook,
+            args,
+            check_first,
+        } => {
+            if !repo.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                || !repo.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(format!("runner.repo {repo:?} is no repository name"));
+            }
+            let inside = reads::resolve(&format!("/r/{playbook}"))
+                .is_some_and(|p| reads::inside(&p, "/r"));
+            if playbook.is_empty() || playbook.starts_with('/') || !inside || playbook.contains('{')
+            {
+                return Err(format!(
+                    "runner.playbook {playbook:?} is no path inside the repository"
+                ));
+            }
+            Runner::Ansible {
+                repo,
+                playbook,
+                args: words(&args)?,
+                check_first,
+            }
+        }
+    };
+    let used: Vec<&String> = match &runner {
+        Runner::SshExec { host, argv } => {
+            std::iter::once(host).chain(argv).filter_map(input_of).collect()
+        }
+        Runner::Ansible { args, .. } => args.iter().filter_map(input_of).collect(),
+    };
+    if let Some(unused) = input.keys().find(|name| !used.contains(name)) {
+        return Err(format!("input {unused} is never used by the runner"));
+    }
+    let mut rules = Vec::new();
+    for (index, rule) in raw.policy.rules.into_iter().enumerate() {
+        let at = format!("policy.rules[{}]", index + 1);
+        if rule.when.is_empty() {
+            return Err(format!("{at}: when names no input; that is policy.default"));
+        }
+        let mut when = BTreeMap::new();
+        for (name, values) in rule.when {
+            let Some(kind) = input.get(&name) else {
+                return Err(format!("{at}: when names {name:?}, which is no input"));
+            };
+            let values = match values {
+                OneOrMany::One(value) => vec![value],
+                OneOrMany::Many(values) => values,
+            };
+            if values.is_empty() {
+                return Err(format!("{at}: when.{name} names no value"));
+            }
+            for value in &values {
+                kind.check(value, &raw.hosts)
+                    .map_err(|why| format!("{at}: when.{name} {value:?} {why}"))?;
+            }
+            when.insert(name, values);
+        }
+        rules.push(Rule {
+            when,
+            policy: rule.policy,
+        });
+    }
+    let mut policies =
+        std::iter::once(raw.policy.default).chain(rules.iter().map(|rule| rule.policy));
+    let auto = policies.any(|policy| policy == Policy::Auto);
+    if raw.effect == Effect::Irreversible && auto {
+        return Err("an irreversible action never runs by itself: its policy has no auto".into());
+    }
+    if raw.auto_when_tainted && raw.effect > Effect::Change {
+        return Err(
+            "auto_when_tainted is for what the owner reads before it goes anywhere, so not for an \
+             outward or irreversible action"
+                .into(),
+        );
+    }
+    let verify = raw.verify.map(|verify| check_verify(verify, connectors)).transpose()?;
+    Ok(Action {
+        id: raw.id,
+        description: raw.description,
+        runner,
+        input,
+        hosts: raw.hosts,
+        effect: raw.effect,
+        default: raw.policy.default,
+        rules,
+        verify,
+        idempotent: raw.idempotent,
+        auto_when_tainted: raw.auto_when_tainted,
+    })
+}
+
+fn input_of(word: &Word) -> Option<&String> {
+    match word {
+        Word::Input(name) => Some(name),
+        Word::Literal(_) => None,
+    }
+}
+
+fn is_plain_word(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word.len() <= VALUE_MAX
+        && word.chars().all(reads::is_plain)
+}
+
+fn check_verify(
+    raw: RawVerify,
+    connectors: &BTreeMap<String, Connector>,
+) -> std::result::Result<Verify, String> {
+    let connector = raw.probe.strip_suffix(".monitor.status");
+    match connector.and_then(|name| connectors.get(name).map(|c| (name, c))) {
+        Some((_, Connector::Kuma(_))) => {}
+        Some((name, _)) => {
+            return Err(format!("verify.probe: connector {name} has no monitor.status"));
+        }
+        None => {
+            return Err(format!(
+                "verify.probe {:?} is no probe; one is <connector>.monitor.status, of a kuma \
+                 connector in connectors.json",
+                reads::clip(&raw.probe, 80)
+            ));
+        }
+    }
+    if raw.of != "case.subject" {
+        return Err(format!(
+            "verify.of {:?}: a probe reads the case's subject, case.subject",
+            raw.of
+        ));
+    }
+    let duration = |field: &str, text: &str| {
+        parse_duration(text)
+            .filter(|millis| *millis > 0)
+            .ok_or_else(|| format!("verify.{field} {text:?} is no duration like 60s or 3m"))
+    };
+    let first_after = duration("first_after", &raw.first_after)?;
+    if raw.then > VERIFY_READINGS_MAX {
+        return Err(format!("verify.then is {VERIFY_READINGS_MAX} at most"));
+    }
+    let every = match (&raw.every, raw.then) {
+        (Some(every), _) => duration("every", every)?,
+        (None, 0) => 0,
+        (None, _) => return Err("verify.then needs every: how far apart the readings are".into()),
+    };
+    Ok(Verify {
+        probe: raw.probe,
+        of: raw.of,
+        first_after,
+        then: raw.then,
+        every,
+    })
+}
+
+#[cfg(test)]
+mod tests;

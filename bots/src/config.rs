@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use codescope_bots_proto::{CaseKind, Priority};
 use serde::{Deserialize, Serialize};
 
+use crate::actions::{self, Action};
 use crate::connectors::{self, Connector};
 use crate::docker;
 use crate::git::Git;
@@ -405,6 +406,8 @@ pub struct Repo {
     pub reads: BTreeMap<String, ReadTemplate>,
     /// `connectors.json`: the connectors, by name.
     pub connectors: BTreeMap<String, Connector>,
+    /// `actions.json`: the action catalog, by id; a bot runs those its `actions` names.
+    pub actions: BTreeMap<String, Action>,
 }
 
 impl Repo {
@@ -432,6 +435,7 @@ impl Repo {
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
         let reads = reads::load(root)?;
         let connectors = connectors::load(root)?;
+        let actions = actions::load(root, &connectors)?;
         let mut bots = BTreeMap::new();
         let bots_dir = root.join("bots");
         if bots_dir.is_dir() {
@@ -454,6 +458,16 @@ impl Repo {
                 {
                     bail!(
                         "bots/{id}/bot.json: reach.reads names {missing:?}, which reads.json lacks"
+                    );
+                }
+                if let Some(missing) = bot
+                    .config
+                    .actions
+                    .iter()
+                    .find(|a| !actions.contains_key(*a))
+                {
+                    bail!(
+                        "bots/{id}/bot.json: actions names {missing:?}, which actions.json lacks"
                     );
                 }
                 let reach = &bot.config.reach;
@@ -481,6 +495,7 @@ impl Repo {
             bots,
             reads,
             connectors,
+            actions,
         })
     }
 }
@@ -863,6 +878,36 @@ pub(crate) mod tests {
             .unwrap()
         });
         assert!(error.contains("starts with a slot"), "{error}");
+    }
+
+    #[test]
+    fn a_bot_lists_only_actions_actions_json_has() {
+        let list = |root: &Path| {
+            let bot = root.join("bots/sentinel/bot.json");
+            let text = fs::read_to_string(&bot).unwrap();
+            let listed = text.replace("\"actions\": []", "\"actions\": [\"docker.restart\"]");
+            fs::write(bot, listed).unwrap();
+        };
+        let error = load_error(list);
+        assert!(
+            error.contains("actions names \"docker.restart\", which actions.json lacks"),
+            "{error}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        list(dir.path());
+        fs::write(
+            dir.path().join("actions.json"),
+            r#"[ { "id": "docker.restart",
+                   "runner": { "kind": "ssh-exec", "host": "web-1",
+                               "argv": ["docker", "restart", "{container}"] },
+                   "input": { "container": "container" },
+                   "effect": "change", "policy": { "default": "ask" } } ]"#,
+        )
+        .unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        assert_eq!(repo.bots["sentinel"].config.actions, ["docker.restart"]);
+        assert!(repo.actions.contains_key("docker.restart"));
     }
 
     #[test]

@@ -673,16 +673,42 @@ and how it runs. The effect says how far it reaches:
 ```json
 {
   "id": "infra.apply-role",
+  "description": "Apply one role of the infra playbook to one web server.",
   "runner": { "kind": "ansible", "repo": "infra", "playbook": "site.yml",
               "args": ["--limit", "{host}", "--tags", "{tags}"],
               "check_first": true },
-  "input": { "host": "inventory-host", "tags": { "one_of": ["api", "web", "db"] } },
+  "input": { "host": "host", "tags": { "one_of": ["api", "web", "db"] } },
+  "hosts": ["web-*"],
   "effect": "change",
-  "policy": { "default": "ask" },
+  "policy": { "default": "ask",
+              "rules": [ { "when": { "tags": "db" }, "policy": "never" } ] },
   "verify": { "probe": "kuma.monitor.status", "of": "case.subject",
               "first_after": "60s", "then": 3, "every": "3m" }
 }
 ```
+
+`actions.json` is a list of these, read as strictly as every other file
+(§4.3):
+
+- **`id`**: lowercase letters, digits, `.` and `-`; what a bot's
+  `actions` names. **`description`**: one line, which the bot is told.
+- **`input`**: by name, each `host` (a name one of the action's
+  `hosts` patterns matches), `container`, `unit`, or
+  `{ "one_of": [...] }`. Every value is one string, never starts with
+  `-`, and holds no control character; an input the runner never uses is
+  refused.
+- **`runner`**: `ssh-exec` with `host` and `argv`, or `ansible` with
+  `repo`, `playbook`, `args` and `check_first` (default `true`). A word is
+  plain text or exactly one `{input}`; the program is always plain text.
+- **`policy`**: `default`, and `rules` tried in order, the first whose
+  `when` matches every input it names winning; a value in `when` is one
+  string or a list. An `irreversible` action has no `auto` anywhere.
+- **`verify`**: `probe` is `<connector>.monitor.status` of a Kuma
+  connector, `of` is `case.subject`, `first_after` a duration, then
+  `then` more readings `every` apart.
+- **`idempotent`** and **`auto_when_tainted`**: both `false` unless
+  said; `auto_when_tainted` is refused on an `outward` or `irreversible`
+  action.
 
 - **Runners**: `ssh-exec` sends the action's ID and its typed input to a
   forced-command wrapper on the server (`bot-actor`,
@@ -1045,6 +1071,39 @@ Phase 0 is built as a stack of pull requests, each on the one before:
 Done when: an outage is fixed through one tap on a proposal and the host
 verifies it held; a killed host during an action yields *unknown
 outcome*, never a silent retry; Phase 1's stubs fail at the host.
+
+Phase 1 is built as a stack of pull requests, each on the one before:
+
+1. The action catalog: `actions.json` read strictly (runner, typed
+   input, effect, policy and its narrower rules, verify, `idempotent`,
+   `auto_when_tainted`), a `bot.json` that lists an action the catalog
+   lacks refused, and the policy decision: `auto`, `ask` or `never` for
+   one bot, one resolved input and one case, tainted or not.
+2. Proposals and approval: the `propose` and `act` host tools, a
+   proposal on an ask's option with its bytes and their hash, its
+   expiry, approval only from an answer that carries the hash shown
+   (and the PIN for `irreversible`), and `revise`.
+3. Running an action: the intent before and the result after, an
+   intent with no result after a restart as an *unknown outcome* that
+   needs the owner, a retry only for `idempotent`, and the `ssh-exec`
+   runner with the servers' `bot-actor`.
+4. The `ansible` runner: the playbook's repository pinned at a commit,
+   check mode first with its diff on the proposal, a task marked
+   `check_mode: false` refused, secrets stripped from the diff, and the
+   recheck just before the run.
+5. Verify: probes (`kuma.monitor.status` first), their readings as
+   evidence, a case closed on them, and a fix that did not hold waking
+   the bot.
+6. CodeScope: a proposal in its ask, with its bytes, *Approve* and
+   *Edit*; an unknown outcome; the guide.
+7. Memory in CodeScope: history and undo, pending facts accepted or
+   rejected, and the nightly tidy-up.
+8. The usage governor: the plan's two windows read, the ceilings per
+   priority, a wake at a plan limit or signed out waiting with the
+   host's ask, and the `claude-api` fallback.
+9. Schedules with precheck and grace, and Herald.
+10. `attach`, and *Open in terminal* in CodeScope.
+11. The *Done when* run, as Phase 0's.
 
 ### Phase 2 — Front desk
 
