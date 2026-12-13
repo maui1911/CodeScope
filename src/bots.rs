@@ -127,8 +127,10 @@ struct Heard {
 enum News {
     Live,
     Changed,
-    /// Something new on a case's timeline or in a bot's memory, which only a bot's page shows.
+    /// Something new on a case's timeline, which only a bot's page shows.
     Timeline,
+    /// A bot's memory changed, or a change of it waits: the Memory tab and its count.
+    Memory,
     Down(HostError),
 }
 
@@ -170,9 +172,13 @@ fn clip_lists(lists: &mut HostLists) {
     }
 }
 
-/// Whether an event of `kind` changes what only a bot's page shows: a timeline or a memory.
-fn touches_page(kind: &str) -> bool {
-    kind == "timeline.appended" || kind.starts_with("memory.")
+/// What an event of `kind` changes that only a bot's page shows: a timeline, or a memory.
+fn page_news(kind: &str) -> Option<News> {
+    match kind {
+        "timeline.appended" => Some(News::Timeline),
+        _ if kind.starts_with("memory.") => Some(News::Memory),
+        _ => None,
+    }
 }
 
 fn touches_lists(kind: &str) -> bool {
@@ -214,7 +220,7 @@ fn follow_stream<S>(
                             let news = if touches_lists(&change.kind) {
                                 Some(News::Changed)
                             } else {
-                                touches_page(&change.kind).then_some(News::Timeline)
+                                page_news(&change.kind)
                             };
                             if news.is_some_and(|news| !tell(news)) {
                                 return;
@@ -454,6 +460,13 @@ impl AppShell {
             News::Timeline => {
                 if self.bot_page_on(heard.follow) {
                     self.read_bot_page(cx);
+                }
+                return;
+            }
+            // Read whichever tab is open: the Memory tab's label counts what waits.
+            News::Memory => {
+                if self.bot_page_on(heard.follow) {
+                    self.read_bot_memory(cx);
                 }
                 return;
             }
@@ -764,10 +777,11 @@ mod tests {
         ] {
             assert!(!touches_lists(kind), "{kind}");
         }
-        for kind in ["timeline.appended", "memory.changed", "memory.reverted", "memory.rejected"] {
-            assert!(touches_page(kind), "{kind}");
+        assert_eq!(page_news("timeline.appended"), Some(News::Timeline));
+        for kind in ["memory.changed", "memory.reverted", "memory.rejected"] {
+            assert_eq!(page_news(kind), Some(News::Memory), "{kind}");
         }
-        assert!(!touches_page("wake.delta"));
+        assert_eq!(page_news("wake.delta"), None);
     }
 
     #[test]
@@ -780,6 +794,7 @@ mod tests {
                 Ok(change("wake.delta")),
                 Ok(change("ask.opened")),
                 Ok(change("timeline.appended")),
+                Ok(change("memory.changed")),
                 Err(unreachable("closed")),
             ]),
             Ok(vec![Err(HostError::SignedOut)]),
@@ -792,6 +807,7 @@ mod tests {
                 News::Changed,
                 News::Changed,
                 News::Timeline,
+                News::Memory,
                 News::Down(unreachable("closed")),
                 News::Live,
                 News::Down(HostError::SignedOut),

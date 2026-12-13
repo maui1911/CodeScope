@@ -30,6 +30,8 @@ const LOADED_LINES: usize = 200;
 const DIFF_SHOWN: usize = 8;
 /// The longest note.
 const NOTE_MAX: usize = 300;
+/// The most changes the host settles in one request.
+const SETTLE_BATCH: usize = 50;
 
 /// The Memory tab's state on a bot's page.
 #[derive(Default)]
@@ -246,13 +248,23 @@ impl AppShell {
         cx.spawn(async move |this, cx| {
             let settled = cx
                 .background_spawn(async move {
-                    bot_hosts::settle_memory(&host, VERSION, &bot, &pending, accept)
+                    let mut results = Vec::new();
+                    for batch in pending.chunks(SETTLE_BATCH) {
+                        match bot_hosts::settle_memory(&host, VERSION, &bot, batch, accept) {
+                            Ok(settled) => results.extend(settled),
+                            Err(why) => return (results, Some(why)),
+                        }
+                    }
+                    (results, None)
                 })
                 .await;
-            let note = match settled {
-                Ok(results) => settled_note(accept, &results),
-                Err(why) => (clip(&why.to_string(), NOTE_MAX), true),
-            };
+            let (results, failed) = settled;
+            let (mut text, mut bad) = settled_note(accept, &results);
+            if let Some(why) = failed {
+                text = clip(format!("{text} {why}").trim(), NOTE_MAX);
+                bad = true;
+            }
+            let note = (text, bad);
             let _ = this.update(cx, |this, cx| this.bot_memory_done(generation, note, cx));
         })
         .detach();
