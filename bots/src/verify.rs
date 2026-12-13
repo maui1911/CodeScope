@@ -311,7 +311,12 @@ pub async fn serve(
     }
 }
 
-async fn read_round(state: &crate::api::AppState, secrets: &std::path::Path, due: Vec<Due>) {
+/// Takes the readings of `due`: each connector's `/metrics` once, for all its verifies.
+pub(crate) async fn read_round(
+    state: &crate::api::AppState,
+    secrets: &std::path::Path,
+    due: Vec<Due>,
+) {
     let mut read: BTreeMap<String, Result<Vec<crate::kuma::Monitor>, String>> = BTreeMap::new();
     for item in due {
         if !read.contains_key(&item.connector) {

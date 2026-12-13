@@ -457,3 +457,69 @@ async fn kumas_certificate_warning_lands_on_its_monitor() {
     let last = host.rows("SELECT kind FROM events ORDER BY id DESC LIMIT 1").await;
     assert_eq!(last, ["kuma.message"], "without /metrics the warning stays a message");
 }
+
+#[tokio::test]
+async fn a_verify_reads_its_monitor_from_metrics_and_a_failed_read_is_no_reading_of_up() {
+    let host = Host::new().await;
+    let state = host.hooks.state.clone();
+    let verifies: Vec<i64> = state
+        .db
+        .write(|tx| {
+            let mut made = Vec::new();
+            for monitor in ["12", "13", "99"] {
+                let (case, _) = crate::tools::tests::case_and_wake(tx);
+                tx.execute(
+                    "UPDATE case_subjects SET subject = ?2 WHERE case_id = ?1",
+                    rusqlite::params![case, format!("kuma:monitor/{monitor}")],
+                )?;
+                let body = json!({ "action": "docker.restart", "argv": ["docker"],
+                                   "commits": {} });
+                let run = crate::runs::queue(
+                    tx, case, "sentinel", None, None, &body, "ssh-exec", false, 1,
+                )?;
+                let spec = crate::actions::Verify {
+                    probe: "kuma.monitor.status".into(),
+                    of: "case.subject".into(),
+                    first_after: 0,
+                    then: 1,
+                    every: 1,
+                };
+                made.push(crate::verify::schedule(tx, run, &spec, 1)?.unwrap());
+            }
+            Ok(made)
+        })
+        .await
+        .unwrap();
+    let now = state.now();
+    let due = state.db.read(move |conn| crate::verify::due(conn, now)).await.unwrap();
+    assert_eq!(due.len(), 3);
+    crate::verify::read_round(&state, &host.hooks.secrets, due).await;
+    let readings = |state: AppState| async move {
+        state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare("SELECT status, taken FROM verifies ORDER BY id")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap()
+    };
+    let first = readings(state.clone()).await;
+    assert_eq!(first[0].0, "waiting", "12 is up: one more reading to come");
+    assert!(first[0].1.contains(r#""status":"up""#), "{}", first[0].1);
+    assert_eq!(first[1].0, "failed", "13 is down");
+    assert!(first[2].1.contains(r#""status":"missing""#), "{}", first[2].1);
+
+    host.kuma.answer(500, "");
+    host.clock.fetch_add(10, Ordering::SeqCst);
+    let now = state.now();
+    let due = state.db.read(move |conn| crate::verify::due(conn, now)).await.unwrap();
+    crate::verify::read_round(&state, &host.hooks.secrets, due).await;
+    let second = readings(state.clone()).await;
+    assert_eq!(second[0].0, "unverified", "a read that failed is not a reading of up");
+    assert!(second[0].1.contains("answers 500"), "{}", second[0].1);
+    assert_eq!(verifies.len(), 3);
+}
