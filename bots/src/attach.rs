@@ -49,12 +49,14 @@ mod unix {
     /// Longest request line `serve` reads.
     const REQUEST_MAX: u64 = 4096;
 
-    /// Serves attach requests on `socket` until `stopping` turns true.
+    /// Serves attach requests on `socket` until `stopping` turns true; then ends every session,
+    /// each removing its container, before it returns.
     pub async fn listen(
         host: Host,
         socket: std::path::PathBuf,
         mut stopping: tokio::sync::watch::Receiver<bool>,
     ) {
+        let mut sessions = tokio::task::JoinSet::new();
         let listener = match bind(&socket) {
             Ok(listener) => listener,
             Err(error) => {
@@ -66,14 +68,16 @@ mod unix {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        tokio::spawn(serve_one(host.clone(), stream));
+                        sessions.spawn(serve_one(host.clone(), stream, stopping.clone()));
                     }
                     Err(error) => eprintln!("codescope-bots: attach: {error}"),
                 },
                 _ = stopping.wait_for(|stop| *stop) => break,
+                Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
             }
         }
         let _ = std::fs::remove_file(&socket);
+        while sessions.join_next().await.is_some() {}
     }
 
     fn bind(socket: &Path) -> Result<tokio::net::UnixListener> {
@@ -92,7 +96,11 @@ mod unix {
         Ok(listener)
     }
 
-    async fn serve_one(host: Host, stream: tokio::net::UnixStream) {
+    async fn serve_one(
+        host: Host,
+        stream: tokio::net::UnixStream,
+        mut stopping: tokio::sync::watch::Receiver<bool>,
+    ) {
         let (read, mut write) = stream.into_split();
         let mut read = tokio::io::BufReader::new(read);
         let mut line = String::new();
@@ -121,8 +129,14 @@ mod unix {
         let (joined_to, joined) = tokio::sync::oneshot::channel();
         // The owner's `attach` holds the socket open while it lasts.
         let gone = async move {
-            let mut buf = [0u8; 64];
-            while matches!(read.read(&mut buf).await, Ok(read) if read > 0) {}
+            let left = async {
+                let mut buf = [0u8; 64];
+                while matches!(read.read(&mut buf).await, Ok(read) if read > 0) {}
+            };
+            tokio::select! {
+                _ = left => "you detached",
+                _ = stopping.wait_for(|stop| *stop) => "the host stopped",
+            }
         };
         let reply = async move {
             let reply = match joined.await {
@@ -243,6 +257,32 @@ mod tests {
             })
             .unwrap();
         assert!(ended.contains(r#""why":"you detached""#), "{ended}");
+    }
+
+    #[test]
+    fn attached_sessions_leave_the_hosts_wakes_to_other_cases() {
+        let (store, repo, _dir) = setup();
+        let conn = store.conn();
+        let subjects = ["host:chat/a", "host:chat/b", "host:chat/c"];
+        for subject in subjects.iter().take(repo.host.max_wakes) {
+            let id = case(&store, "sentinel", subject);
+            wakes::start_attach(conn, &repo, "sentinel", Some(id), 2_000).unwrap();
+        }
+        let other = case(&store, "sentinel", "host:chat/other");
+        let event = crate::router::record_host_event(
+            conn,
+            "e1",
+            "message",
+            "host:chat/other",
+            crate::origin::Origin::Owner,
+            serde_json::json!({}),
+            3_000,
+        )
+        .unwrap();
+        wakes::enqueue(conn, other, "sentinel", event, None, Priority::Urgent, false, 3_000)
+            .unwrap();
+        let next = wakes::start_next(conn, &repo, &|_| true, 4_000).unwrap();
+        assert_eq!(next.map(|started| started.case), Some(other));
     }
 
     #[test]

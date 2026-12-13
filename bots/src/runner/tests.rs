@@ -626,6 +626,7 @@ impl Fixture {
         let task = tokio::spawn(async move {
             let gone = async move {
                 let _ = gone.await;
+                "you detached"
             };
             super::attach(&host, started, joined_to, gone).await.unwrap();
         });

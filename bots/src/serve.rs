@@ -266,8 +266,9 @@ async fn run_wakes(
         launcher: launcher.clone(),
         minute: MINUTE,
     };
+    // Its sessions end, removing their containers, before the leftovers are stopped below.
     #[cfg(unix)]
-    tokio::spawn(crate::attach::listen(
+    let attached = tokio::spawn(crate::attach::listen(
         host.clone(),
         host.paths.attach_socket(),
         stopping.clone(),
@@ -276,6 +277,8 @@ async fn run_wakes(
         let _ = stopping.wait_for(|stop| *stop).await;
     })
     .await;
+    #[cfg(unix)]
+    let _ = attached.await;
     let stopped = tokio::task::spawn_blocking(move || launcher.stop_leftovers()).await;
     if let Ok(Err(error)) = stopped {
         eprintln!("codescope-bots: stopping the wakes' containers: {error:#}");

@@ -537,13 +537,14 @@ pub const ATTACH_IDLE_MINUTES: u32 = 30;
 pub const ATTACH_MOST_MINUTES: u32 = 4 * 60;
 
 /// Runs the owner's attached session `started`: sends `joined` the command that joins it, or why
-/// it cannot start, and ends it when its agent ends, when `gone` (the owner's `attach` went
-/// away), after [`ATTACH_IDLE_MINUTES`] without a message, or after [`ATTACH_MOST_MINUTES`].
+/// it cannot start, and ends it when its agent ends, when `gone` says why (the owner's `attach`
+/// went away, or the host stops), after [`ATTACH_IDLE_MINUTES`] without a message, or after
+/// [`ATTACH_MOST_MINUTES`].
 pub async fn attach(
     host: &Host,
     started: Started,
     joined: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>,
-    gone: impl std::future::Future<Output = ()>,
+    gone: impl std::future::Future<Output = &'static str>,
 ) -> Result<()> {
     let why = match attached(host, &started, joined, gone).await {
         Ok(why) => why.to_string(),
@@ -567,7 +568,7 @@ async fn attached(
     host: &Host,
     started: &Started,
     joined: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>,
-    gone: impl std::future::Future<Output = ()>,
+    gone: impl std::future::Future<Output = &'static str>,
 ) -> Result<&'static str> {
     let ready = match ready(host, started, true).await {
         Ok(ready) => ready,
@@ -605,7 +606,7 @@ async fn attached(
 async fn stay_attached(
     host: &Host,
     prepared: &Prepared,
-    gone: impl std::future::Future<Output = ()>,
+    gone: impl std::future::Future<Output = &'static str>,
 ) -> Result<&'static str> {
     let (launcher, waits) = (host.launcher.clone(), prepared.clone());
     let mut ended = tokio::task::spawn_blocking(move || launcher.wait_attached(&waits));
@@ -618,7 +619,7 @@ async fn stay_attached(
     Ok(loop {
         tokio::select! {
             _ = &mut ended => break "the session ended",
-            _ = &mut gone => break "you detached",
+            why = &mut gone => break why,
             _ = tokio::time::sleep(check) => {
                 let changed = last_change(&prepared.agent);
                 if changed != seen {

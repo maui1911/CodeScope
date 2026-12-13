@@ -171,8 +171,9 @@ pub fn start_next(
     allows: &dyn Fn(Priority) -> bool,
     now: Millis,
 ) -> Result<Option<Started>> {
+    // The owner's attached sessions hold back their own cases only.
     let running: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM wakes WHERE status = 'running'",
+        "SELECT COUNT(*) FROM wakes WHERE status = 'running' AND purpose IS NOT 'attach'",
         [],
         |r| r.get(0),
     )?;
