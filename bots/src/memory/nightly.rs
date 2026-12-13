@@ -71,6 +71,28 @@ fn last_tidied(conn: &Connection, bot: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+/// Whether `bot`'s memory at `head` is what its last tidy-up left: the commit it read, with
+/// at most its own commits on top. `marker` is that commit, then the tidy-up's own.
+fn unchanged(git: &Git, head: &str, bot: &str, marker: Option<&str>) -> Result<bool> {
+    let Some(marker) = marker else {
+        return Ok(false);
+    };
+    let mut commits = marker.split(' ');
+    let seen = commits.next().unwrap_or_default();
+    let own: Vec<&str> = commits.collect();
+    let paths = memory_paths(bot);
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    for commit in git.log(head, &paths, own.len() + 1)? {
+        if commit == seen {
+            return Ok(true);
+        }
+        if !own.contains(&commit.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 /// Queues the tidy-ups that came due by `now`; returns their wakes.
 pub fn due(conn: &Connection, repo: &Repo, git: &Git, now: Millis) -> Result<Vec<i64>> {
     let (cron, tz, grace) = match &repo.host.tidy {
@@ -87,10 +109,9 @@ pub fn due(conn: &Connection, repo: &Repo, git: &Git, now: Millis) -> Result<Vec
         let next = when.next_after(now);
         let head = git.head()?;
         let count = facts(git, &head, bot)?;
-        let newest = newest_change(git, &head, bot)?;
         let why = if count < FEWEST {
             Some(format!("{count} facts; a tidy-up starts from {FEWEST}"))
-        } else if newest.is_some() && newest == last_tidied(conn, bot)? {
+        } else if unchanged(git, &head, bot, last_tidied(conn, bot)?.as_deref())? {
             Some("its memory has not changed since its last tidy-up".to_string())
         } else {
             None
@@ -214,7 +235,7 @@ pub fn record(
     case: i64,
     bot: &str,
     tidied: &Tidied,
-    newest: Option<&str>,
+    seen: Option<&str>,
     now: Millis,
 ) -> Result<()> {
     let data: Value = match tidied {
@@ -227,12 +248,30 @@ pub fn record(
     entry["wake"] = json!(wake_ref(wake));
     cases::timeline(conn, case, "tidy", entry.clone(), now)?;
     store::log(conn, now, "memory.tidied", entry)?;
-    if let Some(newest) = newest {
+    // A refused plan marks nothing, so the next night tries again.
+    let marker = match (seen, tidied) {
+        (Some(seen), Tidied::Done(commits)) => Some(format!("{seen} {}", commits.join(" "))),
+        (Some(seen), Tidied::Nothing) => Some(seen.to_string()),
+        _ => None,
+    };
+    if let Some(marker) = marker {
         conn.execute(
             "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![meta_key(bot), newest],
+            params![meta_key(bot), marker.trim_end()],
         )?;
+    }
+    // The owner may have written on the case while it ran: that waits for an ordinary wake.
+    let waiting = store::optional_i64(
+        conn,
+        "SELECT 1 FROM wakes WHERE case_id = ?1 AND status = 'queued' AND id != ?2
+         UNION ALL
+         SELECT 1 FROM case_events WHERE case_id = ?1 AND wake_id IS NULL
+         LIMIT 1",
+        params![case, wake],
+    )?;
+    if waiting.is_some() {
+        return Ok(());
     }
     cases::resolve(conn, case, "host", now)
 }
@@ -240,6 +279,11 @@ pub fn record(
 /// The newest commit that changed `bot`'s memory, at the clone's `HEAD`.
 pub fn newest(git: &Git, bot: &str) -> Result<Option<String>> {
     newest_change(git, &git.head()?, bot)
+}
+
+/// The newest commit that changed `bot`'s memory, at `head`: what a tidy-up shown `head` read.
+pub fn newest_at(git: &Git, head: &str, bot: &str) -> Result<Option<String>> {
+    newest_change(git, head, bot)
 }
 
 #[cfg(test)]

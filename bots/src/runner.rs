@@ -338,7 +338,7 @@ struct Ended {
     plan: Option<Stopped>,
     /// What the CLI says the wake cost, in US dollars, and how many turns it took.
     spent: (Option<f64>, Option<u64>),
-    /// What a tidy-up came to, and its bot's newest memory commit after it.
+    /// What a tidy-up came to, and the newest memory commit of what it was shown.
     tidied: Option<(Tidied, Option<String>)>,
 }
 
@@ -436,8 +436,14 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let (paths, of_bot) = (host.paths.clone(), bot.clone());
     let of_repo = repo.clone();
     let tidy = started.tidy;
+    // The commit a tidy-up is shown, so the host knows what it read.
+    let shown = match tidy {
+        true => Some(Git::new(&repo.root).head()?),
+        false => None,
+    };
+    let of_shown = shown.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, tidy)
+        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, of_shown.as_deref())
     })
     .await??;
     let wake_token = match on_key {
@@ -466,12 +472,12 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     }
     let agent = host.launcher.launch(&prepared, &invocation)?;
     let budget = host.minute * bot.config.budgets.wake_minutes;
-    let mut ended = watch(host, agent, &door_wake, budget, &session, &prepared).await;
+    let mut ended = watch(host, agent, &door_wake, budget, &session, &prepared, tidy).await;
     if on_key {
         ended.plan = None;
     }
-    if tidy {
-        ended = tidy_up(host, &repo, &bot, ended).await?;
+    if let Some(shown) = shown {
+        ended = tidy_up(host, &repo, &bot, &shown, ended).await?;
     }
     let (launcher, gone) = (host.launcher.clone(), prepared.clone());
     tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
@@ -480,19 +486,26 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
 
 /// Holds the plan in a finished tidy-up's last message to the limits and commits it; the
 /// message itself goes on no timeline.
-async fn tidy_up(host: &Host, repo: &Repo, bot: &Bot, mut ended: Ended) -> Result<Ended> {
+async fn tidy_up(
+    host: &Host,
+    repo: &Repo,
+    bot: &Bot,
+    shown: &str,
+    mut ended: Ended,
+) -> Result<Ended> {
     if ended.outcome != Outcome::Done {
         return Ok(ended);
     }
     let text = ended.message.take().unwrap_or_default();
     let git = Git::new(&repo.root);
     let (id, name, now) = (bot.id.clone(), bot.config.name.clone(), host.state.now());
+    let shown = shown.to_string();
     let tidied = tokio::task::spawn_blocking(move || -> Result<(Tidied, Option<String>)> {
         let tidied = match nightly::plan_of(&text) {
             Ok(plan) => tidy::apply(&git, &id, &name, &plan, now)?,
             Err(why) => Tidied::Refused(why),
         };
-        Ok((tidied, nightly::newest(&git, &id)?))
+        Ok((tidied, nightly::newest_at(&git, &shown, &id)?))
     })
     .await??;
     ended.tidied = Some(tidied);
@@ -600,7 +613,7 @@ fn prepare(
     bot: &Bot,
     wake: i64,
     nonce: &str,
-    tidy: bool,
+    tidy: Option<&str>,
 ) -> Result<Prepared> {
     let dir = paths.wake_dir(&wake_ref(wake));
     match std::fs::remove_dir_all(&dir) {
@@ -635,8 +648,8 @@ fn prepare(
         .iter()
         .filter_map(|id| Some((id.clone(), repo.actions.get(id)?.summary())))
         .collect();
-    let text = if tidy {
-        nightly::instructions(&git, &head, &bot.id, &bot.config.name, nonce)?
+    let text = if let Some(shown) = tidy {
+        nightly::instructions(&git, shown, &bot.id, &bot.config.name, nonce)?
     } else {
         instructions::compose(
             &instructions::Wake {
@@ -904,6 +917,7 @@ async fn watch(
     budget: Duration,
     session: &Session,
     prepared: &Prepared,
+    tidy: bool,
 ) -> Ended {
     let deadline = tokio::time::sleep(budget);
     let grace = tokio::time::sleep(budget);
@@ -923,6 +937,8 @@ async fn watch(
                 let mut why = None;
                 for said in claude::parse(&line) {
                     match said {
+                        // A tidy-up has no host tools, and keeps no session for its case.
+                        Said::Started { .. } if tidy => {}
                         Said::Started { session: id, host: connected } => {
                             if !connected {
                                 why = Some(Why::NoHostTools);

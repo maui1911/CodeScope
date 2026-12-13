@@ -4,6 +4,7 @@ use super::*;
 use crate::config::tests::write_repo;
 use crate::git::tests::commit_all;
 use crate::store::{Store, log_after};
+use crate::wakes::Outcome;
 use crate::time::{DAY, HOUR, MINUTE};
 
 /// 2026-12-13T12:00:00Z.
@@ -42,6 +43,58 @@ impl Host {
         let queued = due(&tx, &self.repo, &self.git, now).unwrap();
         tx.commit().unwrap();
         queued
+    }
+
+    /// The tidy-up's wake and its case, queued the first night.
+    fn tidy(&mut self) -> (i64, i64) {
+        self.due(NOON);
+        let wake = self.due(NIGHT + MINUTE)[0];
+        let case = self
+            .store
+            .conn()
+            .query_row("SELECT case_id FROM wakes WHERE id = ?1", [wake], |row| row.get(0))
+            .unwrap();
+        (wake, case)
+    }
+
+    /// An owner's message on `case`, which queues an ordinary wake.
+    fn owner_says(&self, case: i64, priority: Priority, now: Millis) -> i64 {
+        let conn = self.store.conn();
+        let event = router::record_host_event(
+            conn,
+            &format!("m@{now}"),
+            "message",
+            "host:chat/sentinel",
+            Origin::Owner,
+            json!({}),
+            now,
+        )
+        .unwrap();
+        wakes::enqueue(conn, case, "sentinel", event, None, priority, false, now)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn start(&self, now: Millis) -> wakes::Started {
+        wakes::start_next(self.store.conn(), &self.repo, &|_| true, now).unwrap().unwrap()
+    }
+
+    fn queued(&self) -> Vec<(i64, Option<String>)> {
+        let conn = self.store.conn();
+        let mut stmt = conn
+            .prepare("SELECT id, purpose FROM wakes WHERE status = 'queued' ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// Adds a fact to Sentinel's memory and commits it; returns the commit.
+    fn remember(&self, fact: &str) -> String {
+        let file = self._dir.path().join("bots/sentinel/MEMORY.md");
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!("- {fact} · 2026-12-13 · from: c_99\n"));
+        std::fs::write(&file, text).unwrap();
+        commit_all(self._dir.path()).head().unwrap()
     }
 
     fn logged(&self, kind: &str) -> Vec<Value> {
@@ -90,14 +143,15 @@ fn a_small_or_unchanged_memory_is_not_tidied() {
     let mut host = Host::new(12);
     host.due(NOON);
     let queued = host.due(NIGHT + MINUTE)[0];
-    let newest = newest(&host.git, "sentinel").unwrap();
+    host.start(NIGHT + MINUTE);
+    let seen = newest(&host.git, "sentinel").unwrap();
     let case: i64 = host
         .store
         .conn()
         .query_row("SELECT case_id FROM wakes WHERE id = ?1", [queued], |row| row.get(0))
         .unwrap();
     let tidied = Tidied::Nothing;
-    record(host.store.conn(), queued, case, "sentinel", &tidied, newest.as_deref(), NIGHT)
+    record(host.store.conn(), queued, case, "sentinel", &tidied, seen.as_deref(), NIGHT)
         .unwrap();
     let case = cases::get(host.store.conn(), case).unwrap().unwrap();
     assert_eq!(case.status, CaseStatus::Resolved, "the case closes with the tidy-up");
@@ -148,4 +202,89 @@ fn the_plan_is_read_from_the_answer_fenced_or_bare() {
     assert!(plan_of("Nothing to do.").unwrap_err().contains("no JSON object"));
     let unknown = plan_of(r#"{"delete": []}"#).unwrap_err();
     assert!(unknown.contains("does not read"), "{unknown}");
+}
+
+#[test]
+fn a_tidy_wake_takes_only_its_own_event_and_an_ordinary_wake_never_takes_it() {
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    host.owner_says(case, Priority::Background, NIGHT + 2 * MINUTE);
+    let started = host.start(NIGHT + 3 * MINUTE);
+    assert_eq!((started.wake, started.tidy), (tidy, true));
+    assert_eq!(started.events.len(), 1, "the owner's message waits for an ordinary wake");
+    let conn = host.store.conn();
+    wakes::finish(conn, tidy, &Outcome::Done, NIGHT + 4 * MINUTE).unwrap();
+    let started = host.start(NIGHT + 5 * MINUTE);
+    assert!(!started.tidy);
+    assert_eq!(started.events.len(), 1, "it has the owner's message");
+
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    host.owner_says(case, Priority::Normal, NIGHT + 2 * MINUTE);
+    let started = host.start(NIGHT + 3 * MINUTE);
+    assert!(!started.tidy);
+    assert_eq!(started.events.len(), 1, "not the tidy-up's event");
+    let conn = host.store.conn();
+    wakes::finish(conn, started.wake, &Outcome::Done, NIGHT + 4 * MINUTE).unwrap();
+    assert_eq!(host.queued(), [(tidy, Some("tidy".to_string()))], "no empty wake for it");
+}
+
+#[test]
+fn a_retry_keeps_the_tidy_wake_and_the_owners_wake_apart() {
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    let started = host.start(NIGHT + 2 * MINUTE);
+    assert_eq!(started.wake, tidy);
+    let ordinary = host.owner_says(case, Priority::Normal, NIGHT + 3 * MINUTE);
+    let failed = Outcome::Failed("exit 1".into());
+    wakes::finish(host.store.conn(), tidy, &failed, NIGHT + 4 * MINUTE).unwrap();
+    let queued = host.queued();
+    assert!(queued.contains(&(tidy, Some("tidy".to_string()))), "{queued:?}");
+    assert!(queued.contains(&(ordinary, None)), "the owner's wake stays: {queued:?}");
+}
+
+#[test]
+fn the_tidy_up_leaves_its_case_open_while_the_owner_waits_on_it() {
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    host.start(NIGHT + 2 * MINUTE);
+    let ordinary = host.owner_says(case, Priority::Normal, NIGHT + 3 * MINUTE);
+    let seen = newest(&host.git, "sentinel").unwrap();
+    let conn = host.store.conn();
+    record(conn, tidy, case, "sentinel", &Tidied::Nothing, seen.as_deref(), NIGHT).unwrap();
+    let status = cases::get(conn, case).unwrap().unwrap().status;
+    assert_eq!(status, CaseStatus::Open);
+    assert!(host.queued().contains(&(ordinary, None)));
+}
+
+#[test]
+fn a_refused_plan_is_tried_again_the_next_night() {
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    let seen = newest(&host.git, "sentinel").unwrap();
+    let refused = Tidied::Refused("its plan does not read".into());
+    record(host.store.conn(), tidy, case, "sentinel", &refused, seen.as_deref(), NIGHT)
+        .unwrap();
+    assert_eq!(host.due(NIGHT + DAY + MINUTE).len(), 1);
+}
+
+#[test]
+fn a_memory_change_the_tidy_up_never_saw_is_tidied_the_next_night() {
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    let seen = newest(&host.git, "sentinel").unwrap();
+    // Its own commits do not count as a change.
+    let own = host.remember("merged by the tidy-up");
+    let done = Tidied::Done(vec![own]);
+    record(host.store.conn(), tidy, case, "sentinel", &done, seen.as_deref(), NIGHT).unwrap();
+    assert!(host.due(NIGHT + DAY + MINUTE).is_empty(), "its own commit is no change");
+
+    let mut host = Host::new(12);
+    let (tidy, case) = host.tidy();
+    let seen = newest(&host.git, "sentinel").unwrap();
+    host.remember("learnt while the tidy-up ran");
+    let own = host.remember("merged by the tidy-up");
+    let done = Tidied::Done(vec![own]);
+    record(host.store.conn(), tidy, case, "sentinel", &done, seen.as_deref(), NIGHT).unwrap();
+    assert_eq!(host.due(NIGHT + DAY + MINUTE).len(), 1, "a fact it never saw");
 }

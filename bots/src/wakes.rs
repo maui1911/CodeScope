@@ -40,6 +40,10 @@ pub fn enqueue(
     queue(conn, case, bot, priority, now).map(Some)
 }
 
+/// The case events a tidy-up's wake takes, and an ordinary wake leaves: the host's `tidy` events.
+const TIDY_EVENT: &str =
+    "event_id IN (SELECT id FROM events WHERE connector = 'host' AND kind = 'tidy')";
+
 fn queued_wake(conn: &Connection, case: i64, bot: &str) -> Result<Option<(i64, Priority)>> {
     let row: Option<(i64, String)> = conn
         .query_row(
@@ -295,8 +299,11 @@ fn start(conn: &Connection, wake: &Queued, now: Millis) -> Result<Started> {
     )?;
     crate::governor::stamp_start(conn, wake.id, now)?;
     conn.execute(
-        "UPDATE case_events SET wake_id = ?1 WHERE case_id = ?2 AND bot = ?3 AND wake_id IS NULL",
-        params![wake.id, wake.case, wake.bot],
+        &format!(
+            "UPDATE case_events SET wake_id = ?1
+             WHERE case_id = ?2 AND bot = ?3 AND wake_id IS NULL AND ({TIDY_EVENT}) = ?4"
+        ),
+        params![wake.id, wake.case, wake.bot, wake.tidy],
     )?;
     let events: Vec<i64> = {
         let mut stmt =
@@ -479,9 +486,10 @@ fn host_option(key: &str, label: &str) -> AskOption {
 /// Queues a wake for events still waiting on a case, once no open ask holds them.
 pub(crate) fn queue_left_over(conn: &Connection, case: i64, bot: &str, now: Millis) -> Result<()> {
     let waiting: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT priority FROM case_events WHERE case_id = ?1 AND bot = ?2 AND wake_id IS NULL",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT priority FROM case_events
+             WHERE case_id = ?1 AND bot = ?2 AND wake_id IS NULL AND NOT {TIDY_EVENT}"
+        ))?;
         let rows = stmt.query_map(params![case, bot], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
@@ -589,7 +597,8 @@ fn requeue(
     let behind: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(
             "SELECT id, priority FROM wakes
-             WHERE case_id = ?1 AND bot = ?2 AND status = 'queued' AND id != ?3",
+             WHERE case_id = ?1 AND bot = ?2 AND status = 'queued' AND id != ?3
+               AND purpose IS (SELECT purpose FROM wakes WHERE id = ?3)",
         )?;
         let rows = stmt.query_map(params![case, bot, wake], |row| {
             Ok((row.get(0)?, row.get(1)?))

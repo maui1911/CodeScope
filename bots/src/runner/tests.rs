@@ -530,7 +530,13 @@ async fn a_wake_on_the_fallback_runs_through_the_gateway_and_the_key_stays_on_th
 async fn a_tidy_up_runs_without_tools_and_the_host_commits_its_plan() {
     let plan = r#"{"retire": [{"file": "MEMORY.md", "fact": "fact 1"}]}"#;
     let f = Fixture::new(
-        says(&[init("{session}", "connected"), result("success", false, plan)]),
+        // Claude Code lists no MCP server when it is given none.
+        says(&[
+            json!({ "type": "system", "subtype": "init", "session_id": "{session}",
+                    "mcp_servers": [] })
+            .to_string(),
+            result("success", false, plan),
+        ]),
         Duration::from_secs(60),
     );
     let root = f.host.paths.repo_dir();
