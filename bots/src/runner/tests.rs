@@ -83,6 +83,28 @@ impl Launcher for Fake {
     fn ended(&self, wake: &Prepared) {
         self.ended.lock().unwrap().push(wake.wake);
     }
+
+    fn start_attached(&self, wake: &Prepared, invocation: &Invocation) -> Result<Vec<String>> {
+        let instructions = std::fs::read_to_string(wake.dir.join("instructions.md"))?;
+        self.seen.lock().unwrap().push(Launched {
+            invocation: invocation.clone(),
+            instructions,
+            stops: Arc::default(),
+            ssh_key: None,
+            egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
+            gateway: wake.dir.join(crate::gateway::SOCKET_NAME).exists(),
+        });
+        Ok(vec!["fake-join".into(), wake_ref(wake.wake)])
+    }
+
+    /// A hanging plan's session lasts until the host removes it; any other ends at once.
+    fn wait_attached(&self, wake: &Prepared) {
+        if let Plan::Hangs(_) = self.plan {
+            while !self.ended.lock().unwrap().contains(&wake.wake) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn init(session: &str, host: &str) -> String {
@@ -576,6 +598,78 @@ async fn a_tidy_up_runs_without_tools_and_the_host_commits_its_plan() {
     let sql = "SELECT status FROM cases WHERE id = ?1";
     let status: Vec<String> = f.query(sql, case, |row| row.get(0)).await;
     assert_eq!(status, ["resolved"]);
+}
+
+impl Fixture {
+    /// Attaches to a new case of Sentinel's; returns the wake, what `joined` got, and the
+    /// session's task, which ends when `gone` is sent.
+    async fn attach(
+        &self,
+    ) -> (i64, Result<Vec<String>, String>, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let started = self
+            .host
+            .state
+            .db
+            .write(|tx| {
+                let (case, _) = crate::tools::tests::case_and_wake(tx);
+                tx.execute("UPDATE wakes SET status = 'finished' WHERE case_id = ?1", [case])?;
+                let repo = Repo::load(&self.host.paths.repo_dir())?;
+                wakes::start_attach(tx, &repo, "sentinel", Some(case), NOW)
+            })
+            .await
+            .unwrap();
+        let wake = started.wake;
+        let (joined_to, joined) = oneshot::channel();
+        let (gone_to, gone) = oneshot::channel::<()>();
+        let host = self.host.clone();
+        let task = tokio::spawn(async move {
+            let gone = async move {
+                let _ = gone.await;
+            };
+            super::attach(&host, started, joined_to, gone).await.unwrap();
+        });
+        (wake, joined.await.unwrap(), gone_to, task)
+    }
+
+    async fn outcome(&self, wake: i64) -> String {
+        let sql = "SELECT status || ': ' || outcome FROM wakes WHERE id = ?1";
+        self.query(sql, wake, |row| row.get(0)).await.remove(0)
+    }
+}
+
+#[tokio::test]
+async fn an_attached_session_is_the_wakes_own_agent_made_interactive_until_the_owner_leaves() {
+    let f = Fixture::new(Plan::Hangs(None), Duration::from_secs(60));
+    let (wake, joined, gone, task) = f.attach().await;
+    assert_eq!(joined.unwrap(), ["fake-join".to_string(), wake_ref(wake)]);
+    {
+        let seen = f.fake.seen.lock().unwrap();
+        let args = seen[0].invocation.args.join(" ");
+        assert!(!args.contains("-p ") && !args.contains("stream-json"), "{args}");
+        assert!(args.contains("--mcp-config /wake/mcp.json --strict-mcp-config"), "{args}");
+        assert!(args.contains("--permission-mode dontAsk --allowedTools mcp__host__*"));
+        assert!(seen[0].instructions.contains(": house rules]"), "the wake's own instructions");
+        assert!(seen[0].egress, "and its egress");
+    }
+    assert!(f.fake.ended.lock().unwrap().is_empty());
+    gone.send(()).unwrap();
+    task.await.unwrap();
+    assert_eq!(f.outcome(wake).await, "finished: you detached");
+    assert_eq!(*f.fake.ended.lock().unwrap(), [wake], "its container is removed");
+    assert!(!f.host.paths.wake_dir(&wake_ref(wake)).exists());
+}
+
+#[tokio::test]
+async fn an_attached_session_ends_with_its_agent_or_after_thirty_quiet_minutes() {
+    let f = Fixture::new(says(&[]), Duration::from_secs(60));
+    let (wake, _, _gone, task) = f.attach().await;
+    task.await.unwrap();
+    assert_eq!(f.outcome(wake).await, "finished: the session ended");
+
+    let f = Fixture::new(Plan::Hangs(None), Duration::from_millis(5));
+    let (wake, _, _gone, task) = f.attach().await;
+    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    assert_eq!(f.outcome(wake).await, "finished: thirty minutes passed without a message");
 }
 
 #[tokio::test]

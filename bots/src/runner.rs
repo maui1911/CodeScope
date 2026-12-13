@@ -69,6 +69,15 @@ pub trait Launcher: Send + Sync {
     /// Removes what is left of the sandbox of `wake` once its agent has ended.
     fn ended(&self, _wake: &Prepared) {}
 
+    /// Starts the agent of the owner's attached session `wake` with a terminal and leaves it
+    /// running; returns the command, run on the host, that joins it.
+    fn start_attached(&self, _wake: &Prepared, _invocation: &Invocation) -> Result<Vec<String>> {
+        bail!("this host's sandbox cannot attach")
+    }
+
+    /// Blocks until the attached agent of `wake` has ended, or its sandbox is gone.
+    fn wait_attached(&self, _wake: &Prepared) {}
+
     /// Stops every sandbox of this host's that is still there.
     fn stop_leftovers(&self) -> Result<()> {
         Ok(())
@@ -383,7 +392,41 @@ impl Ended {
     }
 }
 
+/// A wake made ready to run: its folders, its doors, and how its agent starts.
+struct Ready {
+    repo: Arc<Repo>,
+    bot: Bot,
+    session: Session,
+    prepared: Prepared,
+    invocation: Invocation,
+    door: Arc<door::Wake>,
+    on_key: bool,
+    /// The commit a tidy-up was shown.
+    shown: Option<String>,
+    /// The door, the egress and the gateway, open while this lives.
+    _open: Vec<Box<dyn Send>>,
+}
+
 async fn drive(host: &Host, started: &Started) -> Result<Ended> {
+    let ready = ready(host, started, false).await?;
+    let agent = host.launcher.launch(&ready.prepared, &ready.invocation)?;
+    let budget = host.minute * ready.bot.config.budgets.wake_minutes;
+    let (session, prepared) = (&ready.session, &ready.prepared);
+    let mut ended = watch(host, agent, &ready.door, budget, session, prepared, started.tidy).await;
+    if ready.on_key {
+        ended.plan = None;
+    }
+    if let Some(shown) = &ready.shown {
+        ended = tidy_up(host, &ready.repo, &ready.bot, shown, ended).await?;
+    }
+    let (launcher, gone) = (host.launcher.clone(), ready.prepared.clone());
+    tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
+    Ok(ended)
+}
+
+/// Prepares `started`'s folders, opens its doors and builds its invocation; for `attach`, the
+/// invocation of an interactive session.
+async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     let repo = host.state.repo();
     let Some(bot) = repo.bots.get(&started.bot).cloned() else {
         bail!("{} is no longer in the bots repo", started.bot);
@@ -454,10 +497,10 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     values.extend(wake_token.clone());
     let policy = Policy::new(&bot, &repo, &values);
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
-    let _door = open_door(host, &prepared, door_wake.clone())?;
+    let door = open_door(host, &prepared, door_wake.clone())?;
     let allowed = egress::Allowed::for_bot(&bot.config.reach);
-    let _egress = open_egress(host, &prepared, allowed)?;
-    let _gateway = match &wake_token {
+    let egress = open_egress(host, &prepared, allowed)?;
+    let gateway = match &wake_token {
         Some(wake_token) => Some(open_gateway(&prepared, wake_token, &token)?),
         None => None,
     };
@@ -470,18 +513,155 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     if tidy {
         invocation = claude::without_tools(invocation);
     }
-    let agent = host.launcher.launch(&prepared, &invocation)?;
-    let budget = host.minute * bot.config.budgets.wake_minutes;
-    let mut ended = watch(host, agent, &door_wake, budget, &session, &prepared, tidy).await;
-    if on_key {
-        ended.plan = None;
+    if attach {
+        invocation = claude::interactive(invocation);
     }
-    if let Some(shown) = shown {
-        ended = tidy_up(host, &repo, &bot, &shown, ended).await?;
+    let mut open: Vec<Box<dyn Send>> = vec![Box::new(door), Box::new(egress)];
+    open.extend(gateway.map(|gateway| Box::new(gateway) as Box<dyn Send>));
+    Ok(Ready {
+        repo,
+        bot,
+        session,
+        prepared,
+        invocation,
+        door: door_wake,
+        on_key,
+        shown,
+        _open: open,
+    })
+}
+
+/// How long the owner's attached session lasts without a message, and at most, in the host's
+/// minutes (README §5.8).
+pub const ATTACH_IDLE_MINUTES: u32 = 30;
+pub const ATTACH_MOST_MINUTES: u32 = 4 * 60;
+
+/// Runs the owner's attached session `started`: sends `joined` the command that joins it, or why
+/// it cannot start, and ends it when its agent ends, when `gone` (the owner's `attach` went
+/// away), after [`ATTACH_IDLE_MINUTES`] without a message, or after [`ATTACH_MOST_MINUTES`].
+pub async fn attach(
+    host: &Host,
+    started: Started,
+    joined: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>,
+    gone: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let why = match attached(host, &started, joined, gone).await {
+        Ok(why) => why.to_string(),
+        Err(error) => clip(&format!("it failed: {error:#}"), REASON_MAX),
+    };
+    let dir = host.paths.wake_dir(&wake_ref(started.wake));
+    match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("codescope-bots: removing {}: {error}", dir.display());
+        }
+        _ => {}
     }
-    let (launcher, gone) = (host.launcher.clone(), prepared.clone());
+    let (wake, now) = (started.wake, host.state.now());
+    host.state
+        .db
+        .write(move |tx| wakes::end_attach(tx, wake, &why, now))
+        .await
+}
+
+async fn attached(
+    host: &Host,
+    started: &Started,
+    joined: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>,
+    gone: impl std::future::Future<Output = ()>,
+) -> Result<&'static str> {
+    let ready = match ready(host, started, true).await {
+        Ok(ready) => ready,
+        Err(error) => {
+            let _ = joined.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+    };
+    let (launcher, prepared) = (host.launcher.clone(), ready.prepared.clone());
+    let invocation = ready.invocation.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        launcher.start_attached(&prepared, &invocation)
+    })
+    .await?;
+    let why = match started {
+        Ok(join) => {
+            let _ = joined.send(Ok(join));
+            stay_attached(host, &ready, gone).await
+        }
+        Err(error) => {
+            let _ = joined.send(Err(format!("{error:#}")));
+            Err(error)
+        }
+    };
+    if let Session::New(id) = &ready.session
+        && holds_transcript(&ready.prepared.agent, id)
+    {
+        keep_session(host, &ready.prepared, id).await;
+    }
+    let (launcher, gone) = (host.launcher.clone(), ready.prepared.clone());
     tokio::task::spawn_blocking(move || launcher.ended(&gone)).await?;
-    Ok(ended)
+    why
+}
+
+async fn stay_attached(
+    host: &Host,
+    ready: &Ready,
+    gone: impl std::future::Future<Output = ()>,
+) -> Result<&'static str> {
+    let (launcher, prepared) = (host.launcher.clone(), ready.prepared.clone());
+    let mut ended = tokio::task::spawn_blocking(move || launcher.wait_attached(&prepared));
+    tokio::pin!(gone);
+    let idle = host.minute * ATTACH_IDLE_MINUTES;
+    let most = host.minute * ATTACH_MOST_MINUTES;
+    let since = tokio::time::Instant::now();
+    let (mut active, mut seen) = (since, last_change(&ready.prepared.agent));
+    let check = host.minute.min(idle);
+    Ok(loop {
+        tokio::select! {
+            _ = &mut ended => break "the session ended",
+            _ = &mut gone => break "you detached",
+            _ = tokio::time::sleep(check) => {
+                let changed = last_change(&ready.prepared.agent);
+                if changed != seen {
+                    (active, seen) = (tokio::time::Instant::now(), changed);
+                }
+                if since.elapsed() >= most {
+                    break "it reached its four hours";
+                }
+                if active.elapsed() >= idle {
+                    break "thirty minutes passed without a message";
+                }
+            }
+        }
+    })
+}
+
+/// When a file under `dir` last changed: the agent writes its transcript there on every message.
+fn last_change(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let changed = match kind.is_dir() {
+            true => last_change(&entry.path()),
+            false => entry.metadata().and_then(|meta| meta.modified()).ok(),
+        };
+        newest = newest.max(changed);
+    }
+    newest
+}
+
+/// Whether the agent wrote a transcript for session `id` under `dir`.
+fn holds_transcript(dir: &Path, id: &str) -> bool {
+    let name = format!("{id}.jsonl");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match path.is_dir() {
+            true => holds_transcript(&path, id),
+            false => entry.file_name().to_string_lossy() == name,
+        }
+    })
 }
 
 /// Holds the plan in a finished tidy-up's last message to the limits and commits it; the

@@ -266,6 +266,12 @@ async fn run_wakes(
         launcher: launcher.clone(),
         minute: MINUTE,
     };
+    #[cfg(unix)]
+    tokio::spawn(crate::attach::listen(
+        host.clone(),
+        host.paths.attach_socket(),
+        stopping.clone(),
+    ));
     runner::serve_wakes(host, async move {
         let _ = stopping.wait_for(|stop| *stop).await;
     })

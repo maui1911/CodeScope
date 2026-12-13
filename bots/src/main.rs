@@ -1,8 +1,8 @@
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use codescope_bots::paths::HostPaths;
-use codescope_bots::{ctl, hook, mcp, serve, wire};
+use codescope_bots::{attach, ctl, hook, mcp, serve, wire};
 #[cfg(unix)]
 use codescope_bots::{egress, sandbox};
 
@@ -13,7 +13,30 @@ const USAGE: &str = "usage: codescope-bots serve | paths | --version
        codescope-bots mcp [--socket PATH]
        codescope-bots sandbox -- PROGRAM [ARG…]
        codescope-bots relay [--socket PATH]
-       codescope-bots connect HOST PORT [--socket PATH]";
+       codescope-bots connect HOST PORT [--socket PATH]
+       codescope-bots attach BOT [CASE]";
+
+/// `attach`: joins an attached session on `bot`'s `case` and exits with its code.
+fn join(bot: &str, case: Option<&str>) -> Result<()> {
+    let case = match case {
+        Some(text) => Some(attach::case_of(text).with_context(|| format!("{text} is no case"))?),
+        None => None,
+    };
+    let request = attach::Request {
+        bot: bot.to_string(),
+        case,
+    };
+    #[cfg(unix)]
+    {
+        let code = attach::client(&HostPaths::detect()?.attach_socket(), &request)?;
+        std::process::exit(code)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        bail!("attach runs on the host, which runs on Linux")
+    }
+}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,6 +89,8 @@ fn main() -> Result<()> {
         ["connect", host, port, "--socket", socket] => {
             sandbox::connect(host, port.parse()?, Path::new(socket))?
         }
+        ["attach", bot] => join(bot, None)?,
+        ["attach", bot, case] => join(bot, Some(case))?,
         ["--version"] => println!("{}", codescope_bots::VERSION),
         _ => bail!("{USAGE}"),
     }
