@@ -45,7 +45,11 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
     assert_eq!(status(conn, run), "running", "the intent is on record before the runner starts");
     assert_eq!(take(conn, Some("c1"), 3_000).unwrap(), None, "a running run is not taken twice");
 
-    let ran = Ran { exit_code: Some(0), output: "api\n".into(), error: None, uncertain: false };
+    let ran = Ran {
+        exit_code: Some(0),
+        output: "api\n".into(),
+        ..Ran::default()
+    };
     finish(conn, run, &ran, 4_000).unwrap();
     assert_eq!(status(conn, run), "done");
     let entries = timeline(conn, case);
@@ -67,6 +71,7 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
         output: "no such container\n".into(),
         error: None,
         uncertain: false,
+        ..Ran::default()
     };
     finish(conn, failing, &ran, 6_000).unwrap();
     assert_eq!(status(conn, failing), "failed");
@@ -79,6 +84,7 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
         output: String::new(),
         error: Some("stopped after 5 minutes".into()),
         uncertain: true,
+        ..Ran::default()
     };
     finish(conn, slow, &ran, 8_000).unwrap();
     assert_eq!(status(conn, slow), "unknown", "a run stopped at its limit may have taken effect");
@@ -161,4 +167,85 @@ fn an_action_goes_to_bot_actor_as_its_id_with_only_known_hosts_and_no_agent() {
         assert!(line.contains(part), "{line}");
     }
     assert!(line.ends_with("-- web-1 docker.restart"), "the input goes on stdin: {line}");
+}
+
+/// A proposal of `infra.apply` on option A of a fresh ask, being checked, and its check run.
+fn checking(conn: &Connection) -> (i64, i64, i64) {
+    let ask = crate::proposals::tests::open_ask(conn);
+    let case: i64 = conn.query_row("SELECT case_id FROM asks WHERE id = ?1", [ask], |r| r.get(0))
+        .unwrap();
+    let action = crate::proposals::tests::apply_role();
+    let resolved = action.resolve(&json!({ "host": "web-1" })).unwrap();
+    let mut draft = crate::proposals::draft(&action, &resolved, "A", Some("c1"), 1_000);
+    let source = crate::config::RepoSource { url: "git@example.com:infra.git".into(),
+                                             branch: "main".into() };
+    crate::ansible::add_source(&mut draft.body, "infra", &source, true);
+    let proposal = crate::proposals::insert_checking(conn, ask, &action.id, &draft, 1_000).unwrap();
+    let check = queue_check(conn, case, "sentinel", None, proposal, &draft.body, "ansible", 1_000)
+        .unwrap();
+    (case, proposal, check)
+}
+
+fn proposal(conn: &Connection, id: i64) -> (String, String, Value) {
+    conn.query_row("SELECT status, hash, body FROM proposals WHERE id = ?1", [id], |row| {
+        Ok((row.get(0)?, row.get(1)?, serde_json::from_str(&row.get::<_, String>(2)?).unwrap()))
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_check_run_opens_its_proposal_with_the_commit_it_pinned_and_what_the_check_showed() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, id, check) = checking(conn);
+    assert_eq!(proposal(conn, id).0, "checking");
+    let started = take(conn, Some("c1"), 2_000).unwrap().unwrap();
+    assert_eq!((started.id, started.kind.as_str()), (check, "check"));
+    let wakes = count(conn, QUEUED_WAKES);
+
+    let ran = Ran {
+        exit_code: Some(0),
+        output: "TASK [nginx]\nchanged: [web-1]\n-worker_processes 2;\n+worker_processes 4;\n"
+            .into(),
+        pinned: Some("9f2c41e".into()),
+        ..Ran::default()
+    };
+    finish(conn, check, &ran, 3_000).unwrap();
+    let (status, hash, body) = proposal(conn, id);
+    assert_eq!(status, "open");
+    assert_eq!(hash, crate::proposals::hash(&body), "the hash covers the check");
+    assert_eq!(body["commits"], json!({ "bots": "c1", "infra": "9f2c41e" }));
+    assert_eq!(body["check"]["digest"], json!(crate::proposals::digest(&ran.output)));
+    assert!(body["check"]["output"].as_str().unwrap().contains("+worker_processes 4;"));
+    assert_eq!(body["valid_until"], json!(crate::time::rfc3339(3_000 + 60 * 60_000)));
+    assert_eq!(count(conn, QUEUED_WAKES), wakes, "the owner has it now, not the bot");
+    let entry = timeline(conn, case).pop().unwrap();
+    assert_eq!((entry["check"].clone(), entry["pinned"].clone()), (json!(true), json!("9f2c41e")));
+}
+
+#[test]
+fn a_check_that_fails_or_never_ends_leaves_nothing_to_approve_and_tells_the_bot() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (_, id, check) = checking(conn);
+    take(conn, Some("c1"), 2_000).unwrap();
+    let wakes = count(conn, QUEUED_WAKES);
+    let ran = Ran {
+        exit_code: Some(2),
+        output: "fatal: [web-1]: UNREACHABLE!\n".into(),
+        pinned: Some("9f2c41e".into()),
+        ..Ran::default()
+    };
+    finish(conn, check, &ran, 3_000).unwrap();
+    assert_eq!(proposal(conn, id).0, "check_failed");
+    assert_eq!(count(conn, QUEUED_WAKES), wakes + 1, "the bot hears it failed");
+
+    let (_, id, check) = checking(conn);
+    for at in [4_000, 5_000, 6_000] {
+        take(conn, Some("c1"), at).unwrap();
+        recover(conn, at).unwrap();
+    }
+    assert_eq!(status(conn, check), "failed", "a check that never ends is retried, then fails");
+    assert_eq!(proposal(conn, id).0, "check_failed");
+    assert_eq!(count(conn, "SELECT COUNT(*) FROM asks WHERE asker = 'host'"), 0, "no owner ask");
 }

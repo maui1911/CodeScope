@@ -778,7 +778,8 @@ fn close_ask(
     )?;
     // A proposal lives as long as its ask; one approved stays approved.
     conn.execute(
-        "UPDATE proposals SET status = 'closed' WHERE ask_id = ?1 AND status = 'open'",
+        "UPDATE proposals SET status = 'closed' WHERE ask_id = ?1
+         AND status IN ('open', 'checking')",
         [id],
     )?;
     let case = store::optional_i64(conn, "SELECT case_id FROM asks WHERE id = ?1", [id])?

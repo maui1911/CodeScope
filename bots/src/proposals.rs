@@ -65,9 +65,81 @@ pub fn draft(
 /// The hash of a proposal's body. `serde_json` keeps an object's keys sorted, so the same bytes
 /// always give the same text.
 pub fn hash(body: &Value) -> String {
-    let digest = Sha256::digest(body.to_string().as_bytes());
+    digest(&body.to_string())
+}
+
+/// `sha256:` and the hex digest of `text`.
+pub fn digest(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("sha256:{hex}")
+}
+
+/// Opens proposal `id` once its check run is done: the commit of its repository the run pinned,
+/// and what the check showed, go into its body, and its hash and its time to be approved are
+/// counted from now. A proposal whose ask closed meanwhile stays closed.
+pub fn checked(
+    conn: &Connection,
+    id: i64,
+    pinned: &str,
+    check: Option<Value>,
+    now: Millis,
+) -> Result<()> {
+    let (body, effect): (String, String) = conn.query_row(
+        "SELECT body, effect FROM proposals WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut body: Value = serde_json::from_str(&body)?;
+    let effect: Effect = serde_json::from_value(json!(effect))?;
+    let name = body["repo"]["name"].as_str().unwrap_or("repo").to_string();
+    body["commits"][name] = json!(pinned);
+    if let Some(check) = check {
+        body["check"] = check;
+    }
+    let valid_until = now + validity(effect);
+    body["valid_until"] = json!(rfc3339(valid_until));
+    let hash = hash(&body);
+    let opened = conn.execute(
+        "UPDATE proposals SET body = ?2, hash = ?3, valid_until = ?4, status = 'open'
+         WHERE id = ?1 AND status = 'checking'",
+        params![id, body.to_string(), hash, valid_until],
+    )?;
+    if opened == 1 {
+        store::log(
+            conn,
+            now,
+            "proposal.checked",
+            json!({ "proposal": proposal_ref(id), "hash": hash, "pinned": pinned }),
+        )?;
+    }
+    Ok(())
+}
+
+/// Marks proposal `id` as one that cannot be approved: its check run failed or did not run.
+pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<()> {
+    let failed = conn.execute(
+        "UPDATE proposals SET status = 'check_failed' WHERE id = ?1 AND status = 'checking'",
+        [id],
+    )?;
+    if failed == 1 {
+        store::log(conn, now, "proposal.check_failed", json!({ "proposal": proposal_ref(id) }))?;
+    }
+    Ok(())
+}
+
+/// Where the newest proposal on option `option` of ask `ask` stands, when no one can approve it
+/// yet or anymore though its ask is open: `checking` or `check_failed`.
+pub fn unready(conn: &Connection, ask: i64, option: &str) -> Result<Option<(i64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, status FROM proposals WHERE ask_id = ?1 AND option = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![ask, option],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .filter(|(_, status)| matches!(status.as_str(), "checking" | "check_failed")))
 }
 
 /// Puts `draft` on option `option` of ask `ask`; returns its id.
@@ -78,11 +150,38 @@ pub fn insert(
     draft: &Draft,
     now: Millis,
 ) -> Result<i64> {
+    put(conn, ask, action, draft, "open", now)
+}
+
+/// Puts `draft` on its option of ask `ask` as `checking`: no one can approve it until the check
+/// run fills in the commit it pins and what the check showed ([`checked`]). Returns its id.
+pub fn insert_checking(
+    conn: &Connection,
+    ask: i64,
+    action: &str,
+    draft: &Draft,
+    now: Millis,
+) -> Result<i64> {
+    let checking = Draft {
+        hash: String::new(),
+        ..draft.clone()
+    };
+    put(conn, ask, action, &checking, "checking", now)
+}
+
+fn put(
+    conn: &Connection,
+    ask: i64,
+    action: &str,
+    draft: &Draft,
+    status: &str,
+    now: Millis,
+) -> Result<i64> {
     let option = draft.body["option"].as_str().unwrap_or_default();
     conn.execute(
         "INSERT INTO proposals (ask_id, option, action, effect, body, hash, made_at, valid_until,
                                 status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             ask,
             option,
@@ -91,7 +190,8 @@ pub fn insert(
             draft.body.to_string(),
             draft.hash,
             now,
-            draft.valid_until
+            draft.valid_until,
+            status
         ],
     )?;
     let id = conn.last_insert_rowid();

@@ -106,22 +106,33 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let refused = refused.map(|(commit, _)| commit);
     let sync = tokio::spawn(sync::run(state.clone(), places, refused, syncing));
     let wakes = start_wakes(paths, &state);
-    let runner = Arc::new(crate::runs::Ssh {
-        key: paths.actor_key_file(),
-        known_hosts: paths.known_hosts_file(),
-    });
     let secrets_dir = paths.secrets_dir();
-    let read_secrets = move || {
+    let read_secrets = Arc::new(move || {
         let places = Places {
             key: PathBuf::new(),
             secrets: secrets_dir.clone(),
         };
         places.secrets().unwrap_or_default()
-    };
+    });
+    let secrets_for_checks = read_secrets.clone();
+    let runner = Arc::new(crate::ansible::Hands {
+        ssh: crate::runs::Ssh {
+            key: paths.actor_key_file(),
+            known_hosts: paths.known_hosts_file(),
+        },
+        ansible: crate::ansible::Ansible {
+            clones: paths.repos_dir(),
+            secrets: paths.secrets_dir(),
+            known_hosts: paths.known_hosts_file(),
+            program: PathBuf::from("ansible-playbook"),
+            redact: Arc::new(move |text| crate::runs::redact(text, &secrets_for_checks())),
+            timeout: crate::ansible::TIMEOUT,
+        },
+    });
     let runs = tokio::spawn(crate::runs::serve(
         state.clone(),
         runner,
-        read_secrets,
+        move || read_secrets(),
         syncing_stop.clone(),
         RUNS_TICK,
     ));

@@ -770,6 +770,7 @@ enum Answering {
     NotShown,
     NeedsPin,
     Expired(String),
+    Unready(String, String),
 }
 
 async fn answer(
@@ -808,6 +809,11 @@ async fn answer(
                 let options: Vec<codescope_bots_proto::AskOption> = serde_json::from_str(&options)?;
                 if !options.iter().any(|o| &o.key == key) {
                     return Ok(Answering::UnknownOption);
+                }
+                // A proposal still being checked, or whose check failed, approves nothing, and
+                // choosing its option does not answer the ask either.
+                if let Some((proposal, status)) = proposals::unready(tx, id, key)? {
+                    return Ok(Answering::Unready(proposals::proposal_ref(proposal), status));
                 }
                 // Choosing an option that carries a proposal approves it: only with the approve
                 // scope, and only the bytes whose hash the device was shown.
@@ -865,6 +871,14 @@ async fn answer(
             Ok(StatusCode::NO_CONTENT)
         }
         Answering::Missing => Err(Failure::not_found(&format!("ask {text}"))),
+        Answering::Unready(name, status) if status == "checking" => Err(Failure::conflict(
+            "proposal_checking",
+            format!("The host is still checking {name}; its ask shows the check when it is done."),
+        )),
+        Answering::Unready(name, _) => Err(Failure::conflict(
+            "proposal_check_failed",
+            format!("The check of {name} failed, so it cannot be approved; the bot was told."),
+        )),
         Answering::Closed(status) => Err(Failure::conflict(
             "ask_closed",
             format!("Ask {text} is {status} already."),

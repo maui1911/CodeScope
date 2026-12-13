@@ -15,6 +15,9 @@ pub const READER_KEY: &str = "bot-reader-key";
 /// The secret that holds the private key of the servers' `bot-actor` account.
 pub const ACTOR_KEY: &str = "bot-actor-key";
 
+/// The secret that holds the private key `ansible-playbook` logs in to the servers with.
+pub const ANSIBLE_KEY: &str = "ansible-key";
+
 /// One resolved set of the host's folders, decided once at start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPaths {
@@ -145,6 +148,16 @@ impl HostPaths {
     /// secret like the others, and never in a wake.
     pub fn actor_key_file(&self) -> PathBuf {
         self.secrets_dir().join(ACTOR_KEY)
+    }
+
+    /// The private key `ansible-playbook` logs in to the servers with.
+    pub fn ansible_key_file(&self) -> PathBuf {
+        self.secrets_dir().join(ANSIBLE_KEY)
+    }
+
+    /// Where the host keeps its clones of `host.json`'s `repos`, and the trees it runs from.
+    pub fn repos_dir(&self) -> PathBuf {
+        self.state_dir.join("repos")
     }
 
     /// The host keys of the servers bots may read, as `ssh` takes them.

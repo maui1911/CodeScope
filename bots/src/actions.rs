@@ -589,9 +589,7 @@ fn check(
             args,
             check_first,
         } => {
-            if !repo.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-                || !repo.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
+            if !crate::config::is_repo_name(&repo) {
                 return Err(format!("runner.repo {repo:?} is no repository name"));
             }
             let inside = reads::resolve(&format!("/r/{playbook}"))

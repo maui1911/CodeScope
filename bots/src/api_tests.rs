@@ -1108,6 +1108,7 @@ impl crate::runs::Runner for Fake {
                 ),
                 error: None,
                 uncertain: false,
+                ..Default::default()
             }
         })
     }
@@ -1180,4 +1181,41 @@ async fn an_approved_proposal_runs_once_and_its_output_keeps_no_secret() {
         .await
         .unwrap();
     assert_eq!(runs, 1, "one approval, one run");
+}
+
+#[tokio::test]
+async fn a_proposal_being_checked_or_whose_check_failed_cannot_be_chosen() {
+    let api = Api::new();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    let (ask_id, now) = (parse_ref("a", &ask).unwrap(), api.state.now());
+    let proposal = api
+        .state
+        .db
+        .write(move |tx| {
+            let action = crate::proposals::tests::apply_role();
+            let resolved = action.resolve(&json!({ "host": "web-1" })).unwrap();
+            let draft = crate::proposals::draft(&action, &resolved, "A", None, now);
+            crate::proposals::insert_checking(tx, ask_id, &action.id, &draft, now)
+        })
+        .await
+        .unwrap();
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, body) = api.post(&path, &approve, json!({ "option": "A", "hash": "" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], json!("proposal_checking"));
+    let open = api.ask_status(&approve, &case, "open").await;
+    assert_eq!(open["proposal"]["status"], json!("checking"));
+
+    api.state
+        .db
+        .write(move |tx| crate::proposals::check_failed(tx, proposal, now))
+        .await
+        .unwrap();
+    let (status, body) = api.post(&path, &approve, json!({ "option": "A", "hash": "" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], json!("proposal_check_failed"));
+    let (status, _) = api.post(&path, &approve, json!({ "option": "B" })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the other option still answers");
 }
