@@ -1431,6 +1431,8 @@ async fn the_owner_reads_a_bots_memory_accepts_what_waits_and_reverts_a_commit()
     assert_eq!(body["error"]["code"], "not_memory");
     let (status, _) = api.post(path, &approver, revert("0123456789abcdef")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = api.post(path, &approver, revert("0123456789a\u{e9}bc")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a character across the 12th byte");
 
     let (_, view) = api.get("/v1/bots/sentinel/memory", &reader).await;
     assert_eq!(view["pending"], json!([]));

@@ -949,7 +949,7 @@ async fn memory_revert(
             Ok(reverted)
         })
         .await?;
-    let commit = &request.commit[..request.commit.len().min(12)];
+    let commit: String = request.commit.chars().take(12).collect();
     match reverted {
         Reverted::Done(done) => {
             state.sync_now();
@@ -1006,13 +1006,20 @@ async fn settle_pending(
     }
     let (repo, name) = memory_bot(&state, &id)?;
     let (via, now) = (by(&device), state.now());
-    let results = state
-        .db
-        .write(move |tx| {
-            let git = Git::new(&repo.root);
-            memory::owner::settle(tx, &git, &id, &name, &request.pending, accept, &via, now)
-        })
-        .await?;
+    // One transaction per change: an accepted one is a commit in git at once, so a later one
+    // that fails must not roll back the record of it.
+    let mut results = Vec::new();
+    for pending in request.pending {
+        let (repo, id, name, via) = (repo.clone(), id.clone(), name.clone(), via.clone());
+        let result = state
+            .db
+            .write(move |tx| {
+                let git = Git::new(&repo.root);
+                memory::owner::settle(tx, &git, &id, &name, &pending, accept, &via, now)
+            })
+            .await?;
+        results.push(result);
+    }
     if results.iter().any(|r| r.commit.is_some()) {
         state.sync_now();
     }

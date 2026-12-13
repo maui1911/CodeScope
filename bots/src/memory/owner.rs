@@ -9,7 +9,7 @@ use codescope_bots_proto::api::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-use super::{Kind, Outcome, Writer, parse, pending_ref};
+use super::{Outcome, Writer, parse, pending_ref};
 use crate::cases;
 use crate::git::{Author, Change, Git};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
@@ -110,7 +110,7 @@ pub fn history(git: &Git, bot: &str) -> Result<MemoryHistory> {
             .collect();
         let message = &info.message;
         let changed = git.changed(&commit)?;
-        let revertible = info.parents == 1 && changed.iter().all(|path| is_memory(bot, path));
+        let revertible = reverts_alone(bot, &info, &changed);
         commits.push(MemoryCommit {
             commit,
             at: rfc3339(info.at),
@@ -137,6 +137,13 @@ pub fn history(git: &Git, bot: &str) -> Result<MemoryHistory> {
     Ok(MemoryHistory { commits })
 }
 
+/// Whether `/memory/revert` takes a commit: one parent, and one file of `bot`'s memory. The
+/// revert is then one commit, as the bots repo's sync takes a commit of the host's; a revert of
+/// two files would be two, and one that failed between them could not be told from one done.
+fn reverts_alone(bot: &str, info: &crate::git::CommitInfo, changed: &[String]) -> bool {
+    info.parents == 1 && matches!(changed, [path] if is_memory(bot, path))
+}
+
 /// What reverting a memory commit came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reverted {
@@ -144,7 +151,7 @@ pub enum Reverted {
     Done(String),
     /// No such commit up to `HEAD`.
     Missing,
-    /// It is a merge, or changes more than this bot's memory.
+    /// It is a merge, or changes more than one file of this bot's memory.
     NotMemory,
     /// A later commit changed this line, which the revert would drop.
     Touched(String),
@@ -191,7 +198,7 @@ pub fn revert(git: &Git, bot: &str, commit: &str, via: &str, now: Millis) -> Res
     }
     let info = git.info(&full)?;
     let changed = git.changed(&full)?;
-    if info.parents != 1 || changed.is_empty() || !changed.iter().all(|p| is_memory(bot, p)) {
+    if !reverts_alone(bot, &info, &changed) {
         return Ok(Reverted::NotMemory);
     }
     if git.find(&format!("Reverts: {full}"))?.is_some() {
@@ -211,8 +218,10 @@ pub fn revert(git: &Git, bot: &str, commit: &str, via: &str, now: Millis) -> Res
             };
             kept.remove(at);
         }
-        for line in dropped {
-            if !kept.contains(&line) {
+        // Each copy it dropped comes back, unless that many stand again already.
+        for (at, line) in dropped.iter().enumerate() {
+            let wanted = dropped[..=at].iter().filter(|l| *l == line).count();
+            if kept.iter().filter(|l| *l == line).count() < wanted {
                 kept.push(line);
             }
         }
@@ -247,101 +256,84 @@ pub fn revert(git: &Git, bot: &str, commit: &str, via: &str, now: Millis) -> Res
     Ok(Reverted::Done(parent))
 }
 
-/// Accepts (`accept`) or rejects the held changes `ids` of `bot`, named `name`, as device `via`.
+/// Accepts (`accept`) or rejects the held change `id` of `bot`, named `name`, as device `via`.
 /// An accepted change is committed as its bot's, noting who accepted it; one memory refuses now
-/// stays held.
+/// stays held. Run each in a transaction of its own: a commit lands in git whatever the
+/// transaction does, so a later change that fails must not roll back what this one recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn settle(
     conn: &Connection,
     git: &Git,
     bot: &str,
     name: &str,
-    ids: &[String],
+    id: &str,
     accept: bool,
     via: &str,
     now: Millis,
-) -> Result<Vec<PendingResult>> {
-    let mut results = Vec::new();
-    for id in ids {
-        let result = |outcome: &str| PendingResult {
-            id: id.clone(),
-            outcome: outcome.to_string(),
-            commit: None,
-            why: None,
-        };
-        let row = match parse_ref("m", id) {
-            Some(pending) => conn
-                .query_row(
-                    "SELECT id, case_id, wake_id, change, file, fact FROM memory_pending
-                     WHERE id = ?1 AND bot = ?2 AND status = 'pending'",
-                    params![pending, bot],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, String>(5)?,
-                        ))
-                    },
-                )
-                .optional()?,
-            None => None,
-        };
-        let Some((pending, case, wake, change, file, fact)) = row else {
-            results.push(result("gone"));
-            continue;
-        };
-        let entry = |accepted: bool, commit: Option<&str>| {
-            json!({ "pending": pending_ref(pending), "change": change, "file": file,
-                    "fact": fact, "accepted": accepted, "via": via, "commit": commit })
-        };
-        if !accept {
-            conn.execute("UPDATE memory_pending SET status = 'rejected' WHERE id = ?1", [pending])?;
-            cases::timeline(conn, case, "memory", entry(false, None), now)?;
-            let logged = json!({ "bot": bot, "pending": id, "via": via });
-            store::log(conn, now, "memory.rejected", logged)?;
-            results.push(result("rejected"));
-            continue;
-        }
-        // Accepted first, so the file's count of held facts no longer counts this one.
-        conn.execute("UPDATE memory_pending SET status = 'accepted' WHERE id = ?1", [pending])?;
-        let topic = file.strip_prefix("memory/").and_then(|name| name.strip_suffix(".md"));
-        let writer =
-            Writer { bot, name, case, wake, tainted: false, call: None, owner: Some(via) };
-        let kind = if change == "forget" { Kind::Forget } else { Kind::Remember };
-        let outcome = match kind {
-            Kind::Remember => super::remember(conn, git, &writer, topic, &fact, now)?,
-            Kind::Forget => super::forget(conn, git, &writer, topic, &fact, now)?,
-        };
-        match outcome {
-            Outcome::Committed(commit) => {
-                cases::timeline(conn, case, "memory", entry(true, Some(&commit)), now)?;
-                results.push(PendingResult { commit: Some(commit), ..result("committed") });
-            }
-            Outcome::Unchanged => {
-                cases::timeline(conn, case, "memory", entry(true, None), now)?;
-                results.push(result("unchanged"));
-            }
-            Outcome::Refused(why) => {
-                conn.execute(
-                    "UPDATE memory_pending SET status = 'pending' WHERE id = ?1",
-                    [pending],
-                )?;
-                results.push(PendingResult { why: Some(why), ..result("refused") });
-            }
-            Outcome::Held(_) => {
-                conn.execute(
-                    "UPDATE memory_pending SET status = 'pending' WHERE id = ?1",
-                    [pending],
-                )?;
-                let why = "the host held it again; nothing changed".to_string();
-                results.push(PendingResult { why: Some(why), ..result("refused") });
-            }
-        }
+) -> Result<PendingResult> {
+    let result = |outcome: &str| PendingResult {
+        id: id.to_string(),
+        outcome: outcome.to_string(),
+        commit: None,
+        why: None,
+    };
+    let row = match parse_ref("m", id) {
+        Some(pending) => conn
+            .query_row(
+                "SELECT id, case_id, wake_id, change, file, fact FROM memory_pending
+                 WHERE id = ?1 AND bot = ?2 AND status = 'pending'",
+                params![pending, bot],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?,
+        None => None,
+    };
+    let Some((pending, case, wake, change, file, fact)) = row else {
+        return Ok(result("gone"));
+    };
+    let entry = |accepted: bool, commit: Option<&str>| {
+        json!({ "pending": pending_ref(pending), "change": change, "file": file,
+                "fact": fact, "accepted": accepted, "via": via, "commit": commit })
+    };
+    if !accept {
+        conn.execute("UPDATE memory_pending SET status = 'rejected' WHERE id = ?1", [pending])?;
+        cases::timeline(conn, case, "memory", entry(false, None), now)?;
+        let logged = json!({ "bot": bot, "pending": id, "via": via });
+        store::log(conn, now, "memory.rejected", logged)?;
+        return Ok(result("rejected"));
     }
-    Ok(results)
+    // Accepted first, so the file's count of held facts no longer counts this one.
+    conn.execute("UPDATE memory_pending SET status = 'accepted' WHERE id = ?1", [pending])?;
+    let topic = file.strip_prefix("memory/").and_then(|name| name.strip_suffix(".md"));
+    let writer = Writer { bot, name, case, wake, tainted: false, call: None, owner: Some(via) };
+    let outcome = if change == "forget" {
+        super::forget(conn, git, &writer, topic, &fact, now)?
+    } else {
+        super::remember(conn, git, &writer, topic, &fact, now)?
+    };
+    let why = match outcome {
+        Outcome::Committed(commit) => {
+            cases::timeline(conn, case, "memory", entry(true, Some(&commit)), now)?;
+            return Ok(PendingResult { commit: Some(commit), ..result("committed") });
+        }
+        Outcome::Unchanged => {
+            cases::timeline(conn, case, "memory", entry(true, None), now)?;
+            return Ok(result("unchanged"));
+        }
+        Outcome::Refused(why) => why,
+        Outcome::Held(_) => "the host held it again; nothing changed".to_string(),
+    };
+    conn.execute("UPDATE memory_pending SET status = 'pending' WHERE id = ?1", [pending])?;
+    Ok(PendingResult { why: Some(why), ..result("refused") })
 }
 
 #[cfg(test)]

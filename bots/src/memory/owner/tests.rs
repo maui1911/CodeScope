@@ -55,9 +55,11 @@ impl Fixture {
     }
 
     fn settle(&self, ids: &[&str], accept: bool) -> Vec<PendingResult> {
-        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
         let conn = self.store.conn();
-        settle(conn, &self.git, "sentinel", "Sentinel", &ids, accept, "codescope:d_1", NOW)
+        let via = "codescope:d_1";
+        ids.iter()
+            .map(|id| settle(conn, &self.git, "sentinel", "Sentinel", id, accept, via, NOW))
+            .collect::<Result<_>>()
             .unwrap()
     }
 }
@@ -146,6 +148,51 @@ fn a_revert_refuses_what_is_no_memory_commit_or_was_changed_since() {
     };
     f.git.commit(&change).unwrap();
     assert!(matches!(f.revert(&added), Reverted::Touched(line) if line.contains("db-1")));
+}
+
+#[test]
+fn a_commit_of_two_memory_files_is_reverted_in_git_not_here() {
+    // The host commits one file at a time, so a revert of two files would be two commits, and one
+    // that failed between them could not be told from one done.
+    let f = Fixture::new(&[("bots/sentinel/memory/api.md", "- a · 2026-12-01 · from: c_4\n")]);
+    let head = f.git.head().unwrap();
+    let folder = f._dir.path().join("bots/sentinel");
+    std::fs::write(folder.join("MEMORY.md"), "- x · 2026-12-01 · from: c_4\n").unwrap();
+    std::fs::write(folder.join("memory/api.md"), "- y\n").unwrap();
+    let owner = [
+        ("GIT_AUTHOR_NAME", "owner"),
+        ("GIT_AUTHOR_EMAIL", "owner@example.invalid"),
+        ("GIT_COMMITTER_NAME", "owner"),
+        ("GIT_COMMITTER_EMAIL", "owner@example.invalid"),
+    ];
+    f.git.run(&["commit", "-q", "-am", "owner edits"], None, &owner).unwrap();
+    let both = f.git.head().unwrap();
+    assert_ne!(both, head);
+    assert_eq!(f.revert(&both), Reverted::NotMemory);
+    let history = history(&f.git, "sentinel").unwrap().commits;
+    assert!(!history[0].revertible, "two files");
+}
+
+#[test]
+fn a_revert_brings_back_each_copy_of_a_line_it_dropped() {
+    let twice = "# Sentinel\n- backups run at 02:00\n- backups run at 02:00\n";
+    let (_dir, git) = clone_with(&[("bots/sentinel/MEMORY.md", twice)]);
+    let head = git.head().unwrap();
+    let change = Change {
+        parent: &head,
+        path: "bots/sentinel/MEMORY.md",
+        content: "# Sentinel\n",
+        author: Author { name: "owner", email: "owner@example.invalid" },
+        message: "owner drops both",
+        at: NOW,
+    };
+    let dropped = git.commit(&change).unwrap();
+    let Reverted::Done(_) = revert(&git, "sentinel", &dropped, "codescope:d_1", NOW).unwrap()
+    else {
+        panic!()
+    };
+    let now = git.head().unwrap();
+    assert_eq!(git.read(&now, "bots/sentinel/MEMORY.md").unwrap().unwrap(), twice);
 }
 
 #[test]
