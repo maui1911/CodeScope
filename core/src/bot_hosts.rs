@@ -11,7 +11,8 @@ use anyhow::{Context as _, Result};
 use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{
     AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
-    ConnectorList, ConnectorView, HostInfo, NewChat, NewMessage, PairRequest, Paired, Posted,
+    ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewChat, NewMessage,
+    PairRequest, Paired, PendingRequest, PendingResult, PendingResults, Posted, RevertRequest,
     ReviseRequest,
     Scope,
 };
@@ -352,6 +353,53 @@ pub fn revise(
         signed(client.post(endpoint), host).header(CONTENT_TYPE, "application/json").body(body),
     )?)?;
     Ok(revised.get("proposal").cloned().unwrap_or_default())
+}
+
+/// Bot `bot`'s memory: its files with their facts, and the changes waiting for the owner.
+pub fn memory(host: &BotHost, app_version: &str, bot: &str) -> Result<MemoryView, HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let url = endpoint(host, &["v1", "bots", bot, "memory"])?;
+    read(&send(signed(client.get(url), host))?)
+}
+
+/// The newest commits that changed bot `bot`'s memory, newest first.
+pub fn memory_history(
+    host: &BotHost,
+    app_version: &str,
+    bot: &str,
+) -> Result<MemoryHistory, HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let url = endpoint(host, &["v1", "bots", bot, "memory", "history"])?;
+    read(&send(signed(client.get(url), host))?)
+}
+
+/// Reverts memory commit `commit` of bot `bot`; the revert's commit, none when it was undone
+/// already.
+pub fn revert_memory(
+    host: &BotHost,
+    app_version: &str,
+    bot: &str,
+    commit: &str,
+) -> Result<Option<String>, HostError> {
+    let request = RevertRequest { commit: commit.to_string() };
+    let path = ["v1", "bots", bot, "memory", "revert"];
+    let reverted: Value = post(host, app_version, &path, &request)?;
+    Ok(reverted.get("commit").and_then(Value::as_str).map(str::to_string))
+}
+
+/// Accepts (`accept`) or rejects the held memory changes `pending` of bot `bot`.
+pub fn settle_memory(
+    host: &BotHost,
+    app_version: &str,
+    bot: &str,
+    pending: &[String],
+    accept: bool,
+) -> Result<Vec<PendingResult>, HostError> {
+    let verb = if accept { "accept" } else { "reject" };
+    let request = PendingRequest { pending: pending.to_vec() };
+    let results: PendingResults =
+        post(host, app_version, &["v1", "bots", bot, "memory", verb], &request)?;
+    Ok(results.results)
 }
 
 /// The cases of bot `bot`, newest first and whatever their status, at most 200.
@@ -941,6 +989,40 @@ mod tests {
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "POST /v1/asks/a_7/revise HTTP/1.1");
         assert_eq!(heard.body, r#"{"input":{"container":"web"}}"#);
+    }
+
+    #[test]
+    fn a_memory_is_read_and_its_changes_post_to_the_bots_routes() {
+        let view = r#"{"files":[{"file":"MEMORY.md","lines":3,
+            "facts":[{"text":"api runs on web-1","date":"2026-11-02","source":"owner"}]}],
+            "pending":[{"id":"m_3","change":"remember","file":"MEMORY.md","fact":"x",
+            "case":"c_4","wake":"w_9","at":"2026-12-12T03:12:41Z"}]}"#;
+        let (url, heard) = answer_once(json("200 OK", view));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let read = memory(&host, "0.9.5", "sentinel").unwrap();
+        assert_eq!(read.files[0].facts[0].source.as_deref(), Some("owner"));
+        assert_eq!(read.pending[0].id, "m_3");
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "GET /v1/bots/sentinel/memory HTTP/1.1");
+
+        let (url, heard) = answer_once(json("200 OK", r#"{"commit":"abc123"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let commit = revert_memory(&host, "0.9.5", "sentinel", "def456").unwrap();
+        assert_eq!(commit.as_deref(), Some("abc123"));
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/bots/sentinel/memory/revert HTTP/1.1");
+        assert_eq!(heard.body, r#"{"commit":"def456"}"#);
+
+        let results = r#"{"results":[{"id":"m_3","outcome":"refused","why":"gone"}]}"#;
+        let (url, heard) = answer_once(json("200 OK", results));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let pending = ["m_3".to_string()];
+        let settled = settle_memory(&host, "0.9.5", "sentinel", &pending, false).unwrap();
+        assert_eq!(settled[0].outcome, "refused");
+        assert_eq!(settled[0].why.as_deref(), Some("gone"));
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/bots/sentinel/memory/reject HTTP/1.1");
+        assert_eq!(heard.body, r#"{"pending":["m_3"]}"#);
     }
 
     #[test]
