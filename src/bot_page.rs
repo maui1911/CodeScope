@@ -98,6 +98,9 @@ pub(crate) struct BotPage {
     pub memory: crate::bot_memory::MemoryPage,
     /// Earlier entries of the timeline on show are on their way.
     pub reading_earlier: bool,
+    /// The owner read earlier pages: the timeline draws from its oldest and stays where it is
+    /// when an entry comes in.
+    pub reading_back: bool,
     reading: bool,
     read_again: bool,
 }
@@ -330,10 +333,14 @@ pub(crate) fn with_earlier(shown: &mut CaseDetail, before: i64, page: CaseDetail
     true
 }
 
-/// The newest of `entries` to draw, with how many earlier ones are left out.
-pub(crate) fn drawn(entries: &[Entry]) -> (usize, &[Entry]) {
-    let earlier = entries.len().saturating_sub(DRAWN_MAX);
-    (earlier, &entries[earlier..])
+/// The entries to draw, with how many are left out before and after them: the newest, or the
+/// oldest once the owner reads `back` through earlier pages.
+pub(crate) fn drawn(entries: &[Entry], back: bool) -> (usize, &[Entry], usize) {
+    let hidden = entries.len().saturating_sub(DRAWN_MAX);
+    match back {
+        true => (0, &entries[..entries.len() - hidden], hidden),
+        false => (hidden, &entries[hidden..], 0),
+    }
 }
 
 /// The lines of a timeline, oldest first. `device` is this CodeScope's id on the host, so its
@@ -710,6 +717,7 @@ impl AppShell {
                 moving: false,
                 memory: Default::default(),
                 reading_earlier: false,
+                reading_back: false,
                 reading: false,
                 read_again: false,
             });
@@ -816,6 +824,15 @@ impl AppShell {
         .detach();
     }
 
+    /// Back from earlier pages to the newest entries of the timeline on show.
+    pub(crate) fn show_newest_entries(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.bot_page.as_mut() {
+            page.reading_back = false;
+            page.scroll.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
     /// Reads the page of the timeline on show before the entries it holds.
     pub(crate) fn read_earlier_entries(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.bot_page_host().map(|live| live.host.clone()) else {
@@ -846,7 +863,7 @@ impl AppShell {
                     Ok(mut earlier) => {
                         clip_case(&mut earlier.case);
                         if let Some(detail) = page.detail.as_mut() {
-                            with_earlier(detail, before, earlier);
+                            page.reading_back |= with_earlier(detail, before, earlier);
                         }
                     }
                     Err(why) => page.error = Some(clip(&why.to_string(), NOTE_MAX)),
@@ -881,7 +898,11 @@ impl AppShell {
                     clip_case(&mut detail.case);
                     let newest =
                         |d: &CaseDetail| (d.case.id.clone(), d.timeline.last().map(|e| e.id));
-                    if page.detail.as_ref().map(newest) != Some(newest(&detail)) {
+                    let seen = page.detail.as_ref().map(newest);
+                    if seen.as_ref().map(|seen| &seen.0) != Some(&detail.case.id) {
+                        page.reading_back = false;
+                    }
+                    if seen != Some(newest(&detail)) && !page.reading_back {
                         page.scroll.scroll_to_bottom();
                     }
                     page.detail = Some(joined(page.detail.as_ref(), detail));
@@ -1219,12 +1240,19 @@ mod tests {
             line: Line::Note { text: n.to_string(), tone: Tone::Quiet },
         };
         let few: Vec<Entry> = (0..3).map(entry).collect();
-        assert_eq!(drawn(&few).0, 0);
-        assert_eq!(drawn(&few).1.len(), 3);
+        for back in [false, true] {
+            let (earlier, shown, later) = drawn(&few, back);
+            assert_eq!((earlier, shown.len(), later), (0, 3, 0));
+        }
         let many: Vec<Entry> = (0..DRAWN_MAX + 50).map(entry).collect();
-        let (earlier, shown) = drawn(&many);
-        assert_eq!((earlier, shown.len()), (50, DRAWN_MAX));
+        let (earlier, shown, later) = drawn(&many, false);
+        assert_eq!((earlier, shown.len(), later), (50, DRAWN_MAX, 0));
         assert_eq!(shown.last().map(|e| e.at.as_str()), Some(&*(DRAWN_MAX + 49).to_string()));
+
+        // Once the owner reads back, it draws from the oldest, so the earliest stay in reach.
+        let (earlier, shown, later) = drawn(&many, true);
+        assert_eq!((earlier, shown.len(), later), (0, DRAWN_MAX, 50));
+        assert_eq!(shown.first().map(|e| e.at.as_str()), Some("0"));
     }
 
     #[test]

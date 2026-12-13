@@ -74,7 +74,8 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,
 a question at 600. A long timeline reads its last 200 entries; *Read earlier entries* at its top
-reads the 200 before them. It draws up to 1000.
+reads the 200 before them. It draws up to 1000: the newest, or once you read back, the oldest
+read, with *Show the newest* at the bottom.
 
 A pairing without `chat` can only read: the box says so, an ask's buttons are dimmed, and *Resolve
 myself* doesn't show. Pair again with `--scopes read,chat` to write.

@@ -1868,3 +1868,22 @@ async fn a_case_reads_its_newest_entries_and_older_pages_on_request() {
     let (status, _) = api.get(&format!("/v1/cases/{case}?before=x"), &token).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn a_page_of_a_timeline_stays_well_under_what_the_app_reads() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    let (case, _) = api.chat(&token, "long ones").await;
+    let long = "x".repeat(crate::api::MAX_TEXT);
+    for _ in 0..60 {
+        let path = format!("/v1/cases/{case}/messages");
+        let (status, _) = api.post(&path, &token, json!({ "text": long })).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, page) = api.get(&format!("/v1/cases/{case}"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let size = page.to_string().len();
+    assert!(size < 640 * 1024, "{size} bytes in one page");
+    let first = page["timeline"][0]["id"].as_i64().unwrap();
+    assert_eq!(page["older"].as_i64(), Some(first), "the rest is a page further");
+}

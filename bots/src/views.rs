@@ -274,7 +274,7 @@ pub fn timeline(
             row.get::<_, Option<String>>(6)?,
         ))
     })?;
-    let mut entries = Vec::new();
+    let (mut entries, mut size, mut more) = (Vec::new(), 0, false);
     for row in rows {
         let (id, at, kind, data, body, actor, occurred_at) = row?;
         let mut data: Value = serde_json::from_str(&data)?;
@@ -284,20 +284,27 @@ pub fn timeline(
             fields.insert("actor".into(), actor.unwrap_or(Value::Null));
             fields.insert("occurred_at".into(), occurred_at.into());
         }
-        entries.push(TimelineEntry {
+        let entry = TimelineEntry {
             id,
             at: rfc3339(at),
             kind,
             data,
-        });
+        };
+        // A page ends at `limit` entries, or before it grows past what one answer should hold.
+        size += serde_json::to_string(&entry)?.len();
+        if entries.len() == limit || (!entries.is_empty() && size > TIMELINE_BYTES) {
+            more = true;
+            break;
+        }
+        entries.push(entry);
     }
-    let older = (entries.len() > limit).then(|| {
-        entries.truncate(limit);
-        entries.last().map(|entry| entry.id)
-    });
+    let older = if more { entries.last().map(|entry| entry.id) } else { None };
     entries.reverse();
-    Ok((entries, older.flatten()))
+    Ok((entries, older))
 }
+
+/// The most of a timeline one read returns, in JSON bytes: well under the 1 MiB the app reads.
+const TIMELINE_BYTES: usize = 512 * 1024;
 
 /// Which asks `GET /v1/asks` lists.
 #[derive(Debug, Clone, Default)]
