@@ -1,0 +1,243 @@
+use super::*;
+use std::fs;
+
+use serde_json::json;
+
+const CONNECTORS: &str = r#"{
+  "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
+            "token": { "secret": "kuma-hook" }, "metrics_key": { "secret": "kuma-metrics" } }
+}"#;
+
+const CATALOG: &str = r#"[
+  { "id": "docker.restart",
+    "description": "Restart one container on a web server.",
+    "runner": { "kind": "ssh-exec", "host": "{host}",
+                "argv": ["docker", "restart", "{container}"] },
+    "input": { "host": "host", "container": "container" },
+    "hosts": ["web-*"],
+    "effect": "change",
+    "policy": { "default": "ask",
+                "rules": [ { "when": { "container": "api" }, "policy": "auto" },
+                           { "when": { "container": ["kuma", "db"] }, "policy": "never" } ] },
+    "verify": { "probe": "kuma.monitor.status", "of": "case.subject",
+                "first_after": "60s", "then": 3, "every": "3m" },
+    "idempotent": true },
+  { "id": "infra.apply-role",
+    "runner": { "kind": "ansible", "repo": "infra", "playbook": "site.yml",
+                "args": ["--limit", "{host}", "--tags", "{tags}"] },
+    "input": { "host": "host", "tags": { "one_of": ["api", "web", "db"] } },
+    "hosts": ["web-*"],
+    "effect": "change",
+    "policy": { "default": "ask" } },
+  { "id": "ticket.note",
+    "runner": { "kind": "ssh-exec", "host": "desk-1", "argv": ["note"] },
+    "effect": "change",
+    "policy": { "default": "auto" },
+    "auto_when_tainted": true }
+]"#;
+
+fn load_catalog(catalog: &str) -> Result<BTreeMap<String, Action>> {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("connectors.json"), CONNECTORS).unwrap();
+    fs::write(dir.path().join("actions.json"), catalog).unwrap();
+    let connectors = crate::connectors::load(dir.path()).unwrap();
+    load(dir.path(), &connectors)
+}
+
+fn catalog() -> BTreeMap<String, Action> {
+    load_catalog(CATALOG).unwrap()
+}
+
+fn bot(actions: &[&str]) -> BotConfig {
+    serde_json::from_value(json!({
+        "name": "Sentinel", "purpose": "Watches uptime.",
+        "backend": { "agent": "claude" }, "sandbox": { "kind": "container" },
+        "reach": { "ssh": ["web-*"] }, "actions": actions, "priority": "urgent",
+        "budgets": { "wake_minutes": 15, "wakes_per_hour": 12 }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_catalog_reads_each_runner_its_inputs_policy_and_verify() {
+    let actions = catalog();
+    let restart = &actions["docker.restart"];
+    assert_eq!(restart.effect, Effect::Change);
+    assert_eq!(restart.input["container"], Input::Container);
+    assert_eq!(restart.default, Policy::Ask);
+    assert_eq!(restart.rules.len(), 2);
+    assert_eq!(restart.rules[1].when["container"], ["kuma", "db"]);
+    assert!(restart.idempotent && !restart.auto_when_tainted);
+    let verify = restart.verify.as_ref().unwrap();
+    assert_eq!((verify.first_after, verify.then, verify.every), (60_000, 3, 180_000));
+    let Runner::Ansible { repo, check_first, .. } = &actions["infra.apply-role"].runner else {
+        panic!("apply-role runs ansible");
+    };
+    assert_eq!(repo, "infra");
+    assert!(check_first, "an ansible runner checks first unless it says otherwise");
+    assert!(load_catalog("[]").unwrap().is_empty());
+}
+
+#[test]
+fn an_input_is_checked_and_resolved_into_the_argv_the_runner_executes() {
+    let actions = catalog();
+    let restart = actions["docker.restart"]
+        .resolve(&json!({ "host": "web-1", "container": "api" }))
+        .unwrap();
+    assert_eq!(restart.host.as_deref(), Some("web-1"));
+    assert_eq!(restart.argv, ["docker", "restart", "api"]);
+    let apply = actions["infra.apply-role"]
+        .resolve(&json!({ "host": "web-2", "tags": "api" }))
+        .unwrap();
+    assert_eq!(apply.host, None);
+    assert_eq!(
+        apply.argv,
+        ["ansible-playbook", "site.yml", "--limit", "web-2", "--tags", "api"]
+    );
+    let note = actions["ticket.note"].resolve(&json!({})).unwrap();
+    assert_eq!(note.host.as_deref(), Some("desk-1"));
+    assert_eq!(note.argv, ["note"]);
+
+    let restart = &actions["docker.restart"];
+    for (input, says) in [
+        (json!({ "host": "web-1" }), "needs input container"),
+        (json!({ "host": "web-1", "container": "api", "force": "1" }), "takes no input \"force\""),
+        (json!({ "host": "db-1", "container": "api" }), "is not a host this action's hosts"),
+        (json!({ "host": "web-1", "container": "--all" }), "would be read as a flag"),
+        (json!({ "host": "web-1", "container": "API" }), "is not a container name"),
+        (json!({ "host": "web-1", "container": 7 }), "is a string"),
+        (json!(["web-1"]), "is an object of strings"),
+    ] {
+        let why = restart.resolve(&input).unwrap_err();
+        assert!(why.contains(says), "{input}: {why}");
+    }
+    let why = actions["infra.apply-role"]
+        .resolve(&json!({ "host": "web-2", "tags": "all" }))
+        .unwrap_err();
+    assert!(why.contains("is not one of api, web, db"), "{why}");
+}
+
+#[test]
+fn a_bot_runs_only_listed_actions_and_a_tainted_case_turns_auto_into_ask() {
+    let actions = catalog();
+    let restart = &actions["docker.restart"];
+    let input = |container: &str| {
+        restart
+            .resolve(&json!({ "host": "web-1", "container": container }))
+            .unwrap()
+    };
+    let listed = bot(&["docker.restart", "ticket.note"]);
+
+    let unlisted = decide(&bot(&[]), restart, &input("api"), false);
+    assert_eq!(unlisted.policy, Policy::Never);
+    assert!(unlisted.why.contains("does not list docker.restart"), "{}", unlisted.why);
+
+    let by_default = decide(&listed, restart, &input("web"), false);
+    assert_eq!(by_default.policy, Policy::Ask);
+    assert!(by_default.why.contains("default"), "{}", by_default.why);
+    let by_rule = decide(&listed, restart, &input("api"), false);
+    assert_eq!(by_rule.policy, Policy::Auto);
+    assert!(by_rule.why.contains("rule 1"), "{}", by_rule.why);
+    assert_eq!(decide(&listed, restart, &input("db"), false).policy, Policy::Never);
+
+    let tainted = decide(&listed, restart, &input("api"), true);
+    assert_eq!(tainted.policy, Policy::Ask);
+    assert!(tainted.why.contains("outside text"), "{}", tainted.why);
+    assert_eq!(decide(&listed, restart, &input("db"), true).policy, Policy::Never);
+
+    let note = &actions["ticket.note"];
+    let resolved = note.resolve(&json!({})).unwrap();
+    assert_eq!(decide(&listed, note, &resolved, true).policy, Policy::Auto);
+}
+
+
+/// The restart action of the catalog, with `patch` merged into it, object by object.
+fn restart_with(patch: Value) -> Value {
+    fn merge(into: &mut Value, patch: Value) {
+        match (into, patch) {
+            (Value::Object(into), Value::Object(patch)) => {
+                for (key, value) in patch {
+                    merge(into.entry(key).or_insert(Value::Null), value);
+                }
+            }
+            (into, patch) => *into = patch,
+        }
+    }
+    let mut action = json!({
+        "id": "docker.restart",
+        "runner": { "kind": "ssh-exec", "host": "{host}",
+                    "argv": ["docker", "restart", "{container}"] },
+        "input": { "host": "host", "container": "container" },
+        "hosts": ["web-*"],
+        "effect": "change",
+        "policy": { "default": "ask" }
+    });
+    merge(&mut action, patch);
+    action
+}
+
+fn load_one(action: &Value) -> Result<BTreeMap<String, Action>> {
+    load_catalog(&serde_json::to_string(&json!([action])).unwrap())
+}
+
+#[test]
+fn a_catalog_that_could_run_more_than_it_says_is_refused() {
+    let rules = |when: Value| {
+        json!({ "policy": { "rules": [{ "when": when, "policy": "auto" }] } })
+    };
+    let verify = |patch: Value| {
+        let mut verify = json!({ "probe": "kuma.monitor.status", "of": "case.subject",
+                                 "first_after": "60s" });
+        verify.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        json!({ "verify": verify })
+    };
+    for allowed in [
+        json!({}),
+        json!({ "effect": "irreversible" }),
+        json!({ "hosts": ["*"] }),
+        verify(json!({ "then": 3, "every": "3m" })),
+    ] {
+        let action = restart_with(allowed);
+        assert!(load_one(&action).is_ok(), "{action}");
+    }
+    for (patch, says) in [
+        (json!({ "polcy": "ask" }), "unknown field"),
+        (json!({ "runner": { "shell": true } }), "unknown field"),
+        (json!({ "runner": { "kind": "http" } }), "unknown variant"),
+        (json!({ "id": "Docker Restart" }), "an id takes"),
+        (json!({ "runner": { "argv": ["{container}", "restart"] } }), "always fixed"),
+        (json!({ "runner": { "argv": ["docker", "restart", "{name}"] } }), "{name} names no input"),
+        (json!({ "runner": { "argv": ["docker", "restart", "x{container}"] } }), "is no word"),
+        (json!({ "runner": { "argv": ["docker", "ps"] } }), "input container is never used"),
+        (json!({ "hosts": [] }), "needs hosts"),
+        (json!({ "runner": { "host": "{container}" } }), "takes an input of type host"),
+        (json!({ "input": { "container": "path" } }), "is no input type"),
+        (json!({ "input": { "container": { "one_of": ["a b"] } } }), "is no plain word"),
+        (rules(json!({ "image": "x" })), "which is no input"),
+        (rules(json!({ "container": "-x" })), "would be read as a flag"),
+        (rules(json!({})), "names no input"),
+        (
+            {
+                let mut patch = rules(json!({ "container": "api" }));
+                patch["effect"] = json!("irreversible");
+                patch
+            },
+            "never runs by itself",
+        ),
+        (
+            json!({ "effect": "outward", "auto_when_tainted": true }),
+            "not for an outward or irreversible action",
+        ),
+        (verify(json!({ "probe": "web.monitor.status" })), "is no probe"),
+        (verify(json!({ "then": 3 })), "needs every"),
+        (verify(json!({ "of": "input.host" })), "reads the case's subject"),
+        (verify(json!({ "first_after": "soon" })), "is no duration"),
+    ] {
+        let action = restart_with(patch);
+        let error = format!("{:#}", load_one(&action).unwrap_err());
+        assert!(error.contains(says), "{action}: {error}");
+        assert!(error.contains("actions.json"), "{error}");
+    }
+    let twice = format!("[{0}, {0}]", restart_with(json!({})));
+    assert!(format!("{:#}", load_catalog(&twice).unwrap_err()).contains("appears twice"));
+}

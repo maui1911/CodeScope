@@ -10,6 +10,7 @@ pub const VERSION: &str = concat!(
     ")"
 );
 
+pub mod actions;
 pub mod api;
 pub mod cases;
 pub mod claude;
