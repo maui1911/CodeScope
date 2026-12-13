@@ -480,7 +480,8 @@ fn withdraw_stale(conn: &Connection, stopped: &[i64], now: Millis) -> Result<()>
         let mut stmt = conn.prepare(
             "SELECT id, wake_id FROM asks WHERE status = 'open' AND asker = ?1 AND purpose = ?2",
         )?;
-        let rows = stmt.query_map(params![HOST, "plan_wait"], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows =
+            stmt.query_map(params![HOST, "plan_wait"], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     for (ask, wake) in open {

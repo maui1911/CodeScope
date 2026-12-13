@@ -99,7 +99,8 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const BODY: &str = r#"{"five_hour":{"utilization":42.0,"resets_at":"2026-12-13T14:20:00.5+00:00"},
+    const BODY: &str = r#"{
+        "five_hour":{"utilization":42.0,"resets_at":"2026-12-13T14:20:00.5+00:00"},
         "seven_day":{"utilization":63.5,"resets_at":null},"extra_usage":{"is_enabled":false}}"#;
 
     #[test]

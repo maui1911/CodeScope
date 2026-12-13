@@ -127,7 +127,8 @@ fn each_priority_starts_below_its_ceilings_and_urgent_always() {
     assert_eq!(hold(10.0, 90.0, Priority::Normal).unwrap().key(), "ceiling");
     assert_eq!(hold(99.0, 99.0, Priority::Urgent), None);
     let text = at_60.text(Priority::Background, NOON);
-    assert_eq!(text, "background work waits for the plan's 5-hour window to be below 60 %; it is at 60 %");
+    let said = "background work waits for the plan's 5-hour window to be below 60 %; it is at 60 %";
+    assert_eq!(text, said);
 }
 
 #[test]
@@ -152,7 +153,8 @@ fn a_plan_limit_or_a_sign_out_holds_every_priority() {
     assert_eq!(limited.hold(Priority::Urgent, NOON + HOUR), None, "the limit ends on time");
     let out = State { signed_out: Some(NOON), ..State::default() };
     assert_eq!(out.hold(Priority::Urgent, NOON), Some(Hold::SignedOut));
-    let text = Hold::PlanLimit { until: NOON + 2 * HOUR + 20 * MINUTE }.text(Priority::Urgent, NOON);
+    let until = NOON + 2 * HOUR + 20 * MINUTE;
+    let text = Hold::PlanLimit { until }.text(Priority::Urgent, NOON);
     assert_eq!(text, "waiting for the plan to reset at 14:20 UTC");
     assert_eq!(clock(NOON + DAY, NOON), "2026-12-14 12:00 UTC");
 }
@@ -196,7 +198,8 @@ fn a_wake_the_plan_stops_waits_for_the_reset_without_counting_as_a_failure() {
     let started = host.start(NOON + 1).unwrap();
     assert_eq!(started.priority, Priority::Urgent);
     host.with(|tx, _| stopped(tx, Stopped::Limit, NOON + 2));
-    host.with(|tx, _| wakes::finish(tx, started.wake, &Outcome::Waits("a plan limit".into()), NOON + 2));
+    let waits = Outcome::Waits("a plan limit".into());
+    host.with(|tx, _| wakes::finish(tx, started.wake, &waits, NOON + 2));
     let (status, failures): (String, i64) = host
         .store
         .conn()
@@ -210,7 +213,8 @@ fn a_wake_the_plan_stops_waits_for_the_reset_without_counting_as_a_failure() {
     let asks = host.open_asks();
     assert_eq!(asks.len(), 1, "{asks:?}");
     assert_eq!(asks[0].1, "plan_wait");
-    assert_eq!(asks[0].2, "Sentinel cannot run until 14:00 UTC (plan limit), and this case is urgent.");
+    let asked = "Sentinel cannot run until 14:00 UTC (plan limit), and this case is urgent.";
+    assert_eq!(asks[0].2, asked);
     let options: Vec<String> = host.query("SELECT options FROM asks WHERE purpose = 'plan_wait'");
     assert!(options[0].contains("Run it on claude-api now"), "{options:?}");
     assert!(host.start(NOON + 4).is_none());
@@ -322,9 +326,11 @@ fn a_reading_moves_the_limit_and_gives_each_wake_its_share() {
 
     host.reading(100.0, 41.0, NOON + 3 * MINUTE);
     let state = load(host.store.conn()).unwrap();
-    assert_eq!(state.limit_until, Some(NOON + 3 * MINUTE + 2 * HOUR), "a used-up window is a limit");
+    let reset = Some(NOON + 3 * MINUTE + 2 * HOUR);
+    assert_eq!(state.limit_until, reset, "a used-up window is a limit");
     host.reading(3.0, 41.0, NOON + 4 * MINUTE);
-    assert_eq!(load(host.store.conn()).unwrap().limit_until, None, "a reading past the reset ends it");
+    let state = load(host.store.conn()).unwrap();
+    assert_eq!(state.limit_until, None, "a reading past the reset ends it");
     let updates = host.logged("usage.updated");
     host.reading(3.4, 41.2, NOON + 5 * MINUTE);
     assert_eq!(host.logged("usage.updated").len(), updates.len(), "less than a percent is quiet");

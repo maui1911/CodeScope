@@ -148,7 +148,8 @@ async fn refuse(stream: &mut (impl AsyncWrite + Unpin), code: u16) -> Result<()>
         502 => "Bad Gateway",
         _ => "Bad Request",
     };
-    let answer = format!("HTTP/1.1 {code} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    let answer =
+        format!("HTTP/1.1 {code} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     stream.write_all(answer.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
@@ -322,7 +323,11 @@ mod tests {
     #[tokio::test]
     async fn the_gateway_sends_a_request_on_with_the_key_in_place_of_the_wakes_token() {
         let (url, heard) = upstream("event: message_stop").await;
-        let keys = Keys { token: "wake-token".into(), key: "sk-ant-api-test".into(), upstream: url };
+        let keys = Keys {
+            token: "wake-token".into(),
+            key: "sk-ant-api-test".into(),
+            upstream: url,
+        };
         let answer = ask(&keys, post("wake-token", r#"{"model":"m"}"#)).await;
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
         assert!(answer.contains("request-id: r_1\r\n"), "{answer}");

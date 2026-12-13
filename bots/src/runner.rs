@@ -428,7 +428,10 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
         prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce)
     })
     .await??;
-    let wake_token = if on_key { Some(instructions::nonce()? + &instructions::nonce()?) } else { None };
+    let wake_token = match on_key {
+        true => Some(instructions::nonce()? + &instructions::nonce()?),
+        false => None,
+    };
     let mut values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
     values.extend(wake_token.clone());
     let policy = Policy::new(&bot, &repo, &values);

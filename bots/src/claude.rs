@@ -406,7 +406,8 @@ mod tests {
             ]
         );
         assert!(!format!("{run:?}").contains("secret"));
-        let on_key = invocation(&Session::New("s".into()), 1, None, "w_1", Credential::Gateway("g"));
+        let gateway = Credential::Gateway("g");
+        let on_key = invocation(&Session::New("s".into()), 1, None, "w_1", gateway);
         let env: Vec<(&str, &str)> =
             on_key.env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
         assert_eq!(
