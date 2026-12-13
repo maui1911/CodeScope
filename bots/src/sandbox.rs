@@ -45,8 +45,10 @@ pub fn start(socket: &std::path::Path, program: &str, args: &[&str]) -> anyhow::
     anyhow::anyhow!("starting {program}: {error}")
 }
 
-/// Listens on [`PROXY`], says [`READY`] on stdout, and carries every connection over to
-/// `socket`, until killed.
+/// Listens on [`PROXY`] and on the API gateway's [`crate::gateway::ADDRESS`], says [`READY`]
+/// on stdout, and carries every connection over to `socket` and to the gateway's socket beside
+/// it, until killed. A wake on the subscription has no gateway socket, so nothing gets through
+/// there.
 #[cfg(unix)]
 pub fn relay(socket: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
@@ -59,10 +61,18 @@ pub fn relay(socket: &std::path::Path) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(PROXY)
             .await
             .with_context(|| format!("listening on {PROXY}"))?;
+        let gateway = crate::gateway::ADDRESS;
+        let to_gateway = tokio::net::TcpListener::bind(gateway)
+            .await
+            .with_context(|| format!("listening on {gateway}"))?;
         let mut out = std::io::stdout();
         writeln!(out, "{READY}")?;
         out.flush()?;
-        relay_from(listener, socket.to_path_buf()).await;
+        let beside = socket.with_file_name(crate::gateway::SOCKET_NAME);
+        tokio::join!(
+            relay_from(listener, socket.to_path_buf()),
+            relay_from(to_gateway, beside)
+        );
         Ok(())
     })
 }

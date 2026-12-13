@@ -1008,6 +1008,59 @@ async fn the_connectors_show_their_health_and_their_last_event() {
     assert!(host["features"].as_array().unwrap().contains(&json!("connectors")), "{host}");
 }
 
+#[tokio::test]
+async fn the_usage_shows_the_plan_the_bots_share_and_what_it_holds_back() {
+    let api = Api::new();
+    let token = api.token("read").await;
+    let (status, usage) = api.get("/v1/usage", &token).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["fresh"], false);
+    assert_eq!(usage["five_hour"], Value::Null);
+    let now = api.state.now();
+    let repo = api.state.repo();
+    api.state
+        .db
+        .write(move |tx| {
+            let window = |percent| Some(crate::usage::Window { percent, resets_at: None });
+            let reading = crate::usage::Reading {
+                five_hour: window(91.5),
+                seven_day: window(40.0),
+                at: now,
+            };
+            crate::governor::read(tx, Ok(reading), now)?;
+            let event = codescope_bots_proto::Event {
+                id: "monitor/12/0/t".into(),
+                connector: "kuma".into(),
+                kind: "monitor.down".into(),
+                subject: "kuma:monitor/12".into(),
+                actor: None,
+                to: None,
+                occurred_at: String::new(),
+                title: "web-1 is down".into(),
+                body: String::new(),
+                data: Value::Null,
+            };
+            crate::router::route(tx, &repo, &event, None, now)?;
+            crate::governor::stopped(tx, crate::governor::Stopped::Limit, now)?;
+            crate::governor::tend(tx, &repo, None, now)
+        })
+        .await
+        .unwrap();
+    let (_, usage) = api.get("/v1/usage", &token).await;
+    assert_eq!(usage["five_hour"], json!({ "percent": 91.5, "resets_at": null }), "{usage}");
+    assert_eq!(usage["fresh"], true);
+    assert_eq!(usage["read_at"], crate::time::rfc3339(now));
+    let held = usage["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{usage}");
+    assert_eq!(held[0]["why"], "plan_limit");
+    assert_eq!(usage["limit_until"], crate::time::rfc3339(now + crate::governor::LIMIT_UNKNOWN));
+    assert_eq!(held[0]["bot"], "sentinel");
+    let (status, _) = api.call(Method::GET, "/v1/usage", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, host) = api.get("/v1/host", &token).await;
+    assert!(host["features"].as_array().unwrap().contains(&json!("usage")), "{host}");
+}
+
 impl Api {
     /// Puts a `docker.restart` of `api` with `effect` on option A of `ask`; returns its hash.
     async fn propose(&self, ask: &str, effect: &'static str) -> String {

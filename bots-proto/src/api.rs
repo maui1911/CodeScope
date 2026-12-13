@@ -140,6 +140,74 @@ pub struct ConnectorView {
     pub reconciled_at: Option<String>,
 }
 
+/// `GET /v1/usage`: the usage governor's view of the plan the bots share.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    /// The 5-hour session window, as last read.
+    #[serde(default)]
+    pub five_hour: Option<UsageWindow>,
+    /// The 7-day window, as last read.
+    #[serde(default)]
+    pub seven_day: Option<UsageWindow>,
+    /// When the plan was last read; none before the first reading.
+    #[serde(default)]
+    pub read_at: Option<String>,
+    /// Whether that reading is recent enough to go by.
+    #[serde(default)]
+    pub fresh: bool,
+    /// Why the last read failed, if it did.
+    #[serde(default)]
+    pub unread: Option<String>,
+    /// Until when the plan is used up: every wake on it waits.
+    #[serde(default)]
+    pub limit_until: Option<String>,
+    /// Since when the subscription is signed out: every wake on it waits.
+    #[serde(default)]
+    pub signed_out: Option<String>,
+    /// Each bot's estimated share of the windows, in name order.
+    #[serde(default)]
+    pub bots: Vec<UsageShare>,
+    /// The queued wakes the governor holds back, oldest first.
+    #[serde(default)]
+    pub held: Vec<HeldWake>,
+}
+
+/// One plan window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// How much is used, `0` to `100`, more when over.
+    pub percent: f64,
+    /// When it resets, if the plan said.
+    #[serde(default)]
+    pub resets_at: Option<String>,
+}
+
+/// A bot's estimated share: what the windows rose by over its wakes since each window began.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageShare {
+    /// The bot's id.
+    pub bot: String,
+    /// Points of the 5-hour window.
+    pub five_hour: f64,
+    /// Points of the 7-day window.
+    pub seven_day: f64,
+}
+
+/// A queued wake the usage governor holds back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldWake {
+    /// `w_<id>`.
+    pub wake: String,
+    /// `c_<id>`.
+    pub case: String,
+    /// The bot's id.
+    pub bot: String,
+    /// Its priority.
+    pub priority: crate::Priority,
+    /// `no_reading`, `ceiling`, `plan_limit` or `signed_out`.
+    pub why: String,
+}
+
 /// `GET /v1/bots/{bot}`: one bot as the host loaded it, defaults filled in, and its last wakes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotDetail {

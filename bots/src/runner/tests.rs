@@ -33,6 +33,7 @@ struct Launched {
     stops: Arc<Mutex<Vec<Stop>>>,
     ssh_key: Option<(String, u32)>,
     egress: bool,
+    gateway: bool,
 }
 
 struct Fake {
@@ -58,6 +59,7 @@ impl Launcher for Fake {
             stops: stops.clone(),
             ssh_key,
             egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
+            gateway: wake.dir.join(crate::gateway::SOCKET_NAME).exists(),
         });
         let (lines_to, lines) = mpsc::channel(16);
         let (exit_to, exit) = oneshot::channel();
@@ -276,6 +278,7 @@ impl Fixture {
             priority: Priority::Urgent,
             events: vec![],
             attempt: 1,
+            on_fallback: false,
         }
     }
 
@@ -456,6 +459,67 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
         seen[1].invocation.args[4..6],
         ["--resume".to_string(), first]
     );
+}
+
+#[tokio::test]
+async fn a_wake_at_a_plan_limit_waits_for_the_governor_and_counts_no_failure() {
+    let f = Fixture::new(
+        says(&[
+            init("{session}", "connected"),
+            result("success", true, "You've hit your session limit · resets 2pm"),
+        ]),
+        Duration::from_secs(60),
+    );
+    let started = f.started(None).await;
+    let wake = started.wake;
+    run(&f.host, started).await.unwrap();
+    let (status, outcome) = f.wake_row(wake).await;
+    assert_eq!(status, "queued");
+    assert!(outcome.starts_with("waits: a plan limit"), "{outcome}");
+    let failures: Vec<i64> =
+        f.query("SELECT failures FROM wakes WHERE id = ?1", wake, |row| row.get(0)).await;
+    assert_eq!(failures, [0]);
+    let state = f.host.state.db.read(crate::governor::load).await.unwrap();
+    assert_eq!(state.limit_until, Some(NOW + crate::governor::LIMIT_UNKNOWN));
+    let asks: Vec<Option<String>> =
+        f.query("SELECT purpose FROM asks WHERE id > ?1", 0, |row| row.get(0)).await;
+    assert!(!asks.contains(&Some("retry_wake".to_string())), "{asks:?}");
+}
+
+#[tokio::test]
+async fn a_wake_on_the_fallback_runs_through_the_gateway_and_the_key_stays_on_the_host() {
+    let f = Fixture::new(
+        says(&[
+            init("{session}", "connected"),
+            result("success", true, "You've hit your session limit"),
+        ]),
+        Duration::from_secs(60),
+    );
+    let secrets = f.host.paths.secrets_dir();
+    std::fs::write(secrets.join(claude::API_KEY_SECRET), "sk-ant-api03-key\n").unwrap();
+    let mut started = f.started(None).await;
+    started.on_fallback = true;
+    let wake = started.wake;
+    run(&f.host, started).await.unwrap();
+    {
+        let seen = f.fake.seen.lock().unwrap();
+        let launched = &seen[0];
+        assert!(launched.gateway, "the gateway socket is open while the agent runs");
+        let env = &launched.invocation.env;
+        let value = |name: &str| env.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        assert_eq!(value("ANTHROPIC_BASE_URL").as_deref(), Some(crate::gateway::URL));
+        let token = value("ANTHROPIC_AUTH_TOKEN").unwrap();
+        assert_eq!(token.len(), 24);
+        assert_eq!(value("CLAUDE_CODE_OAUTH_TOKEN"), None);
+        assert!(env.iter().all(|(_, v)| !v.contains("sk-ant-api03")), "{env:?}");
+    }
+    let (status, outcome) = f.wake_row(wake).await;
+    assert_eq!(status, "queued", "a failure on the key is a failure: {outcome}");
+    assert!(outcome.starts_with("failed: a plan limit"), "{outcome}");
+    let state = f.host.state.db.read(crate::governor::load).await.unwrap();
+    assert_eq!(state.limit_until, None, "the key's limits are not the plan's");
+    let dir = f.host.paths.wake_dir(&crate::store::wake_ref(wake));
+    assert!(!dir.join(crate::gateway::SOCKET_NAME).exists());
 }
 
 #[tokio::test]
@@ -722,14 +786,17 @@ fn how_a_wake_ended_follows_from_its_result() {
         &exit,
     );
     assert!(matches!(limit.outcome, Outcome::Failed(ref why) if why.starts_with("a plan limit")));
+    assert_eq!(limit.plan, Some(Stopped::Limit));
     let signed_out = decide(Some(Why::SignedOut), None, &exit);
     assert!(matches!(signed_out.outcome, Outcome::Failed(ref why) if why.contains("signed out")));
+    assert_eq!(signed_out.plan, Some(Stopped::SignedOut));
     let not_logged_in = decide(
         None,
         Some(ending("success", true, "Not logged in · Please run /login")),
         &exit,
     );
     assert_eq!(not_logged_in.outcome, signed_out.outcome);
+    assert_eq!(not_logged_in.plan, Some(Stopped::SignedOut));
     assert_eq!(not_logged_in.message, None);
     let crashed = decide(
         None,

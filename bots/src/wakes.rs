@@ -109,6 +109,8 @@ pub struct Started {
     pub events: Vec<i64>,
     /// 1 for a first run; higher after a failure or an interruption.
     pub attempt: u32,
+    /// Whether it runs on the bot's fallback, as the owner chose when the plan stopped it.
+    pub on_fallback: bool,
 }
 
 struct Queued {
@@ -116,10 +118,12 @@ struct Queued {
     case: i64,
     bot: String,
     priority: Priority,
+    on_fallback: bool,
 }
 
 /// Starts the most urgent queued wake that may run, oldest first: not while its case, bot or host
-/// is busy, an open ask holds it, its bot is paused or over its hour, or `allows` refuses it.
+/// is busy, an open ask or the usage governor holds it, its bot is paused or over its hour, or
+/// `allows` refuses it.
 pub fn start_next(
     conn: &Connection,
     repo: &Repo,
@@ -134,10 +138,10 @@ pub fn start_next(
     if running as usize >= repo.host.max_wakes {
         return Ok(None);
     }
-    let rows: Vec<(i64, i64, String, String, Millis)> = {
+    let rows: Vec<(i64, i64, String, String, Millis, bool)> = {
         let mut stmt = conn.prepare(
-            "SELECT id, case_id, bot, priority, queued_at FROM wakes WHERE status = 'queued'
-             ORDER BY id",
+            "SELECT id, case_id, bot, priority, queued_at, on_fallback FROM wakes
+             WHERE status = 'queued' AND plan_hold IS NULL ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -146,12 +150,13 @@ pub fn start_next(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     let mut queued = Vec::with_capacity(rows.len());
-    for (id, case, bot, priority, at) in rows {
+    for (id, case, bot, priority, at, on_fallback) in rows {
         let priority = store::decode(&priority, Priority::parse, "priority")?;
         queued.push((
             Queued {
@@ -159,6 +164,7 @@ pub fn start_next(
                 case,
                 bot,
                 priority,
+                on_fallback,
             },
             at,
         ));
@@ -243,10 +249,12 @@ fn is_held(conn: &Connection, wake: &Queued) -> Result<bool> {
 
 fn start(conn: &Connection, wake: &Queued, now: Millis) -> Result<Started> {
     conn.execute(
-        "UPDATE wakes SET status = 'running', started_at = ?2, attempts = attempts + 1
+        "UPDATE wakes SET status = 'running', started_at = ?2, attempts = attempts + 1,
+                          plan_used = NULL, week_used = NULL
          WHERE id = ?1",
         params![wake.id, now],
     )?;
+    crate::governor::stamp_start(conn, wake.id, now)?;
     conn.execute(
         "UPDATE case_events SET wake_id = ?1 WHERE case_id = ?2 AND bot = ?3 AND wake_id IS NULL",
         params![wake.id, wake.case, wake.bot],
@@ -283,6 +291,7 @@ fn start(conn: &Connection, wake: &Queued, now: Millis) -> Result<Started> {
         priority: wake.priority,
         events,
         attempt,
+        on_fallback: wake.on_fallback,
     })
 }
 
@@ -295,6 +304,9 @@ pub enum Outcome {
     Failed(String),
     /// The wake ran past its budget and was stopped.
     Overran,
+    /// The plan stopped it, at a limit or signed out: it waits for the usage governor and runs
+    /// again, and counts as no failure.
+    Waits(String),
 }
 
 struct WakeRow {
@@ -350,6 +362,8 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
     let (status, text) = match outcome {
         Outcome::Done => ("finished", "done".to_string()),
         Outcome::Overran => ("finished", "overran its budget".to_string()),
+        Outcome::Waits(reason) if resolved => ("failed", format!("stopped: {reason}")),
+        Outcome::Waits(reason) => ("queued", format!("waits: {reason}")),
         Outcome::Failed(reason) if resolved => ("failed", format!("failed: {reason}")),
         Outcome::Failed(reason) if failures < TRIES => ("queued", format!("failed: {reason}")),
         Outcome::Failed(reason) => ("failed", format!("failed: {reason}")),
@@ -445,7 +459,13 @@ pub(crate) fn queue_left_over(conn: &Connection, case: i64, bot: &str, now: Mill
     Ok(())
 }
 
-fn drop_wake(conn: &Connection, wake: i64, case: i64, outcome: &str, now: Millis) -> Result<()> {
+pub(crate) fn drop_wake(
+    conn: &Connection,
+    wake: i64,
+    case: i64,
+    outcome: &str,
+    now: Millis,
+) -> Result<()> {
     conn.execute(
         "UPDATE wakes SET status = 'dropped', finished_at = ?2, outcome = ?3 WHERE id = ?1",
         params![wake, now, outcome],

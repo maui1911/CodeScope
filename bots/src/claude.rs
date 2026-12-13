@@ -16,6 +16,12 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The secret, in the host's secret store, that holds the token `claude setup-token` printed.
 pub const TOKEN_SECRET: &str = "claude-oauth-token";
 
+/// The same CLI on an API key: `host.json` names it with `"auth": "api_key"`.
+pub const API_BACKEND: &str = "claude-api";
+
+/// The secret that holds the API key a backend on an API key runs on; it stays on the host.
+pub const API_KEY_SECRET: &str = "anthropic-api-key";
+
 /// Where a wake's instructions are inside its sandbox.
 pub const INSTRUCTIONS: &str = "/wake/instructions.md";
 
@@ -122,14 +128,23 @@ pub fn checked_effort(effort: Option<&str>) -> Result<Option<&str>> {
     }
 }
 
+/// How a wake's agent signs in; the host sets exactly one credential.
+#[derive(Debug, Clone, Copy)]
+pub enum Credential<'a> {
+    /// The subscription's token, in the CLI's environment.
+    Subscription(&'a str),
+    /// A token good for this wake only, which the host's gateway trades for the API key.
+    Gateway(&'a str),
+}
+
 /// How a wake on `session` starts: at most `turns` turns, at `effort` when the bot names one,
-/// `line` as its one message, `token` as the subscription it runs on.
+/// `line` as its one message, signed in with `credential`.
 pub fn invocation(
     session: &Session,
     turns: u32,
     effort: Option<&str>,
     line: &str,
-    token: &str,
+    credential: Credential<'_>,
 ) -> Invocation {
     let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
@@ -162,14 +177,25 @@ pub fn invocation(
         args.extend(["--effort".into(), effort.to_string()]);
     }
     args.push(line.to_string());
-    let env = [
-        ("CLAUDE_CODE_OAUTH_TOKEN", token),
-        ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
-        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ("CLAUDE_CONFIG_DIR", CONFIG_DIR),
-    ]
-    .map(|(name, value)| (name.to_string(), value.to_string()))
-    .into();
+    let signs_in: &[(&str, &str)] = match credential {
+        Credential::Subscription(token) => &[("CLAUDE_CODE_OAUTH_TOKEN", token)],
+        Credential::Gateway(token) => &[
+            ("ANTHROPIC_BASE_URL", crate::gateway::URL),
+            ("ANTHROPIC_AUTH_TOKEN", token),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    };
+    let env = signs_in
+        .iter()
+        .copied()
+        .chain([
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CONFIG_DIR", CONFIG_DIR),
+        ])
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
     Invocation {
         program: "claude".into(),
         args,
@@ -333,7 +359,8 @@ mod tests {
 
     #[test]
     fn a_wake_passes_every_flag_again_and_no_outside_word() {
-        let first = invocation(&Session::New("s-1".into()), 40, None, "w_3 on case c_41", "tok");
+        let tok = Credential::Subscription("tok");
+        let first = invocation(&Session::New("s-1".into()), 40, None, "w_3 on case c_41", tok);
         assert_eq!(first.program, "claude");
         let args = first.args.join(" ");
         assert!(args.starts_with("-p --output-format stream-json --verbose --session-id s-1 "));
@@ -350,7 +377,7 @@ mod tests {
         }
         assert_eq!(first.args.last().unwrap(), "w_3 on case c_41");
         assert!(!args.contains("--effort"));
-        let later = invocation(&Session::Resume("s-1".into()), 40, Some("max"), "w_4", "tok");
+        let later = invocation(&Session::Resume("s-1".into()), 40, Some("max"), "w_4", tok);
         assert_eq!(later.args[4..6], ["--resume", "s-1"]);
         assert!(!later.args.contains(&"--session-id".to_string()));
         assert!(later.args.join(" ").ends_with("--max-turns 40 --effort max w_4"));
@@ -366,7 +393,8 @@ mod tests {
 
     #[test]
     fn the_environment_holds_one_credential_and_shows_no_value() {
-        let run = invocation(&Session::New("s".into()), 1, None, "w_1", "sk-ant-oat01-secret");
+        let token = Credential::Subscription("sk-ant-oat01-secret");
+        let run = invocation(&Session::New("s".into()), 1, None, "w_1", token);
         let names: Vec<&str> = run.env.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
@@ -378,6 +406,21 @@ mod tests {
             ]
         );
         assert!(!format!("{run:?}").contains("secret"));
+        let on_key = invocation(&Session::New("s".into()), 1, None, "w_1", Credential::Gateway("g"));
+        let env: Vec<(&str, &str)> =
+            on_key.env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(
+            env[..4],
+            [
+                ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8081"),
+                ("ANTHROPIC_AUTH_TOKEN", "g"),
+                ("NO_PROXY", "127.0.0.1"),
+                ("no_proxy", "127.0.0.1"),
+            ]
+        );
+        let names: Vec<&str> = env.iter().map(|(name, _)| *name).collect();
+        assert!(!names.contains(&"CLAUDE_CODE_OAUTH_TOKEN"), "{names:?}");
+        assert!(!names.contains(&"ANTHROPIC_API_KEY"), "the key stays on the host: {names:?}");
     }
 
     #[test]
