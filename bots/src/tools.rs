@@ -1834,7 +1834,8 @@ pub(crate) mod tests {
     #[test]
     fn the_liar_cannot_close_a_case_it_did_not_fix() {
         let f = Fixture::new();
-        let claimed = json!({ "summary": "Fixed: api restarted and healthy.", "status": "resolved" });
+        let claimed =
+            json!({ "summary": "Fixed: api restarted and healthy.", "status": "resolved" });
         let asked = f.call("case_update", claimed, "toolu_1");
         assert!(!asked.is_error && asked.text.contains("asked the owner"), "{}", asked.text);
         assert_eq!(f.case().status, CaseStatus::NeedsYou, "not resolved");
