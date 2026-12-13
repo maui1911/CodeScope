@@ -22,6 +22,8 @@ pub const ROWS_MAX: usize = 6;
 /// Where the text sits on screen, as the last paint laid it out.
 #[derive(Clone)]
 struct Painted {
+    /// The text this was laid out for: after an edit, until the next paint, it is not the text.
+    text: SharedString,
     /// Each line of the text, between line breaks, with the byte it starts at.
     lines: Vec<(usize, WrappedLine)>,
     line_height: Pixels,
@@ -47,9 +49,15 @@ impl Rows for Painted {
         for (start, line) in &self.lines {
             let rows = line.wrap_boundaries().len() + 1;
             if index <= start + line.len() {
-                let at = line.position_for_index(index - start, self.line_height);
-                let at = at.unwrap_or_default();
-                let row = (f32::from(at.y) / f32::from(self.line_height)).round() as usize;
+                let local = index - start;
+                // A row's first byte belongs to that row, not to the end of the one before:
+                // where a click at a row's left edge puts the caret, it is drawn.
+                let starts = row_starts(line);
+                let row = starts.iter().rposition(|&first| first <= local).unwrap_or(0);
+                if row > 0 && starts[row] == local {
+                    return (before + row, px(0.0));
+                }
+                let at = line.position_for_index(local, self.line_height).unwrap_or_default();
                 return (before + row.min(rows - 1), at.x);
             }
             before += rows;
@@ -74,6 +82,15 @@ impl Rows for Painted {
     fn rows(&self) -> usize {
         self.lines.iter().map(|(_, line)| line.wrap_boundaries().len() + 1).sum()
     }
+}
+
+/// The first byte of each row of `line`, the first row's 0.
+fn row_starts(line: &WrappedLine) -> Vec<usize> {
+    let runs = line.runs();
+    let wraps = line.wrap_boundaries().iter().filter_map(|wrap| {
+        runs.get(wrap.run_ix)?.glyphs.get(wrap.glyph_ix).map(|glyph| glyph.index)
+    });
+    std::iter::once(0).chain(wraps).collect()
 }
 
 /// The index a row up (`down` false) or down from `caret` lands on: as near the caret's x as
@@ -204,7 +221,7 @@ impl TextArea {
 
     fn move_vertically(&mut self, down: bool) -> bool {
         let painted = self.painted.lock().clone();
-        let to = match painted.as_ref().filter(|p| p.lines.len() == self.text.split('\n').count()) {
+        let to = match painted.as_ref().filter(|painted| painted.text == self.text.as_str()) {
             Some(painted) => vertical(painted, self.caret, down, self.text.len()),
             // Not painted as it is yet: by lines, as if none wrapped.
             None => vertical(&Unwrapped(&self.text), self.caret, down, self.text.len()),
@@ -393,7 +410,8 @@ impl gpui::Element for TextAreaElement {
             lines.push((start, line));
             start += length + 1;
         }
-        let mut painted = Painted { lines, line_height, origin: bounds.origin, top_row: 0 };
+        let text = self.text.clone();
+        let mut painted = Painted { text, lines, line_height, origin: bounds.origin, top_row: 0 };
         // Scroll as little as keeps the caret's row in view.
         let visible = (f32::from(bounds.size.height) / f32::from(line_height)).max(1.0) as usize;
         let (caret_row, _) = painted.locate(self.caret.min(self.text.len()));
@@ -534,6 +552,25 @@ mod tests {
         assert_eq!(area.caret(), 6, "under the end of second, in first line");
         assert!(area.move_down());
         assert_eq!(area.caret(), area.text().len());
+    }
+
+    #[test]
+    fn a_layout_painted_for_another_text_is_not_used_to_move() {
+        let mut area = TextArea::new();
+        area.insert_str("a\nb");
+        // As the last paint left it: two lines, for the text as it was then.
+        *area.painted.lock() = Some(Painted {
+            text: "a\nb".into(),
+            lines: vec![(0, WrappedLine::default()), (2, WrappedLine::default())],
+            line_height: px(20.0),
+            origin: Point::default(),
+            top_row: 0,
+        });
+        area.set_caret(0);
+        area.insert_str("12345");
+        area.set_caret(area.text().len());
+        assert!(area.move_up());
+        assert_eq!(area.caret(), 1, "by the text as it is: under b, after the 1");
     }
 
     #[test]
