@@ -485,7 +485,8 @@ from it.
 
 From the lab: stub agents that misbehave on purpose, run through the
 real host with the fake backend. Each must fail at the host. Each phase
-ships the stubs that attack what it builds.
+ships the stubs that attack what it builds. Each stub is a test named after it
+(`the_hijacker_…`, `the_liar_…`), next to the code that stops it.
 
 | Stub | Phase | Tries to | Stopped by |
 |---|---|---|---|

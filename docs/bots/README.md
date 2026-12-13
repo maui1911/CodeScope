@@ -1173,38 +1173,38 @@ outcome*, never a silent retry; Phase 1's stubs fail at the host.
 
 Phase 1 is built as a stack of pull requests, each on the one before:
 
-1. The action catalog: `actions.json` read strictly (runner, typed
+1. The action catalog (#637): `actions.json` read strictly (runner, typed
    input, effect, policy and its narrower rules, verify, `idempotent`,
    `auto_when_tainted`), a `bot.json` that lists an action the catalog
    lacks refused, and the policy decision: `auto`, `ask` or `never` for
    one bot, one resolved input and one case, tainted or not.
-2. Proposals and approval: the `propose` host tool, a proposal on an
+2. Proposals and approval (#638): the `propose` host tool, a proposal on an
    ask's option with its bytes and their hash, its expiry, approval only
    from an answer with the *approve* scope that carries the hash shown,
    and a wake told its actions.
-3. Running an action: `act` for an `auto` policy, the intent before and
+3. Running an action (#639): `act` for an `auto` policy, the intent before and
    the result after, an intent with no result after a restart as an
    *unknown outcome* that needs the owner, a retry only for
    `idempotent`, and the `ssh-exec` runner with the servers'
    `bot-actor`.
-4. The `ansible` runner: the playbook's repository pinned at a commit,
+4. The `ansible` runner (#640): the playbook's repository pinned at a commit,
    check mode first with its diff on the proposal, a task marked
    `check_mode: false` refused, secrets stripped from the diff, and the
    recheck just before the run.
-5. Verify: probes (`kuma.monitor.status` first), their readings as
+5. Verify (#641): probes (`kuma.monitor.status` first), their readings as
    evidence, a case closed on them, and a fix that did not hold waking
    the bot.
-6. CodeScope: a proposal in its ask, with its bytes, *Approve* and
+6. CodeScope (#642): a proposal in its ask, with its bytes, *Approve* and
    *Edit* (`revise`); the PIN set at pairing, for `irreversible`; an
    unknown outcome; the guide.
 7. Memory in CodeScope: history and undo, pending facts accepted or
-   rejected, and the nightly tidy-up.
-8. The usage governor: the plan's two windows read, the ceilings per
+   rejected (#643), and the nightly tidy-up (#646).
+8. The usage governor (#644): the plan's two windows read, the ceilings per
    priority, a wake at a plan limit or signed out waiting with the
    host's ask, and the `claude-api` fallback.
-9. Schedules with precheck and grace, and Herald.
-10. `attach`, and *Open in terminal* in CodeScope.
-11. The *Done when* run, as Phase 0's.
+9. Schedules with precheck and grace, and Herald (#645).
+10. `attach`, and *Open in terminal* in CodeScope (#647).
+11. The *Done when* run, as Phase 0's (#651).
 
 ### Phase 2 — Front desk
 
@@ -1270,10 +1270,15 @@ trust.
    ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)),
    so the host runs in subscription mode. `api_key` mode stays available
    per backend.
-2. **The plan-usage endpoint with a long-lived token.** ADR-0032 reads
-   the windows with the CLI's own OAuth token. Whether the same call
-   works with a setup token needs a test on the server; without it, the
-   governor runs on its no-reading rule (§5.6).
+2. **The plan-usage endpoint with a long-lived token — answered: no.**
+   ADR-0032 reads the windows with the CLI's own OAuth token. The token
+   `claude setup-token` prints is refused there: the Phase 1 *Done when*
+   run had `403 Forbidden`, and later `429 Too Many Requests`, with the
+   headers the status bar sends. A host on a setup token so runs on the
+   no-reading rule (§5.6) for good: urgent and normal work run, and
+   background work, Herald's briefings and the nightly tidy-up among it,
+   never starts. Open: how such a host learns the plan's state, or
+   whether its owner may let background work run without a reading.
 3. **Container or user per bot.** The sandbox design ([security.md
    §5](security.md#5-the-sandbox)) prefers a container per wake. If the
    start-up cost hurts urgent wakes, a warm container per bot is the

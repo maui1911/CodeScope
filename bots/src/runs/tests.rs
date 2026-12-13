@@ -91,8 +91,10 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
     assert!(cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome).unwrap().is_some());
 }
 
+/// The stale-approver (security.md §8): a run approved before the bots repo, its policy or its
+/// playbook moved on.
 #[test]
-fn a_run_queued_under_another_commit_of_the_bots_repo_does_not_start() {
+fn the_stale_approver_gets_nothing_run_once_the_bots_repo_moved_on() {
     let store = Store::in_memory().unwrap();
     let conn = store.conn();
     let (case, _) = case_and_wake(conn);
