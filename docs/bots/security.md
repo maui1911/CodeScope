@@ -336,7 +336,9 @@ The `reads.json` behind Sentinel in
   { "id": "free",        "argv": ["ssh", "{host}", "free", "-m"] },
   { "id": "df",          "argv": ["ssh", "{host}", "df", "-h"] },
   { "id": "http-get",    "argv": ["curl", "-q", "-sS", "--max-time", "10", "--proto", "=https", "{url}"] },
-  { "id": "search",      "argv": ["rg", "-n", "--", "{pattern}", "{path}"] }
+  { "id": "search",      "argv": ["rg", "-n", "--", "{pattern}", "{path}"] },
+  { "id": "journal",     "argv": ["ssh", "{host}", "journalctl", "-u", "{unit}", "-n", "{lines}", "--no-pager"] },
+  { "id": "apt-upgradable", "argv": ["ssh", "{host}", "apt", "list", "--upgradable"] }
 ]
 ```
 

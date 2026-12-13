@@ -1,0 +1,8 @@
+[
+  { "id": "weekday-briefing", "schedule": { "cron": "0 7 * * 1-5", "tz": "Europe/Amsterdam" },
+    "kind": "chat", "paused": true,
+    "prompt": "Write this morning's briefing: what needs your owner today, then certificates, last night's backups, pending updates, and what the bots did and spent since yesterday." },
+  { "id": "week-ahead", "schedule": { "cron": "0 8 * * 1", "tz": "Europe/Amsterdam" },
+    "kind": "chat", "paused": true,
+    "prompt": "Write the week's briefing: what the bots handled last week, what they spent, which cases stayed open longest, and what the coming week holds." }
+]

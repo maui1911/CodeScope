@@ -1061,6 +1061,31 @@ async fn the_usage_shows_the_plan_the_bots_share_and_what_it_holds_back() {
     assert!(host["features"].as_array().unwrap().contains(&json!("usage")), "{host}");
 }
 
+#[tokio::test]
+async fn the_schedules_say_when_each_comes_due_and_how_the_last_went() {
+    let api = Api::new();
+    let token = api.token("read").await;
+    let (status, list) = api.get("/v1/schedules", &token).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let nightly = &list["schedules"][0];
+    assert_eq!(nightly["watch"], "nightly-look", "{list}");
+    assert_eq!(nightly["tz"], "Europe/Amsterdam");
+    assert_eq!(nightly["precheck"], "http");
+    assert_eq!(nightly["next_due"], Value::Null, "the host has not looked yet");
+    let now = api.state.now();
+    let repo = api.state.repo();
+    api.state.db.write(move |tx| crate::schedules::due(tx, &repo, now)).await.unwrap();
+    let (_, list) = api.get("/v1/schedules", &token).await;
+    let next = list["schedules"][0]["next_due"].as_str().unwrap().to_string();
+    let next = crate::time::parse_rfc3339(&next).unwrap();
+    assert!(next > now && next <= now + crate::time::DAY, "{list}");
+    assert_eq!(list["schedules"][0]["last_outcome"], Value::Null);
+    let (status, _) = api.call(Method::GET, "/v1/schedules", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, host) = api.get("/v1/host", &token).await;
+    assert!(host["features"].as_array().unwrap().contains(&json!("schedules")), "{host}");
+}
+
 impl Api {
     /// Puts a `docker.restart` of `api` with `effect` on option A of `ask`; returns its hash.
     async fn propose(&self, ask: &str, effect: &'static str) -> String {

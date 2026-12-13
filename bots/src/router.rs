@@ -263,11 +263,16 @@ fn case_title(event: &Event) -> String {
 }
 
 fn timeline_entry(id: i64, event: &Event, origin: Origin, unmatched: bool) -> Value {
-    json!({
+    let mut entry = json!({
         "event": id, "connector": event.connector, "kind": event.kind,
         "subject": event.subject, "title": event.title, "origin": origin.as_str(),
         "unmatched": unmatched,
-    })
+    });
+    // The host's own words, such as what a schedule's precheck found, show on the timeline.
+    if event.connector == HOST_CONNECTOR && !event.body.is_empty() {
+        entry["body"] = json!(event.body);
+    }
+    entry
 }
 
 fn insert_event(
@@ -308,6 +313,51 @@ fn insert_event(
                 "subject": event.subject, "origin": origin.as_str() }),
     )?;
     Ok(Some(id))
+}
+
+/// What a schedule that came due tells its bot.
+pub struct DueEvent<'a> {
+    /// The bot.
+    pub bot: &'a str,
+    /// Its watch with the schedule.
+    pub watch: &'a Watch,
+    /// The occurrence: the time the schedule named.
+    pub due: Millis,
+    /// What its precheck found, or that it has none.
+    pub body: String,
+    /// The same, for the record.
+    pub data: Value,
+}
+
+/// Stores the event of a schedule that came due and delivers it to its bot through the watch,
+/// as `route` does an event a watch matched. `None` when this occurrence came before.
+pub fn route_schedule(
+    conn: &Connection,
+    repo: &Repo,
+    due: &DueEvent,
+    now: Millis,
+) -> Result<Option<Delivery>> {
+    let watch = due.watch;
+    let event = Event {
+        id: format!("schedule:{}/{}@{}", due.bot, watch.id, due.due),
+        connector: HOST_CONNECTOR.to_string(),
+        kind: "schedule".to_string(),
+        subject: format!("{HOST_CONNECTOR}:schedule/{}/{}", due.bot, watch.id),
+        actor: None,
+        to: None,
+        occurred_at: crate::time::rfc3339(due.due),
+        title: format!("The schedule {} came due", watch.id),
+        body: due.body.clone(),
+        data: due.data.clone(),
+    };
+    let Some(id) = insert_event(conn, &event, Origin::Machine, now)? else {
+        return Ok(None);
+    };
+    let target = Target {
+        bot: due.bot,
+        watch: Some(watch),
+    };
+    deliver(conn, repo, id, &event, Origin::Machine, &target, now).map(Some)
 }
 
 /// Stores an event the host makes itself, such as an answer to an ask; returns its id, the same

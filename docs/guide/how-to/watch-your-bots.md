@@ -130,6 +130,22 @@ When the plan stops an urgent case, the host asks you on that case: *Sentinel ca
 an API key, *Wait*, and *I'll look myself*, which drops the wake. The ask goes away by itself when
 the wake can run again. A host that offers no usage has no *PLAN*.
 
+## The schedules
+
+A watch with a schedule wakes its bot at set times, such as Herald's briefing at 07:00 on weekdays.
+Under *PLAN*, *SCHEDULES* has one line per scheduled watch:
+
+| Line | What it means |
+|---|---|
+| *Herald · weekday-briefing: next in 18 h* | When it comes due next. |
+| *… · last 6 h ago: woke the bot* | Its last time opened or joined a case and woke the bot. |
+| *… · last 6 h ago: its precheck found nothing wrong* | Its precheck looked first and found what the watch does not wake for, so the bot slept and cost nothing. |
+| *… · missed 6 h ago: the host was down past its grace* | The host was down when it came due and came back too late to run it (12 hours by default, or the watch's `grace`). Orange. |
+| *Herald · week-ahead: paused* | The watch says `"paused": true` in the bots repo. The example bots' schedules start so; take it out by commit to start them. |
+
+A schedule missed while the host was down runs once when it is back, if it is still within its
+grace, and only its latest time. A host that offers no schedules has no *SCHEDULES*.
+
 ## The bell
 
 An ask that appears rings the bell with *`<bot>` asks you* and the question. The asks a host

@@ -271,6 +271,19 @@ ALTER TABLE wakes ADD COLUMN week_before REAL;
 ALTER TABLE wakes ADD COLUMN plan_used REAL;
 ALTER TABLE wakes ADD COLUMN week_used REAL;
 "#,
+    r#"
+CREATE TABLE schedules (
+    bot          TEXT NOT NULL,
+    watch        TEXT NOT NULL,
+    last_due     INTEGER NOT NULL,
+    next_due     INTEGER,
+    last_outcome TEXT,
+    last_at      INTEGER,
+    PRIMARY KEY (bot, watch)
+);
+ALTER TABLE wakes ADD COLUMN cost_usd REAL;
+ALTER TABLE wakes ADD COLUMN turns INTEGER;
+"#,
 ];
 
 /// The host's open database.

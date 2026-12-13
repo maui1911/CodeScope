@@ -582,6 +582,24 @@ hours by default), and only its latest occurrence. A *precheck* — an
 HTTP or TCP probe, or a command from the bots repo — runs first, and a
 schedule whose precheck says nothing is wrong costs no tokens.
 
+As built: the host looks every 15 seconds. A schedule it sees for the
+first time starts from that moment, and a paused or removed watch
+forgets where it was, so pausing never saves a run for later. An older
+occurrence than the grace allows is logged as `schedule.missed` and
+not run. A due schedule becomes an event from the host (kind
+`schedule`, subject `host:schedule/<bot>/<watch>`) that its watch
+delivers like any other: the case opens, joins or reopens as the
+watch's `case` and `reopen_within` say, and the event's text, also on
+the timeline, says what the precheck found. The HTTP precheck passes on
+a 2xx answer, the TCP one on a connection, within 20 seconds; the
+command is taken from the bots repo at the commit the host serves,
+never from a memory file a bot can write, and runs on the host for 60
+seconds at most, with an empty environment but `PATH` and `HOME`, and
+exit 0 as *ok*. A precheck that cannot run at all wakes the bot and
+says so: a broken check must not keep a look from happening. A watch
+with `"paused": true` matches no event and its schedule never comes
+due; the templates' scheduled watches start so.
+
 ### 5.3 Inside a wake
 
 The host composes the bot's instructions, in this order:
@@ -645,6 +663,7 @@ The bot works with two kinds of tools:
 | `case_update` | set the case's title, status, summary; link things. *Resolved* needs evidence (§5.9) |
 | `ask` | put a question with options to the owner; ends the wake |
 | `withdraw` | take back an open ask that events overtook |
+| `overview` | read what stands open on the host: every bot's open cases (a tainted case's title withheld), the asks waiting on the owner, the wakes of the last day and week with what they cost, and the plan |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |
@@ -902,8 +921,8 @@ Orca's mechanics, with the lab's suspicion:
   the host checks them against hard limits (a fifth of the facts dropped
   at most, owner lines untouched, a merged fact checked as a remembered
   one) and commits them; a retired fact moves to `memory/archive.md`.
-  The limits and the commit are built; the nightly start comes with the
-  schedules (part 9 of Phase 1).
+  The limits and the commit are built; the nightly start, a wake
+  without tools on the schedules of part 9, follows in its own change.
 
 ### 5.8 Handing off
 

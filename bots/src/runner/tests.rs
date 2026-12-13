@@ -393,6 +393,9 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
     let (wake, case) = (started.wake, started.case);
     run(&f.host, started).await.unwrap();
     assert_eq!(f.wake_row(wake).await, ("finished".into(), "done".into()));
+    let sql = "SELECT cost_usd, turns FROM wakes WHERE id = ?1";
+    let spent: Vec<(f64, i64)> = f.query(sql, wake, |row| Ok((row.get(0)?, row.get(1)?))).await;
+    assert_eq!(spent, [(0.01, 2)], "the wake keeps what the CLI says it cost");
     let messages = f.messages(case).await;
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["text"], "Disk on web-1 is at 41%.");

@@ -189,7 +189,7 @@ fn page_news(kind: &str) -> Option<News> {
 }
 
 fn touches_lists(kind: &str) -> bool {
-    let lists = ["case.", "ask.", "connector."];
+    let lists = ["case.", "ask.", "connector.", "schedule."];
     matches!(
         kind,
         "resync"
@@ -744,6 +744,7 @@ mod tests {
             asks,
             connectors: Vec::new(),
             usage: None,
+            schedules: Vec::new(),
         }
     }
 
@@ -787,6 +788,7 @@ mod tests {
             assert!(!touches_lists(kind), "{kind}");
         }
         assert!(touches_lists("usage.updated"), "the Control room shows the plan");
+        assert!(touches_lists("schedule.skipped"), "the Control room shows the schedules");
         assert_eq!(page_news("timeline.appended"), Some(News::Timeline));
         for kind in ["memory.changed", "memory.reverted", "memory.rejected"] {
             assert_eq!(page_news(kind), Some(News::Memory), "{kind}");

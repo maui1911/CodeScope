@@ -1,0 +1,10 @@
+{
+  "name": "Herald",
+  "purpose": "Writes the morning briefing: certificates, backups, updates, open cases, what the bots spent.",
+  "backend": { "agent": "claude", "effort": "low" },
+  "sandbox": { "kind": "container" },
+  "reach": { "ssh": ["web-*", "backup-*"], "reads": ["apt-upgradable", "journal", "df"] },
+  "actions": [],
+  "priority": "background",
+  "budgets": { "wake_minutes": 10, "wakes_per_hour": 2, "parallel_wakes": 1, "turns": 25 }
+}

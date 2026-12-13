@@ -49,6 +49,52 @@ fn bot_view(conn: &Connection, bot: &Bot) -> Result<BotView> {
     })
 }
 
+/// Every watch with a schedule, by bot, and where the host is with it.
+pub fn schedules(
+    conn: &Connection,
+    repo: &Repo,
+) -> Result<Vec<codescope_bots_proto::api::ScheduleView>> {
+    let mut out = Vec::new();
+    for (bot, config) in &repo.bots {
+        for watch in &config.watches {
+            let Some(schedule) = &watch.schedule else {
+                continue;
+            };
+            let row: Option<(i64, Option<i64>, Option<String>)> = conn
+                .query_row(
+                    "SELECT last_due, next_due, last_outcome FROM schedules
+                     WHERE bot = ?1 AND watch = ?2",
+                    rusqlite::params![bot, watch.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let next = if watch.paused { None } else { row.as_ref().and_then(|r| r.1) };
+            out.push(codescope_bots_proto::api::ScheduleView {
+                bot: bot.clone(),
+                watch: watch.id.clone(),
+                cron: schedule.cron.clone(),
+                tz: schedule.tz.clone(),
+                paused: watch.paused,
+                precheck: watch.precheck.as_ref().map(|p| {
+                    match p {
+                        crate::config::Precheck::Http { .. } => "http",
+                        crate::config::Precheck::Tcp { .. } => "tcp",
+                        crate::config::Precheck::Command { .. } => "command",
+                    }
+                    .to_string()
+                }),
+                next_due: next.map(crate::time::rfc3339),
+                last_due: row
+                    .as_ref()
+                    .filter(|r| r.2.is_some())
+                    .map(|r| crate::time::rfc3339(r.0)),
+                last_outcome: row.and_then(|r| r.2),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// One bot as the host loaded it, defaults filled in, with its last 20 wakes; `None` for a bot
 /// not in the repo.
 pub fn bot_detail(conn: &Connection, repo: &Repo, id: &str) -> Result<Option<BotDetail>> {

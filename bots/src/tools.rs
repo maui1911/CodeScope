@@ -27,8 +27,17 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 8] =
-    ["reply", "case_update", "ask", "propose", "act", "withdraw", "remember", "forget"];
+pub const NAMES: [&str; 9] = [
+    "reply",
+    "case_update",
+    "ask",
+    "propose",
+    "act",
+    "withdraw",
+    "remember",
+    "forget",
+    "overview",
+];
 
 const REPLY_MAX: usize = 20_000;
 const TITLE_MAX: usize = 120;
@@ -268,6 +277,13 @@ pub fn catalog() -> Value {
                 "required": ["fact"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "overview",
+            "description": "Read what stands open on this host: every bot's open cases, the asks \
+                waiting on your owner, the wakes of the last day and week with what they cost, \
+                and the plan's two windows. Changes nothing.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
 }
@@ -306,6 +322,7 @@ pub fn run(
         "act" => act(conn, repo, caller, arguments, now)?,
         "withdraw" => withdraw(conn, caller, arguments, now)?,
         "remember" | "forget" => change_memory(conn, repo, caller, name, arguments, call, now)?,
+        "overview" => overview(conn, arguments, now)?,
         other => ToolResult::refused(format!(
             "The host has no tool {:?}. Its tools are {}.",
             clip(other, 64),
@@ -314,6 +331,16 @@ pub fn run(
     };
     record(conn, caller, name, arguments, call, &result, now)?;
     Ok(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
+
+fn overview(conn: &Connection, arguments: &Value, now: Millis) -> Result<ToolResult> {
+    let arguments = if arguments.is_null() { &json!({}) } else { arguments };
+    let NoArguments {} = checked!(parse("overview", arguments));
+    Ok(ToolResult::done(crate::overview::text(conn, now)?))
 }
 
 fn refusal(why: String) -> ToolResult {
@@ -1929,5 +1956,15 @@ pub(crate) mod tests {
         let held = f.call("case_update", json!({ "status": "resolved" }), "toolu_1");
         assert!(held.text.contains("Resolved: the readings of v_1 held"), "{}", held.text);
         assert_eq!(f.case().status, CaseStatus::Resolved);
+    }
+
+    #[test]
+    fn overview_reads_the_host_and_takes_no_arguments() {
+        let f = Fixture::new();
+        let read = f.call("overview", json!({}), "toolu_1");
+        assert!(!read.is_error, "{}", read.text);
+        assert!(read.text.contains("Open cases: 1\n"), "{}", read.text);
+        let reason = refused(f.call("overview", json!({ "bot": "herald" }), "toolu_2"));
+        assert!(reason.contains("could not read its arguments"), "{reason}");
     }
 }
