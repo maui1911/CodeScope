@@ -266,7 +266,7 @@ Built in. One connector per mailbox (`support@`, `info@`).
 - **Identity:** only the topmost `Authentication-Results` header with
   your receiving server's authserv-id (`authserv_id` in
   `connectors.json`) counts, and a From address is the owner's only with
-  `dmarc=pass` or a DKIM pass aligned with its domain
+  `dmarc=pass` or a DKIM pass whose `header.d` is its domain
   ([security.md §3](security.md#3-who-can-ask)). Every other header of
   that name, which anyone can write into a mail, is ignored. Everyone
   else is an outsider.

@@ -1222,6 +1222,33 @@ Done when: a customer mail becomes a draft you only have to approve or
 touch up, a bug in it becomes a board issue in *Todo* without you typing
 it, and Phase 2's stubs fail at the host.
 
+Phase 2 is built as a stack of pull requests, each on the one before. The
+crates it brings in are in ADR-0040.
+
+1. Reading a mail: its thread from `References` and `In-Reply-To`, its
+   text, and who sent it, by the topmost `Authentication-Results` your
+   own server wrote and nothing else; the *spoofer* stub.
+2. The mail connector, in: IMAP IDLE on the inbox, re-issued every 29
+   minutes, each new message an event acknowledged by its UID, the
+   `mail` kind in `connectors.json` with its `authserv_id`, and its
+   password from the secret store.
+3. Drafts: `mail.draft`, the proposal as the draft and a copy appended
+   to Drafts that the host replaces when the proposal changes.
+4. Sending: `mail.send` over SMTP, its Message-ID derived from the
+   idempotency key, a copy to Sent, and an unknown outcome the owner
+   settles.
+5. FreeScout ([connectors.md §8.1](connectors.md#81-freescout)): the
+   signed webhook, reconcile, reading a conversation, and
+   `ticket.note` and `ticket.reply`, tested on replayed payloads and a
+   fake API until it runs against an instance with the module.
+6. The board: `handoff` to the board, `board.file` on GitHub and on
+   Gitea into *Todo* in a private repository, and the issue's events
+   on its case.
+7. Concierge: its folder, soul, skills and watches; the *launderer* and
+   *echo* stubs.
+8. CodeScope: a draft in its ask, edited there and approved; the guide.
+9. The *Done when* run, as Phase 1's.
+
 ### Phase 3 — Pocket
 
 - The external connector protocol, its conformance kit and an SDK page:
