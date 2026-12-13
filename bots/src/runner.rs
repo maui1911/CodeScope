@@ -1143,6 +1143,9 @@ async fn watch(
                                 why = Some(Why::KeptRetrying);
                             }
                         }
+                        Said::PlanSays { status, resets_at } => {
+                            plan_says(host, status, resets_at).await;
+                        }
                         Said::Result(result) => ending = Some(result),
                     }
                 }
@@ -1205,6 +1208,18 @@ async fn keep_output(host: &Host, wake: &door::Wake, call: String, text: &str, f
         .await;
     if let Err(error) = kept {
         eprintln!("codescope-bots: keeping a read's output of {}: {error:#}", wake_ref(id));
+    }
+}
+
+async fn plan_says(host: &Host, status: String, resets_at: Option<Millis>) {
+    let now = host.state.now();
+    let heard = host
+        .state
+        .db
+        .write(move |tx| crate::governor::heard(tx, &status, resets_at, now))
+        .await;
+    if let Err(error) = heard {
+        eprintln!("codescope-bots: what the plan said: {error:#}");
     }
 }
 

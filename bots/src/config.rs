@@ -43,6 +43,10 @@ pub struct HostConfig {
     /// When each bot's memory is tidied; 03:30 UTC every night when absent.
     #[serde(default)]
     pub tidy: Option<Schedule>,
+    /// Whether background work runs when the host has no reading of the plan, as on a setup
+    /// token (README §5.6): then it waits only while a wake's warning holds.
+    #[serde(default)]
+    pub background_without_reading: bool,
 }
 
 /// One of `host.json`'s `repos`: where the host fetches it, with the key `repo-<name>-key` of

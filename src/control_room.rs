@@ -999,8 +999,19 @@ fn plan_lines(usage: &Usage, now: f64) -> Vec<(String, Tone)> {
         lines.push((text.join(" · "), tone));
     } else {
         let why = usage.unread.as_deref().map_or_else(String::new, |why| format!(" ({why})"));
-        let text = format!("No plan reading{why}: background work waits.");
-        lines.push((text, Tone::Warn));
+        let warned = usage.warned_until.as_deref().and_then(|at| secs_until(at, now));
+        let (said, tone) = match (usage.background_without_reading, warned) {
+            (false, _) => ("background work waits".to_string(), Tone::Warn),
+            (true, None) => ("background work runs on its bots' budgets".to_string(), Tone::Plain),
+            (true, Some(left)) => (
+                format!(
+                    "background work waits {}, a wake heard the plan is near a limit",
+                    span(left)
+                ),
+                Tone::Warn,
+            ),
+        };
+        lines.push((format!("No plan reading{why}: {said}."), tone));
     }
     let shares: Vec<String> = usage
         .bots
@@ -1195,6 +1206,18 @@ mod tests {
             "No plan reading (https://api.anthropic.com/api/oauth/usage answers 401): background \
              work waits."
         );
+        let mut allowed = Usage { background_without_reading: true, ..Usage::default() };
+        let lines = plan_lines(&allowed, now);
+        assert_eq!(lines[0].0, "No plan reading: background work runs on its bots' budgets.");
+        assert_eq!(lines[0].1, Tone::Plain);
+        let in_two_hours = codescope_core::time::iso8601_from_unix_secs(now as i64 + 7_200);
+        allowed.warned_until = Some(in_two_hours);
+        let lines = plan_lines(&allowed, now);
+        assert_eq!(
+            lines[0].0,
+            "No plan reading: background work waits 2 h, a wake heard the plan is near a limit."
+        );
+        assert_eq!(lines[0].1, Tone::Warn);
     }
 
     #[test]

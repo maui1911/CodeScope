@@ -145,6 +145,55 @@ fn without_a_fresh_reading_background_work_waits_and_the_rest_runs() {
 }
 
 #[test]
+fn an_owner_may_let_background_work_run_without_a_reading_until_a_wake_hears_a_warning() {
+    let none = State::default();
+    assert_eq!(none.hold_with(Priority::Background, true, NOON), None);
+    assert_eq!(none.hold_with(Priority::Background, false, NOON), Some(Hold::NoReading));
+    let five_only = State {
+        reading: Some(Reading {
+            five_hour: Some(usage::Window { percent: 10.0, resets_at: None }),
+            seven_day: None,
+            at: NOON,
+        }),
+        ..State::default()
+    };
+    assert_eq!(five_only.hold_with(Priority::Background, true, NOON), None);
+
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    heard(conn, "allowed_warning", Some(NOON + 2 * HOUR), NOON).unwrap();
+    let warned = load(conn).unwrap();
+    let until = NOON + 2 * HOUR;
+    assert_eq!(warned.hold_with(Priority::Background, true, NOON), Some(Hold::Warned { until }));
+    assert_eq!(warned.hold_with(Priority::Normal, true, NOON), None);
+    assert_eq!(warned.hold_with(Priority::Background, true, until), None, "it ends at the reset");
+    let text = Hold::Warned { until }.text(Priority::Background, NOON);
+    let said = "background work waits: a wake heard the plan is near a limit, until 14:00 UTC";
+    assert_eq!(text, said);
+    assert_eq!(Hold::Warned { until }.key(), "warned");
+
+    let fresh = State { warned_until: Some(until), ..reading_at(10.0, 10.0, NOON) };
+    assert_eq!(fresh.hold_with(Priority::Background, true, NOON), None, "a reading decides");
+    heard(conn, "allowed", None, NOON + MINUTE).unwrap();
+    assert_eq!(load(conn).unwrap().warned_until, None, "the plan is fine again");
+    heard(conn, "allowed_warning", None, NOON).unwrap();
+    let unnamed = load(conn).unwrap().warned_until;
+    assert_eq!(unnamed, Some(NOON + LIMIT_UNKNOWN), "no reset named: an hour");
+}
+
+#[test]
+fn a_wake_that_hears_its_plan_refused_waits_for_the_reset_it_names() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn();
+    heard(conn, "rejected", Some(NOON + 3 * HOUR), NOON).unwrap();
+    stopped(conn, Stopped::Limit, NOON + MINUTE).unwrap();
+    assert_eq!(load(conn).unwrap().limit_until, Some(NOON + 3 * HOUR));
+    let other = Store::in_memory().unwrap();
+    stopped(other.conn(), Stopped::Limit, NOON).unwrap();
+    assert_eq!(load(other.conn()).unwrap().limit_until, Some(NOON + LIMIT_UNKNOWN));
+}
+
+#[test]
 fn a_plan_limit_or_a_sign_out_holds_every_priority() {
     let limited = State { limit_until: Some(NOON + HOUR), ..reading_at(10.0, 10.0, NOON) };
     for priority in [Priority::Background, Priority::Normal, Priority::Urgent] {
