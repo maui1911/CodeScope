@@ -338,7 +338,7 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
     wake_with(conn, case, &bot, &external_id, "action.finished", entry, now)
 }
 
-fn wake_with(
+pub(crate) fn wake_with(
     conn: &Connection,
     case: i64,
     bot: &str,
@@ -605,10 +605,24 @@ pub async fn serve(
                 }
             };
             let id = started.id;
+            // How to verify it, from the catalog it was taken under.
+            let verify = (started.kind == "action")
+                .then(|| started.body["action"].as_str())
+                .flatten()
+                .and_then(|action| state.repo().actions.get(action)?.verify.clone());
             let mut ran = runner.run(started).await;
             ran.output = redact(&ran.output, &secrets());
             let now = state.now();
-            if let Err(error) = state.db.write(move |tx| finish(tx, id, &ran, now)).await {
+            let recorded = state.db.write(move |tx| {
+                finish(tx, id, &ran, now)?;
+                let status: String =
+                    tx.query_row("SELECT status FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+                if let (Some(verify), "done") = (&verify, status.as_str()) {
+                    crate::verify::schedule(tx, id, verify, now)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = recorded.await {
                 eprintln!("codescope-bots: recording {}: {error:#}", run_ref(id));
             }
         }

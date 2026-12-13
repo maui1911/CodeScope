@@ -46,6 +46,7 @@ pub mod stream;
 pub mod sync;
 pub mod time;
 pub mod tools;
+pub mod verify;
 pub mod views;
 pub mod wakes;
 pub mod webhook;
