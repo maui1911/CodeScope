@@ -949,7 +949,7 @@ async fn memory_revert(
             Ok(reverted)
         })
         .await?;
-    let commit = &request.commit;
+    let commit = &request.commit[..request.commit.len().min(12)];
     match reverted {
         Reverted::Done(done) => {
             state.sync_now();
@@ -964,8 +964,9 @@ async fn memory_revert(
         Reverted::Touched(line) => Err(Failure::conflict(
             "changed_since",
             format!(
-                "A later commit changed a line {commit} added, so it cannot be undone alone: \
-                 {line}"
+                "A later commit changed a line {commit} added, so undoing it alone would undo \
+                 that too: {:?}",
+                line.strip_prefix("- ").unwrap_or(&line)
             ),
         )),
     }

@@ -89,7 +89,8 @@ pub(crate) struct CommitRow {
     pub meta: String,
     /// The commit that undid it, short.
     pub undone_by: Option<String>,
-    /// Whether Undo is offered: it changed lines and nothing undid it yet.
+    /// Whether Undo is offered: the host can revert it, it changed lines, and nothing undid it
+    /// yet.
     pub undoable: bool,
 }
 
@@ -97,7 +98,8 @@ fn short(commit: &str) -> String {
     commit.chars().take(8).collect()
 }
 
-pub(crate) fn commit_row(commit: &MemoryCommit, now: f64) -> CommitRow {
+/// `commit`'s row; `device` is this device's id on the host, so its own moves read *by you*.
+pub(crate) fn commit_row(commit: &MemoryCommit, now: f64, device: &str) -> CommitRow {
     let title = commit
         .subject
         .split_once("): ")
@@ -105,9 +107,12 @@ pub(crate) fn commit_row(commit: &MemoryCommit, now: f64) -> CommitRow {
     let mut meta = vec![commit.author.clone()];
     meta.extend(commit.case.clone());
     if let Some(by) = &commit.by {
-        let device = by.strip_prefix("codescope:").unwrap_or(by);
-        let did = if commit.reverts.is_some() { "undone on" } else { "accepted on" };
-        meta.push(format!("{did} {device}"));
+        let did = if commit.reverts.is_some() { "undone" } else { "accepted" };
+        meta.push(match by.strip_prefix("codescope:") {
+            Some(id) if id == device => format!("{did} by you"),
+            Some(id) => format!("{did} on {id}"),
+            None => format!("{did} by {by}"),
+        });
     }
     match age(&commit.at, now).as_str() {
         "" => {}
@@ -119,7 +124,7 @@ pub(crate) fn commit_row(commit: &MemoryCommit, now: f64) -> CommitRow {
         title: clip(title, 120),
         meta: meta.join(" · "),
         undone_by: commit.reverted_by.as_deref().map(short),
-        undoable: commit.reverted_by.is_none() && !commit.diff.is_empty(),
+        undoable: commit.revertible && commit.reverted_by.is_none() && !commit.diff.is_empty(),
     }
 }
 
@@ -142,6 +147,18 @@ pub(crate) fn settled_note(accept: bool, results: &[PendingResult]) -> (String, 
         said.push(format!("{} still waits: {why}.", result.id));
     }
     (clip(&said.join(" "), NOTE_MAX), !refused.is_empty())
+}
+
+/// A diff line as the history shows it: a fact's `- ` after the sign goes, `+- x` reads `+ x`.
+pub(crate) fn diff_shown(line: &str) -> String {
+    let mut chars = line.chars();
+    match chars.next() {
+        Some(sign @ ('+' | '-')) => {
+            let rest = chars.as_str();
+            format!("{sign} {}", rest.strip_prefix("- ").unwrap_or(rest))
+        }
+        _ => line.to_string(),
+    }
 }
 
 fn diff_color(line: &str, theme: &Arc<Theme>) -> Hsla {
@@ -328,7 +345,7 @@ impl AppShell {
                 history = history.child(label("HISTORY", Some(commits.len())));
                 let now = now_secs();
                 for commit in commits {
-                    let row = commit_row(commit, now);
+                    let row = commit_row(commit, now, &page.device);
                     let undo = can_change && row.undoable;
                     let busy = memory.busy;
                     history = history.child(self.memory_commit(commit, row, undo, busy, theme, cx));
@@ -467,7 +484,7 @@ impl AppShell {
                     .text_size(px(11.0))
                     .font(theme::font_mono())
                     .text_color(diff_color(line, theme))
-                    .child(SharedString::from(clip(line, 200))),
+                    .child(SharedString::from(clip(&diff_shown(line), 200))),
             );
         }
         if commit.diff.len() > DIFF_SHOWN {
@@ -567,6 +584,7 @@ mod tests {
             by: Some("codescope:d_2".into()),
             reverts: None,
             reverted_by: None,
+            revertible: true,
             diff: vec!["+- the portal is slow · 2026-12-12 · from: c_9".into()],
         }
     }
@@ -574,13 +592,15 @@ mod tests {
     #[test]
     fn a_commit_reads_as_what_it_did_who_let_it_and_whether_it_can_be_undone() {
         let now = codescope_core::time::parse_iso8601_secs("2026-12-12T10:00:30Z").unwrap();
-        let row = commit_row(&commit("memory(sentinel): remember in MEMORY.md"), now);
+        let row = commit_row(&commit("memory(sentinel): remember in MEMORY.md"), now, "d_1");
         assert_eq!(row.title, "remember in MEMORY.md");
         assert_eq!(row.meta, "Sentinel · c_9 · accepted on d_2 · just now · 01234567");
+        let mine = commit_row(&commit("x"), now, "d_2");
+        assert_eq!(mine.meta, "Sentinel · c_9 · accepted by you · just now · 01234567");
         assert!(row.undoable && row.undone_by.is_none());
 
         let undone = MemoryCommit { reverted_by: Some("fedcba9876".into()), ..commit("x") };
-        let row = commit_row(&undone, now);
+        let row = commit_row(&undone, now, "d_1");
         assert_eq!((row.undoable, row.undone_by.as_deref()), (false, Some("fedcba98")));
 
         let revert = MemoryCommit {
@@ -589,11 +609,16 @@ mod tests {
             reverts: Some("abc".into()),
             ..commit("memory(sentinel): revert 0123456789ab")
         };
-        let row = commit_row(&revert, now);
-        assert_eq!(row.meta, "Owner · undone on d_2 · just now · 01234567");
+        let row = commit_row(&revert, now, "d_2");
+        assert_eq!(row.meta, "Owner · undone by you · just now · 01234567");
         assert!(row.undoable, "an undo can be undone");
         let empty = MemoryCommit { diff: vec![], ..commit("x") };
-        assert!(!commit_row(&empty, now).undoable, "nothing to undo");
+        assert!(!commit_row(&empty, now, "d_1").undoable, "nothing to undo");
+        let first = MemoryCommit { revertible: false, ..commit("bots") };
+        assert!(!commit_row(&first, now, "d_1").undoable, "the host can't revert it");
+        assert_eq!(diff_shown("+- api runs on web-1"), "+ api runs on web-1");
+        assert_eq!(diff_shown("-- gone"), "- gone");
+        assert_eq!(diff_shown("+# Sentinel"), "+ # Sentinel");
     }
 
     #[test]

@@ -529,6 +529,9 @@ pub struct MemoryCommit {
     /// The commit that reverted it, among those listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverted_by: Option<String>,
+    /// Whether `/memory/revert` takes it: it has one parent and changes this bot's memory alone.
+    #[serde(default)]
+    pub revertible: bool,
     /// Its lines added (`+`) and removed (`-`), in its memory files.
     pub diff: Vec<String>,
 }

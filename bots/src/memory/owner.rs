@@ -101,13 +101,16 @@ pub fn history(git: &Git, bot: &str) -> Result<MemoryHistory> {
         let diff = patch
             .lines()
             .filter(|line| {
-                (line.starts_with('+') && !line.starts_with("+++"))
-                    || (line.starts_with('-') && !line.starts_with("---"))
+                let changed = (line.starts_with('+') && !line.starts_with("+++"))
+                    || (line.starts_with('-') && !line.starts_with("---"));
+                changed && !line[1..].trim().is_empty()
             })
             .take(DIFF_LINES)
             .map(str::to_string)
             .collect();
         let message = &info.message;
+        let changed = git.changed(&commit)?;
+        let revertible = info.parents == 1 && changed.iter().all(|path| is_memory(bot, path));
         commits.push(MemoryCommit {
             commit,
             at: rfc3339(info.at),
@@ -118,6 +121,7 @@ pub fn history(git: &Git, bot: &str) -> Result<MemoryHistory> {
             by: trailer(message, "By").or_else(|| trailer(message, "Accepted-By")),
             reverts: trailer(message, "Reverts"),
             reverted_by: None,
+            revertible,
             diff,
         });
     }

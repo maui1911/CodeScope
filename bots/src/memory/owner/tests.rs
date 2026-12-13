@@ -114,6 +114,10 @@ fn a_revert_undoes_one_commit_and_leaves_the_later_ones() {
     assert_eq!(history[2].author, "Sentinel");
     assert_eq!(history[2].case.as_deref(), Some(case_ref(f.case).as_str()));
     assert!(history[2].diff.iter().any(|line| line.starts_with("+- api restarts take 40 s")));
+    assert!(history[2].revertible);
+    let root = history.last().unwrap();
+    assert!(!root.revertible, "the first commit has no parent");
+    assert!(root.diff.iter().all(|line| line.len() > 1), "no blank lines: {:?}", root.diff);
 
     let forgot = committed(f.forget(false, "backups run at 02:00"));
     assert!(!f.memory().contains("backups"));
