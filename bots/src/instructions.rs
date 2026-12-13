@@ -24,6 +24,8 @@ const SHORTEST_FENCE: usize = 4;
 const ACTOR_MAX: usize = 100;
 const NAME_MAX: usize = 100;
 const DESCRIPTION_MAX: usize = 200;
+/// The most events the wake line names; it counts the rest.
+const NAMED_MAX: usize = 6;
 /// The most of a host event's data the bot is told.
 const HOST_DATA_MAX: usize = 16 * 1024;
 /// The most of one string in a host event's data the bot is told, as JSON.
@@ -320,13 +322,20 @@ pub fn wake_line(wake: i64, facts: &Facts) -> String {
             "{at}: one new event, {one}. Your instructions are new for this wake: read it under \
              \"event 1 of 1\", and act on it before anything else."
         ),
-        many => format!(
-            "{at}: {} new events: {}. Your instructions are new for this wake: read each under \
-             \"event N of {}\", and act on them before anything else.",
-            many.len(),
-            many.join(", "),
-            many.len()
-        ),
+        many => {
+            // The line is one argument of the CLI: it names a few, and counts the rest.
+            let named = many[..many.len().min(NAMED_MAX)].join(", ");
+            let rest = match many.len().saturating_sub(NAMED_MAX) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "{at}: {} new events: {named}{rest}. Your instructions are new for this wake: \
+                 read each under \"event N of {}\", and act on them before anything else.",
+                many.len(),
+                many.len()
+            )
+        }
     }
 }
 
@@ -1031,6 +1040,13 @@ mod tests {
              under \"event N of 6\", and act on them before anything else."
         );
         assert!(!all.contains("--") && !all.contains('@'), "{all}");
+        let kuma = from(Origin::Machine, "kuma", "monitor.down", "down");
+        let crowd = wake_line(3, &facts(vec![kuma; 5_000]));
+        assert!(crowd.len() < 600, "{}", crowd.len());
+        let named = ["kuma's monitor.down"; 6].join(", ");
+        let said = format!("5000 new events: {named} and 4994 more. Your instructions are new \
+                            for this wake: read each under \"event N of 5000\"");
+        assert!(crowd.contains(&said), "{crowd}");
         assert_eq!(
             wake_line(3, &facts(vec![])),
             "w_3 on case c_41: no new events. Your instructions are new for this wake and say \
