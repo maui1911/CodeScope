@@ -26,6 +26,8 @@ const NAME_MAX: usize = 100;
 const DESCRIPTION_MAX: usize = 200;
 /// The most of a host event's data the bot is told.
 const HOST_DATA_MAX: usize = 16 * 1024;
+/// The most of one string in a host event's data the bot is told, as JSON.
+const HOST_STRING_MAX: usize = 4 * 1024;
 
 /// One event that woke the wake, as stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -480,11 +482,16 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
 }
 
 /// What the host recorded for one of its own events, as indented JSON, at most [`HOST_DATA_MAX`]
-/// bytes.
+/// bytes. Each string is cut to [`HOST_STRING_MAX`] bytes as JSON first, so a run's long output
+/// cannot push its status out of what the bot is told.
 fn host_event_text(data: &str) -> String {
     let text = serde_json::from_str::<serde_json::Value>(data)
         .ok()
         .filter(|value| !value.is_null())
+        .map(|mut value| {
+            clip_strings(&mut value);
+            value
+        })
         .and_then(|value| serde_json::to_string_pretty(&value).ok())
         .unwrap_or_default();
     if text.len() <= HOST_DATA_MAX {
@@ -495,6 +502,32 @@ fn host_event_text(data: &str) -> String {
         end -= 1;
     }
     format!("{}\n(cut at {HOST_DATA_MAX} bytes)", &text[..end])
+}
+
+/// Cuts every string in `value` that takes more than [`HOST_STRING_MAX`] bytes as JSON.
+fn clip_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            let as_json = |c: char| serde_json::to_string(&c).map_or(6, |s| s.len() - 2);
+            if text.chars().map(as_json).sum::<usize>() <= HOST_STRING_MAX {
+                return;
+            }
+            let total = text.chars().count();
+            let mut size = 0;
+            let kept: String = text
+                .chars()
+                .take_while(|&c| {
+                    size += as_json(c);
+                    size <= HOST_STRING_MAX
+                })
+                .collect();
+            let cut = total - kept.chars().count();
+            *text = format!("{kept}… ({cut} more characters cut)");
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(clip_strings),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(clip_strings),
+        _ => {}
+    }
 }
 
 fn source(event: &Arrived) -> String {
@@ -901,6 +934,17 @@ mod tests {
         assert!(text.contains("\"status\": \"failed\""), "{text}");
         assert!(text.contains("\"exit_code\": 255"), "{text}");
         assert!(text.contains("ssh: connect timed out"), "{text}");
+    }
+
+    #[test]
+    fn a_host_events_long_output_does_not_hide_its_status() {
+        let output = "é\n".repeat(8_000);
+        let data = serde_json::json!({ "run": "r_2", "output": output, "status": "failed",
+                                       "exit_code": 1 });
+        let text = host_event_text(&data.to_string());
+        assert!(text.contains("\"status\": \"failed\""), "{}", &text[text.len() - 300..]);
+        assert!(text.contains("\"exit_code\": 1"));
+        assert!(text.len() <= HOST_DATA_MAX + 100, "{}", text.len());
     }
 
     #[test]
