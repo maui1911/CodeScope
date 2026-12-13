@@ -62,10 +62,28 @@ pub fn draft(
     }
 }
 
-/// The hash of a proposal's body. `serde_json` keeps an object's keys sorted, so the same bytes
-/// always give the same text.
+/// The hash of a proposal's body: of its [`canonical`] text, so the same body always gives the
+/// same hash.
 pub fn hash(body: &Value) -> String {
-    digest(&body.to_string())
+    digest(&canonical(body))
+}
+
+/// `value` as compact JSON with the keys of every object sorted. `serde_json` sorts them only
+/// while nothing in the build turns on its `preserve_order`, which `gpui` does in a workspace
+/// build; then they keep the order they were put in.
+pub fn canonical(value: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                Value::Object(entries.into_iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    sorted(value).to_string()
 }
 
 /// `sha256:` and the hex digest of `text`.
