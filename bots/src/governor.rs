@@ -49,6 +49,9 @@ pub struct State {
     /// Until when the plan is used up.
     #[serde(default)]
     pub limit_until: Option<Millis>,
+    /// When that limit showed: only a reading asked for later ends it early.
+    #[serde(default)]
+    pub limit_since: Option<Millis>,
     /// Since when the subscription is signed out.
     #[serde(default)]
     pub signed_out: Option<Millis>,
@@ -150,16 +153,22 @@ impl State {
             return Some(Hold::PlanLimit { until });
         }
         let (five_hour, week) = ceilings(priority)?;
+        let background = priority == Priority::Background;
         let Some(reading) = self.fresh(now) else {
-            return (priority == Priority::Background).then_some(Hold::NoReading);
+            return background.then_some(Hold::NoReading);
         };
         let windows = [
             ("5-hour window", reading.five_hour, five_hour),
             ("week", reading.seven_day, week),
         ];
-        windows.into_iter().find_map(|(window, read, ceiling)| {
-            let percent = read?.percent;
-            (percent >= ceiling).then_some(Hold::Ceiling { window, percent, ceiling })
+        // A window the reading lacks is no reading of it, which holds only background work.
+        windows.into_iter().find_map(|(window, read, ceiling)| match read {
+            None => background.then_some(Hold::NoReading),
+            Some(read) => (read.percent >= ceiling).then_some(Hold::Ceiling {
+                window,
+                percent: read.percent,
+                ceiling,
+            }),
         })
     }
 }
@@ -222,6 +231,7 @@ pub fn stopped(conn: &Connection, why: Stopped, now: Millis) -> Result<()> {
         Stopped::Limit => {
             let until = limit_end(&state, now);
             state.limit_until = Some(until);
+            state.limit_since = Some(now);
             store::log(conn, now, "usage.limit", json!({ "until": rfc3339(until) }))?;
         }
     }
@@ -278,10 +288,14 @@ pub fn read(conn: &Connection, read: Result<Reading, String>, now: Millis) -> Re
             state.reading = Some(reading);
             state.unread = None;
             let reset = reading.used_up().and_then(|window| window.resets_at);
+            // A reading asked for before the limit showed cannot tell that it ended.
+            let after_it = state.limit_since.is_none_or(|since| reading.at > since);
             if let Some(until) = reset.filter(|at| *at > now) {
                 state.limit_until = Some(until);
-            } else if state.limit_until.is_some() && reading.used_up().is_none() {
+                state.limit_since = Some(reading.at);
+            } else if state.limit_until.is_some() && reading.used_up().is_none() && after_it {
                 state.limit_until = None;
+                state.limit_since = None;
             }
             share(conn, &reading)?;
         }

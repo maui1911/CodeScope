@@ -343,6 +343,37 @@ fn a_reading_moves_the_limit_and_gives_each_wake_its_share() {
 }
 
 #[test]
+fn a_reading_taken_before_a_wake_hit_the_limit_does_not_end_it() {
+    let mut host = Host::new();
+    host.with(|tx, _| stopped(tx, Stopped::Limit, NOON + MINUTE));
+    let until = load(host.store.conn()).unwrap().limit_until;
+    assert_eq!(until, Some(NOON + MINUTE + LIMIT_UNKNOWN));
+    let window = |percent| Some(usage::Window { percent, resets_at: None });
+    let before = Reading { five_hour: window(80.0), seven_day: window(50.0), at: NOON };
+    host.with(|tx, _| read(tx, Ok(before), NOON + 2 * MINUTE));
+    let state = load(host.store.conn()).unwrap();
+    assert_eq!(state.limit_until, until, "the reading was asked for before the limit showed");
+    let after = Reading { at: NOON + 3 * MINUTE, ..before };
+    host.with(|tx, _| read(tx, Ok(after), NOON + 3 * MINUTE));
+    assert_eq!(load(host.store.conn()).unwrap().limit_until, None, "a later one ends it");
+}
+
+#[test]
+fn a_reading_without_a_window_is_no_reading_for_background_work() {
+    assert_eq!(usage::parse("{}", NOON), None, "no window at all is no reading");
+    let week_only = State {
+        reading: Some(Reading {
+            five_hour: None,
+            seven_day: Some(usage::Window { percent: 10.0, resets_at: None }),
+            at: NOON,
+        }),
+        ..State::default()
+    };
+    assert_eq!(week_only.hold(Priority::Background, NOON), Some(Hold::NoReading));
+    assert_eq!(week_only.hold(Priority::Normal, NOON), None);
+}
+
+#[test]
 fn the_held_list_names_each_wake_and_why() {
     let mut host = Host::new();
     host.down("e1", NOON);

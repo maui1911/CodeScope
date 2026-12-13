@@ -52,7 +52,8 @@ impl Reading {
     }
 }
 
-/// The answer's windows, read at `at`; `None` for an answer that is no JSON object.
+/// The answer's windows, read at `at`; `None` for an answer that is no JSON object or has
+/// neither window.
 pub fn parse(body: &str, at: Millis) -> Option<Reading> {
     let root: Value = serde_json::from_str(body).ok()?;
     let root = root.as_object()?;
@@ -62,7 +63,11 @@ pub fn parse(body: &str, at: Millis) -> Option<Reading> {
         let resets_at = window.get("resets_at").and_then(Value::as_str).and_then(parse_rfc3339);
         percent.is_finite().then_some(Window { percent, resets_at })
     };
-    Some(Reading { five_hour: window("five_hour"), seven_day: window("seven_day"), at })
+    let (five_hour, seven_day) = (window("five_hour"), window("seven_day"));
+    if five_hour.is_none() && seven_day.is_none() {
+        return None;
+    }
+    Some(Reading { five_hour, seven_day, at })
 }
 
 /// Reads the plan at `url` with `token`, at `at`.
