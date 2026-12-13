@@ -195,7 +195,8 @@ impl Ansible {
 
 /// Fetches `source`'s branch into the host's clone of it and writes that commit's files to a
 /// tree of their own, afresh each time; returns the commit and the tree. A check and the run
-/// after it at one commit run in the same folder, so their diffs name the same paths. With `checking`, a playbook that turns check mode off for a task is refused.
+/// after it at one commit run in the same folder, so their diffs name the same paths. With
+/// `checking`, a playbook that turns check mode off for a task is refused.
 fn pin(
     clones: &Path,
     secrets: &Path,
