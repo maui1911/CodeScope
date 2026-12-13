@@ -418,6 +418,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let movable = case.kind != CaseKind::Host && live.can_answer();
+        // `attach` acts as the bot, so it is offered on the bot's own open cases only.
+        let attachable = case.status != CaseStatus::Resolved
+            && case.kind != CaseKind::Host
+            && live.host.attach_command(&page.bot, &case.id).is_some();
+        let (host, bot, id) = (live.host.clone(), page.bot.clone(), case.id.clone());
         let (text, to) = if case.status == CaseStatus::Resolved {
             ("Reopen", CaseMove::Reopen)
         } else {
@@ -454,6 +459,18 @@ impl AppShell {
                             .child(case.title.clone()),
                     )
                     .children(status_chip(case))
+                    .when(attachable, |s| {
+                        s.child(
+                            button("bot-case-terminal", "Open in terminal", theme).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    if event.click_count == 1 {
+                                        this.open_case_terminal(&host, &bot, &id, window, cx);
+                                    }
+                                }),
+                            ),
+                        )
+                    })
                     .when(movable, |s| {
                         s.child(
                             button("bot-case-move", text, theme)

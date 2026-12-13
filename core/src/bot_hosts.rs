@@ -66,6 +66,46 @@ pub struct BotHost {
     pub scopes: Vec<Scope>,
     /// RFC 3339, UTC.
     pub paired_at: String,
+    /// What `ssh` reaches the host as, such as an alias of `~/.ssh/config`, for *Open in
+    /// terminal*; the host of `url` when absent. Set by hand in `bot_hosts.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
+}
+
+impl BotHost {
+    /// What `ssh` reaches the host as: `ssh`, or else the host name of the API's URL.
+    pub fn ssh_target(&self) -> Option<String> {
+        if let Some(ssh) = &self.ssh {
+            return Some(ssh.trim().to_string()).filter(|ssh| is_ssh_target(ssh));
+        }
+        let rest = self.url.split_once("://").map_or(self.url.as_str(), |(_, rest)| rest);
+        let authority = rest.split('/').next().unwrap_or_default();
+        let host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or_default(),
+            None => authority.split(':').next().unwrap_or_default(),
+        };
+        Some(host.to_string()).filter(|host| is_ssh_target(host))
+    }
+
+    /// The command that opens `bot`'s case `case` (`c_41`) in a terminal on this host
+    /// (`docs/bots/README.md` §5.8); `None` for a name that would not pass as one word.
+    pub fn attach_command(&self, bot: &str, case: &str) -> Option<String> {
+        let target = self.ssh_target()?;
+        let word = |text: &str| {
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        };
+        let number = case.strip_prefix("c_").unwrap_or_default();
+        let case_ok = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+        let command = format!("ssh {target} -t codescope-bots attach {bot} {case}");
+        (word(bot) && case_ok).then_some(command)
+    }
+}
+
+/// Whether `text` passes as an `ssh` destination in one word: no space, quote or shell sign.
+fn is_ssh_target(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with('-')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:%".contains(c))
 }
 
 fn known_scopes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scope>, D::Error> {
@@ -114,10 +154,14 @@ impl BotHosts {
 
     /// Keeps `host` in the place of an earlier pairing with the same host, or of `replaces`: the
     /// pairing *Pair again* started from, whose host may have a new id since.
-    pub fn add(&mut self, host: BotHost, replaces: Option<&str>) {
+    pub fn add(&mut self, mut host: BotHost, replaces: Option<&str>) {
         let id = host.host_id.clone();
         let earlier = |known: &BotHost| known.host_id == id || replaces == Some(&known.host_id);
         let at = self.hosts.iter().position(earlier);
+        // A new pairing keeps the `ssh` set by hand for the host it replaces.
+        if host.ssh.is_none() {
+            host.ssh = at.and_then(|at| self.hosts[at].ssh.clone());
+        }
         self.hosts.retain(|known| !earlier(known));
         match at {
             Some(at) => self.hosts.insert(at, host),
@@ -238,6 +282,7 @@ pub fn pair(url: &str, code: &str, device: &str, app_version: &str) -> Result<Bo
         host_name: paired.host_name,
         device_id: paired.device_id,
         token: Token(paired.token),
+        ssh: None,
         scopes: paired.scopes,
         paired_at: crate::time::now_iso8601(),
     })
@@ -622,7 +667,41 @@ mod tests {
             token: Token(token.into()),
             scopes: vec![Scope::Read, Scope::Chat],
             paired_at: "2026-12-12T10:00:00Z".into(),
+            ssh: None,
         }
+    }
+
+    #[test]
+    fn open_in_terminal_runs_attach_over_ssh_to_the_host() {
+        let host = ops("h_1", "csb_a");
+        let command = host.attach_command("sentinel", "c_41").unwrap();
+        assert_eq!(command, "ssh ops.example.com -t codescope-bots attach sentinel c_41");
+        let lab = BotHost { url: "https://10.0.0.5:8443/bots".into(), ..ops("h_1", "csb_a") };
+        assert_eq!(lab.ssh_target().as_deref(), Some("10.0.0.5"));
+        let v6 = BotHost { url: "https://[fd00::5]:8443".into(), ..ops("h_1", "csb_a") };
+        assert_eq!(v6.ssh_target().as_deref(), Some("fd00::5"));
+        let alias = BotHost { ssh: Some("ops@lab".into()), ..ops("h_1", "csb_a") };
+        assert!(alias.attach_command("sentinel", "c_41").unwrap().starts_with("ssh ops@lab -t"));
+        for (ssh, bot, case) in [
+            ("lab; rm -rf ~", "sentinel", "c_41"),
+            ("-oProxyCommand=x", "sentinel", "c_41"),
+            ("lab", "sen tinel", "c_41"),
+            ("lab", "sentinel", "c_41; x"),
+            ("lab", "sentinel", "c_"),
+        ] {
+            let host = BotHost { ssh: Some(ssh.into()), ..ops("h_1", "csb_a") };
+            assert_eq!(host.attach_command(bot, case), None, "{ssh} {bot} {case}");
+        }
+    }
+
+    #[test]
+    fn a_new_pairing_keeps_the_ssh_set_by_hand() {
+        let mut hosts = BotHosts::default();
+        hosts.add(BotHost { ssh: Some("lab".into()), ..ops("h_1", "csb_a") }, None);
+        hosts.add(ops("h_1", "csb_b"), None);
+        assert_eq!(hosts.hosts[0].ssh.as_deref(), Some("lab"));
+        let json = serde_json::to_string(&ops("h_2", "csb_c")).unwrap();
+        assert!(!json.contains("ssh"), "absent until set: {json}");
     }
 
     #[test]

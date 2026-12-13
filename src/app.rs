@@ -235,6 +235,9 @@ const MONITOR_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_secs
 struct RemoteShellLaunch {
     project_id: String,
     command: String,
+    /// Whether the tab is kept in `projects.json` under `project_id`; a bot case's terminal
+    /// is not, as its session lives on the bot host.
+    persist: bool,
 }
 
 struct Tab {
@@ -3198,6 +3201,7 @@ impl AppShell {
                 // for local projects. The command is assembled with
                 // the selected agent (`ssh dev -t claude`).
                 let remote_launch = p.remote_shell_command().is_some().then(|| RemoteShellLaunch {
+                    persist: true,
                     project_id: p.id.clone(),
                     command: registry.assemble_remote_command(p),
                 });
@@ -4440,6 +4444,7 @@ impl AppShell {
             .find(|p| p.id == project_id)
             .filter(|p| p.remote_shell_command().is_some())
             .map(|p| RemoteShellLaunch {
+                persist: true,
                 project_id: p.id.clone(),
                 // Assemble the base command with the selected agent's
                 // launch (`ssh dev` + claude → `ssh dev -t claude`) so
@@ -4459,6 +4464,38 @@ impl AppShell {
             .find(|p| p.id == project_id)
             .map(|p| codescope_core::TabTitle::project(p.name.clone()));
         self.spawn_tab_in(None, title, None, None, None, Some(launch), window, cx);
+    }
+
+    /// *Open in terminal* on a bot's case: a tab that runs `codescope-bots attach` on its host
+    /// over `ssh` (`docs/bots/README.md` §5.8), or the one already open for the case. The tab
+    /// is not kept across restarts: the session lives on the host.
+    pub(crate) fn open_case_terminal(
+        &mut self,
+        host: &codescope_core::bot_hosts::BotHost,
+        bot: &str,
+        case: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(command) = host.attach_command(bot, case) else {
+            eprintln!("warning: no terminal for {bot}'s {case}: its host has no usable ssh target");
+            return;
+        };
+        let launch = RemoteShellLaunch {
+            project_id: format!("bots:{}/{bot}/{case}", host.host_id),
+            command,
+            persist: false,
+        };
+        for (g_idx, group) in self.groups.iter().enumerate() {
+            for (t_idx, tab) in group.tabs.iter().enumerate() {
+                if tab.remote_project_id.as_deref() == Some(launch.project_id.as_str()) {
+                    self.activate_tab(g_idx, t_idx, window, cx);
+                    return;
+                }
+            }
+        }
+        let title = codescope_core::TabTitle::project(format!("{bot} · {case}"));
+        self.spawn_tab_in(None, Some(title), None, None, None, Some(launch), window, cx);
     }
 
     fn spawn_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4695,7 +4732,7 @@ impl AppShell {
             working_directory_for_tab.as_deref(),
             persist_agent_id.as_ref().map(|s| s.to_string()),
             restore_session_id,
-            remote.as_ref().map(|r| r.project_id.as_str()),
+            remote.as_ref().filter(|r| r.persist).map(|r| r.project_id.as_str()),
         );
         // Claim the persisted transcript from the first discovery tick
         // on the restore paths (launch rehydrate / reopen from history):
