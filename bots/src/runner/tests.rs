@@ -606,14 +606,15 @@ impl Fixture {
     async fn attach(
         &self,
     ) -> (i64, Result<Vec<String>, String>, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let root = self.host.paths.repo_dir();
         let started = self
             .host
             .state
             .db
-            .write(|tx| {
+            .write(move |tx| {
                 let (case, _) = crate::tools::tests::case_and_wake(tx);
                 tx.execute("UPDATE wakes SET status = 'finished' WHERE case_id = ?1", [case])?;
-                let repo = Repo::load(&self.host.paths.repo_dir())?;
+                let repo = Repo::load(&root)?;
                 wakes::start_attach(tx, &repo, "sentinel", Some(case), NOW)
             })
             .await
