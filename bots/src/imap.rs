@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use async_imap::types::UnsolicitedResponse;
 use codescope_bots_proto::Event;
 use futures_util::StreamExt;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -251,12 +252,16 @@ async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox
         .uid_validity
         .context("the server gave the folder no UIDVALIDITY")?;
     healed(state, name).await;
+    let mut exists = folder.exists;
     let mut last = match known(state, name, &mailbox.folder).await? {
         Some((known, last)) if known == validity => last,
         _ => start(state, &mut session, name, mailbox, validity, folder.uid_next).await?,
     };
     loop {
         last = catch_up(state, &mut session, name, mailbox, validity, last).await?;
+        if changed(&mut session, &mut exists) {
+            continue;
+        }
         if idles {
             let mut idle = session.idle();
             within(idle.init()).await??;
@@ -270,6 +275,24 @@ async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox
             within(session.noop()).await??;
         }
     }
+}
+
+/// Whether the server reported, in its answer to another command, a change to the folder's
+/// count since `exists`, which it updates. A server tells each change once, so an IDLE begun
+/// after it would wait for the next.
+fn changed(session: &mut Session, exists: &mut u32) -> bool {
+    let mut changed = false;
+    while let Ok(response) = session.unsolicited_responses.try_recv() {
+        match response {
+            UnsolicitedResponse::Exists(count) => {
+                changed |= count != *exists;
+                *exists = count;
+            }
+            UnsolicitedResponse::Expunge(_) => *exists = exists.saturating_sub(1),
+            _ => {}
+        }
+    }
+    changed
 }
 
 async fn known(state: &AppState, name: &str, folder: &str) -> Result<Option<(u32, u32)>> {
@@ -518,22 +541,31 @@ mod tests {
         }
     }
 
-    /// A scripted IMAP server: one folder at UIDVALIDITY 7, IDLE that reports a message added
-    /// while it lasts, and the login it expects.
     /// The folder's messages, by UID.
-    type Folder = Arc<Mutex<Vec<(u32, Vec<u8>)>>>;
+    type Folder = Arc<Mutex<Vec<Message>>>;
+    /// A message: its UID and its bytes.
+    type Message = (u32, Vec<u8>);
 
+    /// A scripted IMAP server: one folder at UIDVALIDITY 7 and the login it was given. Like a
+    /// real one, it tells a client of new messages once: at the start of an IDLE, during one,
+    /// or in the answer to whatever command it is busy with.
     #[derive(Clone, Default)]
     struct Server {
         messages: Folder,
         added: Arc<Notify>,
         logins: Arc<Mutex<Vec<String>>>,
+        /// A message that arrives while the server answers the next UID FETCH.
+        in_fetch: Arc<Mutex<Option<Message>>>,
     }
 
     impl Server {
         fn add(&self, uid: u32, raw: Vec<u8>) {
             self.messages.lock().unwrap().push((uid, raw));
             self.added.notify_waiters();
+        }
+
+        fn count(&self) -> usize {
+            self.messages.lock().unwrap().len()
         }
 
         async fn listen(&self) -> u16 {
@@ -552,6 +584,8 @@ mod tests {
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
             write.write_all(b"* OK fake ready\r\n").await.unwrap();
+            // How many messages this client has been told of.
+            let mut told = 0;
             while let Ok(Some(line)) = lines.next_line().await {
                 let (tag, command) = line.split_once(' ').unwrap();
                 let upper = command.to_ascii_uppercase();
@@ -563,9 +597,9 @@ mod tests {
                 } else if upper.starts_with("SELECT") {
                     let messages = self.messages.lock().unwrap();
                     let next = messages.iter().map(|m| m.0).max().unwrap_or(0) + 1;
+                    told = messages.len();
                     out.push_str(&format!(
-                        "* {} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {next}] ok\r\n",
-                        messages.len()
+                        "* {told} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {next}] ok\r\n"
                     ));
                 } else if let Some(range) = upper.strip_prefix("UID SEARCH UID ") {
                     let from: u32 = range.trim_end_matches(":*").parse().unwrap();
@@ -592,13 +626,18 @@ mod tests {
                         }
                     }
                     write.write_all(&bytes).await.unwrap();
+                    let arriving = self.in_fetch.lock().unwrap().take();
+                    if let Some((uid, raw)) = arriving {
+                        self.add(uid, raw);
+                        told = self.count();
+                        out.push_str(&format!("* {told} EXISTS\r\n"));
+                    }
                 } else if upper.starts_with("IDLE") {
-                    let count = self.messages.lock().unwrap().len();
                     write.write_all(b"+ idling\r\n").await.unwrap();
                     let added = self.added.notified();
                     tokio::pin!(added);
-                    // A message added between the last search and now is news already.
-                    if self.messages.lock().unwrap().len() == count {
+                    added.as_mut().enable();
+                    if self.count() == told {
                         tokio::select! {
                             _ = &mut added => {}
                             line = lines.next_line() => {
@@ -609,8 +648,8 @@ mod tests {
                             }
                         }
                     }
-                    let now = self.messages.lock().unwrap().len();
-                    write.write_all(format!("* {now} EXISTS\r\n").as_bytes()).await.unwrap();
+                    told = self.count();
+                    write.write_all(format!("* {told} EXISTS\r\n").as_bytes()).await.unwrap();
                     assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("DONE"));
                 } else if upper.starts_with("LOGOUT") {
                     out.push_str("* BYE\r\n");
@@ -621,6 +660,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn start_session(host: &Host, mailbox: &Mailbox) -> tokio::task::JoinHandle<Result<()>> {
+        let (state, secrets, mailbox) = (host.state.clone(), host.secrets.clone(), mailbox.clone());
+        tokio::spawn(async move { session(&state, &secrets, "support", &mailbox).await })
+    }
+
+    #[tokio::test]
+    async fn a_message_the_server_reports_during_another_command_is_not_left_until_the_next_idle(
+    ) {
+        let host = Host::new();
+        let server = Server::default();
+        let port = server.listen().await;
+        let running = start_session(&host, &mailbox(port)).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.position().await.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Message 2 arrives while the host fetches message 1; the server says so then, once.
+        *server.in_fetch.lock().unwrap() = Some((2, raw("ann@customer.example", "2@c", false)));
+        server.add(1, raw("ann@customer.example", "1@c", false));
+        let events = host.until_events(2).await;
+        let ids: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(ids, ["uid/7/1", "uid/7/2"]);
+        running.abort();
     }
 
     #[tokio::test]
