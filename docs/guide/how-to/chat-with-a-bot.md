@@ -49,6 +49,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | An approval, an edit | *You approved p_2*, or *You on telegram approved p_4* for one from another channel; *You edited p_1; p_2 takes its place*. |
 | A memory change you settled | *You accepted m_3, to remember "…"* (green), or *You rejected m_4, to forget "…"*, on the case that taught it; see [Memory](#memory). |
 | An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
+| The plan holding a wake back | One line when it starts to: *Sentinel waiting for the plan to reset at 14:20 UTC* (red), or *Concierge background work waits for the plan's week to be below 70 %; it is at 72 %*. A wake the plan stopped reads *Sentinel's wake stopped at a plan limit: … · it waits for the plan*; see [The plan](watch-your-bots.md#the-plan). |
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,
 a question at 600. A long timeline shows its last 200 entries.

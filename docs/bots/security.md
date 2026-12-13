@@ -38,7 +38,7 @@ over before the host starts.
 | the read-only server account | its key in the host's secret store; a copy in the wake's folder of a bot whose reach names servers, used through the image's `ssh` config | that bot's read templates |
 | customer data (mail, tickets) | the mail and ticket systems; excerpts on cases | the bots handling those cases |
 | the agent subscription token | the host's secret store; in a wake, the agent CLI's own environment only | the agent CLI |
-| an API key | the host's secret store; never in a sandbox | the host's egress proxy |
+| an API key | the host's secret store; never in a sandbox | the wake's API gateway, which swaps a token good for that wake only for it |
 | your name on outgoing mail and replies | the mail and ticket connectors | `outward` actions, after an ask |
 | the bots repo (souls, skills, actions) | git, on the remote branch the host follows | whoever can push to that branch, and the host for memory |
 | paired devices | tokens, hashed on the host; each in its own CodeScope's `bot_hosts.json`, which on Unix only its user can read | the owner, within each device's scopes |

@@ -831,7 +831,9 @@ Bots run on the same Claude plan as your own coding sessions. The
 governor keeps them from eating it:
 
 - It reads the plan's windows the way the status bar does
-  ([ADR-0032](../DECISIONS.md)): the 5-hour session and the 7-day week.
+  ([ADR-0032](../DECISIONS.md)): the 5-hour session and the 7-day week,
+  every five minutes and soon after each wake ends, with the host's own
+  token. A reading counts for 15 minutes.
 - Per priority, a ceiling on both: background work starts only below
   60 % of the 5-hour window and 70 % of the week, normal below 85 % and
   90 %, urgent always.
@@ -842,10 +844,24 @@ governor keeps them from eating it:
 - A plan limit shows at the end of a wake (*You've hit your session
   limit*) and in the reading; `rate_limit` retries alone are throttling
   ([agent-backends.md §2.5](agent-backends.md#25-reading-the-stream)).
-  At the limit, the case shows *waiting for the plan to reset at 14:20*;
-  an urgent case gets the host's ask (§5.5), and runs on the bot's
-  `fallback` backend if it has one — `claude-api`, the same CLI on an
-  API key.
+  At the limit, every wake on the subscription waits, and its case
+  shows *waiting for the plan to reset at 14:20 UTC*. The reset comes
+  from the reading; without one the host tries again in an hour. The
+  wake that hit it counts as no failure. An urgent case gets the host's
+  ask (§5.5) once per wake: *A: run it on claude-api now* when the bot's
+  `fallback` is a backend on an API key, *B: wait*, *C: I'll look
+  myself*, which drops the wake. A wake the plan no longer holds has its
+  ask withdrawn.
+- **Signed out.** A wake that finds no valid sign-in stops every wake on
+  the subscription. The host asks once on the *host* case for a new
+  token from `claude setup-token`; it starts again when the token's
+  secret file is newer than the sign-out, or when you answer *It's in*.
+  Urgent cases get the same ask as at a limit.
+- **The fallback.** `claude-api` is the same CLI on an API key
+  ([agent-backends.md §2.2](agent-backends.md#22-environment)). The key
+  stays on the host: a gateway socket per wake swaps a token good for
+  that wake only for the key. A backend on an API key is not governed
+  by the plan; what it costs shows on each wake.
 - The Control room shows how much of each window the bots used. That
   share is an estimate: the host reads the windows before and after
   each wake and adds up the difference, which also counts whatever you
@@ -939,8 +955,8 @@ wake's state.
 |---|---|
 | host killed mid-wake | on start, it first stops any wake container that outlived it; the wake is *interrupted*, queues again and resumes the same session, unless its case was resolved meanwhile. A restart does not count as a failure. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
 | agent process crashes | the wake fails with its stderr as evidence; one retry with the same events, then the host asks: *wake it again* runs it once more with those events, *leave it* lets only what came in since get a wake. A wake on a case resolved under it is not retried |
-| usage limit | the case waits for the reset; an urgent case gets the host's ask (§5.5). Until the governor (Phase 1), the wake fails like a crash, with the CLI's words as its reason |
-| backend signed out | every case of that backend waits; one ask on the *host* case: sign in again; urgent cases get the host's ask. Until the governor, the wake fails like a crash, and its reason says where the new token goes |
+| usage limit | the wake waits for the reset and counts as no failure; an urgent case gets the host's ask (§5.5, §5.6). On a backend on an API key, it fails like a crash |
+| backend signed out | every wake on the subscription waits; one ask on the *host* case: put a new token in; urgent cases get the host's ask |
 | connector down | its health goes red in the Control room. A connector that pulls picks up from its cursor; one that is posted to reconciles from the service's state when it is back |
 | action outcome unknown | the case needs you, with the intent and whatever was measured |
 | wake overruns its budget | stopped; the case says so |
