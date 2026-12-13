@@ -100,6 +100,11 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         (None, _) => {}
     }
     tokio::spawn(hooks::watch(hooks.clone(), state.stopping()));
+    tokio::spawn(crate::imap::serve(
+        state.clone(),
+        paths.secrets_dir(),
+        state.stopping(),
+    ));
     tokio::spawn(expire_asks(state.clone()));
     tokio::spawn(follow_log(state.clone()));
     let (stop_syncing, syncing) = tokio::sync::watch::channel(false);

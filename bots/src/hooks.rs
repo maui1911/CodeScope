@@ -171,7 +171,8 @@ async fn receive(
     body: Bytes,
 ) -> Result<Response, Failure> {
     let repo = hooks.state.repo();
-    let Some(connector) = repo.connectors.get(&name) else {
+    // A mailbox has no hook: it is read, and a post in its name is no mail.
+    let Some(connector) = repo.connectors.get(&name).filter(|c| c.has_hook()) else {
         return Err(Failure::not_found("hook of that name"));
     };
     let keys = match keys(&hooks.secrets, connector.auth()) {
@@ -203,6 +204,7 @@ async fn receive(
         Connector::Kuma(kuma) => {
             kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
         }
+        Connector::Mail(_) => return Err(Failure::not_found("hook of that name")),
     };
     let draft = draft.map_err(|why| {
         Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", why)
@@ -282,7 +284,7 @@ pub async fn watch(hooks: Hooks, mut stopping: tokio::sync::watch::Receiver<bool
 /// is missing shows before a post is refused for it.
 pub async fn check(hooks: &Hooks) {
     let repo = hooks.state.repo();
-    for (name, connector) in &repo.connectors {
+    for (name, connector) in repo.connectors.iter().filter(|(_, c)| c.has_hook()) {
         let problem = keys(&hooks.secrets, connector.auth()).err();
         health(&hooks.state, name, problem).await;
     }
@@ -388,7 +390,9 @@ mod tests {
                 "map": { "kind": "k", "subject": "s" } },
       "bots-repo": { "type": "repo-push", "signature": { "secret": "deploy-hmac" } },
       "lost": { "type": "webhook", "token": { "secret": "not-there" },
-                "map": { "kind": "k", "subject": "s" } }
+                "map": { "kind": "k", "subject": "s" } },
+      "support": { "type": "mail", "imap": { "host": "imap.example.com" }, "user": "u",
+                   "password": { "secret": "backup-hook" }, "authserv_id": "mx.example.com" }
     }"#;
 
     struct Host {
@@ -493,6 +497,9 @@ mod tests {
         assert_eq!(events[0].2, "backups:nightly");
         assert_eq!(host.logged("event.received").await[0]["origin"], "machine");
         assert_eq!(host.post("/hooks/nothing", &right, BACKUP).await.0, 404);
+        // A mailbox is read, never posted to: no token opens a hook it does not have.
+        assert_eq!(host.post("/hooks/support", &[], BACKUP).await.0, 404);
+        assert_eq!(host.post("/hooks/support", &right, BACKUP).await.0, 404);
     }
 
     #[tokio::test]

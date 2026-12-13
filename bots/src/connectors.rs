@@ -1,5 +1,5 @@
-//! The connectors `connectors.json` names: Uptime Kuma, generic webhooks and the bots repo's
-//! push webhook. See `docs/bots/connectors.md`.
+//! The connectors `connectors.json` names: Uptime Kuma, generic webhooks, mailboxes and the bots
+//! repo's push webhook. See `docs/bots/connectors.md`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,6 +31,8 @@ pub enum Connector {
     Webhook(Webhook),
     /// The bots repo's push webhook: a reason to fetch at once, and no event.
     RepoPush(RepoPush),
+    /// A mailbox the host reads over IMAP: no hook, each new message an event.
+    Mail(Mailbox),
 }
 
 /// A secret in the host's secret store, by its file name there.
@@ -116,6 +118,51 @@ pub struct RepoPush {
     pub signature: Option<Signature>,
 }
 
+/// A mailbox: where the host reads it and whose server vouches for its senders.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mailbox {
+    /// The IMAP server.
+    pub imap: Imap,
+    /// The user the host logs in as.
+    pub user: String,
+    /// That user's password, or an app password.
+    pub password: SecretRef,
+    /// The authserv-id the owner's receiving server writes into `Authentication-Results`; only
+    /// its topmost header counts (`security.md` §3).
+    pub authserv_id: String,
+    /// The folder read; `INBOX` by default.
+    #[serde(default = "inbox")]
+    pub folder: String,
+}
+
+fn inbox() -> String {
+    "INBOX".to_string()
+}
+
+/// An IMAP server: TLS from the first byte, on 993 unless `port` says otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Imap {
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// False only for a server on this machine's loopback, where a lab runs one without TLS.
+    #[serde(default = "yes")]
+    pub tls: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Imap {
+    /// The port: the one named, else 993 with TLS and 143 without.
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(if self.tls { 993 } else { 143 })
+    }
+}
+
 /// How a hook proves it comes from its sender; every part named must hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Auth<'a> {
@@ -141,7 +188,16 @@ impl Connector {
                 token: push.token.as_ref(),
                 signature: push.signature.as_ref(),
             },
+            Connector::Mail(_) => Auth {
+                token: None,
+                signature: None,
+            },
         }
+    }
+
+    /// Whether it is heard on a hook; a mailbox is read, never posted to.
+    pub fn has_hook(&self) -> bool {
+        !matches!(self, Connector::Mail(_))
     }
 
     /// The `type` it has in `connectors.json`.
@@ -150,6 +206,7 @@ impl Connector {
             Connector::Kuma(_) => "kuma",
             Connector::Webhook(_) => "webhook",
             Connector::RepoPush(_) => "repo-push",
+            Connector::Mail(_) => "mail",
         }
     }
 
@@ -158,8 +215,10 @@ impl Connector {
         let auth = self.auth();
         names.extend(auth.token.map(|t| t.secret.as_str()));
         names.extend(auth.signature.map(|s| s.secret.as_str()));
-        if let Connector::Kuma(kuma) = self {
-            names.push(&kuma.metrics_key.secret);
+        match self {
+            Connector::Kuma(kuma) => names.push(&kuma.metrics_key.secret),
+            Connector::Mail(mailbox) => names.push(&mailbox.password.secret),
+            _ => {}
         }
         names
     }
@@ -172,6 +231,8 @@ pub enum Part {
     Hook,
     /// Reading its service's state.
     Reconcile,
+    /// Reading a mailbox.
+    Intake,
 }
 
 impl Part {
@@ -180,6 +241,7 @@ impl Part {
         match self {
             Part::Hook => "hook",
             Part::Reconcile => "reconcile",
+            Part::Intake => "intake",
         }
     }
 }
@@ -277,9 +339,10 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
             Connector::Kuma(kuma) => check_url(&at, &kuma.url)?,
             Connector::Webhook(hook) => check_mapping(&at, &hook.map)?,
             Connector::RepoPush(_) => {}
+            Connector::Mail(mailbox) => check_mailbox(&at, mailbox)?,
         }
         let auth = connector.auth();
-        if auth.token.is_none() && auth.signature.is_none() {
+        if connector.has_hook() && auth.token.is_none() && auth.signature.is_none() {
             bail!("{at}: a hook needs a token, a signature or both");
         }
     }
@@ -336,6 +399,49 @@ fn check_mapping(at: &str, map: &Mapping) -> Result<()> {
         bail!("{at}: map.subject is longer than {} characters", webhook::FIELD_MAX);
     }
     Ok(())
+}
+
+fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
+    let host = &mailbox.imap.host;
+    let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic());
+    let colon = host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err();
+    if !plain(host) || host.contains(['/', '@']) || colon {
+        bail!("{at}: imap.host {host:?} is no host name such as \"imap.example.com\"");
+    }
+    if !mailbox.imap.tls && !is_loopback(host) {
+        bail!(
+            "{at}: imap.tls is false for {host:?}: a password goes in the clear only to a server \
+             on this machine (localhost, 127.0.0.1 or ::1)"
+        );
+    }
+    if mailbox.imap.port == Some(0) {
+        bail!("{at}: imap.port 0 is no port");
+    }
+    if mailbox.user.is_empty() || mailbox.user.chars().any(char::is_control) {
+        bail!("{at}: user is empty or holds a control character");
+    }
+    if !plain(&mailbox.authserv_id) || mailbox.authserv_id.contains([';', '(', ')', '"']) {
+        bail!(
+            "{at}: authserv_id {:?} is no authserv-id: the name your receiving server writes \
+             first in Authentication-Results, such as \"mx.example.com\"",
+            mailbox.authserv_id
+        );
+    }
+    let folder = &mailbox.folder;
+    if folder.is_empty() || folder.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        bail!("{at}: folder {folder:?} is empty or holds a quote, backslash or control character");
+    }
+    Ok(())
+}
+
+/// Whether `host` names this machine's loopback.
+pub fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn check_url(at: &str, url: &str) -> Result<()> {
@@ -435,6 +541,41 @@ pub(crate) mod tests {
         assert_eq!(push.signature.unwrap().header, "X-Gitea-Signature");
         assert_eq!(push.token, None);
         assert_eq!(connectors["bots-repo"].kind(), "repo-push");
+    }
+
+    #[test]
+    fn a_mailbox_loads_without_a_hook_and_sends_its_password_only_over_tls_or_loopback() {
+        let mailbox = r#"{ "support": { "type": "mail", "imap": { "host": "imap.example.com" },
+                           "user": "support@example.com", "password": { "secret": "mail-pw" },
+                           "authserv_id": "mx.example.com" } }"#;
+        let connectors = load_text(mailbox).unwrap();
+        let Connector::Mail(read) = &connectors["support"] else {
+            panic!("{connectors:?}")
+        };
+        assert_eq!((read.imap.port(), read.imap.tls, read.folder.as_str()), (993, true, "INBOX"));
+        assert_eq!(connectors["support"].secrets(), ["mail-pw"]);
+        assert!(!connectors["support"].has_hook());
+
+        let (tls, plain) = (r#""imap.example.com" }"#, r#""imap.example.com", "tls": false }"#);
+        let plain = mailbox.replace(tls, plain);
+        assert!(refusal(&plain).contains("in the clear only to a server on this machine"));
+        for local in ["localhost", "127.0.0.1", "::1"] {
+            let lab = plain.replace("imap.example.com", local);
+            let connectors = load_text(&lab).unwrap();
+            let Connector::Mail(read) = &connectors["support"] else { panic!() };
+            assert_eq!(read.imap.port(), 143);
+        }
+        let bad = [
+            ("\"mx.example.com\"", "\"mx.example.com; dmarc=pass\""),
+            ("\"mx.example.com\"", "\"\""),
+            ("\"imap.example.com\"", "\"imap.example.com/x\""),
+        ];
+        for (from, to) in bad {
+            let refused = load_text(&mailbox.replace(from, to));
+            assert!(refused.is_err(), "{to}");
+        }
+        let odd = mailbox.replace("\"authserv_id\"", "\"folder\": \"a\\\"b\", \"authserv_id\"");
+        assert!(refusal(&odd).contains("folder"), "{odd}");
     }
 
     #[test]
