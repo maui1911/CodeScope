@@ -286,10 +286,19 @@ impl Health {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|name, status| match connectors.get(name) {
             None => false,
-            Some(Connector::Kuma(_)) => true,
-            Some(_) => {
-                status.problems.remove(&Part::Reconcile);
-                status.reconciled_at = None;
+            Some(connector) => {
+                // Only the parts a connector of its type has stay: one renamed to another type
+                // keeps no problem it cannot have.
+                if !matches!(connector, Connector::Kuma(_)) {
+                    status.problems.remove(&Part::Reconcile);
+                    status.reconciled_at = None;
+                }
+                if !matches!(connector, Connector::Mail(_)) {
+                    status.problems.remove(&Part::Intake);
+                }
+                if !connector.has_hook() {
+                    status.problems.remove(&Part::Hook);
+                }
                 true
             }
         });
@@ -685,6 +694,18 @@ pub(crate) mod tests {
         health.keep(&now.unwrap());
         assert_eq!(health.of("gone"), Status::default(), "a connector gone is forgotten");
         assert_eq!(health.of("kuma"), Status::default(), "a repo-push does not reconcile");
+
+        // A mailbox that became a hook, and a hook that became a mailbox, under one name.
+        health.fail("inbox", Part::Intake, "login refused");
+        health.fail("hooked", Part::Hook, "no secret");
+        let now = load_text(
+            r#"{ "inbox": { "type": "repo-push", "token": { "secret": "t" } },
+                 "hooked": { "type": "mail", "imap": { "host": "imap.example.com" }, "user": "u",
+                             "password": { "secret": "p" }, "authserv_id": "mx.example.com" } }"#,
+        );
+        health.keep(&now.unwrap());
+        assert_eq!(health.of("inbox"), Status::default(), "a hook has no intake");
+        assert_eq!(health.of("hooked"), Status::default(), "a mailbox has no hook");
     }
 
     #[test]

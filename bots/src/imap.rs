@@ -259,16 +259,19 @@ async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox
     };
     loop {
         last = catch_up(state, &mut session, name, mailbox, validity, last).await?;
-        if changed(&mut session, &mut exists) {
+        if changed(|| session.unsolicited_responses.try_recv().ok(), &mut exists) {
             continue;
         }
         if idles {
+            let unsolicited = session.unsolicited_responses.clone();
             let mut idle = session.idle();
             within(idle.init()).await??;
-            let (wait, _interrupt) = idle.wait_with_timeout(IDLE_FOR);
-            // The server's keepalives restart the wait's own clock; this one is the RFC's.
-            let _ = timeout(IDLE_FOR, wait).await;
-            drop(_interrupt);
+            // What the server said before its continuation was filed, not waited for.
+            if !changed(|| unsolicited.try_recv().ok(), &mut exists) {
+                let (wait, _interrupt) = idle.wait_with_timeout(IDLE_FOR);
+                // The server's keepalives restart the wait's own clock; this one is the RFC's.
+                let _ = timeout(IDLE_FOR, wait).await;
+            }
             session = within(idle.done()).await??;
         } else {
             tokio::time::sleep(POLL_EVERY).await;
@@ -280,9 +283,9 @@ async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox
 /// Whether the server reported, in its answer to another command, a change to the folder's
 /// count since `exists`, which it updates. A server tells each change once, so an IDLE begun
 /// after it would wait for the next.
-fn changed(session: &mut Session, exists: &mut u32) -> bool {
+fn changed(mut next: impl FnMut() -> Option<UnsolicitedResponse>, exists: &mut u32) -> bool {
     let mut changed = false;
-    while let Ok(response) = session.unsolicited_responses.try_recv() {
+    while let Some(response) = next() {
         match response {
             UnsolicitedResponse::Exists(count) => {
                 changed |= count != *exists;
@@ -556,6 +559,8 @@ mod tests {
         logins: Arc<Mutex<Vec<String>>>,
         /// A message that arrives while the server answers the next UID FETCH.
         in_fetch: Arc<Mutex<Option<Message>>>,
+        /// A message that arrives as the next IDLE starts, reported before its continuation.
+        in_idle_start: Arc<Mutex<Option<Message>>>,
     }
 
     impl Server {
@@ -633,6 +638,12 @@ mod tests {
                         out.push_str(&format!("* {told} EXISTS\r\n"));
                     }
                 } else if upper.starts_with("IDLE") {
+                    let arriving = self.in_idle_start.lock().unwrap().take();
+                    if let Some((uid, raw)) = arriving {
+                        self.add(uid, raw);
+                        told = self.count();
+                        write.write_all(format!("* {told} EXISTS\r\n").as_bytes()).await.unwrap();
+                    }
                     write.write_all(b"+ idling\r\n").await.unwrap();
                     let added = self.added.notified();
                     tokio::pin!(added);
@@ -684,6 +695,20 @@ mod tests {
         let events = host.until_events(2).await;
         let ids: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
         assert_eq!(ids, ["uid/7/1", "uid/7/2"]);
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_message_reported_as_an_idle_starts_is_taken_in_at_once() {
+        let host = Host::new();
+        let server = Server::default();
+        let port = server.listen().await;
+        let first = raw("ann@customer.example", "1@c", false);
+        *server.in_idle_start.lock().unwrap() = Some((1, first));
+        let running = start_session(&host, &mailbox(port)).await;
+        let events = host.until_events(1).await;
+        let ids: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(ids, ["uid/7/1"]);
         running.abort();
     }
 
