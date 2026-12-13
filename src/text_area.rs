@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ContentMask, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Size, Style, Styled,
-    TextAlign, TextRun, Window, WrappedLine, div, fill, point, px, relative, size,
+    App, AvailableSpace, Bounds, ContentMask, ElementId, Font, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Size,
+    Style, Styled, TextAlign, TextRun, Window, WrappedLine, div, fill, point, px, relative, size,
 };
 use parking_lot::Mutex;
 
@@ -298,18 +298,35 @@ impl IntoElement for TextAreaElement {
 }
 
 /// `text` shaped into lines wrapped at `width`.
+/// The font the box's text is set in, as its element's style gives it: layout measures outside
+/// that style, so the element takes it along.
+#[derive(Clone)]
+struct Type {
+    font: Font,
+    size: Pixels,
+    line_height: Pixels,
+}
+
+impl Type {
+    fn of(window: &Window) -> Self {
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        Type { font: style.font(), size, line_height: window.line_height() }
+    }
+}
+
 fn shape(
     text: &SharedString,
     width: Pixels,
-    style: &CaretStyle,
+    ink: Hsla,
+    face: &Type,
     window: &Window,
 ) -> Vec<WrappedLine> {
-    let text_style = window.text_style();
-    let font_size = text_style.font_size.to_pixels(window.rem_size());
+    let font_size = face.size;
     let run = TextRun {
         len: text.len(),
-        font: text_style.font(),
-        color: style.ink,
+        font: face.font.clone(),
+        color: ink,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -340,7 +357,7 @@ impl gpui::Element for TextAreaElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        let (text, caret_style) = (self.text.clone(), self.style.clone());
+        let (text, ink, face) = (self.text.clone(), self.style.ink, Type::of(window));
         let measure = move |known: Size<Option<Pixels>>,
                             space: Size<AvailableSpace>,
                             window: &mut Window,
@@ -349,11 +366,11 @@ impl gpui::Element for TextAreaElement {
                 AvailableSpace::Definite(width) => width,
                 _ => px(10_000.0),
             });
-            let rows: usize = shape(&text, width, &caret_style, window)
+            let rows: usize = shape(&text, width, ink, &face, window)
                 .iter()
                 .map(|line| line.wrap_boundaries().len() + 1)
                 .sum();
-            size(width, window.line_height() * rows.clamp(1, ROWS_MAX) as f32)
+            size(width, face.line_height * rows.clamp(1, ROWS_MAX) as f32)
         };
         (window.request_measured_layout(style, measure), ())
     }
@@ -367,10 +384,11 @@ impl gpui::Element for TextAreaElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let line_height = window.line_height();
+        let face = Type::of(window);
+        let line_height = face.line_height;
         let mut start = 0;
         let mut lines = Vec::new();
-        for line in shape(&self.text, bounds.size.width, &self.style, window) {
+        for line in shape(&self.text, bounds.size.width, self.style.ink, &face, window) {
             let length = line.len();
             lines.push((start, line));
             start += length + 1;
@@ -405,10 +423,9 @@ impl gpui::Element for TextAreaElement {
         let caret_top = painted.origin.y + line_height * caret_row as f32;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if self.text.is_empty() && !self.placeholder.is_empty() {
-                let mut ghost = self.style.clone();
-                ghost.ink = self.style.ink_ghost;
                 // The placeholder's first line only: the box keeps one row for it.
-                let lines = shape(&self.placeholder, bounds.size.width, &ghost, window);
+                let (ghost, face) = (self.style.ink_ghost, Type::of(window));
+                let lines = shape(&self.placeholder, bounds.size.width, ghost, &face, window);
                 if let Some(line) = lines.first() {
                     let origin = bounds.origin;
                     let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
