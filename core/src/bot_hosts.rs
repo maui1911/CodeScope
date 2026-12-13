@@ -13,7 +13,7 @@ use codescope_bots_proto::api::{
     AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
     ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewChat, NewMessage,
     PairRequest, Paired, PendingRequest, PendingResult, PendingResults, Posted, RevertRequest,
-    ReviseRequest,
+    ReviseRequest, Usage,
     Scope,
 };
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
@@ -280,10 +280,12 @@ pub struct HostLists {
     pub asks: Vec<AskView>,
     /// Each connector and its health, in name order; none from a host that offers no connectors.
     pub connectors: Vec<ConnectorView>,
+    /// The usage governor's view of the plan; none from a host that offers no usage.
+    pub usage: Option<Usage>,
 }
 
-/// Reads the host, then its bots, open cases, open asks and, when it offers them, connectors. A
-/// host whose API is newer than this build reads stops at [`HostError::NeedsNewerApp`].
+/// Reads the host, then its bots, open cases, open asks and, when it offers them, connectors and
+/// usage. A host whose API is newer than this build reads stops at [`HostError::NeedsNewerApp`].
 pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> {
     let client = connect(Client::builder(), &host.url, app_version)?;
     let info = read_host(&client, host)?;
@@ -291,17 +293,20 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
     let bots: BotList = read(&get("/v1/bots")?)?;
     let cases: CasePage = read(&get("/v1/cases?status=open,needs_you&limit=200")?)?;
     let asks: AskList = read(&get("/v1/asks?limit=500")?)?;
-    let connectors = if info.features.iter().any(|feature| feature == "connectors") {
+    let offers = |feature: &str| info.features.iter().any(|f| f == feature);
+    let connectors = if offers("connectors") {
         read::<ConnectorList>(&get("/v1/connectors")?)?.connectors
     } else {
         Vec::new()
     };
+    let usage = if offers("usage") { Some(read::<Usage>(&get("/v1/usage")?)?) } else { None };
     Ok(HostLists {
         host: info,
         bots: bots.bots,
         cases: cases.cases,
         asks: asks.asks,
         connectors,
+        usage,
     })
 }
 
@@ -909,8 +914,12 @@ mod tests {
             "options":[{"key":"A","label":"Restart"}],"status":"open",
             "opened_at":"2026-12-12T03:14:05Z"}]}"#;
         let connectors = r#"{"connectors":[{"name":"kuma","type":"kuma","ok":true}]}"#;
+        let usage = r#"{"five_hour":{"percent":42.0,"resets_at":"2026-12-12T05:00:00Z"},
+            "fresh":true,"held":[{"wake":"w_9","case":"c_4","bot":"sentinel",
+            "priority":"background","why":"ceiling"}]}"#;
+        let host = HOST_WITH_CONNECTORS.replace(r#"["connectors"]"#, r#"["connectors","usage"]"#);
         let (url, heard) = answer_in_turn(
-            [HOST_WITH_CONNECTORS, bots, cases, asks, connectors]
+            [host.as_str(), bots, cases, asks, connectors, usage]
                 .map(|body| json("200 OK", body))
                 .to_vec(),
         );
@@ -920,7 +929,10 @@ mod tests {
         assert_eq!(lists.cases[0].open_asks, ["a_7"]);
         assert_eq!(lists.asks[0].options[0].label, "Restart");
         assert!(lists.connectors[0].ok);
-        let heard: Vec<_> = heard.iter().take(5).collect();
+        let usage = lists.usage.unwrap();
+        assert_eq!(usage.five_hour.unwrap().percent, 42.0);
+        assert_eq!(usage.held[0].why, "ceiling");
+        let heard: Vec<_> = heard.iter().take(6).collect();
         let lines: Vec<_> = heard.iter().map(|h| h.request_line.as_str()).collect();
         assert_eq!(
             lines,
@@ -930,6 +942,7 @@ mod tests {
                 "GET /v1/cases?status=open,needs_you&limit=200 HTTP/1.1",
                 "GET /v1/asks?limit=500 HTTP/1.1",
                 "GET /v1/connectors HTTP/1.1",
+                "GET /v1/usage HTTP/1.1",
             ]
         );
         assert!(heard.iter().all(|h| h.authorization.as_deref() == Some("Bearer csb_a")));
@@ -944,6 +957,7 @@ mod tests {
         );
         let lists = lists(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5").unwrap();
         assert!(lists.connectors.is_empty());
+        assert_eq!(lists.usage, None);
         let asked: Vec<String> = heard.iter().take(4).map(|h| h.request_line).collect();
         assert_eq!(asked.last().unwrap(), "GET /v1/asks?limit=500 HTTP/1.1");
     }
