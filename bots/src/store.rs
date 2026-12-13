@@ -237,6 +237,26 @@ CREATE INDEX runs_by_status ON runs (status, id);
 ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'action';
 ALTER TABLE runs ADD COLUMN pinned TEXT;
 "#,
+    r#"
+CREATE TABLE verifies (
+    id                INTEGER PRIMARY KEY,
+    run_id            INTEGER NOT NULL REFERENCES runs (id),
+    case_id           INTEGER NOT NULL REFERENCES cases (id),
+    bot               TEXT NOT NULL,
+    connector         TEXT NOT NULL,
+    subject           TEXT NOT NULL,
+    readings          INTEGER NOT NULL,
+    every             INTEGER NOT NULL,
+    next_at           INTEGER NOT NULL,
+    taken             TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    resolve_when_held INTEGER NOT NULL DEFAULT 0,
+    made_at           INTEGER NOT NULL,
+    finished_at       INTEGER
+);
+CREATE INDEX verifies_due ON verifies (status, next_at);
+CREATE INDEX verifies_by_case ON verifies (case_id, id);
+"#,
 ];
 
 /// The host's open database.

@@ -464,6 +464,26 @@ fn case_update(
     if !resolving {
         return Ok(ToolResult::done(updated.trim_end().to_string()));
     }
+    match crate::verify::evidence(conn, case.id)? {
+        crate::verify::Evidence::Held(verify) => {
+            let by = format!("{}, on {}", caller.bot, crate::verify::verify_ref(verify));
+            cases::resolve(conn, case.id, &by, now)?;
+            return Ok(ToolResult::done(format!(
+                "{updated}Resolved: the readings of {} held. You can end the wake.",
+                crate::verify::verify_ref(verify)
+            )));
+        }
+        crate::verify::Evidence::Waiting(verify, last) => {
+            crate::verify::resolve_when_held(conn, verify)?;
+            return Ok(ToolResult::done(format!(
+                "{updated}The host closes the case once the readings of {} hold, the last at \
+                 {}; if one is down or cannot be taken, you hear of it. You can end the wake.",
+                crate::verify::verify_ref(verify),
+                crate::time::rfc3339(last)
+            )));
+        }
+        crate::verify::Evidence::None => {}
+    }
     let ask = match cases::open_host_ask(conn, case.id, HostPurpose::ConfirmResolved)? {
         Some(ask) => ask,
         None => cases::open_ask(
@@ -1841,5 +1861,45 @@ pub(crate) mod tests {
         assert_eq!(body["repo"]["url"], json!("git@example.com:infra.git"));
         assert_eq!(body["check_first"], json!(true));
         assert_eq!(body["argv"], json!(["ansible-playbook", "site.yml", "--limit", "web-1"]));
+    }
+
+    #[test]
+    fn case_update_closes_on_readings_that_held_or_once_those_to_come_hold() {
+        let f = Fixture::new();
+        let conn = f.store.conn();
+        let body = json!({ "action": "docker.restart", "argv": ["docker"], "commits": {} });
+        let run =
+            crate::runs::queue(conn, f.case, "sentinel", None, None, &body, "ssh-exec", false, NOW);
+        let run = run.unwrap();
+        let spec = crate::actions::Verify {
+            probe: "kuma.monitor.status".into(),
+            of: "case.subject".into(),
+            first_after: 60_000,
+            then: 1,
+            every: 60_000,
+        };
+        let verify = crate::verify::schedule(conn, run, &spec, NOW).unwrap().unwrap();
+        let waiting = f.call("case_update", json!({ "status": "resolved" }), "toolu_1");
+        let says = "closes the case once the readings of v_1 hold";
+        assert!(waiting.text.contains(says), "{}", waiting.text);
+        assert_ne!(f.case().status, CaseStatus::Resolved);
+        assert_eq!(cases::open_host_ask(conn, f.case, HostPurpose::ConfirmResolved).unwrap(), None);
+        for _ in 0..2 {
+            crate::verify::record(conn, verify, &crate::verify::Reading::Up, NOW + 60_000).unwrap();
+        }
+        assert_eq!(f.case().status, CaseStatus::Resolved, "closed on the readings");
+
+        let f = Fixture::new();
+        let conn = f.store.conn();
+        let run =
+            crate::runs::queue(conn, f.case, "sentinel", None, None, &body, "ssh-exec", false, NOW);
+        let run = run.unwrap();
+        let verify = crate::verify::schedule(conn, run, &spec, NOW).unwrap().unwrap();
+        for _ in 0..2 {
+            crate::verify::record(conn, verify, &crate::verify::Reading::Up, NOW + 60_000).unwrap();
+        }
+        let held = f.call("case_update", json!({ "status": "resolved" }), "toolu_1");
+        assert!(held.text.contains("Resolved: the readings of v_1 held"), "{}", held.text);
+        assert_eq!(f.case().status, CaseStatus::Resolved);
     }
 }

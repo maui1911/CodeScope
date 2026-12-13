@@ -1140,6 +1140,18 @@ async fn an_approved_proposal_runs_once_and_its_output_keeps_no_secret() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let answered = api.ask_status(&approve, &case, "answered").await;
     assert_eq!(answered["answer"]["run"], json!("r_1"));
+    // The catalog says how to verify it.
+    let mut repo = (*api.state.repo()).clone();
+    let mut action = crate::proposals::tests::restart("change");
+    action.verify = Some(crate::actions::Verify {
+        probe: "kuma.monitor.status".into(),
+        of: "case.subject".into(),
+        first_after: 60_000,
+        then: 0,
+        every: 0,
+    });
+    repo.actions.insert(action.id.clone(), action);
+    api.state.accept(repo);
 
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let serving = tokio::spawn(crate::runs::serve(
@@ -1181,6 +1193,19 @@ async fn an_approved_proposal_runs_once_and_its_output_keeps_no_secret() {
         .await
         .unwrap();
     assert_eq!(runs, 1, "one approval, one run");
+    let verify = api
+        .state
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT data FROM timeline WHERE kind = 'verify'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(verify.contains("holds no monitor of kuma"), "a chat has none to read: {verify}");
 }
 
 #[tokio::test]

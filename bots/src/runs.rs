@@ -338,7 +338,7 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
     wake_with(conn, case, &bot, &external_id, "action.finished", entry, now)
 }
 
-fn wake_with(
+pub(crate) fn wake_with(
     conn: &Connection,
     case: i64,
     bot: &str,
@@ -605,10 +605,39 @@ pub async fn serve(
                 }
             };
             let id = started.id;
+            // How to verify it, from the catalog it was taken under: the host may serve
+            // another by now, and then it cannot say.
+            let repo = state.repo();
+            let verify = match started.body["action"].as_str() {
+                _ if started.kind != "action" => Ok(None),
+                _ if repo.commit.as_deref() != started.body["commits"]["bots"].as_str() => Err(()),
+                Some(action) => Ok(repo.actions.get(action).and_then(|a| a.verify.clone())),
+                None => Ok(None),
+            };
+            drop(repo);
             let mut ran = runner.run(started).await;
             ran.output = redact(&ran.output, &secrets());
             let now = state.now();
-            if let Err(error) = state.db.write(move |tx| finish(tx, id, &ran, now)).await {
+            let recorded = state.db.write(move |tx| {
+                finish(tx, id, &ran, now)?;
+                let status: String =
+                    tx.query_row("SELECT status FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+                match (&verify, status.as_str()) {
+                    (Ok(Some(verify)), "done") => {
+                        crate::verify::schedule(tx, id, verify, now)?;
+                    }
+                    (Err(()), "done") => crate::verify::unverifiable(
+                        tx,
+                        id,
+                        "the bots repo moved on while it ran, so the host cannot say how to \
+                         verify it",
+                        now,
+                    )?,
+                    _ => {}
+                }
+                Ok(())
+            });
+            if let Err(error) = recorded.await {
                 eprintln!("codescope-bots: recording {}: {error:#}", run_ref(id));
             }
         }

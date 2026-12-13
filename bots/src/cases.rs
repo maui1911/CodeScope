@@ -206,6 +206,7 @@ pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
     if case.status != CaseStatus::Resolved {
         return Ok(());
     }
+    crate::verify::void(conn, id, now)?;
     let subjects: Vec<String> = {
         let mut stmt =
             conn.prepare("SELECT subject FROM case_subjects WHERE case_id = ?1 AND until = ?2")?;

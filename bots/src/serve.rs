@@ -29,6 +29,7 @@ const EXPIRY_TICK: Duration = Duration::from_secs(15);
 const LOG_TICK: Duration = Duration::from_secs(1);
 const CLOSING: Duration = Duration::from_secs(2);
 const RUNS_TICK: Duration = Duration::from_secs(2);
+const VERIFY_TICK: Duration = Duration::from_secs(5);
 
 /// Reads the bots repo at `HEAD`, picks up the wakes a stop interrupted, runs wakes, syncs the
 /// bots repo, and serves the API on loopback until Ctrl-C or SIGTERM, which stops the running
@@ -129,6 +130,12 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             timeout: crate::ansible::TIMEOUT,
         },
     });
+    let verifies = tokio::spawn(crate::verify::serve(
+        state.clone(),
+        paths.secrets_dir(),
+        syncing_stop.clone(),
+        VERIFY_TICK,
+    ));
     let runs = tokio::spawn(crate::runs::serve(
         state.clone(),
         runner,
@@ -152,6 +159,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let _ = stop_syncing.send(true);
     let _ = tokio::time::timeout(CLOSING, sync).await;
     let _ = tokio::time::timeout(CLOSING, runs).await;
+    let _ = tokio::time::timeout(CLOSING, verifies).await;
     let deadline = tokio::time::Instant::now() + CLOSING;
     while state.open_streams() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
