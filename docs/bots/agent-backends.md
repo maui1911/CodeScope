@@ -324,7 +324,7 @@ after a crash cannot send the same reply twice. A tool whose effect lies
 outside the database records its intent first, then the result.
 
 So far the host has `reply`, `case_update`, `ask`, `propose`, `act`,
-`withdraw`, `remember` and `forget`; `handoff` follows in Phase 2 with the
+`withdraw`, `remember`, `forget` and `overview`, which only reads; `handoff` follows in Phase 2 with the
 board; `wait` and `history`
 have no phase yet. What a bot writes through them
 passes the checks of

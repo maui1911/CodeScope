@@ -123,6 +123,7 @@ POST /v1/pair
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of the newest proposal on an open ask, such as another container name. The input is checked and resolved as the bot's was, and the action's policy for it on this case must not be `never` (400 with why otherwise). The host makes it a new proposal on the same option, with its own hash and hour, checked first again for an `ansible` action; the old one becomes `revised`, so only the new hash approves. Answers 200 `{proposal}`, as the ask shows it. 409 `ask_closed`, `no_proposal`, `proposal_settled` (approved, expired, closed or revised) or `action_gone` |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook` or `reconcile`), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
+| `GET /v1/schedules` | read | every watch with a schedule, by bot: `cron`, `tz`, `paused`, the `precheck`'s kind, when it comes due next (`next_due`), and the latest occurrence the host settled (`last_due`) with how (`last_outcome`: `woke`, `skipped` when its precheck found nothing wrong, or `missed` when the host was down past its grace) |
 | `GET /v1/usage` | read | the governor's view: `five_hour` and `seven_day` (`percent`, `resets_at`), when they were read (`read_at`), whether that reading is `fresh`, why the last read failed (`unread`), `limit_until` and `signed_out`; each bot's estimated share of both windows (`bots`); and the queued wakes it holds back (`held`: `wake`, `case`, `bot`, `priority`, `why`: `no_reading`, `ceiling`, `plan_limit` or `signed_out`) |
 | `GET /v1/log?after=` | read | the audit log, paged |
 
@@ -191,6 +192,7 @@ The host sends every change as one message:
 | `bot.changed` | soul, skills, watches, status |
 | `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
+| `schedule.fired`, `schedule.skipped`, `schedule.missed` | a schedule came due and woke its bot, its precheck found nothing wrong, or the host was down past its grace |
 | `usage.updated` | the governor's view changed: a reading moved a whole percent, a read failed or worked again, a plan limit began or ended, or the subscription signed out or in; it carries the view `GET /v1/usage` starts with |
 | `usage.limit`, `usage.signed_out`, `usage.signed_in` | a wake hit a plan limit (`until`), or the subscription signed out (`since`) or got a new token |
 | `wake.on_fallback` | the owner chose to run a wake the plan stopped on the bot's fallback |
