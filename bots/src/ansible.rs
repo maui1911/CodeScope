@@ -194,9 +194,8 @@ impl Ansible {
 }
 
 /// Fetches `source`'s branch into the host's clone of it and writes that commit's files to a
-/// tree of their own; returns the commit and the tree. A tree is written once per commit, and a
-/// check and the run after it at one commit run in the same folder, so their diffs name the same
-/// paths. With `checking`, a playbook that turns check mode off for a task is refused.
+/// tree of their own, afresh each time; returns the commit and the tree. A check and the run
+/// after it at one commit run in the same folder, so their diffs name the same paths. With `checking`, a playbook that turns check mode off for a task is refused.
 fn pin(
     clones: &Path,
     secrets: &Path,
@@ -221,21 +220,22 @@ fn pin(
         .with_context(|| format!("fetching {}'s {}", source.name, source.branch))?;
     let trees = clones.join(format!("{}.trees", source.name));
     let tree = trees.join(&head);
-    if !tree.is_dir() {
-        if trees.is_dir() {
-            for entry in std::fs::read_dir(&trees)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                        .with_context(|| format!("removing {}", path.display()))?;
-                }
+    // Written again for every run: a playbook may change files where it runs, and what runs
+    // must be the commit's files. The folder's name stays the commit's, so a check and the run
+    // after it name the same paths.
+    if trees.is_dir() {
+        for entry in std::fs::read_dir(&trees)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+                    .with_context(|| format!("removing {}", path.display()))?;
             }
         }
-        std::fs::create_dir_all(&trees)?;
-        let part = trees.join(format!("{head}.part"));
-        git.export(&head, "", &part)?;
-        std::fs::rename(&part, &tree)?;
     }
+    std::fs::create_dir_all(&trees)?;
+    let part = trees.join(format!("{head}.part"));
+    git.export(&head, "", &part)?;
+    std::fs::rename(&part, &tree)?;
     if checking && let Some(at) = turns_check_mode_off(&tree)? {
         anyhow::bail!(
             "{at} sets check_mode to other than true, and Ansible runs such a task for real even \
@@ -246,9 +246,10 @@ fn pin(
     Ok((head, tree))
 }
 
-/// The first place, `path:line`, in a YAML or JSON file of `tree` that sets `check_mode` to
-/// anything but a plain true. A value on the next line, a template or a comment that looks like
-/// a setting counts too: the host would rather refuse a check than run one for real.
+/// The first place, `path:line`, in any file of `tree` that sets `check_mode` to anything but a
+/// plain true. Ansible loads an included task file whatever its name, so every file counts; a
+/// value on the next line, a template or a comment that looks like a setting counts too: the
+/// host would rather refuse a check than run one for real.
 pub fn turns_check_mode_off(tree: &Path) -> Result<Option<String>> {
     let mut files = Vec::new();
     let mut folders = vec![tree.to_path_buf()];
@@ -258,9 +259,7 @@ pub fn turns_check_mode_off(tree: &Path) -> Result<Option<String>> {
             let path = entry.path();
             if entry.file_type()?.is_dir() {
                 folders.push(path);
-            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                ["yml", "yaml", "json"].contains(&e.to_ascii_lowercase().as_str())
-            }) {
+            } else {
                 files.push(path);
             }
         }

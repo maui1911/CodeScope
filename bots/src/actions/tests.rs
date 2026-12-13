@@ -244,3 +244,14 @@ fn a_catalog_that_could_run_more_than_it_says_is_refused() {
     let twice = format!("[{0}, {0}]", restart_with(json!({})));
     assert!(format!("{:#}", load_catalog(&twice).unwrap_err()).contains("appears twice"));
 }
+
+#[test]
+fn a_playbook_is_a_yaml_file_inside_the_repository() {
+    for playbook in ["site.txt", "../site.yml", "/etc/site.yml", "{host}.yml"] {
+        let named = format!(r#""playbook": {playbook:?}"#);
+        let catalog = CATALOG.replace(r#""playbook": "site.yml""#, &named);
+        let error = load_catalog(&catalog).unwrap_err().to_string();
+        let says = "no .yml or .yaml path inside the repository";
+        assert!(error.contains(says), "{playbook}: {error}");
+    }
+}

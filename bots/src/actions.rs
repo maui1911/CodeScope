@@ -594,10 +594,16 @@ fn check(
             }
             let inside = reads::resolve(&format!("/r/{playbook}"))
                 .is_some_and(|p| reads::inside(&p, "/r"));
-            if playbook.is_empty() || playbook.starts_with('/') || !inside || playbook.contains('{')
+            let yaml = playbook.ends_with(".yml") || playbook.ends_with(".yaml");
+            if playbook.is_empty()
+                || playbook.starts_with('/')
+                || !inside
+                || playbook.contains('{')
+                || !yaml
             {
                 return Err(format!(
-                    "runner.playbook {playbook:?} is no path inside the repository"
+                    "runner.playbook {playbook:?} is no .yml or .yaml path inside the \
+                     repository"
                 ));
             }
             Runner::Ansible {

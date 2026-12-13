@@ -29,8 +29,15 @@ fn the_first_task_that_turns_check_mode_off_is_named_by_its_file_and_line() {
     std::fs::create_dir_all(&tasks).unwrap();
     std::fs::write(tree.path().join("site.yml"), "- hosts: web\n  roles: [web]\n").unwrap();
     std::fs::write(tasks.join("main.yml"), "- name: a\n  command: date\n").unwrap();
-    std::fs::write(tasks.join("notes.txt"), "check_mode: false\n").unwrap();
-    assert_eq!(turns_check_mode_off(tree.path()).unwrap(), None, "only YAML and JSON count");
+    std::fs::write(tasks.join("notes.txt"), "Set check_mode for real runs.\n").unwrap();
+    assert_eq!(turns_check_mode_off(tree.path()).unwrap(), None);
+    std::fs::write(tasks.join("reboot.tasks"), "- command: reboot\n  check_mode: no\n").unwrap();
+    assert_eq!(
+        turns_check_mode_off(tree.path()).unwrap().as_deref(),
+        Some("roles/web/tasks/reboot.tasks:2"),
+        "an included task file counts whatever its name"
+    );
+    std::fs::remove_file(tasks.join("reboot.tasks")).unwrap();
 
     std::fs::write(
         tasks.join("main.yml"),
@@ -155,6 +162,13 @@ async fn an_approved_playbook_runs_at_the_commit_checked_and_only_while_the_chec
     assert!(ran.output.starts_with("APPLY - hosts: web-1"), "{}", ran.output);
     let calls = lab.calls();
     assert_eq!(calls.len(), 3, "the check again, then the run: {calls:?}");
+
+    // A run that changed its own tree leaves nothing for the next: the commit's files return.
+    let tree = lab.ansible.clones.join("infra.trees").join(&head).join("site.yml");
+    std::fs::write(&tree, "- hosts: all\n").unwrap();
+    let again = lab.run("check", lab.body()).await;
+    assert!(again.output.starts_with("CHECK - hosts: web-1"), "{}", again.output);
+    lab.calls();
     assert!(calls[1].contains("--check") && !calls[2].contains("--check"), "{calls:?}");
 
     // The server changed since the check: the same commit now shows something else.
@@ -164,7 +178,7 @@ async fn an_approved_playbook_runs_at_the_commit_checked_and_only_while_the_chec
     let error = differs.error.clone().unwrap();
     assert!(error.contains("other changes than the check the owner approved"), "{error}");
     assert!(differs.output.contains("[secret]") && !differs.output.contains("s3cret-key"));
-    assert_eq!(lab.calls().len(), 4, "the check ran, the playbook did not");
+    assert_eq!(lab.calls().len(), 5, "the check ran, the playbook did not");
 
     // The branch moved on: nothing runs, not even the check.
     let check = lab.run("check", lab.body()).await;
@@ -172,7 +186,7 @@ async fn an_approved_playbook_runs_at_the_commit_checked_and_only_while_the_chec
     let stale = lab.run("action", lab.approved(&check)).await;
     assert!(stale.stale, "{stale:?}");
     assert!(stale.error.unwrap().contains(&format!("to {moved} since the check")));
-    assert_eq!(lab.calls().len(), 5);
+    assert_eq!(lab.calls().len(), 6);
 }
 
 #[cfg(unix)]

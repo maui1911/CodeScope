@@ -734,9 +734,11 @@ and how it runs. The effect says how far it reaches:
   repository at a commit it pinned, refuses a playbook with a task
   marked `check_mode: false` (Ansible runs those for real even in check
   mode), and strips secret-shaped strings and every secret it holds from
-  the diff before it reaches a case. The refusal reads every YAML and
-  JSON file of the tree: any `check_mode` set to other than a plain true,
-  a template included, refuses the check, named by file and line. What
+  the diff before it reaches a case. The refusal reads every file of the
+  tree, since Ansible includes a task file whatever its name: any
+  `check_mode` set to other than a plain true, a template included,
+  refuses the check, named by file and line. The tree is written afresh
+  from the commit for every check and run. What
   it cannot see still runs in check mode: lookups and plugins of the
   repository run on the host, and roles or collections installed outside
   it are not read. The repository is code the host runs, so only the
