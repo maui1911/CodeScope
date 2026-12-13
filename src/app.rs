@@ -4486,6 +4486,8 @@ impl AppShell {
             command,
             persist: false,
         };
+        // The tab is in the workspace, behind the bot's page.
+        self.close_bot_page(cx);
         for (g_idx, group) in self.groups.iter().enumerate() {
             for (t_idx, tab) in group.tabs.iter().enumerate() {
                 if tab.remote_project_id.as_deref() == Some(launch.project_id.as_str()) {
@@ -9032,7 +9034,9 @@ impl Render for AppShell {
             .read(cx)
             .projects()
             .projects
-            .is_empty();
+            .is_empty()
+            // A tab open without a project, such as a bot case's terminal, shows instead.
+            && self.groups.iter().all(|group| group.tabs.is_empty());
 
         // Work area swap: when the Overview panel is up, hide the
         // group strip + terminal grid entirely and render the
