@@ -73,7 +73,8 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | The plan holding a wake back | One line when it starts to: *Sentinel waiting for the plan to reset at 14:20 UTC* (red), or *Concierge background work waits for the plan's week to be below 70 %; it is at 72 %*. A wake the plan stopped reads *Sentinel's wake stopped at a plan limit: … · it waits for the plan*; see [The plan](watch-your-bots.md#the-plan). |
 
 Text from the host is cut to fit: a message or an event's text at 4000 characters, a title at 200,
-a question at 600. A long timeline shows its last 200 entries.
+a question at 600. A long timeline reads its last 200 entries; *Read earlier entries* at its top
+reads the 200 before them. It draws up to 1000.
 
 A pairing without `chat` can only read: the box says so, an ask's buttons are dimmed, and *Resolve
 myself* doesn't show. Pair again with `--scopes read,chat` to write.

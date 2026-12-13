@@ -246,15 +246,24 @@ pub fn case(conn: &Connection, id: i64) -> Result<Option<CaseView>> {
     }))
 }
 
-/// A case's timeline, oldest first; `event` entries carry the event's text and who sent it.
-pub fn timeline(conn: &Connection, case: i64) -> Result<Vec<TimelineEntry>> {
+/// The newest `limit` entries of a case's timeline before entry `before` (all, without it),
+/// oldest first, with the entry to read on from when there are older ones; `event` entries carry
+/// the event's text and who sent it.
+pub fn timeline(
+    conn: &Connection,
+    case: i64,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<(Vec<TimelineEntry>, Option<i64>)> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.at, t.kind, t.data, e.body, e.actor, e.occurred_at
          FROM timeline t
          LEFT JOIN events e ON t.kind = 'event' AND e.id = json_extract(t.data, '$.event')
-         WHERE t.case_id = ?1 ORDER BY t.id",
+         WHERE t.case_id = ?1 AND t.id < ?2 ORDER BY t.id DESC LIMIT ?3",
     )?;
-    let rows = stmt.query_map([case], |row| {
+    // One more than asked says whether there are older ones.
+    let more = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
+    let rows = stmt.query_map(params![case, before.unwrap_or(i64::MAX), more], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, Millis>(1)?,
@@ -282,7 +291,12 @@ pub fn timeline(conn: &Connection, case: i64) -> Result<Vec<TimelineEntry>> {
             data,
         });
     }
-    Ok(entries)
+    let older = (entries.len() > limit).then(|| {
+        entries.truncate(limit);
+        entries.last().map(|entry| entry.id)
+    });
+    entries.reverse();
+    Ok((entries, older.flatten()))
 }
 
 /// Which asks `GET /v1/asks` lists.

@@ -530,6 +530,29 @@ impl AppShell {
         if earlier > 0 {
             let said = format!("{earlier} earlier entries aren't shown.");
             list = list.child(quiet_line(said, theme::ink_dim(theme)));
+        } else if detail.older.is_some() {
+            let said = match page.reading_earlier {
+                true => "Reading earlier entries…",
+                false => "Read earlier entries",
+            };
+            let hover = theme::frost_10(theme);
+            list = list.child(
+                div()
+                    .id("bot-timeline-earlier")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(theme::accent(theme))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.read_earlier_entries(cx)),
+                    )
+                    .child(said),
+            );
         }
         for entry in entries {
             list = list.child(self.entry(live, &detail.case, entry, now, theme, cx));

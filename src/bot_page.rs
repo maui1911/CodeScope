@@ -27,7 +27,7 @@ const NOTE_MAX: usize = 300;
 const OUTPUT_LINES: usize = 40;
 /// The newest lines of a timeline drawn; a long-lived case draws its last ones, not every one
 /// on every frame.
-const DRAWN_MAX: usize = 200;
+const DRAWN_MAX: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BotTab {
@@ -96,6 +96,8 @@ pub(crate) struct BotPage {
     pub moving: bool,
     /// The Memory tab.
     pub memory: crate::bot_memory::MemoryPage,
+    /// Earlier entries of the timeline on show are on their way.
+    pub reading_earlier: bool,
     reading: bool,
     read_again: bool,
 }
@@ -291,6 +293,41 @@ fn option_line(options: Option<&Vec<AskOption>>, key: &str) -> String {
         Some(option) => format!("{key} · {}", option.label),
         None => key.to_string(),
     }
+}
+
+/// The timeline just read, joined to the one on show: the earlier entries already read stay when
+/// the new read reaches back to them, so a page read on request isn't lost at the next read.
+pub(crate) fn joined(shown: Option<&CaseDetail>, mut read: CaseDetail) -> CaseDetail {
+    let Some(shown) = shown.filter(|shown| shown.case.id == read.case.id) else {
+        return read;
+    };
+    let (Some(first), Some(last)) = (read.timeline.first(), shown.timeline.last()) else {
+        return read;
+    };
+    // A whole timeline needs nothing; past a gap, the earlier entries can't be joined.
+    if read.older.is_none() || first.id > last.id {
+        return read;
+    }
+    let first = first.id;
+    let earlier: Vec<TimelineEntry> =
+        shown.timeline.iter().take_while(|entry| entry.id < first).cloned().collect();
+    if !earlier.is_empty() {
+        read.older = shown.older;
+        read.timeline.splice(0..0, earlier);
+    }
+    read
+}
+
+/// Puts `page`, read on request before entry `before`, in front of the timeline on show; whether
+/// it still fit there.
+pub(crate) fn with_earlier(shown: &mut CaseDetail, before: i64, page: CaseDetail) -> bool {
+    if shown.case.id != page.case.id || shown.older != Some(before) {
+        return false;
+    }
+    let earlier = page.timeline.into_iter().filter(|entry| entry.id < before);
+    shown.timeline.splice(0..0, earlier);
+    shown.older = page.older;
+    true
 }
 
 /// The newest of `entries` to draw, with how many earlier ones are left out.
@@ -672,6 +709,7 @@ impl AppShell {
                 send_error: None,
                 moving: false,
                 memory: Default::default(),
+                reading_earlier: false,
                 reading: false,
                 read_again: false,
             });
@@ -767,7 +805,7 @@ impl AppShell {
                     // last read is the one the Chat tab shows now.
                     let shown = shown_case(tab, &chat, selected.as_deref(), Some(&cases));
                     let detail = match shown {
-                        Some(case) => Some(bot_hosts::case(&host, VERSION, &case)?),
+                        Some(case) => Some(bot_hosts::case(&host, VERSION, &case, None)?),
                         None => None,
                     };
                     Ok::<_, HostError>((cases, detail))
@@ -776,6 +814,48 @@ impl AppShell {
             let _ = this.update(cx, |this, cx| this.take_bot_page(generation, read, cx));
         })
         .detach();
+    }
+
+    /// Reads the page of the timeline on show before the entries it holds.
+    pub(crate) fn read_earlier_entries(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.bot_page_host().map(|live| live.host.clone()) else {
+            return;
+        };
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        let shown = page.shown_detail().and_then(|d| Some((d.case.id.clone(), d.older?)));
+        let Some((case, before)) = shown.filter(|_| !page.reading_earlier) else {
+            return;
+        };
+        page.reading_earlier = true;
+        let generation = page.generation;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    bot_hosts::case(&host, VERSION, &case, Some(before))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let page = this.bot_page.as_mut();
+                let Some(page) = page.filter(|page| page.generation == generation) else {
+                    return;
+                };
+                page.reading_earlier = false;
+                match read {
+                    Ok(mut earlier) => {
+                        clip_case(&mut earlier.case);
+                        if let Some(detail) = page.detail.as_mut() {
+                            with_earlier(detail, before, earlier);
+                        }
+                    }
+                    Err(why) => page.error = Some(clip(&why.to_string(), NOTE_MAX)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn take_bot_page(
@@ -799,11 +879,12 @@ impl AppShell {
                 }
                 if let Some(mut detail) = detail {
                     clip_case(&mut detail.case);
-                    let seen = page.detail.as_ref().map(|d| (d.case.id.clone(), d.timeline.len()));
-                    if seen != Some((detail.case.id.clone(), detail.timeline.len())) {
+                    let newest =
+                        |d: &CaseDetail| (d.case.id.clone(), d.timeline.last().map(|e| e.id));
+                    if page.detail.as_ref().map(newest) != Some(newest(&detail)) {
                         page.scroll.scroll_to_bottom();
                     }
-                    page.detail = Some(detail);
+                    page.detail = Some(joined(page.detail.as_ref(), detail));
                 }
                 // The tab, the pick or the list moved on while this read ran.
                 let read = page.detail.as_ref().map(|detail| detail.case.id.clone());
@@ -988,6 +1069,49 @@ mod tests {
 
     fn note(text: &str, tone: Tone) -> Line {
         Line::Note { text: text.to_string(), tone }
+    }
+
+    fn page(case_id: &str, ids: std::ops::RangeInclusive<i64>, older: Option<i64>) -> CaseDetail {
+        let at = "2026-12-12T09:00:00Z";
+        let timeline = ids.map(|id| entry(id, "message", json!({}))).collect();
+        CaseDetail { case: case(case_id, "chat", "open", at, at), timeline, older }
+    }
+
+    fn ids(detail: &CaseDetail) -> Vec<i64> {
+        detail.timeline.iter().map(|entry| entry.id).collect()
+    }
+
+    #[test]
+    fn a_new_read_keeps_the_earlier_entries_it_reaches_back_to() {
+        let shown = page("c_1", 1..=6, None);
+        let next = joined(Some(&shown), page("c_1", 4..=8, Some(4)));
+        assert_eq!((ids(&next), next.older), ((1..=8).collect(), None));
+        let shown = page("c_1", 3..=6, Some(3));
+        let next = joined(Some(&shown), page("c_1", 5..=8, Some(5)));
+        assert_eq!((ids(&next), next.older), ((3..=8).collect(), Some(3)), "its cursor stays");
+
+        // Past a gap, or on another case, the earlier entries can't be joined.
+        let far = joined(Some(&shown), page("c_1", 9..=12, Some(9)));
+        assert_eq!((ids(&far), far.older), ((9..=12).collect(), Some(9)));
+        assert_eq!(ids(&joined(Some(&shown), page("c_2", 20..=21, None))), [20, 21]);
+        let whole = joined(Some(&shown), page("c_1", 1..=8, None));
+        assert_eq!((ids(&whole), whole.older), ((1..=8).collect(), None));
+        assert_eq!(ids(&joined(None, page("c_1", 4..=8, Some(4)))), [4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn earlier_entries_read_on_request_go_in_front_while_they_still_fit() {
+        let mut shown = page("c_1", 5..=8, Some(5));
+        assert!(with_earlier(&mut shown, 5, page("c_1", 3..=4, Some(3))));
+        assert_eq!((ids(&shown), shown.older), ((3..=8).collect(), Some(3)));
+        assert!(with_earlier(&mut shown, 3, page("c_1", 1..=2, None)));
+        assert_eq!((ids(&shown), shown.older), ((1..=8).collect(), None));
+
+        // An answer to a read since overtaken lands nowhere.
+        let mut shown = page("c_1", 5..=8, Some(5));
+        assert!(!with_earlier(&mut shown, 7, page("c_1", 3..=6, Some(3))));
+        assert!(!with_earlier(&mut shown, 5, page("c_2", 3..=4, None)));
+        assert_eq!((ids(&shown), shown.older), ((5..=8).collect(), Some(5)));
     }
 
     #[test]

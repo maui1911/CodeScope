@@ -1831,3 +1831,40 @@ async fn the_owner_reads_a_bots_memory_accepts_what_waits_and_reverts_a_commit()
     let facts = view["files"][0]["facts"].as_array().unwrap().len();
     assert_eq!(facts, 1, "the accepted fact is reverted: {view}");
 }
+
+#[tokio::test]
+async fn a_case_reads_its_newest_entries_and_older_pages_on_request() {
+    let api = Api::new();
+    let token = api.token("read,chat").await;
+    let (case, _) = api.chat(&token, "first").await;
+    for n in 0..4 {
+        let path = format!("/v1/cases/{case}/messages");
+        let (status, _) = api.post(&path, &token, json!({ "text": format!("more {n}") })).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let ids = |detail: &Value| -> Vec<i64> {
+        detail["timeline"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect()
+    };
+    let (status, whole) = api.get(&format!("/v1/cases/{case}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    let all = ids(&whole);
+    assert!(all.len() >= 5, "{all:?}");
+    assert_eq!(whole.get("older"), None, "the default page holds all of a short case");
+
+    let (_, newest) = api.get(&format!("/v1/cases/{case}?limit=2"), &token).await;
+    assert_eq!(ids(&newest), all[all.len() - 2..], "the newest, oldest first");
+    let older = newest["older"].as_i64().unwrap();
+    assert_eq!(older, all[all.len() - 2]);
+    assert_eq!(newest["title"], whole["title"], "the case comes with every page");
+
+    let path = format!("/v1/cases/{case}?limit=2&before={older}");
+    let (_, page) = api.get(&path, &token).await;
+    assert_eq!(ids(&page), all[all.len() - 4..all.len() - 2]);
+    let path = format!("/v1/cases/{case}?limit=500&before={}", all[1]);
+    let (_, first) = api.get(&path, &token).await;
+    assert_eq!(ids(&first), all[..1]);
+    assert_eq!(first.get("older"), None, "nothing before the first");
+
+    let (status, _) = api.get(&format!("/v1/cases/{case}?before=x"), &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
