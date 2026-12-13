@@ -1204,7 +1204,7 @@ Phase 1 is built as a stack of pull requests, each on the one before:
    host's ask, and the `claude-api` fallback.
 9. Schedules with precheck and grace, and Herald (#645).
 10. `attach`, and *Open in terminal* in CodeScope (#647).
-11. The *Done when* run, as Phase 0's (#648).
+11. The *Done when* run, as Phase 0's (#651).
 
 ### Phase 2 — Front desk
 
