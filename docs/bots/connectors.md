@@ -352,19 +352,23 @@ How a draft is made:
   with line breaks and tabs and no other control character. Only the
   host's own actions take free text, and never as a word of a command.
 - **It answers the case's newest mail from outside**: the newest
-  `mail.received` on the case not sent from the mailbox's own address.
+  `mail.received` on the case whose `From` is not the mailbox's own
+  address.
   The reply goes to that mail's `Reply-To`, else its `From`, from the
   mailbox's `address`, with `Re: ` before the subject once, and
   `In-Reply-To` and `References` set so it joins the thread. `lettre`
   builds the message, so a subject a customer wrote cannot add a header.
   The owner sees the address it goes to before anything is sent.
 - **The host keeps the draft**, one per case: each `mail.draft` is its
-  next version and replaces the one before.
+  next version and replaces the one before. A run the host retries after
+  a restart finishes the version it saved, to the same mail, whatever
+  came in since.
 - **The copy** goes to the folder the server marks `\Drafts`, flagged
   `\Draft` and `\Seen`, with the Message-ID
   `cs-draft-c<case>-v<version>@<domain of address>`. The host then takes
-  the copies of earlier versions out of that folder, found by their
-  Message-ID. Without UIDPLUS it only marks them `\Deleted`, as an
+  the copies of earlier versions out of that folder. A search finds
+  candidates, and the host reads each one's whole Message-ID: only one it
+  made for an earlier version of this case's draft goes. Without UIDPLUS it only marks them `\Deleted`, as an
   `EXPUNGE` would take every message marked so, the owner's too. A
   copy that fails leaves the draft saved: the run says so and the bot
   hears it.
