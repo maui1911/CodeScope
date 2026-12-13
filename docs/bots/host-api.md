@@ -344,6 +344,7 @@ the database file (0600).
 | `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
 | `actions` | intent, then result; idempotency key | intent insert, result update once |
 | `outbox` | messages and idempotent actions owed to connectors, until acknowledged | insert, mark sent |
+| `drafts` | each case's mail draft: whom it answers, its text, its version, and how its copy in the mailbox's Drafts folder fared | upsert per version, then the copy's outcome |
 | `cursors` | each pull connector's last acknowledged position; a push connector keeps no cursor, as its reconcile compares the service with the events the host stored | update |
 | `schedules` | next due time, last run, missed-run state per watch | update |
 | `bot_state` | paused or running, since when | update |

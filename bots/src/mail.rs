@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 pub const TEXT_MAX: usize = 64 * 1024;
 /// The longest Message-ID kept as a thread's name.
 const ID_MAX: usize = 200;
+/// The most of a thread's Message-IDs a mail keeps, its first ones.
+const REFERENCES_MAX: usize = 20;
 
 /// One mail as the host reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,11 @@ pub struct Mail {
     pub thread: String,
     /// The From address, in lowercase.
     pub from: Option<String>,
+    /// The Reply-To address, in lowercase, when it names one: where a reply goes.
+    pub reply_to: Option<String>,
+    /// The thread's Message-IDs up to this mail, from `References`, else `In-Reply-To`; usable
+    /// ids only.
+    pub references: Vec<String>,
     pub subject: String,
     /// Its text: the plain part, or the HTML part as text.
     pub text: String,
@@ -78,12 +85,28 @@ pub fn parse(raw: &[u8], authserv_id: &str) -> Option<Mail> {
     let auth = authentication(results, authserv_id, domain);
     let message_id = message.message_id().and_then(id);
     let thread = thread_of(&message, message_id.as_deref(), raw);
+    let ids = |value: &mail_parser::HeaderValue<'_>| -> Vec<String> {
+        let list = value.as_text_list().unwrap_or_default();
+        list.iter().filter_map(|text| id(text)).collect()
+    };
+    let mut references = ids(message.references());
+    if references.is_empty() {
+        references = ids(message.in_reply_to());
+    }
+    references.truncate(REFERENCES_MAX);
+    let reply_to = message
+        .reply_to()
+        .and_then(|to| to.first())
+        .and_then(|address| address.address())
+        .map(str::to_ascii_lowercase);
     let full = message.body_text(0).map(|text| text.into_owned()).unwrap_or_default();
     let (text, cut) = clip(full, TEXT_MAX);
     Some(Mail {
         message_id,
         thread,
         from,
+        reply_to,
+        references,
         subject: message.subject().unwrap_or_default().to_string(),
         text,
         cut,

@@ -255,3 +255,50 @@ fn a_playbook_is_a_yaml_file_inside_the_repository() {
         assert!(error.contains(says), "{playbook}: {error}");
     }
 }
+
+fn with_mailbox(catalog: Option<&str>) -> Result<BTreeMap<String, Action>> {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = r#"{ "support": { "type": "mail", "imap": { "host": "imap.example.com" },
+                     "user": "u", "password": { "secret": "p" },
+                     "address": "support@example.com", "authserv_id": "mx.example.com" } }"#;
+    fs::write(dir.path().join("connectors.json"), mailbox).unwrap();
+    if let Some(catalog) = catalog {
+        fs::write(dir.path().join("actions.json"), catalog).unwrap();
+    }
+    let connectors = crate::connectors::load(dir.path()).unwrap();
+    load(dir.path(), &connectors)
+}
+
+#[test]
+fn a_mailbox_brings_its_draft_action_which_actions_json_cannot_redeclare() {
+    assert!(!catalog().contains_key(MAIL_DRAFT), "no mailbox, no mail.draft");
+    let actions = with_mailbox(None).unwrap();
+    let draft = &actions[MAIL_DRAFT];
+    assert_eq!(draft.runner.kind(), "mail");
+    assert_eq!((draft.effect, draft.default), (Effect::Change, Policy::Auto));
+    assert!(draft.auto_when_tainted && draft.idempotent);
+    assert!(draft.summary().contains("text free text"), "{}", draft.summary());
+    // A customer's case is tainted, and a draft still saves by itself: nothing leaves.
+    let resolved = draft.resolve(&json!({ "text": "Dear Ann,\n\nIt is fixed.\n" })).unwrap();
+    assert!(resolved.argv.is_empty() && resolved.host.is_none());
+    let decided = decide(&bot(&[MAIL_DRAFT]), draft, &resolved, true);
+    assert_eq!(decided.policy, Policy::Auto);
+
+    let redeclared = r#"[ { "id": "mail.draft",
+        "runner": { "kind": "ssh-exec", "host": "desk-1", "argv": ["note"] },
+        "effect": "change", "policy": { "default": "auto" } } ]"#;
+    let error = format!("{:#}", with_mailbox(Some(redeclared)).unwrap_err());
+    assert!(error.contains("the mail connector's own"), "{error}");
+}
+
+#[test]
+fn free_text_takes_lines_but_no_other_control_and_no_more_than_its_limit() {
+    let actions = with_mailbox(None).unwrap();
+    let draft = &actions[MAIL_DRAFT];
+    let text = |value: &str| draft.resolve(&json!({ "text": value }));
+    assert!(text("- a line starting with a dash\r\n\ttabbed").is_ok());
+    assert!(text("bell \u{7}").unwrap_err().contains("control character"));
+    assert!(text(" \n ").unwrap_err().contains("is empty"));
+    assert!(text(&"a".repeat(TEXT_MAX)).is_ok());
+    assert!(text(&"a".repeat(TEXT_MAX + 1)).unwrap_err().contains("longer than 32 KiB"));
+}

@@ -310,12 +310,15 @@ pub struct Hands {
     pub ssh: crate::runs::Ssh,
     /// `ansible`.
     pub ansible: Ansible,
+    /// `mail`, the mail connector's own actions.
+    pub mail: crate::drafts::MailHands,
 }
 
 impl Runner for Hands {
     fn run(&self, started: Started) -> Pin<Box<dyn Future<Output = Ran> + Send>> {
         match started.runner.as_str() {
             "ansible" => self.ansible.run(started),
+            "mail" => self.mail.run(started),
             _ => self.ssh.run(started),
         }
     }

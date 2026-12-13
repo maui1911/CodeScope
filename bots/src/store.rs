@@ -293,6 +293,17 @@ CREATE TABLE cursors (
     cursor     TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE drafts (
+    case_id      INTEGER PRIMARY KEY REFERENCES cases (id),
+    connector    TEXT NOT NULL,
+    version      INTEGER NOT NULL,
+    message_id   TEXT NOT NULL,
+    reply        TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    mirrored_at  INTEGER,
+    mirror_error TEXT
+);
 "#,
 ];
 

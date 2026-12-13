@@ -17,6 +17,10 @@ use crate::time::{Millis, parse_duration};
 const ID_MAX: usize = 64;
 const DESCRIPTION_MAX: usize = 300;
 const VALUE_MAX: usize = 256;
+/// The longest free text an input takes, in bytes: a reply, never a command.
+pub const TEXT_MAX: usize = 32 * 1024;
+/// The mail connector's own action: a reply saved as the case's draft.
+pub const MAIL_DRAFT: &str = "mail.draft";
 const VERIFY_READINGS_MAX: u32 = 20;
 
 /// How far an action reaches, from least to most.
@@ -68,13 +72,25 @@ pub enum Input {
     Unit,
     /// One of these words, exactly.
     OneOf(Vec<String>),
+    /// Free text of several lines, such as a reply. Only the host's own actions take it, and
+    /// never as a word of a command.
+    Text,
 }
 
 impl Input {
     /// Checks `value` against the input's type; `Err` says why it does not fit.
     fn check(&self, value: &str, hosts: &[String]) -> std::result::Result<(), String> {
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return Err("is empty".into());
+        }
+        if *self == Input::Text {
+            if value.len() > TEXT_MAX {
+                return Err(format!("is longer than {} KiB", TEXT_MAX / 1024));
+            }
+            if value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                return Err("holds a control character other than a line break or a tab".into());
+            }
+            return Ok(());
         }
         if value.starts_with('-') {
             return Err("starts with '-', so it would be read as a flag".into());
@@ -98,6 +114,8 @@ impl Input {
             }
             Input::Container => Slot::Container.check(value, &none),
             Input::Unit => Slot::Unit.check(value, &none),
+            // Checked above, before the rules for a word of a command.
+            Input::Text => Ok(()),
             Input::OneOf(words) => {
                 if words.iter().any(|word| word == value) {
                     Ok(())
@@ -140,6 +158,18 @@ pub enum Runner {
         /// Whether a check-mode run comes first, its diff on the proposal.
         check_first: bool,
     },
+    /// The host's own mail connector, on the mailbox the case's thread came in on.
+    Mail {
+        /// What it does there.
+        op: MailOp,
+    },
+}
+
+/// What the mail runner does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailOp {
+    /// Saves a reply to the thread as the case's draft, with a copy in the Drafts folder.
+    Draft,
 }
 
 impl Runner {
@@ -148,6 +178,7 @@ impl Runner {
         match self {
             Runner::SshExec { .. } => "ssh-exec",
             Runner::Ansible { .. } => "ansible",
+            Runner::Mail { .. } => "mail",
         }
     }
 }
@@ -269,6 +300,7 @@ impl Action {
                 argv.extend(args.iter().map(fill));
                 (None, argv)
             }
+            Runner::Mail { .. } => (None, Vec::new()),
         };
         Ok(Resolved {
             action: self.id.clone(),
@@ -295,8 +327,12 @@ impl Action {
             line.push_str(&format!("; host one of {}", self.hosts.join(", ")));
         }
         for (name, kind) in &self.input {
-            if let Input::OneOf(words) = kind {
-                line.push_str(&format!("; {name} one of {}", words.join(", ")));
+            match kind {
+                Input::OneOf(words) => {
+                    line.push_str(&format!("; {name} one of {}", words.join(", ")));
+                }
+                Input::Text => line.push_str(&format!("; {name} free text")),
+                _ => {}
             }
         }
         line.push_str(&format!("; policy {}", self.default.name()));
@@ -444,20 +480,54 @@ pub fn load(
     root: &Path,
     connectors: &BTreeMap<String, Connector>,
 ) -> Result<BTreeMap<String, Action>> {
-    if !root.join("actions.json").exists() {
-        return Ok(BTreeMap::new());
-    }
-    let raw: Vec<RawAction> = crate::config::read_json(root, "actions.json")?;
-    let mut actions = BTreeMap::new();
-    for action in raw {
-        let at = format!("actions.json: action {:?}", reads::clip(&action.id, ID_MAX));
-        let id = action.id.clone();
-        let action = check(action, connectors).map_err(|why| anyhow::anyhow!("{at}: {why}"))?;
-        if actions.insert(id, action).is_some() {
-            bail!("{at} appears twice");
+    let mut actions: BTreeMap<String, Action> = BTreeMap::new();
+    let builtin = builtin(connectors);
+    if root.join("actions.json").exists() {
+        let raw: Vec<RawAction> = crate::config::read_json(root, "actions.json")?;
+        for action in raw {
+            if builtin.iter().any(|own| own.id == action.id) {
+                bail!(
+                    "actions.json: action {:?} is the mail connector's own; a bot lists it in \
+                     bot.json without declaring it",
+                    action.id
+                );
+            }
+            let at = format!("actions.json: action {:?}", reads::clip(&action.id, ID_MAX));
+            let id = action.id.clone();
+            let action = check(action, connectors).map_err(|why| anyhow::anyhow!("{at}: {why}"))?;
+            if actions.insert(id, action).is_some() {
+                bail!("{at} appears twice");
+            }
         }
     }
+    for action in builtin {
+        actions.insert(action.id.clone(), action);
+    }
     Ok(actions)
+}
+
+/// The actions the host's own connectors bring: `mail.draft` when `connectors.json` has a
+/// mailbox.
+pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
+    if !connectors.values().any(|c| matches!(c, Connector::Mail(_))) {
+        return Vec::new();
+    }
+    vec![Action {
+        id: MAIL_DRAFT.to_string(),
+        description: "Saves text as the reply to the case's mail thread: the case's draft, \
+                      replacing the one before, with a copy in the mailbox's Drafts folder. \
+                      Nothing is sent."
+            .to_string(),
+        runner: Runner::Mail { op: MailOp::Draft },
+        input: BTreeMap::from([("text".to_string(), Input::Text)]),
+        hosts: Vec::new(),
+        effect: Effect::Change,
+        default: Policy::Auto,
+        rules: Vec::new(),
+        verify: None,
+        idempotent: true,
+        auto_when_tainted: true,
+    }]
 }
 
 fn is_action_id(id: &str) -> bool {
@@ -619,6 +689,7 @@ fn check(
             std::iter::once(host).chain(argv).filter_map(input_of).collect()
         }
         Runner::Ansible { args, .. } => args.iter().filter_map(input_of).collect(),
+        Runner::Mail { .. } => Vec::new(),
     };
     if let Some(unused) = input.keys().find(|name| !used.contains(name)) {
         return Err(format!("input {unused} is never used by the runner"));

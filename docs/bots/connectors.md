@@ -315,6 +315,8 @@ subjects (`support:thread/<root Message-ID>`):
   certificate against the web's roots. `"tls": false` is refused unless
   the host is `localhost`, `127.0.0.1` or `::1`, for a lab's server.
 - `folder` is `INBOX` unless it names another.
+- `address` is the address a reply goes out from. Without it the
+  mailbox only reads: `mail.draft` refuses to draft for it.
 - The password, or an app password, comes from the secret store. OAuth
   for Gmail and Microsoft 365 follows in a later part.
 - A mailbox has no hook: a post to `/hooks/support` is a 404.
@@ -340,6 +342,32 @@ How the intake reads:
   after 5 seconds, doubling to 5 minutes.
 - **A change** to the mailbox in `connectors.json` restarts its intake
   within 10 seconds, and a removed mailbox's intake stops.
+
+How a draft is made:
+
+- **`mail.draft` comes with the mailbox.** When `connectors.json` has a
+  mailbox, the catalog has `mail.draft`; `actions.json` cannot declare
+  an action of that name. A bot that may draft lists `"mail.draft"` in
+  its `bot.json`. Its one input is `text`, free text of up to 32 KiB
+  with line breaks and tabs and no other control character. Only the
+  host's own actions take free text, and never as a word of a command.
+- **It answers the case's newest mail from outside**: the newest
+  `mail.received` on the case not sent from the mailbox's own address.
+  The reply goes to that mail's `Reply-To`, else its `From`, from the
+  mailbox's `address`, with `Re: ` before the subject once, and
+  `In-Reply-To` and `References` set so it joins the thread. `lettre`
+  builds the message, so a subject a customer wrote cannot add a header.
+  The owner sees the address it goes to before anything is sent.
+- **The host keeps the draft**, one per case: each `mail.draft` is its
+  next version and replaces the one before.
+- **The copy** goes to the folder the server marks `\Drafts`, flagged
+  `\Draft` and `\Seen`, with the Message-ID
+  `cs-draft-c<case>-v<version>@<domain of address>`. The host then takes
+  the copies of earlier versions out of that folder, found by their
+  Message-ID. Without UIDPLUS it only marks them `\Deleted`, as an
+  `EXPUNGE` would take every message marked so, the owner's too. A
+  copy that fails leaves the draft saved: the run says so and the bot
+  hears it.
 
 ## 8. Tickets
 

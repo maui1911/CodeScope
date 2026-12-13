@@ -24,6 +24,7 @@ pub mod db;
 pub mod devices;
 pub mod docker;
 pub mod door;
+pub mod drafts;
 pub mod evidence;
 pub mod egress;
 pub mod gateway;

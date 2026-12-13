@@ -775,11 +775,15 @@ fn act(
         action.idempotent,
         now,
     )?;
-    Ok(ToolResult::done(format!(
-        "Queued as {}: {}. The host runs it after this call; its result comes to you as an event \
-         on this case. Do not run it again for the same reason.",
-        crate::runs::run_ref(run),
+    let what = if resolved.argv.is_empty() {
+        resolved.action.clone()
+    } else {
         resolved.argv.join(" ")
+    };
+    Ok(ToolResult::done(format!(
+        "Queued as {}: {what}. The host runs it after this call; its result comes to you as an \
+         event on this case. Do not run it again for the same reason.",
+        crate::runs::run_ref(run),
     )))
 }
 
