@@ -992,13 +992,25 @@ fn plan_lines(usage: &Usage, now: f64) -> Vec<(String, Tone)> {
     .into_iter()
     .flatten()
     .collect();
-    if usage.fresh && !windows.is_empty() {
+    let read = usage.fresh && !windows.is_empty();
+    if read {
         let fullest = windows.iter().map(|(_, percent)| *percent).fold(0.0, f64::max);
         let tone = if fullest >= 85.0 { Tone::Warn } else { Tone::Plain };
         let text: Vec<&str> = windows.iter().map(|(text, _)| text.as_str()).collect();
         lines.push((text.join(" · "), tone));
-    } else {
-        let why = usage.unread.as_deref().map_or_else(String::new, |why| format!(" ({why})"));
+    }
+    // A window the reading lacks holds background work as no reading does.
+    let missing = match (&usage.five_hour, &usage.seven_day) {
+        _ if !read => Some("No plan reading"),
+        (None, _) => Some("No reading of the 5-hour window"),
+        (_, None) => Some("No reading of the week"),
+        _ => None,
+    };
+    if let Some(missing) = missing {
+        let why = match usage.unread.as_deref() {
+            Some(why) if !read => format!(" ({why})"),
+            _ => String::new(),
+        };
         let warned = usage.warned_until.as_deref().and_then(|at| secs_until(at, now));
         let (said, tone) = match (usage.background_without_reading, warned) {
             (false, _) => ("background work waits".to_string(), Tone::Warn),
@@ -1011,7 +1023,7 @@ fn plan_lines(usage: &Usage, now: f64) -> Vec<(String, Tone)> {
                 Tone::Warn,
             ),
         };
-        lines.push((format!("No plan reading{why}: {said}."), tone));
+        lines.push((format!("{missing}{why}: {said}."), tone));
     }
     let shares: Vec<String> = usage
         .bots
@@ -1218,6 +1230,15 @@ mod tests {
             "No plan reading: background work waits 2 h, a wake heard the plan is near a limit."
         );
         assert_eq!(lines[0].1, Tone::Warn);
+        allowed.fresh = true;
+        allowed.five_hour = Some(UsageWindow { percent: 10.0, resets_at: None });
+        let lines = plan_lines(&allowed, now);
+        assert_eq!(lines[0].0, "5-hour 10 %");
+        assert_eq!(
+            lines[1].0,
+            "No reading of the week: background work waits 2 h, a wake heard the plan is near a \
+             limit."
+        );
     }
 
     #[test]

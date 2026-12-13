@@ -138,6 +138,7 @@ and 90 %, urgent work always. Under the connectors, *PLAN* shows what the host k
 |---|---|
 | *5-hour 42 %, resets in 2 h · week 63 %, resets in 3 d* | The last reading, at most 15 minutes old. Orange from 85 % on. |
 | *No plan reading (…): background work waits.* | The host can't read the plan, and says why if it knows. Normal and urgent work still run. A host on a token from `claude setup-token` never has a reading: set `"background_without_reading": true` in `host.json` to let background work run anyway. |
+| *No reading of the week: …* | The reading lacks one window; background work treats that window as unread, the same way. |
 | *No plan reading: background work runs on its bots' budgets.* | `host.json` lets background work run without a reading. Each bot's `wakes_per_hour` still applies. |
 | *No plan reading: background work waits 2 h, a wake heard the plan is near a limit.* | A wake heard from the plan that a window is nearly used up. Background work waits until that window resets. |
 | *Plan limit: wakes on the subscription wait until it resets in 2 h.* | A wake hit the plan's limit. Every wake on the subscription waits, urgent ones too. |
