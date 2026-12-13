@@ -456,6 +456,21 @@ pub(crate) fn lines(
                 let tone = if stops { Tone::Bad } else { Tone::Quiet };
                 note(format!("{bot} {}", text(data, "text")), tone)
             }
+            "tidy" => {
+                let bot = bot_name(text(data, "bot"));
+                match text(data, "outcome") {
+                    "done" => {
+                        let commits = data["commits"].as_array().map_or(0, Vec::len);
+                        let what = if commits == 1 { "file" } else { "files" };
+                        note(format!("{bot} tidied its memory: {commits} {what}"), Tone::Good)
+                    }
+                    "nothing" => note(format!("{bot}'s memory needed no tidying"), Tone::Quiet),
+                    _ => note(
+                        format!("{bot}'s tidy-up was refused: {}", text(data, "why")),
+                        Tone::Bad,
+                    ),
+                }
+            }
             other => note(other.to_string(), Tone::Quiet),
         };
         entries.push(Entry { at: entry.at.clone(), line });
@@ -1164,6 +1179,11 @@ mod tests {
                          72 %" })),
             entry(9, "wake", json!({ "wake": "w_3", "bot": "sentinel",
                 "outcome": "waits: a plan limit: You've hit your limit", "retrying": true })),
+            entry(10, "tidy", json!({ "bot": "sentinel", "outcome": "done",
+                "commits": ["a1", "b2"] })),
+            entry(11, "tidy", json!({ "bot": "sentinel", "outcome": "nothing" })),
+            entry(12, "tidy", json!({ "bot": "sentinel", "outcome": "refused",
+                "why": "a merge takes two facts or more" })),
         ]);
         assert_eq!(
             read,
@@ -1183,6 +1203,12 @@ mod tests {
                 note(
                     "Sentinel's wake stopped at a plan limit: You've hit your limit · it waits \
                      for the plan",
+                    Tone::Bad,
+                ),
+                note("Sentinel tidied its memory: 2 files", Tone::Good),
+                note("Sentinel's memory needed no tidying", Tone::Quiet),
+                note(
+                    "Sentinel's tidy-up was refused: a merge takes two facts or more",
                     Tone::Bad,
                 ),
             ]

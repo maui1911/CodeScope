@@ -921,8 +921,14 @@ Orca's mechanics, with the lab's suspicion:
   the host checks them against hard limits (a fifth of the facts dropped
   at most, owner lines untouched, a merged fact checked as a remembered
   one) and commits them; a retired fact moves to `memory/archive.md`.
-  The limits and the commit are built; the nightly start, a wake
-  without tools on the schedules of part 9, follows in its own change.
+  As built: at `host.json`'s `tidy` (03:30 UTC when absent), a bot
+  whose memory changed since its last tidy-up and holds ten facts or
+  more gets a background wake on its *Memory tidy-up* case. That wake
+  starts a fresh session with no MCP server and no tool at all
+  (`--tools ""`), reads its memory files, each fact marked as the
+  owner's or a case's, and answers with the plan as JSON; the host
+  holds it to the limits, commits it, and resolves the case with what
+  it came to.
 
 ### 5.8 Handing off
 
