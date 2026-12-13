@@ -178,6 +178,13 @@ pub fn of_ask(conn: &Connection, ask: i64) -> Result<Option<Value>> {
     Ok(Some(view))
 }
 
+/// The body of proposal `id`, as it was approved.
+pub fn body(conn: &Connection, id: i64) -> Result<Value> {
+    let body: String =
+        conn.query_row("SELECT body FROM proposals WHERE id = ?1", [id], |row| row.get(0))?;
+    Ok(serde_json::from_str(&body)?)
+}
+
 /// Records the approval of `proposal`, whose hash the answer named, through `via` on `channel`.
 pub fn approve(
     conn: &Connection,
@@ -193,6 +200,20 @@ pub fn approve(
     conn.execute(
         "INSERT INTO approvals (proposal_id, hash, channel, via, at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![proposal.id, proposal.hash, channel, via, now],
+    )?;
+    let case: i64 = conn.query_row(
+        "SELECT asks.case_id FROM proposals JOIN asks ON asks.id = proposals.ask_id
+         WHERE proposals.id = ?1",
+        [proposal.id],
+        |row| row.get(0),
+    )?;
+    crate::cases::timeline(
+        conn,
+        case,
+        "approval",
+        json!({ "proposal": proposal_ref(proposal.id), "hash": proposal.hash,
+                "channel": channel, "via": via }),
+        now,
     )?;
     store::log(
         conn,

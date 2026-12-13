@@ -781,6 +781,7 @@ async fn answer(
     allow(&device, Scope::Chat)?;
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
+    let repo = state.repo();
     let answer = match (request.option, request.text) {
         (Some(key), None) => Answer::Option(key),
         (None, Some(words)) => Answer::Text(message_text(&words)?),
@@ -828,7 +829,28 @@ async fn answer(
                         return Ok(Answering::Expired(name));
                     }
                     proposals::approve(tx, &proposal, "codescope", &via, now)?;
-                    let note = json!({ "approved": name });
+                    let body = proposals::body(tx, proposal.id)?;
+                    let action = body["action"].as_str().and_then(|id| repo.actions.get(id));
+                    let (runner, idempotent) =
+                        action.map_or(("unknown", false), |a| (a.runner.kind(), a.idempotent));
+                    let (case, bot): (i64, String) = tx.query_row(
+                        "SELECT cases.id, cases.bot FROM asks JOIN cases ON cases.id = asks.case_id
+                         WHERE asks.id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let run = crate::runs::queue(
+                        tx,
+                        case,
+                        &bot,
+                        None,
+                        Some(proposal.id),
+                        &body,
+                        runner,
+                        idempotent,
+                        now,
+                    )?;
+                    let note = json!({ "approved": name, "run": crate::runs::run_ref(run) });
                     cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
                     return Ok(Answering::Done);
                 }

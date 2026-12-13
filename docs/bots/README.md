@@ -713,7 +713,8 @@ and how it runs. The effect says how far it reaches:
 - **Runners**: `ssh-exec` sends the action's ID and its typed input to a
   forced-command wrapper on the server (`bot-actor`,
   [security.md §5](security.md#5-the-sandbox)), which builds the argv
-  from its own copy of the template and runs it without a shell;
+  from its own copy of the template and runs it without a shell, only
+  when it is the argv the host expects, the one approved or allowed;
   `ansible` (check mode first, with its diff attached to the ask; on
   approval the same invocation without `--check`); `http`; and a
   connector's own actions (save a draft, post a ticket note, send a

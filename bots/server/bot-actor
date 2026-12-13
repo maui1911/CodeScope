@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""bot-actor: the forced command of a server's bot-actor account.
+
+The host runs an `ssh-exec` action by sending its id as the command, in
+SSH_ORIGINAL_COMMAND, and on stdin one JSON object: `input`, the action's
+input, and `argv`, the command the host expects, the one the owner approved or
+the policy allowed. This wrapper finds the action in its own copy of the bots
+repo's actions.json, checks every input against the action's types as the
+host does (bots/src/actions.rs), builds the argv from its own template, and
+runs it with execve, no shell, only when it is the argv the host expects. It
+refuses everything else. What runs is what this file's copy of the catalog
+says, so a host that is lied to cannot make a server run more than the owner
+put there, and a catalog that differs from the host's runs nothing rather
+than something nobody approved. See docs/bots/security.md §5.
+
+In ~bot-actor/.ssh/authorized_keys, with the host's actor key:
+
+    restrict,command="/usr/local/bin/bot-actor" ssh-ed25519 AAAA... bot-actor
+
+The catalog is read from /etc/bot-actor/actions.json, or from the path given
+as the one argument (the forced command's, never the client's).
+"""
+
+import json
+import os
+import re
+import sys
+
+ACTIONS = "/etc/bot-actor/actions.json"
+INPUT_MAX = 64 * 1024
+VALUE_MAX = 256
+
+ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
+INPUT_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+SLOT = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}")
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+PLAIN = re.compile(r"[A-Za-z0-9._/:=@%+,-]+")
+
+
+def refuse(why):
+    print(f"bot-actor: refused: {why}", file=sys.stderr)
+    sys.exit(126)
+
+
+def is_host_name(value):
+    return len(value) <= 253 and all(LABEL.fullmatch(label) for label in value.split("."))
+
+
+def glob(pattern, text):
+    """`*` any run of characters, `?` one, as the host matches a label (bots/src/reads.rs)."""
+    regex = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
+    return re.fullmatch(regex, text) is not None
+
+
+def host_matches(pattern, host):
+    patterns, labels = pattern.split("."), host.split(".")
+    return len(patterns) == len(labels) and all(map(glob, patterns, labels))
+
+
+def check(name, kind, value, hosts):
+    """Why `value` does not fit input `name` of type `kind`, or None when it does."""
+    if not isinstance(value, str) or not value:
+        return f"input {name} is not a string with text in it"
+    if value.startswith("-"):
+        return f"input {name} starts with '-', so it would be read as a flag"
+    if len(value) > VALUE_MAX or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return f"input {name} is too long or holds a control character"
+    if kind == "host":
+        if not is_host_name(value):
+            return f"input {name} is not a host name in lower case"
+        if not any(host_matches(pattern, value) for pattern in hosts):
+            return f"input {name} is not a host the action's hosts name"
+    elif kind == "container":
+        if len(value) > 128 or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", value):
+            return f"input {name} is not a container name"
+    elif kind == "unit":
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._:-]*", value):
+            return f"input {name} is not a unit name"
+    elif isinstance(kind, dict) and list(kind) == ["one_of"] and isinstance(kind["one_of"], list):
+        if value not in kind["one_of"] or not PLAIN.fullmatch(value):
+            return f"input {name} is not one of the words the action takes"
+    else:
+        return f"input {name} has a type this wrapper does not know, so it runs nothing"
+    return None
+
+
+def find(path, wanted):
+    try:
+        with open(path, encoding="utf-8") as file:
+            actions = json.load(file)
+    except (OSError, ValueError) as error:
+        refuse(f"cannot read {path}: {error}")
+    if not isinstance(actions, list):
+        refuse(f"{path} is not a list of actions")
+    found = [a for a in actions if isinstance(a, dict) and a.get("id") == wanted]
+    if len(found) != 1:
+        refuse(f"{wanted!r} is not one action in {path}")
+    return found[0]
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) == 2 else ACTIONS
+    wanted = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if wanted is None or not ID.fullmatch(wanted):
+        refuse("the command is not an action's id; this account runs actions only")
+    action = find(path, wanted)
+    runner = action.get("runner")
+    if not isinstance(runner, dict) or runner.get("kind") != "ssh-exec":
+        refuse(f"{wanted} does not run over ssh-exec")
+    argv = runner.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(w, str) for w in argv):
+        refuse(f"{wanted} has no argv of words")
+    if SLOT.fullmatch(argv[0]):
+        refuse(f"{wanted} starts with an input; the program is always fixed")
+    kinds = action.get("input", {})
+    hosts = action.get("hosts", [])
+    if not isinstance(kinds, dict) or not isinstance(hosts, list):
+        refuse(f"{wanted} has no input object or hosts list")
+    raw = sys.stdin.buffer.read(INPUT_MAX + 1)
+    if len(raw) > INPUT_MAX:
+        refuse("the input is too long")
+    try:
+        sent = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        refuse("stdin is not one JSON object")
+    if not isinstance(sent, dict) or sorted(sent) != ["argv", "input"]:
+        refuse("stdin is not one JSON object of input and argv")
+    given, expected = sent["input"], sent["argv"]
+    if not isinstance(given, dict):
+        refuse("the input is not one JSON object")
+    if not isinstance(expected, list) or not all(isinstance(w, str) for w in expected):
+        refuse("the argv the host expects is not a list of words")
+    if sorted(given) != sorted(kinds):
+        refuse(f"{wanted} takes input {', '.join(sorted(kinds)) or 'none'}, and got other names")
+    for name, kind in kinds.items():
+        if not INPUT_NAME.fullmatch(name):
+            refuse(f"{wanted} has an input named {name!r}")
+        why = check(name, kind, given[name], hosts)
+        if why:
+            refuse(why)
+    words = []
+    for word in argv:
+        slot = SLOT.fullmatch(word)
+        if slot is None:
+            if "{" in word or "}" in word:
+                refuse(f"{wanted} has a word that is neither text nor one input")
+            words.append(word)
+        elif slot.group(1) in given:
+            words.append(given[slot.group(1)])
+        else:
+            refuse(f"{wanted} names an input it does not take")
+    if words != expected:
+        refuse(
+            f"{wanted} on this server is {' '.join(words)[:200]!r}, not the "
+            f"{' '.join(expected)[:200]!r} the host expects; the catalogs differ, so nothing ran"
+        )
+    try:
+        os.execvp(words[0], words)
+    except OSError as error:
+        refuse(f"{wanted}: cannot run {words[0]}: {error}")
+
+
+if __name__ == "__main__":
+    main()

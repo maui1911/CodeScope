@@ -27,8 +27,8 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 7] =
-    ["reply", "case_update", "ask", "propose", "withdraw", "remember", "forget"];
+pub const NAMES: [&str; 8] =
+    ["reply", "case_update", "ask", "propose", "act", "withdraw", "remember", "forget"];
 
 const REPLY_MAX: usize = 20_000;
 const TITLE_MAX: usize = 120;
@@ -201,6 +201,25 @@ pub fn catalog() -> Value {
             }
         },
         {
+            "name": "act",
+            "description": "Run an action from your actions whose policy lets you run it by \
+                yourself (auto) for this input. The host resolves the input, checks the policy, \
+                and runs the command after this call; its result comes to you as an event on \
+                this case, in this wake if it is still on or in the next. Anything the policy \
+                says ask for goes through propose; on a case with outside text, auto is ask \
+                unless the action says otherwise.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "The action's id." },
+                    "input": { "type": "object", "additionalProperties": { "type": "string" },
+                               "description": "Each of the action's inputs, by name." }
+                },
+                "required": ["action", "input"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "withdraw",
             "description": "Take back an open ask of yours on this case that events overtook, \
                 or the host's question whether this case is resolved, when it is not after all.",
@@ -284,6 +303,7 @@ pub fn run(
         "case_update" => case_update(conn, caller, arguments, now)?,
         "ask" => ask(conn, caller, arguments, now)?,
         "propose" => propose(conn, repo, caller, arguments, now)?,
+        "act" => act(conn, repo, caller, arguments, now)?,
         "withdraw" => withdraw(conn, caller, arguments, now)?,
         "remember" | "forget" => change_memory(conn, repo, caller, name, arguments, call, now)?,
         other => ToolResult::refused(format!(
@@ -584,6 +604,64 @@ fn propose(
         bots_commit: repo.commit.as_deref(),
     };
     open_bot_ask(conn, caller, ask, Some(proposed), now)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActArgs {
+    action: String,
+    input: Value,
+}
+
+fn act(
+    conn: &Connection,
+    repo: &Repo,
+    caller: Caller,
+    arguments: &Value,
+    now: Millis,
+) -> Result<ToolResult> {
+    let args: ActArgs = checked!(parse("act", arguments));
+    let Some(bot) = repo.bots.get(caller.bot) else {
+        return Ok(refusal(format!("The bots repo has no bot {}", caller.bot)));
+    };
+    let Some(action) = repo.actions.get(&args.action) else {
+        return Ok(refusal(format!(
+            "actions.json has no action {:?}",
+            clip(&args.action, 64)
+        )));
+    };
+    let resolved = checked!(action.resolve(&args.input).map_err(refusal));
+    let case = checked!(held_case(conn, caller, false)?);
+    let decision = actions::decide(&bot.config, action, &resolved, case.tainted);
+    match decision.policy {
+        Policy::Auto => {}
+        Policy::Ask => {
+            return Ok(refusal(format!(
+                "{}: propose it, and it runs when the owner approves",
+                decision.why
+            )));
+        }
+        Policy::Never => return Ok(refusal(format!("{}, so it never runs", decision.why))),
+    }
+    let mut body = serde_json::to_value(&resolved)?;
+    body["commits"] = json!({ "bots": repo.commit });
+    let run = crate::runs::queue(
+        conn,
+        caller.case,
+        caller.bot,
+        Some(caller.wake),
+        None,
+        &body,
+        action.runner.kind(),
+        action.idempotent,
+        now,
+    )?;
+    Ok(ToolResult::done(format!(
+        "Queued as {}: {}. The host runs it after this call; its result comes to you as an event \
+         on this case. Do not run it again for the same reason.",
+        crate::runs::run_ref(run),
+        resolved.argv.join(" ")
+    )))
 }
 
 fn open_bot_ask(
@@ -1516,7 +1594,7 @@ pub(crate) mod tests {
             .unwrap();
         let reason = refused(f.call("reply", json!({ "text": "hi" }), "toolu_1"));
         assert!(reason.contains("desk holds"), "{reason}");
-        let unknown = f.call("act", json!({}), "toolu_2");
+        let unknown = f.call("handoff", json!({}), "toolu_2");
         assert!(
             unknown.is_error && unknown.text.contains("no tool"),
             "{}",
@@ -1616,5 +1694,49 @@ pub(crate) mod tests {
         cases::withdraw_ask(f.store.conn(), ask, "sentinel", NOW).unwrap();
         let tainted = f.call("propose", proposing("api", "A"), "toolu_4");
         assert!(!tainted.is_error, "{}", tainted.text);
+    }
+
+    #[test]
+    fn act_queues_what_its_policy_lets_the_bot_run_and_refuses_the_rest() {
+        let mut f = Fixture::new();
+        let mut action = crate::proposals::tests::restart("change");
+        action.rules.push(crate::actions::Rule {
+            when: [("container".to_string(), vec!["api".to_string()])].into(),
+            policy: Policy::Auto,
+        });
+        f.repo.actions.insert(action.id.clone(), action);
+        f.repo.commit = Some(f.head());
+        let sentinel = f.repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["docker.restart".into()];
+        let acting = |container: &str| {
+            json!({ "action": "docker.restart",
+                    "input": { "host": "web-1", "container": container } })
+        };
+
+        let asks = f.call("act", acting("web"), "toolu_1");
+        assert!(asks.is_error && asks.text.contains("propose it"), "{}", asks.text);
+        let flag = f.call("act", acting("-x"), "toolu_2");
+        assert!(flag.is_error && flag.text.contains("read as a flag"), "{}", flag.text);
+
+        let queued = f.call("act", acting("api"), "toolu_3");
+        assert!(!queued.is_error, "{}", queued.text);
+        assert!(queued.text.contains("Queued as r_1: docker restart api"), "{}", queued.text);
+        let (body, runner, wake): (String, String, i64) = f
+            .store
+            .conn()
+            .query_row("SELECT body, runner, wake_id FROM runs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["argv"], json!(["docker", "restart", "api"]));
+        assert_eq!(body["commits"]["bots"], json!(f.head()));
+        assert_eq!((runner.as_str(), wake), ("ssh-exec", f.wake));
+
+        cases::taint(f.store.conn(), f.case, NOW).unwrap();
+        let tainted = f.call("act", acting("api"), "toolu_4");
+        assert!(tainted.is_error, "{}", tainted.text);
+        assert!(tainted.text.contains("outside text"), "{}", tainted.text);
+        assert_eq!(f.count("SELECT COUNT(*) FROM runs WHERE case_id = ?1"), 1);
     }
 }

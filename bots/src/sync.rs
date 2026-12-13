@@ -865,9 +865,11 @@ impl Syncing {
             Reloaded::Known => {}
             Reloaded::Accepted(repo) => {
                 let commit = repo.commit.clone().unwrap_or_default();
+                // The database first: a run starts only under the commit it records, so it must
+                // never lag the configuration the host serves.
+                state.db.write(move |tx| accept(tx, &commit, now)).await?;
                 state.accept(*repo);
                 self.refused = None;
-                state.db.write(move |tx| accept(tx, &commit, now)).await?;
             }
             Reloaded::Refused { commit, why } => {
                 self.refused = Some(commit.clone());

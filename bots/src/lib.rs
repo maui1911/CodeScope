@@ -37,6 +37,7 @@ pub mod proposals;
 pub mod reads;
 pub mod router;
 pub mod runner;
+pub mod runs;
 pub mod sandbox;
 pub mod serve;
 pub mod store;
