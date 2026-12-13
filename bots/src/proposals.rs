@@ -135,7 +135,7 @@ pub fn checked(
 }
 
 /// Marks proposal `id` as one that cannot be approved: its check run failed or did not run.
-pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<()> {
+pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<bool> {
     let failed = conn.execute(
         "UPDATE proposals SET status = 'check_failed' WHERE id = ?1 AND status = 'checking'",
         [id],
@@ -143,7 +143,7 @@ pub fn check_failed(conn: &Connection, id: i64, now: Millis) -> Result<()> {
     if failed == 1 {
         store::log(conn, now, "proposal.check_failed", json!({ "proposal": proposal_ref(id) }))?;
     }
-    Ok(())
+    Ok(failed == 1)
 }
 
 /// Where the newest proposal on option `option` of ask `ask` stands, when no one can approve it
