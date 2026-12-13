@@ -700,6 +700,9 @@ and how it runs. The effect says how far it reaches:
 - **`runner`**: `ssh-exec` with `host` and `argv`, or `ansible` with
   `repo`, `playbook`, `args` and `check_first` (default `true`). A word is
   plain text or exactly one `{input}`; the program is always plain text.
+  `repo` names one of `host.json`'s `repos` (`{ "infra": { "url":
+  "git@github.com:me/infra.git", "branch": "main" } }`), which the host
+  fetches with the key `repo-<name>-key` of its secret store.
 - **`policy`**: `default`, and `rules` tried in order, the first whose
   `when` matches every input it names winning; a value in `when` is one
   string or a list. An `irreversible` action has no `auto` anywhere.
@@ -716,7 +719,14 @@ and how it runs. The effect says how far it reaches:
   from its own copy of the template and runs it without a shell, only
   when it is the argv the host expects, the one approved or allowed;
   `ansible` (check mode first, with its diff attached to the ask; on
-  approval the same invocation without `--check`); `http`; and a
+  approval the same invocation without `--check`). A proposed `ansible`
+  action is on its ask as `checking` while a check run fetches the
+  branch, pins its commit and runs `ansible-playbook … --diff --check
+  --forks 1` in a tree of that commit; its output, secrets out, and the
+  digest of it go on the proposal, and only then does the proposal get
+  its hash and its hour, or `check_failed` and the bot hears why. An
+  `ansible` action that runs without an ask (`auto`) runs at the commit
+  it finds, with no check. `http`; and a
   connector's own actions (save a draft, post a ticket note, send a
   Telegram message).
 - **A check is not free.** Check mode runs with the deploy key before
@@ -724,7 +734,13 @@ and how it runs. The effect says how far it reaches:
   repository at a commit it pinned, refuses a playbook with a task
   marked `check_mode: false` (Ansible runs those for real even in check
   mode), and strips secret-shaped strings and every secret it holds from
-  the diff before it reaches a case.
+  the diff before it reaches a case. The refusal reads every YAML and
+  JSON file of the tree: any `check_mode` set to other than a plain true,
+  a template included, refuses the check, named by file and line. What
+  it cannot see still runs in check mode: lookups and plugins of the
+  repository run on the host, and roles or collections installed outside
+  it are not read. The repository is code the host runs, so only the
+  owner commits to it, and its deploy key only reads.
 - **Policies**: `auto`, `ask`, `never`, and narrower rules such as
   `auto` for one container name or for notes but not for public
   replies. **A bot uses only the actions its `bot.json` lists**; `act` and `propose` refuse the rest.
