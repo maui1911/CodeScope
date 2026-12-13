@@ -85,6 +85,11 @@ impl Input {
         let none = crate::config::BotReach::default();
         match self {
             Input::Host => {
+                // A host name alone: `web-1:db-1` or `web-*` would match `web-*` as text, and
+                // Ansible reads either as a pattern of several hosts.
+                if !reads::is_host_name(value) {
+                    return Err("is not a host name in lower case".into());
+                }
                 if hosts.iter().any(|pattern| reads::host_matches(pattern, value)) {
                     Ok(())
                 } else {
