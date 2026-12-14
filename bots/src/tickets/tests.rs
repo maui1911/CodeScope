@@ -136,6 +136,7 @@ async fn what_freescout_refuses_posts_nothing_and_a_server_error_leaves_a_reply_
     let reply = ran(&host, started(case, TICKET_REPLY, "", Some(&ticket))).await;
     assert!(reply.uncertain, "{reply:?}");
     let error = reply.error.unwrap();
+    assert!(error.starts_with("FreeScout at http://127.0.0.1:"), "{error}");
     assert!(error.contains("answers 500") && error.ends_with("after the request went out"));
     host.fake.with(|served| served.post_status = None);
     let again = ran(&host, started(case, TICKET_REPLY, "", Some(&ticket))).await;
@@ -170,8 +171,8 @@ async fn a_post_that_never_reaches_freescout_is_refused_and_says_where() {
     .unwrap();
     let posted = freescout::post(&unreachable, "k", 481, "note", "A note.").await;
     let Posted::Refused(why) = posted else { panic!("{posted:?}") };
-    assert!(why.starts_with("connecting to http://127.0.0.1:1/help/api/conversations/481/threads"),
-            "{why}");
+    let wanted = "connecting to FreeScout at http://127.0.0.1:1/help/api/conversations/481/threads";
+    assert!(why.starts_with(wanted), "{why}");
 }
 
 async fn woken(host: &Host, case: i64) -> i64 {
@@ -227,6 +228,9 @@ async fn a_proposed_reply_shows_where_it_goes_and_its_run_posts_what_was_approve
     });
     let said = tool(&host, case, wake, "propose", proposing).await;
     assert!(!said.contains("\"isError\":true"), "{said}");
+    let told = "with p_1 on option A: ticket.reply to ann@customer.example on #1017. Choosing it \
+                approves that reply's text and nothing else";
+    assert!(said.contains(told), "{said}");
     let body = host.rows("SELECT body FROM proposals").await;
     let body: Value = serde_json::from_str(&body[0]).unwrap();
     let ticket = json!({ "connector": "freescout", "conversation": 481, "number": 1017,

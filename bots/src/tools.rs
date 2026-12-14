@@ -1005,8 +1005,8 @@ fn open_bot_ask(
                 crate::runs::run_ref(check)
             )));
         }
-        let (what, approves) = match &proposed.mail {
-            Some(mail) => (
+        let (what, approves) = match (&proposed.mail, &proposed.ticket) {
+            (Some(mail), _) => (
                 format!(
                     "{}, draft {} to {}",
                     proposed.action.id,
@@ -1015,7 +1015,19 @@ fn open_bot_ask(
                 ),
                 "that message",
             ),
-            None => (proposed.resolved.argv.join(" "), "that command"),
+            (None, Some(ticket)) => {
+                let to = ticket["to"].as_str().map(|to| format!(" to {to}")).unwrap_or_default();
+                let on = match ticket["number"].as_u64() {
+                    Some(number) => format!("#{number}"),
+                    None => format!("conversation {}", ticket["conversation"]),
+                };
+                let posted = match ticket["kind"].as_str() {
+                    Some("reply") => "that reply's text",
+                    _ => "that note's text",
+                };
+                (format!("{}{to} on {on}", proposed.action.id), posted)
+            }
+            (None, None) => (proposed.resolved.argv.join(" "), "that command"),
         };
         return Ok(ToolResult::done(format!(
             "Asked the owner as {}, with {} on option {}: {what}. Choosing it approves {approves} \

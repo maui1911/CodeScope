@@ -514,8 +514,12 @@ fn api(freescout: &FreeScout, path: &str, query: &[(&str, String)]) -> Result<re
     Ok(reqwest::Url::parse_with_params(&url, query)?)
 }
 
+fn place(url: &reqwest::Url) -> String {
+    format!("FreeScout at {}{}", url.origin().ascii_serialization(), url.path())
+}
+
 fn refused(url: &reqwest::Url, status: reqwest::StatusCode) -> anyhow::Error {
-    let at = format!("{}{}", url.origin().ascii_serialization(), url.path());
+    let at = place(url);
     match status.as_u16() {
         404 => anyhow!("{at} answers 404: FreeScout's API & Webhooks module is off, or the url \
                         is wrong"),
@@ -553,7 +557,7 @@ async fn get(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .with_context(|| format!("reading {}", url.path()))?;
+        .with_context(|| format!("reading {}", place(&url)))?;
     if !response.status().is_success() {
         return Err(refused(&url, response.status()));
     }
@@ -597,7 +601,7 @@ pub async fn post(freescout: &FreeScout, key: &str, id: u64, kind: &str, text: &
         .body(body.to_string())
         .send()
         .await;
-    let at = format!("{}{}", url.origin().ascii_serialization(), url.path());
+    let at = place(&url);
     let response = match sent {
         Ok(response) => response,
         Err(error) if error.is_connect() => {
