@@ -23,6 +23,10 @@ pub const TEXT_MAX: usize = 32 * 1024;
 pub const MAIL_DRAFT: &str = "mail.draft";
 /// The mail connector's own action: the case's draft sent, once the owner approved its message.
 pub const MAIL_SEND: &str = "mail.send";
+/// FreeScout's own action: an internal note on the case's conversation.
+pub const TICKET_NOTE: &str = "ticket.note";
+/// FreeScout's own action: a reply on the case's conversation, which FreeScout mails out.
+pub const TICKET_REPLY: &str = "ticket.reply";
 const VERIFY_READINGS_MAX: u32 = 20;
 
 /// How far an action reaches, from least to most.
@@ -165,6 +169,11 @@ pub enum Runner {
         /// What it does there.
         op: MailOp,
     },
+    /// The host's own FreeScout connector, on the case's conversation.
+    FreeScout {
+        /// What it posts there.
+        op: TicketOp,
+    },
 }
 
 /// What the mail runner does.
@@ -176,6 +185,15 @@ pub enum MailOp {
     Send,
 }
 
+/// What `ticket.note` and `ticket.reply` post on the case's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketOp {
+    /// An internal note, which never leaves FreeScout.
+    Note,
+    /// A reply, which FreeScout mails to the customer.
+    Reply,
+}
+
 impl Runner {
     /// Its `kind` in `actions.json`.
     pub fn kind(&self) -> &'static str {
@@ -183,6 +201,7 @@ impl Runner {
             Runner::SshExec { .. } => "ssh-exec",
             Runner::Ansible { .. } => "ansible",
             Runner::Mail { .. } => "mail",
+            Runner::FreeScout { .. } => "freescout",
         }
     }
 }
@@ -304,7 +323,7 @@ impl Action {
                 argv.extend(args.iter().map(fill));
                 (None, argv)
             }
-            Runner::Mail { .. } => (None, Vec::new()),
+            Runner::Mail { .. } | Runner::FreeScout { .. } => (None, Vec::new()),
         };
         Ok(Resolved {
             action: self.id.clone(),
@@ -489,11 +508,12 @@ pub fn load(
     if root.join("actions.json").exists() {
         let raw: Vec<RawAction> = crate::config::read_json(root, "actions.json")?;
         for action in raw {
-            if builtin.iter().any(|own| own.id == action.id) {
+            if let Some(own) = builtin.iter().find(|own| own.id == action.id) {
                 bail!(
-                    "actions.json: action {:?} is the mail connector's own; a bot lists it in \
+                    "actions.json: action {:?} is the {} connector's own; a bot lists it in \
                      bot.json without declaring it",
-                    action.id
+                    action.id,
+                    own.runner.kind()
                 );
             }
             let at = format!("actions.json: action {:?}", reads::clip(&action.id, ID_MAX));
@@ -511,11 +531,54 @@ pub fn load(
 }
 
 /// The actions the host's own connectors bring: `mail.draft` and `mail.send` when
-/// `connectors.json` has a mailbox.
+/// `connectors.json` has a mailbox, `ticket.note` and `ticket.reply` when it has a FreeScout.
 pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
-    if !connectors.values().any(|c| matches!(c, Connector::Mail(_))) {
-        return Vec::new();
+    let mut actions = Vec::new();
+    if connectors.values().any(|c| matches!(c, Connector::Mail(_))) {
+        actions.extend(mail_actions());
     }
+    if connectors.values().any(|c| matches!(c, Connector::FreeScout(_))) {
+        actions.extend(ticket_actions());
+    }
+    actions
+}
+
+fn ticket_actions() -> [Action; 2] {
+    let text = || BTreeMap::from([("text".to_string(), Input::Text)]);
+    let note = Action {
+        id: TICKET_NOTE.to_string(),
+        description: "Adds text as an internal note to the case's FreeScout conversation, posted \
+                      as the host's own user. The customer never sees it."
+            .to_string(),
+        runner: Runner::FreeScout { op: TicketOp::Note },
+        input: text(),
+        hosts: Vec::new(),
+        effect: Effect::Change,
+        default: Policy::Auto,
+        rules: Vec::new(),
+        verify: None,
+        idempotent: true,
+        auto_when_tainted: true,
+    };
+    let reply = Action {
+        id: TICKET_REPLY.to_string(),
+        description: "Posts text as a reply on the case's FreeScout conversation, which FreeScout \
+                      mails to the customer, once the owner approved the text."
+            .to_string(),
+        runner: Runner::FreeScout { op: TicketOp::Reply },
+        input: text(),
+        hosts: Vec::new(),
+        effect: Effect::Outward,
+        default: Policy::Ask,
+        rules: Vec::new(),
+        verify: None,
+        idempotent: false,
+        auto_when_tainted: false,
+    };
+    [note, reply]
+}
+
+fn mail_actions() -> [Action; 2] {
     let draft = Action {
         id: MAIL_DRAFT.to_string(),
         description: "Saves text as the reply to the case's mail thread: the case's draft, \
@@ -548,7 +611,7 @@ pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
         idempotent: false,
         auto_when_tainted: false,
     };
-    vec![draft, send]
+    [draft, send]
 }
 
 fn is_action_id(id: &str) -> bool {
@@ -710,7 +773,7 @@ fn check(
             std::iter::once(host).chain(argv).filter_map(input_of).collect()
         }
         Runner::Ansible { args, .. } => args.iter().filter_map(input_of).collect(),
-        Runner::Mail { .. } => Vec::new(),
+        Runner::Mail { .. } | Runner::FreeScout { .. } => Vec::new(),
     };
     if let Some(unused) = input.keys().find(|name| !used.contains(name)) {
         return Err(format!("input {unused} is never used by the runner"));

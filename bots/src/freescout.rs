@@ -560,6 +560,107 @@ async fn get(
     answer_of(&url, response).await
 }
 
+/// Reads conversation `id` of `freescout` with its threads.
+pub async fn conversation(freescout: &FreeScout, key: &str, id: u64) -> Result<Value> {
+    let embed = [("embed", "threads".to_string())];
+    get(freescout, key, &format!("conversations/{id}"), &embed).await
+}
+
+/// What became of a thread the host posted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Posted {
+    /// FreeScout made it; its id, when the answer named one.
+    Thread(Option<u64>),
+    /// FreeScout refused it, or it never reached FreeScout: nothing was posted.
+    Refused(String),
+    /// The request went out and no answer said what became of it.
+    Unknown(String),
+}
+
+/// Posts `text` on conversation `id` as a thread of `kind` (`note` or `message`) by the host's
+/// user. The text is HTML-escaped, its blank lines paragraphs and its line breaks kept.
+pub async fn post(freescout: &FreeScout, key: &str, id: u64, kind: &str, text: &str) -> Posted {
+    let url = match api(freescout, &format!("conversations/{id}/threads"), &[]) {
+        Ok(url) => url,
+        Err(error) => return Posted::Refused(format!("{error:#}")),
+    };
+    let client = match client() {
+        Ok(client) => client,
+        Err(error) => return Posted::Refused(format!("{error:#}")),
+    };
+    let body = json!({ "type": kind, "text": html(text), "user": freescout.user });
+    let sent = client
+        .post(url.clone())
+        .header("X-FreeScout-API-Key", key)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send()
+        .await;
+    let at = format!("{}{}", url.origin().ascii_serialization(), url.path());
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) if error.is_connect() => {
+            return Posted::Refused(format!("connecting to {at}: {error}"));
+        }
+        Err(error) => return Posted::Unknown(format!("{at}: {error}")),
+    };
+    let status = response.status();
+    if status.is_success() {
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+        let named = header("Resource-ID")
+            .or_else(|| header("Location").and_then(|location| location.rsplit('/').next()))
+            .and_then(|id| id.trim().parse().ok());
+        return Posted::Thread(named);
+    }
+    if status.is_server_error() {
+        return Posted::Unknown(format!("{at} answers {status}"));
+    }
+    Posted::Refused(format!("{:#}", refused(&url, status)))
+}
+
+/// The thread of `kind` that FreeScout user `user` posted on `conversation` with the words of
+/// `text`, read as the API sends it; none when there is no such thread.
+pub fn posted_before(conversation: &Value, user: u64, kind: &str, text: &str) -> Option<u64> {
+    let read: Conversation = serde_json::from_value(conversation.clone()).ok()?;
+    let words = |text: &str| one_line(text);
+    let wanted = words(text);
+    read.threads()
+        .iter()
+        .filter(|thread| thread.kind.as_deref() == Some(kind))
+        .filter(|thread| {
+            thread.created_by.as_ref().is_some_and(|by| {
+                by.kind.as_deref() == Some("user") && by.id == Some(user)
+            })
+        })
+        .find(|thread| words(&plain(thread.body.as_deref().unwrap_or(""))) == wanted)
+        .map(|thread| thread.id)
+}
+
+/// `text` as the HTML of a thread: escaped, a paragraph for each run of lines between blank
+/// lines, and `<br>` for each line break inside one.
+pub fn html(text: &str) -> String {
+    let escape = |part: &str| {
+        part.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+    };
+    let text = text.replace("\r\n", "\n");
+    let mut html = String::new();
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.split('\n').chain(std::iter::once("")) {
+        if !line.trim().is_empty() {
+            lines.push(line);
+        } else if !lines.is_empty() {
+            let paragraph: Vec<String> = lines.drain(..).map(escape).collect();
+            html.push_str(&format!("<p>{}</p>", paragraph.join("<br>")));
+        }
+    }
+    html
+}
+
 /// `html`, a thread's body, as text: tags gone, entities read, blank runs closed up.
 fn plain(html: &str) -> String {
     let text = mail_parser::decoders::html::html_to_text(html);

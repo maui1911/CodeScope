@@ -33,6 +33,8 @@ pub(crate) struct Served {
     pub heard: Vec<(String, Option<String>)>,
     /// The body of each thread posted.
     pub posted: Vec<Value>,
+    /// What it answers a post with instead, when set; with a 5xx it still makes the thread.
+    pub post_status: Option<u16>,
 }
 
 impl Fake {
@@ -98,6 +100,10 @@ async fn thread(
     }
     let mut served = fake.0.lock().unwrap();
     served.posted.push(body.clone());
+    let refused = served.post_status.filter(|status| *status < 500);
+    if let Some(status) = refused {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
     let Some(conversation) = served.conversations.get(&id).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -113,6 +119,9 @@ async fn thread(
     let text = body["text"].as_str().unwrap_or_default();
     let grown = with_thread(conversation, next, kind, text);
     served.conversations.insert(id, grown);
+    if let Some(status) = served.post_status {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
     (StatusCode::CREATED, [("Resource-ID", next.to_string())]).into_response()
 }
 
@@ -146,6 +155,19 @@ impl Host {
                     "webhook_secret": {{ "secret": "freescout-hook" }} }} }}"#
         );
         std::fs::write(repo_dir.join("connectors.json"), connectors).unwrap();
+        let watches = r#"[
+          { "id": "tickets", "on": { "connector": "freescout", "kind": "ticket.created" },
+            "case": "open", "kind": "support", "prompt": "Answer the customer." },
+          { "id": "replies", "on": { "connector": "freescout", "kind": "ticket.customer_reply" },
+            "case": "open", "kind": "support", "prompt": "Answer the customer." }
+        ]"#;
+        std::fs::write(repo_dir.join("bots/sentinel/watches.json"), watches).unwrap();
+        let bot = repo_dir.join("bots/sentinel/bot.json");
+        let listed = std::fs::read_to_string(&bot).unwrap().replace(
+            r#""actions": []"#,
+            r#""actions": ["ticket.note", "ticket.reply"]"#,
+        );
+        std::fs::write(&bot, listed).unwrap();
         let secrets = dir.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
         std::fs::write(secrets.join("freescout-key"), "api-key-1\n").unwrap();

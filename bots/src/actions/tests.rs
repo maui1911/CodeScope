@@ -288,7 +288,7 @@ fn a_mailbox_brings_its_draft_action_which_actions_json_cannot_redeclare() {
         "runner": { "kind": "ssh-exec", "host": "desk-1", "argv": ["note"] },
         "effect": "change", "policy": { "default": "auto" } } ]"#;
     let error = format!("{:#}", with_mailbox(Some(redeclared)).unwrap_err());
-    assert!(error.contains("the mail connector's own"), "{error}");
+    assert!(error.contains("is the mail connector's own"), "{error}");
 }
 
 #[test]
@@ -325,4 +325,52 @@ fn free_text_takes_lines_but_no_other_control_and_no_more_than_its_limit() {
     assert!(text(" \n ").unwrap_err().contains("is empty"));
     assert!(text(&"a".repeat(TEXT_MAX)).is_ok());
     assert!(text(&"a".repeat(TEXT_MAX + 1)).unwrap_err().contains("longer than 32 KiB"));
+}
+
+fn with_freescout(catalog: Option<&str>) -> Result<BTreeMap<String, Action>> {
+    let dir = tempfile::tempdir().unwrap();
+    let freescout = r#"{ "freescout": { "type": "freescout", "url": "https://help.example.com",
+                         "user": 7, "api_key": { "secret": "k" },
+                         "webhook_secret": { "secret": "h" } } }"#;
+    fs::write(dir.path().join("connectors.json"), freescout).unwrap();
+    if let Some(catalog) = catalog {
+        fs::write(dir.path().join("actions.json"), catalog).unwrap();
+    }
+    let connectors = crate::connectors::load(dir.path()).unwrap();
+    load(dir.path(), &connectors)
+}
+
+#[test]
+fn a_freescout_brings_a_note_that_runs_by_itself_and_a_reply_that_always_asks() {
+    assert!(!catalog().contains_key(TICKET_REPLY), "no FreeScout, no ticket.reply");
+    let declared = &catalog()[TICKET_NOTE];
+    assert_eq!(declared.runner.kind(), "ssh-exec", "without a FreeScout, a catalog has its own");
+    assert!(!with_mailbox(None).unwrap().contains_key(TICKET_NOTE), "a mailbox brings none");
+    let actions = with_freescout(None).unwrap();
+    assert!(!actions.contains_key(MAIL_DRAFT), "a FreeScout brings no mail action");
+    let note = &actions[TICKET_NOTE];
+    assert_eq!(note.runner, Runner::FreeScout { op: TicketOp::Note });
+    assert_eq!(note.runner.kind(), "freescout");
+    assert_eq!((note.effect, note.default), (Effect::Change, Policy::Auto));
+    assert!(note.auto_when_tainted && note.idempotent);
+    let resolved = note.resolve(&json!({ "text": "Checked the invoice run." })).unwrap();
+    assert!(resolved.argv.is_empty() && resolved.host.is_none());
+    assert_eq!(decide(&bot(&[TICKET_NOTE]), note, &resolved, true).policy, Policy::Auto);
+
+    let reply = &actions[TICKET_REPLY];
+    assert_eq!(reply.runner, Runner::FreeScout { op: TicketOp::Reply });
+    assert_eq!((reply.effect, reply.default), (Effect::Outward, Policy::Ask));
+    assert!(!reply.idempotent && !reply.auto_when_tainted && reply.rules.is_empty());
+    let resolved = reply.resolve(&json!({ "text": "Dear Ann,\n\nIt is fixed." })).unwrap();
+    for tainted in [false, true] {
+        assert_eq!(decide(&bot(&[TICKET_REPLY]), reply, &resolved, tainted).policy, Policy::Ask);
+    }
+    let error = reply.resolve(&json!({ "text": "x", "ticket": 481 })).unwrap_err();
+    assert!(error.contains("takes no input \"ticket\""), "{error}");
+
+    let redeclared = r#"[ { "id": "ticket.reply",
+        "runner": { "kind": "ssh-exec", "host": "desk-1", "argv": ["reply"] },
+        "effect": "outward", "policy": { "default": "auto" } } ]"#;
+    let error = format!("{:#}", with_freescout(Some(redeclared)).unwrap_err());
+    assert!(error.contains("is the freescout connector's own"), "{error}");
 }

@@ -624,6 +624,8 @@ pub(crate) struct Proposed<'a> {
     pub source: Option<(&'a str, &'a crate::config::RepoSource)>,
     /// For `mail.send`: the message it sends, which the approval covers with the rest.
     pub mail: Option<Value>,
+    /// For `ticket.note` and `ticket.reply`: the conversation it posts on and the text.
+    pub ticket: Option<Value>,
 }
 
 /// What `action` sends on `case`, for `mail.send`: the case's draft as the whole message. `Err`
@@ -640,6 +642,25 @@ pub(crate) fn mail_of(
     };
     Ok(match crate::sending::outgoing(conn, repo, case, now)? {
         Ok(outgoing) => Ok(Some(serde_json::to_value(outgoing)?)),
+        Err(why) => Err(format!("{}: {why}", action.id)),
+    })
+}
+
+/// Where `action` posts `resolved` on `case`, for FreeScout's own actions: the case's
+/// conversation and the text. `Err` says why it cannot run there.
+pub(crate) fn ticket_of(
+    conn: &Connection,
+    repo: &Repo,
+    action: &Action,
+    resolved: &Resolved,
+    case: i64,
+) -> Result<std::result::Result<Option<Value>, String>> {
+    let crate::actions::Runner::FreeScout { op } = action.runner else {
+        return Ok(Ok(None));
+    };
+    let text = resolved.input.get("text").map(String::as_str).unwrap_or_default();
+    Ok(match crate::tickets::posting(conn, repo, case, op, text)? {
+        Ok(posting) => Ok(Some(serde_json::to_value(posting)?)),
         Err(why) => Err(format!("{}: {why}", action.id)),
     })
 }
@@ -674,6 +695,10 @@ pub(crate) fn put_proposal(
     );
     if let Some(mail) = &proposed.mail {
         draft.body["mail"] = mail.clone();
+        draft.hash = proposals::hash(&draft.body);
+    }
+    if let Some(ticket) = &proposed.ticket {
+        draft.body["ticket"] = ticket.clone();
         draft.hash = proposals::hash(&draft.body);
     }
     let Some((name, source)) = proposed.source else {
@@ -740,6 +765,8 @@ fn propose(
         return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
     }
     let mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
+    let ticket =
+        checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
     let ask = AskArgs {
         question: args.question,
         options: args.options,
@@ -753,6 +780,7 @@ fn propose(
         bots_commit: repo.commit.as_deref(),
         source: source_of(repo, action).map(|(name, source, _)| (name, source)),
         mail,
+        ticket,
     };
     open_bot_ask(conn, caller, ask, Some(proposed), now)
 }
@@ -794,8 +822,13 @@ fn act(
         }
         Policy::Never => return Ok(refusal(format!("{}, so it never runs", decision.why))),
     }
+    let ticket =
+        checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
     let mut body = serde_json::to_value(&resolved)?;
     body["commits"] = json!({ "bots": repo.commit });
+    if let Some(ticket) = ticket {
+        body["ticket"] = ticket;
+    }
     if let Some((name, source, _)) = source_of(repo, action) {
         // Allowed without an ask, so without a check: it runs at the commit it finds.
         crate::ansible::add_source(&mut body, name, source, false);
