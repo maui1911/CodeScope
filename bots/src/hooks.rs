@@ -24,7 +24,7 @@ use crate::api::{AppState, Failure, Segment};
 use crate::config::{HostConfig, Repo};
 use crate::connectors::{Auth, Connector, Part};
 use crate::router::{self, Routed};
-use crate::{kuma, store};
+use crate::{freescout, kuma, store};
 use crate::time::{DAY, Millis};
 use crate::webhook::{self, Draft, Once};
 
@@ -205,6 +205,19 @@ async fn receive(
             kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
         }
         Connector::Mail(_) => return Err(Failure::not_found("hook of that name")),
+        Connector::FreeScout(_) => {
+            let event = headers.get(freescout::EVENT_HEADER).and_then(|v| v.to_str().ok());
+            match freescout::read(&name, event, &body, now) {
+                Ok(Some(draft)) => Ok(draft),
+                Ok(None) => {
+                    let data = json!({ "connector": name, "event": event });
+                    note(&hooks.state, "hook.ignored", data).await;
+                    let ignored = json!({ "stored": false, "followed": false });
+                    return Ok((StatusCode::ACCEPTED, axum::Json(ignored)).into_response());
+                }
+                Err(why) => Err(why),
+            }
+        }
     };
     let draft = draft.map_err(|why| {
         Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", why)
@@ -240,6 +253,7 @@ pub fn store(conn: &Connection, repo: &Repo, draft: Draft, now: Millis) -> Resul
 struct Keys {
     token: Option<String>,
     signature: Option<(String, String)>,
+    freescout: Option<String>,
 }
 
 impl Keys {
@@ -258,7 +272,13 @@ impl Keys {
                 .and_then(|value| unhex(value.trim().trim_start_matches("sha256=")))
                 .is_some_and(|sent| signs(key, body, &sent))
         });
-        token && signed
+        let freescout = self.freescout.as_ref().is_none_or(|key| {
+            headers
+                .get(freescout::SIGNATURE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|sent| freescout::signs(key, body, sent))
+        });
+        token && signed && freescout
     }
 }
 
@@ -296,7 +316,8 @@ fn keys(dir: &Path, auth: Auth<'_>) -> Result<Keys, String> {
         .signature
         .map(|s| Ok::<_, String>((s.header.clone(), secret(dir, &s.secret)?)))
         .transpose()?;
-    Ok(Keys { token, signature })
+    let freescout = auth.freescout.map(|s| secret(dir, &s.secret)).transpose()?;
+    Ok(Keys { token, signature, freescout })
 }
 
 /// The secret `name` from the store at `dir`, trimmed; why it cannot be had otherwise.
@@ -392,7 +413,10 @@ mod tests {
       "lost": { "type": "webhook", "token": { "secret": "not-there" },
                 "map": { "kind": "k", "subject": "s" } },
       "support": { "type": "mail", "imap": { "host": "imap.example.com" }, "user": "u",
-                   "password": { "secret": "backup-hook" }, "authserv_id": "mx.example.com" }
+                   "password": { "secret": "backup-hook" }, "authserv_id": "mx.example.com" },
+      "freescout": { "type": "freescout", "url": "https://help.example.com", "user": 7,
+                     "api_key": { "secret": "backup-hook" },
+                     "webhook_secret": { "secret": "deploy-hmac" } }
     }"#;
 
     struct Host {
@@ -478,6 +502,53 @@ mod tests {
     }
 
     const BACKUP: &str = r#"{ "event": "backup.failed", "job": "nightly" }"#;
+
+    fn freescout_signature(key: &str, body: &str) -> String {
+        use base64::Engine;
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    #[tokio::test]
+    async fn a_freescout_hook_needs_its_signature_and_a_retried_delivery_is_stored_once() {
+        let host = Host::new();
+        let body = crate::freescout::tests::conversation().to_string();
+        let reply = ("x-freescout-event", "convo.customer.reply.created");
+        assert_eq!(host.post("/hooks/freescout", &[reply], &body).await.0, 401);
+        let forged = freescout_signature("other-key", &body);
+        let headers = [reply, ("x-freescout-signature", forged.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &body).await.0, 401);
+        let hex = signature("key-2", &body);
+        let headers = [reply, ("x-freescout-signature", hex.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &body).await.0, 401, "not hex");
+
+        let signed = freescout_signature("key-2", &body);
+        let headers = [reply, ("x-freescout-signature", signed.as_str())];
+        let first = host.post("/hooks/freescout", &headers, &body).await;
+        assert_eq!(first, (200, json!({ "stored": true })));
+        let retried = host.post("/hooks/freescout", &headers, &body).await;
+        assert_eq!(retried, (200, json!({ "stored": false })));
+        let stored = ("thread/902".into(), "ticket.customer_reply".into(),
+                      "freescout:conversation/481".into());
+        assert_eq!(host.events().await, [stored]);
+        let origin = host.hooks.state.db.read(|conn| {
+            Ok(conn.query_row("SELECT origin FROM events", [], |row| row.get::<_, String>(0))?)
+        });
+        assert_eq!(origin.await.unwrap(), "outsider", "a customer wrote it");
+
+        let assigned = [("x-freescout-event", "convo.assigned"), headers[1]];
+        let ignored = host.post("/hooks/freescout", &assigned, &body).await;
+        assert_eq!(ignored, (202, json!({ "stored": false, "followed": false })));
+        let logged = host.logged("hook.ignored").await;
+        assert_eq!(logged, [json!({ "connector": "freescout", "event": "convo.assigned" })]);
+
+        let note = [("x-freescout-event", "convo.note.created"), headers[1]];
+        let (status, refused) = host.post("/hooks/freescout", &note, &body).await;
+        assert_eq!(status, 422, "{refused}");
+        assert!(refused.to_string().contains("holds no note thread"), "{refused}");
+        assert_eq!(host.events().await.len(), 1);
+    }
 
     #[tokio::test]
     async fn a_hook_with_its_token_stores_its_event_and_one_without_is_refused() {

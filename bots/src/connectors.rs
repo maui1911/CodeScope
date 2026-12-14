@@ -1,5 +1,5 @@
-//! The connectors `connectors.json` names: Uptime Kuma, generic webhooks, mailboxes and the bots
-//! repo's push webhook. See `docs/bots/connectors.md`.
+//! The connectors `connectors.json` names: Uptime Kuma, generic webhooks, mailboxes, FreeScout
+//! and the bots repo's push webhook. See `docs/bots/connectors.md`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -33,6 +33,9 @@ pub enum Connector {
     RepoPush(RepoPush),
     /// A mailbox the host reads over IMAP: no hook, each new message an event.
     Mail(Mailbox),
+    /// FreeScout: its signed webhook, a reconcile from its API, and notes and replies.
+    #[serde(rename = "freescout")]
+    FreeScout(FreeScout),
 }
 
 /// A secret in the host's secret store, by its file name there.
@@ -69,6 +72,20 @@ pub struct Kuma {
     pub token: SecretRef,
     /// The Kuma API key `/metrics` takes as basic auth with an empty user.
     pub metrics_key: SecretRef,
+}
+
+/// FreeScout's settings: its API, the user the host posts as, and the webhook's secret.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreeScout {
+    /// Where FreeScout answers, `https://help.example.com`; its API is under `api/` there.
+    pub url: String,
+    /// The id of the FreeScout user a note or a reply is posted as: one of the host's own.
+    pub user: u64,
+    /// That user's API key, sent in `X-FreeScout-API-Key`.
+    pub api_key: SecretRef,
+    /// The key FreeScout signs its webhook with (*Manage » API & Webhooks*).
+    pub webhook_secret: SecretRef,
 }
 
 /// A generic webhook's settings: a bearer token, a signature or both.
@@ -196,6 +213,8 @@ pub struct Auth<'a> {
     pub token: Option<&'a SecretRef>,
     /// The signature's secret and header.
     pub signature: Option<&'a Signature>,
+    /// FreeScout's key: an HMAC-SHA1 of the body, base64, in `X-FreeScout-Signature`.
+    pub freescout: Option<&'a SecretRef>,
 }
 
 impl Connector {
@@ -205,20 +224,34 @@ impl Connector {
             Connector::Kuma(kuma) => Auth {
                 token: Some(&kuma.token),
                 signature: None,
+                freescout: None,
             },
             Connector::Webhook(hook) => Auth {
                 token: hook.token.as_ref(),
                 signature: hook.signature.as_ref(),
+                freescout: None,
             },
             Connector::RepoPush(push) => Auth {
                 token: push.token.as_ref(),
                 signature: push.signature.as_ref(),
+                freescout: None,
             },
             Connector::Mail(_) => Auth {
                 token: None,
                 signature: None,
+                freescout: None,
+            },
+            Connector::FreeScout(freescout) => Auth {
+                token: None,
+                signature: None,
+                freescout: Some(&freescout.webhook_secret),
             },
         }
+    }
+
+    /// Whether the host reads its service's state every five minutes: Kuma and FreeScout.
+    pub fn reconciles(&self) -> bool {
+        matches!(self, Connector::Kuma(_) | Connector::FreeScout(_))
     }
 
     /// Whether it is heard on a hook; a mailbox is read, never posted to.
@@ -233,6 +266,7 @@ impl Connector {
             Connector::Webhook(_) => "webhook",
             Connector::RepoPush(_) => "repo-push",
             Connector::Mail(_) => "mail",
+            Connector::FreeScout(_) => "freescout",
         }
     }
 
@@ -241,9 +275,11 @@ impl Connector {
         let auth = self.auth();
         names.extend(auth.token.map(|t| t.secret.as_str()));
         names.extend(auth.signature.map(|s| s.secret.as_str()));
+        names.extend(auth.freescout.map(|s| s.secret.as_str()));
         match self {
             Connector::Kuma(kuma) => names.push(&kuma.metrics_key.secret),
             Connector::Mail(mailbox) => names.push(&mailbox.password.secret),
+            Connector::FreeScout(freescout) => names.push(&freescout.api_key.secret),
             _ => {}
         }
         names
@@ -315,7 +351,7 @@ impl Health {
             Some(connector) => {
                 // Only the parts a connector of its type has stay: one renamed to another type
                 // keeps no problem it cannot have.
-                if !matches!(connector, Connector::Kuma(_)) {
+                if !connector.reconciles() {
                     status.problems.remove(&Part::Reconcile);
                     status.reconciled_at = None;
                 }
@@ -375,9 +411,11 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
             Connector::Webhook(hook) => check_mapping(&at, &hook.map)?,
             Connector::RepoPush(_) => {}
             Connector::Mail(mailbox) => check_mailbox(&at, mailbox)?,
+            Connector::FreeScout(freescout) => check_freescout(&at, freescout)?,
         }
         let auth = connector.auth();
-        if connector.has_hook() && auth.token.is_none() && auth.signature.is_none() {
+        let unsigned = auth.token.is_none() && auth.signature.is_none() && auth.freescout.is_none();
+        if connector.has_hook() && unsigned {
             bail!("{at}: a hook needs a token, a signature or both");
         }
     }
@@ -481,6 +519,22 @@ fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
     let folder = &mailbox.folder;
     if folder.is_empty() || folder.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         bail!("{at}: folder {folder:?} is empty or holds a quote, backslash or control character");
+    }
+    Ok(())
+}
+
+fn check_freescout(at: &str, freescout: &FreeScout) -> Result<()> {
+    check_url(at, &freescout.url)?;
+    let url = reqwest::Url::parse(&freescout.url)?;
+    if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback) {
+        bail!(
+            "{at}: url {:?} is http: the API key goes in the clear only to a FreeScout on this \
+             machine (localhost, 127.0.0.1 or ::1)",
+            freescout.url
+        );
+    }
+    if freescout.user == 0 {
+        bail!("{at}: user 0 is no FreeScout user; it is the id of the user the host posts as");
     }
     Ok(())
 }
@@ -658,6 +712,40 @@ pub(crate) mod tests {
         assert!(refusal(&zero).contains("smtp.port 0"), "{}", refusal(&zero));
         let starttls = mailbox(r#"{ "host": "smtp.example.com", "starttls": true }"#);
         assert!(refusal(&starttls).contains("unknown field `starttls`"));
+    }
+
+    #[test]
+    fn a_freescout_posts_its_signed_hook_and_takes_its_api_key_only_over_https_or_loopback() {
+        let freescout = r#"{ "freescout": { "type": "freescout", "url": "https://help.example.com",
+                             "user": 7, "api_key": { "secret": "freescout-key" },
+                             "webhook_secret": { "secret": "freescout-hook" } } }"#;
+        let connectors = load_text(freescout).unwrap();
+        let Connector::FreeScout(read) = &connectors["freescout"] else {
+            panic!("{connectors:?}")
+        };
+        assert_eq!((read.url.as_str(), read.user), ("https://help.example.com", 7));
+        let connector = &connectors["freescout"];
+        assert_eq!(connector.secrets(), ["freescout-hook", "freescout-key"]);
+        assert_eq!(connector.auth().freescout.unwrap().secret, "freescout-hook");
+        assert!(connector.auth().token.is_none() && connector.auth().signature.is_none());
+        assert!(connector.has_hook());
+        assert_eq!(connector.kind(), "freescout");
+
+        let plain = freescout.replace("https://help.example.com", "http://help.example.com");
+        assert!(refusal(&plain).contains("only to a FreeScout on this machine"), "{plain}");
+        let lab = freescout.replace("https://help.example.com", "http://127.0.0.1:8080/help");
+        assert!(load_text(&lab).is_ok());
+        let bad = [
+            ("\"user\": 7", "\"user\": 0"),
+            ("\"user\": 7", "\"user\": \"7\""),
+            ("https://help.example.com", "https://me:pw@help.example.com"),
+            ("https://help.example.com", "https://help.example.com/?x=1"),
+        ];
+        for (from, to) in bad {
+            assert!(load_text(&freescout.replace(from, to)).is_err(), "{to}");
+        }
+        let host_key = freescout.replace("freescout-key", crate::paths::DEPLOY_KEY);
+        assert!(refusal(&host_key).contains("the host's own secret"), "{host_key}");
     }
 
     #[test]
