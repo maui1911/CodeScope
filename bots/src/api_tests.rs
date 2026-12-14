@@ -947,7 +947,9 @@ async fn the_connectors_show_their_health_and_their_last_event() {
         repo_dir.join("connectors.json"),
         r#"{ "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
                        "token": { "secret": "h" }, "metrics_key": { "secret": "m" } },
-             "bots-repo": { "type": "repo-push", "token": { "secret": "r" } } }"#,
+             "bots-repo": { "type": "repo-push", "token": { "secret": "r" } },
+             "help": { "type": "freescout", "url": "https://help.example.com", "user": 7,
+                       "api_key": { "secret": "k" }, "webhook_secret": { "secret": "w" } } }"#,
     )
     .unwrap();
     api.state.accept(Repo::load(&repo_dir).unwrap());
@@ -959,10 +961,21 @@ async fn the_connectors_show_their_health_and_their_last_event() {
         json!({ "connectors": [
             { "name": "bots-repo", "type": "repo-push", "ok": true, "problems": {},
               "last_event_at": null, "reconciled_at": null },
+            { "name": "help", "type": "freescout", "ok": true, "problems": {},
+              "last_event_at": null, "reconciled_at": null },
             { "name": "kuma", "type": "kuma", "ok": true, "problems": {},
               "last_event_at": null, "reconciled_at": null },
         ] })
     );
+    let now = api.state.now();
+    let refused = "FreeScout at https://help.example.com/api/conversations refuses the API key";
+    api.state.connectors.fail("help", Part::Reconcile, refused);
+    api.state.connectors.reconciled("help", now - 60_000);
+    let (_, list) = api.get("/v1/connectors", &token).await;
+    let help = &list["connectors"][1];
+    assert_eq!(help["ok"], false, "{list}");
+    assert_eq!(help["problems"], json!({ "reconcile": refused }));
+    assert_eq!(help["reconciled_at"], crate::time::rfc3339(now - 60_000));
     let now = api.state.now();
     api.state.connectors.fail("kuma", Part::Reconcile, "Kuma's /metrics answers 404");
     api.state.connectors.reconciled("kuma", now);
@@ -987,7 +1000,7 @@ async fn the_connectors_show_their_health_and_their_last_event() {
         .await
         .unwrap();
     let (_, list) = api.get("/v1/connectors", &token).await;
-    let kuma = &list["connectors"][1];
+    let kuma = &list["connectors"][2];
     assert_eq!(kuma["ok"], false);
     assert_eq!(kuma["problems"], json!({ "reconcile": "Kuma's /metrics answers 404" }));
     assert_eq!(kuma["last_event_at"], crate::time::rfc3339(now));

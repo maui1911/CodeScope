@@ -28,7 +28,7 @@ use tokio::sync::{Notify, watch};
 use crate::actions::Effect;
 use crate::cases::{self, Answer};
 use crate::config::Repo;
-use crate::connectors::{Connector, Health, Part};
+use crate::connectors::{Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device};
 use crate::git::Git;
@@ -450,7 +450,7 @@ async fn connectors(
         .iter()
         .map(|(name, connector)| {
             let status = state.connectors.of(name);
-            let reconciles = matches!(connector, Connector::Kuma(_));
+            let reconciles = connector.reconciles();
             let problems: BTreeMap<String, String> = status
                 .problems
                 .iter()
