@@ -364,6 +364,40 @@ fn an_answered_ask_wakes_for_the_events_it_held_but_not_for_quiet_ones() {
 }
 
 #[test]
+fn an_urgent_quiet_event_lets_no_wake_past_an_open_ask() {
+    let mut host = Host::with(|root| {
+        let bot = root.join("bots/concierge");
+        fs::create_dir_all(&bot).unwrap();
+        let config = r#"{ "name": "Concierge", "purpose": "Support.",
+                          "backend": { "agent": "claude" } }"#;
+        fs::write(bot.join("bot.json"), config).unwrap();
+        let quiet = r#""wake": false,"#;
+        let urgent = QUIET_WATCHES.replace(quiet, r#""wake": false, "priority": "urgent","#);
+        fs::write(bot.join("watches.json"), urgent).unwrap();
+    });
+    let opened = host.route(&ticket("t1", 7, "ann@example.com"), Some("email"), 1_000);
+    let case = single(&opened).case.unwrap();
+    let first = host.start_next(1_001).unwrap();
+    let again = host.route(&ticket("t2", 7, "ann@example.com"), Some("email"), 1_002);
+    assert!(single(&again).wake.is_some(), "a second wake waits for the first");
+    let tx = host.store.begin().unwrap();
+    let asked = NewAsk {
+        case,
+        asker: Asker::Bot("concierge"),
+        question: "Send the reply?",
+        options: vec![option("A"), option("B")],
+        expires_at: None,
+        on_expiry: None,
+    };
+    cases::open_ask(&tx, &asked, 1_003).unwrap();
+    tx.commit().unwrap();
+    host.finish(first.wake, Outcome::Done, 1_004);
+    assert!(host.start_next(1_005).is_none(), "the open ask holds the waiting wake");
+    host.route(&ticket_kind("t3", "ticket.note_added", "bob@example.com"), Some("email"), 1_006);
+    assert!(host.start_next(1_007).is_none(), "a quiet event passes no ask, urgent or not");
+}
+
+#[test]
 fn a_quiet_watch_needs_case_attach() {
     let mut watches: Value = serde_json::from_str(QUIET_WATCHES).unwrap();
     watches[1]["case"] = json!("open");

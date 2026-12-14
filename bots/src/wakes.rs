@@ -302,8 +302,10 @@ fn is_held(conn: &Connection, wake: &Queued) -> Result<bool> {
     }
     let passes = store::optional_i64(
         conn,
+        // A quiet event passes no ask: it wakes no one, so it lets no waiting wake start.
         "SELECT 1 FROM case_events ce JOIN events e ON e.id = ce.event_id
          WHERE ce.case_id = ?1 AND ce.bot = ?2 AND (ce.wake_id IS NULL OR ce.wake_id = ?3)
+           AND ce.quiet = 0
            AND (e.origin = 'owner' OR e.connector = 'host' OR ce.priority = 'urgent')
          LIMIT 1",
         params![wake.case, wake.bot, wake.id],
