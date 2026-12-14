@@ -342,12 +342,12 @@ the database file (0600).
 | `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
 | `case_events` | which event is on which case for which bot, at what priority, through which of its watches, and which wake carried it; none yet while it waits | insert; the wake set once |
 | `host_calls` | every host-tool call, refused ones too, and its result, keyed by wake and `tool_use_id`; a refused call keeps neither its arguments nor a reason that quotes them unchecked | insert, in the transaction of the call's change |
-| `asks` | open, answered, expired, withdrawn; the answer | state transitions |
+| `asks` | open, answered, expired, withdrawn; the answer; for the host's ask about a run whose outcome is unknown, that run | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
 | `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
 | `actions` | intent, then result; idempotency key | intent insert, result update once |
 | `outbox` | messages and idempotent actions owed to connectors, until acknowledged | insert, mark sent |
-| `drafts` | each case's mail draft: whom it answers, its text, its version, how its copy in the mailbox's Drafts folder fared, and when it was sent, by which run | upsert per version, then the copy's outcome, then the send |
+| `drafts` | each case's mail draft: whom it answers, its text, its version, how its copy in the mailbox's Drafts folder fared, when it was sent, by which run, and when its copies left Drafts | upsert per version, then the copy's outcome, then the send, then the tidy |
 | `cursors` | each pull connector's last acknowledged position; a push connector keeps no cursor, as its reconcile compares the service with the events the host stored | update |
 | `schedules` | next due time, last run, missed-run state per watch | update |
 | `bot_state` | paused or running, since when | update |

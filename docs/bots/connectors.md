@@ -363,8 +363,12 @@ How a draft is made:
 - **It answers the case's newest mail from outside**: the newest
   `mail.received` on the case whose `From` is not the mailbox's own
   address.
-  The reply goes to that mail's `Reply-To`, else its `From`, from the
-  mailbox's `address`, with `Re: ` before the subject once, and
+  The reply goes to that mail's `Reply-To`, else its `From`, if that is
+  a plain address: dot-atoms before the `@` and a host name of two or
+  more labels after it, so no quoted local part such as
+  `"ann@customer.example"@evil.example`, which reads as one address and
+  goes to another, and no address literal such as `x@[10.0.0.5]`. It
+  goes from the mailbox's `address`, with `Re: ` before the subject once, and
   `In-Reply-To` and `References` set so it joins the thread. `lettre`
   builds the message, so a subject a customer wrote cannot add a header.
   The owner sees the address it goes to before anything is sent.
@@ -396,30 +400,41 @@ How a reply is sent:
   to the byte. The Message-ID is `cs-reply-c<case>-v<version>@<domain of
   address>`: the same draft always goes as the same message.
 - **The host proposes it** only for a case whose draft has not been
-  sent, from a mailbox with an `address` and an `smtp` server. The bot
-  hears why otherwise.
-- **Before it sends**, the host checks that the draft is still the
-  version the owner approved, and unsent. A draft replaced or sent since
-  makes the run `stale`: nothing goes out, and the bot hears why.
+  sent, and has no send whose outcome is unknown that the owner has not
+  answered *it did not*, from a mailbox with an `address` and an `smtp`
+  server. The bot hears why otherwise.
+- **Before it sends**, the host checks the same again, and that the
+  draft is still the version the owner approved. A draft replaced or
+  sent since, or one whose earlier send went unknown, makes the run
+  `stale`: nothing goes out, and the bot hears why.
 - **A refusal sends nothing.** No connection, a refused login, a refused
-  recipient, or a 4xx or 5xx answer to the message fail the run, and the
-  bot hears the server's answer.
+  recipient, a 4xx or 5xx answer to the message, or a server silent for
+  two minutes before the message went out fail the run, and the bot
+  hears why.
 - **A lost answer is unknown.** When the message has gone out and the
   server hangs up or stays silent for two minutes, whether it took the
   message is unknown, and so is a send the host stopped during. The run
-  is `unknown`, and the host asks the owner, naming the address, the
-  draft and the Message-ID to look for. *It did* counts the draft as
-  sent. *It did not* leaves it unsent, and the bot can propose the send
-  again. Either answer wakes the bot.
+  is `unknown`, and the host asks the owner about that run, naming the
+  address, the draft and the Message-ID to look for. *It did* counts the
+  draft as sent, from when the run started. *It did not* leaves it
+  unsent, and the bot can propose the send again. *I'll look* holds it
+  back: the bot can send the next version it saves. Each answer wakes
+  the bot.
 - **After the server takes it**, the draft counts as sent, by its run.
   The host appends the message to the folder the server marks `\Sent`,
-  flagged `\Seen`, and takes every copy of the case's draft out of
-  `\Drafts`, as it does for an earlier version. A server that files
-  what it sends by itself, as many hosted ones do, may then hold two
-  copies. A copy that fails leaves the run done: its output says so.
+  flagged `\Seen`, then takes every copy of the case's draft out of
+  `\Drafts`, as it does for an earlier version; the run's output says
+  how each step fared. A server that files what it sends by itself, as
+  many hosted ones do, may then hold two copies. Copies left in Drafts,
+  by a step that failed or by a send the owner said went out, are taken
+  out by the host every 10 minutes, for two days after the send.
 - **The case closes on it.** When the bot resolves a support case
-  whose draft went out, and no mail came in on the case after it, the
-  host closes the case without asking the owner.
+  whose draft went out, no mail came in on the case after it, and the
+  case was not reopened since, the host closes the case without asking
+  the owner.
+- **CodeScope shows the message** on the ask: *To*, *From*, *Subject*,
+  the whole text and the Message-ID. It does not approve a send whose
+  message it cannot read.
 
 ## 8. Tickets
 

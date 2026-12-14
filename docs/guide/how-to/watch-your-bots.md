@@ -68,7 +68,8 @@ ask's options. The card then shows the proposal under the options:
 - a chip with what the action does to the world: *READ*, *CHANGE*, *OUTWARD* (amber) or
   *IRREVERSIBLE* (red), then the proposal's id, the action, the option it rides on, and where it
   runs: *on web-1*, or *from infra @ 0123456789ab* for a playbook, with the commit the host pinned;
-- the exact command, `$ docker restart api`;
+- the exact command, `$ docker restart api`, or for a reply by mail (`mail.send`) the message
+  itself: *To*, *From*, *Subject*, its whole text, and the Message-ID it goes out with;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.
@@ -79,7 +80,8 @@ refuses and the card says why. After its hour, the host does not approve it and 
 again.
 
 The button is dimmed, with a line that says why, while the host still checks the proposal, when
-its check failed, and for a pairing without `approve`.
+its check failed, for a pairing without `approve`, and for a reply whose message CodeScope can't
+read.
 
 An *irreversible* proposal asks for your PIN first: the six digits `ctl pair --pin` printed for
 this device (see [Pair with a bot host](pair-a-bot-host.md#a-pin-for-irreversible-actions)). Type
@@ -92,7 +94,8 @@ left; five wrong in a row, and this device approves nothing irreversible until y
 what you want and click *Propose the edit*. The host checks your edit as it checks the bot's, and
 puts it on the ask as a new proposal with its own hash; a playbook's is checked again first. The
 old one can no longer be approved, and the case's timeline says *You edited p_1; p_2 takes its
-place*. When the host refuses the edit, the dialog says why and keeps what you typed.
+place*. When the host refuses the edit, the dialog says why and keeps what you typed. A proposal
+without an input, such as a reply by mail, has no *Edit*.
 
 ## Open cases
 
