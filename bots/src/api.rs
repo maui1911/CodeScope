@@ -76,6 +76,8 @@ pub struct Shared {
     plan: Notify,
     /// The connectors' health.
     pub connectors: Health,
+    /// The secret store, once `serve` names it: what a handler that reaches a service needs.
+    secrets: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -90,7 +92,18 @@ impl AppState {
             sync: Notify::new(),
             plan: Notify::new(),
             connectors: Health::default(),
+            secrets: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Names the secret store, once.
+    pub fn set_secrets_dir(&self, dir: std::path::PathBuf) {
+        let _ = self.0.secrets.set(dir);
+    }
+
+    /// The secret store, if `serve` named it.
+    pub fn secrets_dir(&self) -> Option<std::path::PathBuf> {
+        self.0.secrets.get().cloned()
     }
 
     /// The bots repo as the host last accepted it; whoever holds one keeps it as it was.
@@ -837,7 +850,8 @@ enum Answering {
 }
 
 enum Revising {
-    Done(serde_json::Value),
+    /// The proposal as the ask shows it, and the owner's draft to copy into Drafts, if any.
+    Done(serde_json::Value, Option<Box<Mirror>>),
     Missing,
     Closed(String),
     NoProposal,
@@ -846,8 +860,17 @@ enum Revising {
     Refused(String),
 }
 
+/// A draft the owner edited, for its copy in the mailbox's Drafts folder.
+struct Mirror {
+    mailbox: crate::connectors::Mailbox,
+    case: i64,
+    version: i64,
+    bytes: Vec<u8>,
+}
+
 /// The owner's edit of the proposal on an ask: a new proposal on the same option, with its own
-/// hash, checked again for an `ansible` action, in place of the old one.
+/// hash, checked again for an `ansible` action, in place of the old one. For a `mail.send`, the
+/// edit is the draft's text: the host keeps it as the case's next draft and proposes sending it.
 async fn revise(
     device: Device,
     State(state): State<AppState>,
@@ -856,6 +879,9 @@ async fn revise(
 ) -> Answered<Json<serde_json::Value>> {
     allow(&device, Scope::Approve)?;
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
+    if request.text.is_some() && !request.input.is_null() {
+        return Err(Failure::bad("An edit takes a draft's text or a proposal's input, not both."));
+    }
     let (repo, via, now) = (state.repo(), by(&device), state.now());
     let outcome = state
         .db
@@ -876,7 +902,18 @@ async fn revise(
             let Some(action) = repo.actions.get(&action_id) else {
                 return Ok(Revising::Gone(action_id));
             };
-            let resolved = match action.resolve(&request.input) {
+            let sends = matches!(
+                action.runner,
+                crate::actions::Runner::Mail { op: crate::actions::MailOp::Send }
+            );
+            if request.text.is_some() && !sends {
+                return Ok(Revising::Refused(format!(
+                    "a text edits only the draft a mail.send sends; edit the input of {action_id}"
+                )));
+            }
+            // A send's input is empty: what it sends is the draft, which the text replaces.
+            let input = if sends { json!({}) } else { request.input.clone() };
+            let resolved = match action.resolve(&input) {
                 Ok(resolved) => resolved,
                 Err(why) => return Ok(Revising::Refused(why)),
             };
@@ -891,6 +928,19 @@ async fn revise(
             let decision = crate::actions::decide(&bot.config, action, &resolved, case.tainted);
             if decision.policy == crate::actions::Policy::Never {
                 return Ok(Revising::Refused(format!("{}, so it never runs", decision.why)));
+            }
+            let mut mirror = None;
+            if let Some(draft) = &request.text {
+                if let Err(why) = crate::actions::check_text(draft) {
+                    return Ok(Revising::Refused(format!("the draft {why}")));
+                }
+                let (saved, mailbox, bytes) =
+                    match crate::drafts::edit(tx, &repo, case.id, draft, now)? {
+                        Ok(edited) => edited,
+                        Err(why) => return Ok(Revising::Refused(why)),
+                    };
+                let version = saved.version;
+                mirror = Some(Box::new(Mirror { mailbox, case: case.id, version, bytes }));
             }
             let mail = match crate::tools::mail_of(tx, &repo, action, case.id, now)? {
                 Ok(mail) => mail,
@@ -917,15 +967,18 @@ async fn revise(
                 "revision",
                 json!({ "ask": store::ask_ref(id), "from": name,
                         "to": proposals::proposal_ref(put.proposal), "via": via,
-                        "input": request.input }),
+                        "input": input, "draft": mirror.as_ref().map(|m| m.version) }),
                 now,
             )?;
-            Ok(Revising::Done(proposals::of_ask(tx, id)?.unwrap_or_default()))
+            Ok(Revising::Done(proposals::of_ask(tx, id)?.unwrap_or_default(), mirror))
         })
         .await?;
     match outcome {
-        Revising::Done(proposal) => {
+        Revising::Done(proposal, mirror) => {
             state.sync_now();
+            if let Some(mirror) = mirror {
+                tokio::spawn(mirror_draft(state.clone(), mirror));
+            }
             Ok(Json(json!({ "proposal": proposal })))
         }
         Revising::Missing => Err(Failure::not_found(&format!("ask {text}"))),
@@ -946,6 +999,27 @@ async fn revise(
             format!("actions.json no longer has {action}, so the proposal cannot be edited."),
         )),
         Revising::Refused(why) => Err(Failure::bad(format!("That edit cannot run: {why}."))),
+    }
+}
+
+/// Copies the owner's draft into the mailbox's Drafts folder, in place of the one before, and
+/// records how that went; a failed copy leaves the draft as it is.
+async fn mirror_draft(state: AppState, mirror: Box<Mirror>) {
+    let Mirror { mailbox, case, version, bytes } = *mirror;
+    let error = match state.secrets_dir() {
+        Some(secrets) => crate::drafts::mirror(&secrets, &mailbox, case, version, &bytes)
+            .await
+            .err()
+            .map(|error| format!("{error:#}")),
+        None => Some("the host has no secret store to log in with".to_string()),
+    };
+    let now = state.now();
+    let recorded = state
+        .db
+        .write(move |tx| crate::drafts::mirrored(tx, case, version, error.as_deref(), now))
+        .await;
+    if let Err(error) = recorded {
+        eprintln!("codescope-bots: recording a draft's copy: {error:#}");
     }
 }
 

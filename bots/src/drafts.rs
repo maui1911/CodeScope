@@ -168,6 +168,52 @@ pub fn save(
     text: &str,
     now: Millis,
 ) -> Result<Saved> {
+    save_by(conn, case, Some(run), reply, domain, text, now)
+}
+
+/// A draft the owner edited, saved: its version, the mailbox it goes out from, and the message
+/// its copy in Drafts is.
+pub type Edited = (Saved, Mailbox, Vec<u8>);
+
+/// A draft the owner edited: the next version of `case`'s draft, to whom the one before went,
+/// with `text`, and the message its copy in Drafts is, from the mailbox it goes out from. `Err`
+/// says why there is none to edit.
+pub fn edit(
+    conn: &Connection,
+    repo: &Repo,
+    case: i64,
+    text: &str,
+    now: Millis,
+) -> Result<std::result::Result<Edited, String>> {
+    let Some(before) = current(conn, case)? else {
+        return Ok(Err("this case has no draft to edit".into()));
+    };
+    if before.sent_run.is_some() {
+        return Ok(Err(format!("draft {} went out already", before.version)));
+    }
+    let Some(Connector::Mail(mailbox)) = repo.connectors.get(&before.reply.connector) else {
+        return Ok(Err(format!("mailbox {} is gone from connectors.json",
+                              before.reply.connector)));
+    };
+    let Some(from) = mailbox.address.clone() else {
+        return Ok(Err(format!("mailbox {} has no address", before.reply.connector)));
+    };
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let saved = save_by(conn, case, None, &before.reply, domain, text, now)?;
+    let bytes = message(&from, &before.reply, text, &saved.message_id, now)?;
+    Ok(Ok((saved, mailbox.clone(), bytes)))
+}
+
+/// Saves the next version of `case`'s draft: `run`'s, or the owner's edit without one.
+fn save_by(
+    conn: &Connection,
+    case: i64,
+    run: Option<i64>,
+    reply: &Reply,
+    domain: &str,
+    text: &str,
+    now: Millis,
+) -> Result<Saved> {
     let before: Option<i64> = conn
         .query_row("SELECT version FROM drafts WHERE case_id = ?1", [case], |row| row.get(0))
         .optional()?;

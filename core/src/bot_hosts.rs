@@ -402,7 +402,7 @@ pub fn revise(
     ask: &str,
     input: &Value,
 ) -> Result<Value, HostError> {
-    let request = ReviseRequest { input: input.clone() };
+    let request = ReviseRequest { input: input.clone(), text: None };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
     let endpoint = endpoint(host, &["v1", "asks", ask, "revise"])?;

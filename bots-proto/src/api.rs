@@ -478,7 +478,11 @@ pub struct Posted {
 #[serde(deny_unknown_fields)]
 pub struct ReviseRequest {
     /// The proposal's input as the owner edited it.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub input: serde_json::Value,
+    /// For a `mail.send`: the text of the draft it sends, as the owner edited it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// `POST /v1/asks/{ask}/answer`: exactly one of the two.

@@ -80,6 +80,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         .await?;
     let hooks_address = hooks::address(&repo.host)?;
     let state = AppState::new(db, repo, Arc::new(time::now));
+    state.set_secrets_dir(paths.secrets_dir());
     let hooks = Hooks {
         state: state.clone(),
         secrets: paths.secrets_dir(),
