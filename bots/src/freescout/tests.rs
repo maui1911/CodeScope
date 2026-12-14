@@ -1,8 +1,208 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path as Segment, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use super::*;
+use crate::config::tests::write_repo;
+use crate::connectors::Connector;
+use crate::db::Db;
 
 const NOW: Millis = 1_765_000_000_000;
+
+/// FreeScout's API as the host calls it: the list, one conversation, and a new thread.
+#[derive(Clone, Default)]
+pub(crate) struct Fake(Arc<Mutex<Served>>);
+
+#[derive(Default)]
+pub(crate) struct Served {
+    /// The conversations it holds, by id.
+    pub conversations: BTreeMap<u64, Value>,
+    /// What it answers every call with instead, when set.
+    pub status: Option<u16>,
+    /// The pages its list says it has; one by default.
+    pub pages: Option<u64>,
+    /// Each call heard: its method, path and query, and the API key it carried.
+    pub heard: Vec<(String, Option<String>)>,
+    /// The body of each thread posted.
+    pub posted: Vec<Value>,
+}
+
+impl Fake {
+    pub(crate) fn hold(&self, conversation: Value) {
+        let id = conversation["id"].as_u64().unwrap();
+        self.0.lock().unwrap().conversations.insert(id, conversation);
+    }
+
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut Served) -> T) -> T {
+        f(&mut self.0.lock().unwrap())
+    }
+
+    fn hear(&self, call: String, headers: &HeaderMap) -> Option<StatusCode> {
+        let key = headers.get("x-freescout-api-key").and_then(|v| v.to_str().ok());
+        let mut served = self.0.lock().unwrap();
+        served.heard.push((call, key.map(str::to_string)));
+        if key != Some("api-key-1") {
+            return Some(StatusCode::UNAUTHORIZED);
+        }
+        served.status.map(|status| StatusCode::from_u16(status).unwrap())
+    }
+}
+
+async fn list(State(fake): State<Fake>, query: RawQuery, headers: HeaderMap) -> Response {
+    let call = format!("GET /api/conversations?{}", query.0.unwrap_or_default());
+    if let Some(status) = fake.hear(call, &headers) {
+        return status.into_response();
+    }
+    let served = fake.0.lock().unwrap();
+    let mut conversations: Vec<Value> = served.conversations.values().cloned().collect();
+    conversations.sort_by_key(|c| c["updatedAt"].as_str().unwrap_or_default().to_string());
+    let total = conversations.len();
+    let page = json!({ "size": 50, "totalElements": total,
+                       "totalPages": served.pages.unwrap_or(1), "number": 1 });
+    axum::Json(json!({ "_embedded": { "conversations": conversations }, "page": page }))
+        .into_response()
+}
+
+async fn one(
+    State(fake): State<Fake>,
+    Segment(id): Segment<u64>,
+    query: RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let call = format!("GET /api/conversations/{id}?{}", query.0.unwrap_or_default());
+    if let Some(status) = fake.hear(call, &headers) {
+        return status.into_response();
+    }
+    match fake.0.lock().unwrap().conversations.get(&id) {
+        Some(conversation) => axum::Json(conversation.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn thread(
+    State(fake): State<Fake>,
+    Segment(id): Segment<u64>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Some(status) = fake.hear(format!("POST /api/conversations/{id}/threads"), &headers) {
+        return status.into_response();
+    }
+    let mut served = fake.0.lock().unwrap();
+    served.posted.push(body.clone());
+    let Some(conversation) = served.conversations.get(&id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let next = conversation["_embedded"]["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["id"].as_u64())
+        .max()
+        .unwrap_or(900)
+        + 1;
+    let kind = body["type"].as_str().unwrap_or_default();
+    let text = body["text"].as_str().unwrap_or_default();
+    let grown = with_thread(conversation, next, kind, text);
+    served.conversations.insert(id, grown);
+    (StatusCode::CREATED, [("Resource-ID", next.to_string())]).into_response()
+}
+
+/// A host whose FreeScout `freescout` is a [`Fake`] on loopback.
+pub(crate) struct Host {
+    _dir: TempDir,
+    pub state: AppState,
+    pub secrets: std::path::PathBuf,
+    pub fake: Fake,
+    pub clock: Arc<AtomicI64>,
+}
+
+impl Host {
+    pub(crate) async fn new() -> Self {
+        let fake = Fake::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at: SocketAddr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/help/api/conversations", get(list))
+            .route("/help/api/conversations/{id}", get(one))
+            .route("/help/api/conversations/{id}/threads", post(thread))
+            .with_state(fake.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        write_repo(&repo_dir);
+        let connectors = format!(
+            r#"{{ "freescout": {{ "type": "freescout", "url": "http://{at}/help/", "user": 7,
+                    "api_key": {{ "secret": "freescout-key" }},
+                    "webhook_secret": {{ "secret": "freescout-hook" }} }} }}"#
+        );
+        std::fs::write(repo_dir.join("connectors.json"), connectors).unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("freescout-key"), "api-key-1\n").unwrap();
+        std::fs::write(secrets.join("freescout-hook"), "hook-key-1").unwrap();
+        let repo = Repo::load(&repo_dir).unwrap();
+        let db = Db::open(&dir.path().join("host.db")).unwrap();
+        let clock = Arc::new(AtomicI64::new(at_time("2026-12-14T09:20:00Z")));
+        let reading = clock.clone();
+        let state = AppState::new(db, repo, Arc::new(move || reading.load(Ordering::SeqCst)));
+        Host { _dir: dir, state, secrets, fake, clock }
+    }
+
+    pub(crate) fn freescout(&self) -> FreeScout {
+        let Connector::FreeScout(freescout) = &self.state.repo().connectors["freescout"] else {
+            panic!()
+        };
+        freescout.clone()
+    }
+
+    pub(crate) fn at(&self, time: &str) {
+        self.clock.store(at_time(time), Ordering::SeqCst);
+    }
+
+    pub(crate) async fn reconcile(&self) {
+        reconcile(&self.state, &self.secrets, "freescout", &self.freescout()).await;
+    }
+
+    /// Stores what FreeScout's webhook would have posted for `event` with `conversation`.
+    pub(crate) async fn hooked(&self, event: &str, conversation: &Value) {
+        let (repo, body, event) = (self.state.repo(), conversation.to_string(), event.to_string());
+        let now = self.state.now();
+        self.state
+            .db
+            .write(move |tx| {
+                let draft = read("freescout", Some(&event), body.as_bytes(), now).unwrap().unwrap();
+                crate::hooks::store(tx, &repo, draft, now)
+            })
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn rows(&self, sql: &'static str) -> Vec<String> {
+        self.state
+            .db
+            .read(move |conn| {
+                let mut query = conn.prepare(sql)?;
+                let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.map(Result::unwrap).collect())
+            })
+            .await
+            .unwrap()
+    }
+}
+
+fn at_time(time: &str) -> Millis {
+    millis(time).unwrap()
+}
 
 /// A conversation as FreeScout's API and webhook send it, with the first mail and a reply from
 /// its customer, newest first.
@@ -55,7 +255,8 @@ fn a_signature_is_the_hmac_sha1_of_the_raw_body_in_base64() {
     let body = b"The quick brown fox jumps over the lazy dog";
     assert!(signs("key", body, "3nybhbi3iqa8ino29wqQcBydtNk="), "RFC 2202's vector");
     assert!(signs("key", body, " 3nybhbi3iqa8ino29wqQcBydtNk=\r\n"));
-    assert!(!signs("key", b"The quick brown fox jumps over the lazy cat", "3nybhbi3iqa8ino29wqQcBydtNk="));
+    let cat = b"The quick brown fox jumps over the lazy cat";
+    assert!(!signs("key", cat, "3nybhbi3iqa8ino29wqQcBydtNk="));
     assert!(!signs("other", body, "3nybhbi3iqa8ino29wqQcBydtNk="));
     assert!(!signs("key", body, "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"), "hex is not it");
     assert!(!signs("key", body, ""));
@@ -108,7 +309,8 @@ fn what_happened_in_freescout_itself_comes_from_no_one_outside() {
 
     let answered = with_thread(conversation(), 904, "message", "Fixed, see the new invoice.");
     let reply = event("convo.agent.reply.created", &answered);
-    assert_eq!((reply.kind.as_str(), reply.id.as_str(), reply.actor), (AGENT_REPLY, "thread/904", None));
+    let shown = (reply.kind.as_str(), reply.id.as_str(), reply.actor);
+    assert_eq!(shown, (AGENT_REPLY, "thread/904", None));
 
     let mut closed = conversation();
     closed["status"] = json!("closed");
@@ -159,4 +361,119 @@ fn what_a_customer_wrote_reaches_a_title_as_one_short_line_and_the_text_clipped(
     let mut no_subject = conversation();
     no_subject["subject"] = Value::Null;
     assert_eq!(event("convo.created", &no_subject).title, "FreeScout conversation #1017");
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn the_first_reconcile_starts_from_now_and_reads_nothing_of_the_past() {
+    let host = Host::new().await;
+    host.fake.hold(conversation());
+    host.reconcile().await;
+    assert!(host.fake.with(|served| served.heard.is_empty()), "no call");
+    assert_eq!(host.rows("SELECT cursor FROM cursors").await, ["2026-12-14T09:20:00Z"]);
+    assert!(host.rows("SELECT external_id FROM events").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_reconcile_reports_a_reply_the_hook_never_told_and_only_once() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    host.fake.hold(conversation());
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    let heard = host.fake.with(|served| served.heard.clone());
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    let (call, key) = &heard[0];
+    assert_eq!(key.as_deref(), Some("api-key-1"));
+    let wanted = ["updatedSince=2026-12-14T09%3A18%3A00Z", "sortField=updatedAt", "sortOrder=asc",
+                  "embed=threads", "page=1", "pageSize=50"];
+    for part in wanted {
+        assert!(call.contains(part), "{part}: {call}");
+    }
+    let events = host.rows("SELECT kind || ' ' || external_id FROM events").await;
+    assert_eq!(events, ["ticket.customer_reply thread/902"], "the first mail predates the round");
+    let data = json_of(&host.rows("SELECT data FROM events").await[0]);
+    assert_eq!(data["synthetic"], json!(true), "{data}");
+    assert_eq!(host.rows("SELECT origin FROM events").await, ["outsider"]);
+    assert_eq!(host.rows("SELECT cursor FROM cursors").await, ["2026-12-14T09:30:00Z"]);
+    let logged = json_of(&host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'")
+        .await[0]);
+    assert_eq!(logged["reported"], json!(["freescout:conversation/481 thread/902"]));
+
+    host.at("2026-12-14T09:40:00Z");
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT external_id FROM events").await.len(), 1, "once");
+}
+
+#[tokio::test]
+async fn what_the_hook_stored_is_not_reported_again_but_a_status_it_missed_is() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    host.hooked("convo.customer.reply.created", &conversation()).await;
+    let mut closed = conversation();
+    closed["status"] = json!("closed");
+    closed["updatedAt"] = json!("2026-12-14T09:40:00Z");
+    host.fake.hold(closed);
+    host.at("2026-12-14T09:45:00Z");
+    host.reconcile().await;
+    let events = host.rows("SELECT external_id FROM events ORDER BY id").await;
+    assert_eq!(events, ["thread/902", "status/481/closed/2026-12-14T09:40:00Z"]);
+    host.at("2026-12-14T09:50:00Z");
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT external_id FROM events").await.len(), 2, "heard closed now");
+}
+
+#[tokio::test]
+async fn a_conversation_new_since_the_last_round_is_a_ticket_with_its_first_mail() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    let mut new = conversation();
+    new["id"] = json!(482);
+    new["createdAt"] = json!("2026-12-14T09:25:00Z");
+    new["_embedded"]["threads"][0]["id"] = json!(912);
+    new["_embedded"]["threads"][1]["id"] = json!(911);
+    new["_embedded"]["threads"][1]["createdAt"] = json!("2026-12-14T09:25:00Z");
+    host.fake.hold(new);
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    let events = host.rows("SELECT kind || ' ' || external_id FROM events ORDER BY id").await;
+    assert_eq!(events, ["ticket.created created/482", "ticket.customer_reply thread/912"]);
+}
+
+#[tokio::test]
+async fn a_freescout_without_its_module_or_taking_another_key_says_so_as_its_health() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    host.fake.with(|served| served.status = Some(404));
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    let why = |host: &Host| {
+        host.state.connectors.of("freescout").problems[&crate::connectors::Part::Reconcile].clone()
+    };
+    assert!(why(&host).contains("API & Webhooks module is off"), "{}", why(&host));
+    assert!(why(&host).contains("/help/api/conversations"), "{}", why(&host));
+    std::fs::write(host.secrets.join("freescout-key"), "api-key-2").unwrap();
+    host.fake.with(|served| served.status = None);
+    host.reconcile().await;
+    assert!(why(&host).contains("refuses the API key (401"), "{}", why(&host));
+    assert!(!why(&host).contains("api-key"), "{}", why(&host));
+    assert_eq!(host.rows("SELECT cursor FROM cursors").await, ["2026-12-14T09:20:00Z"]);
+}
+
+#[tokio::test]
+async fn a_long_list_is_read_four_pages_a_round() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    host.fake.hold(conversation());
+    host.fake.with(|served| served.pages = Some(6));
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    let pages: Vec<String> = host.fake.with(|served| {
+        served.heard.iter().map(|(call, _)| call.split("page=").nth(1).unwrap()[..1].to_string())
+            .collect()
+    });
+    assert_eq!(pages, ["1", "2", "3", "4"]);
 }

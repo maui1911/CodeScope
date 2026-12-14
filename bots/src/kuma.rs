@@ -522,34 +522,7 @@ pub fn report(
 /// as synthetic events; a failure is the connector's health, logged when it changes.
 pub async fn reconcile(state: &AppState, secrets: &Path, name: &str, kuma: &Kuma) {
     let outcome = reconcile_once(state, secrets, name, kuma).await;
-    let now = state.now();
-    let (kind, data) = match outcome {
-        Ok((reported, held)) => {
-            state.connectors.reconciled(name, now);
-            if state.connectors.heal(name, Part::Reconcile) {
-                let data = json!({ "connector": name, "part": Part::Reconcile.as_str() });
-                hooks::note(state, "connector.ok", data).await;
-            }
-            if reported.is_empty() && held == 0 {
-                return;
-            }
-            let mut data = json!({ "connector": name, "reported": reported });
-            if held > 0 {
-                data["held"] = json!(held);
-            }
-            ("connector.reconciled", data)
-        }
-        Err(error) => {
-            let why = format!("{error:#}");
-            if !state.connectors.fail(name, Part::Reconcile, &why) {
-                return;
-            }
-            eprintln!("codescope-bots: connector {name}: {why}");
-            let data = json!({ "connector": name, "part": Part::Reconcile.as_str(), "why": why });
-            ("connector.failing", data)
-        }
-    };
-    hooks::note(state, kind, data).await;
+    hooks::reconciled(state, name, outcome).await;
 }
 
 async fn reconcile_once(

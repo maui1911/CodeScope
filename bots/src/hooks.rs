@@ -283,14 +283,20 @@ impl Keys {
 }
 
 /// At once and then every five minutes, until `stopping`: checks each connector's secrets and
-/// reconciles each Kuma.
+/// reconciles each Kuma and FreeScout.
 pub async fn watch(hooks: Hooks, mut stopping: tokio::sync::watch::Receiver<bool>) {
     loop {
         check(&hooks).await;
         let repo = hooks.state.repo();
         for (name, connector) in &repo.connectors {
-            if let Connector::Kuma(kuma) = connector {
-                kuma::reconcile(&hooks.state, &hooks.secrets, name, kuma).await;
+            match connector {
+                Connector::Kuma(kuma) => {
+                    kuma::reconcile(&hooks.state, &hooks.secrets, name, kuma).await;
+                }
+                Connector::FreeScout(freescout) => {
+                    freescout::reconcile(&hooks.state, &hooks.secrets, name, freescout).await;
+                }
+                _ => {}
             }
         }
         tokio::select! {
@@ -370,6 +376,43 @@ async fn health(state: &AppState, name: &str, problem: Option<String>) {
             ("connector.ok", data)
         }
         _ => return,
+    };
+    note(state, kind, data).await;
+}
+
+/// Records how a reconcile of connector `name` went: what it `reported` and how much it `held`
+/// for its next round, or why it failed, as its health; logged when that is news.
+pub(crate) async fn reconciled(
+    state: &AppState,
+    name: &str,
+    outcome: Result<(Vec<String>, usize)>,
+) {
+    let now = state.now();
+    let (kind, data) = match outcome {
+        Ok((reported, held)) => {
+            state.connectors.reconciled(name, now);
+            if state.connectors.heal(name, Part::Reconcile) {
+                let data = json!({ "connector": name, "part": Part::Reconcile.as_str() });
+                note(state, "connector.ok", data).await;
+            }
+            if reported.is_empty() && held == 0 {
+                return;
+            }
+            let mut data = json!({ "connector": name, "reported": reported });
+            if held > 0 {
+                data["held"] = json!(held);
+            }
+            ("connector.reconciled", data)
+        }
+        Err(error) => {
+            let why = format!("{error:#}");
+            if !state.connectors.fail(name, Part::Reconcile, &why) {
+                return;
+            }
+            eprintln!("codescope-bots: connector {name}: {why}");
+            let data = json!({ "connector": name, "part": Part::Reconcile.as_str(), "why": why });
+            ("connector.failing", data)
+        }
     };
     note(state, kind, data).await;
 }

@@ -1,15 +1,25 @@
 //! FreeScout: its signed webhook, a reconcile from the conversations updated since, and its two
 //! actions, `ticket.note` and `ticket.reply`. See `docs/bots/connectors.md` §8.1.
 
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use codescope_bots_proto::Event;
 use hmac::{Hmac, Mac};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha1::Sha1;
 
+use crate::api::AppState;
+use crate::config::Repo;
+use crate::connectors::FreeScout;
+use crate::hooks;
 use crate::reads::clip;
-use crate::time::{Millis, rfc3339};
+use crate::router::{self, Routed};
+use crate::time::{MINUTE, Millis, rfc3339};
 use crate::webhook::{Draft, Once};
 
 /// The header FreeScout signs a webhook's body in.
@@ -38,6 +48,22 @@ pub const TITLE_MAX: usize = crate::webhook::FIELD_MAX;
 
 /// The longest text an event gets, in characters.
 pub const TEXT_MAX: usize = crate::webhook::TEXT_MAX;
+
+/// How long one call to FreeScout's API may take.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The most an answer of FreeScout's API may hold, in bytes.
+pub const ANSWER_MAX: usize = 4 * 1024 * 1024;
+
+/// The conversations a page of the API's list holds.
+pub const PAGE_SIZE: u64 = 50;
+
+/// The pages one reconcile reads; what is left waits for its next round.
+pub const PAGES_A_ROUND: u64 = 4;
+
+/// How far before its cursor a reconcile reads again, so a conversation updated in the second
+/// the last round stopped at is not missed; what it reads twice is stored once.
+pub const OVERLAP: Millis = 2 * MINUTE;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -312,6 +338,226 @@ fn ticket_event(
             })),
         }),
     }
+}
+
+/// Compares FreeScout `name`'s conversations updated since its last round with what the host
+/// has, and reports the difference as synthetic events; a failure is the connector's health.
+pub async fn reconcile(state: &AppState, secrets: &Path, name: &str, freescout: &FreeScout) {
+    let outcome = reconcile_once(state, secrets, name, freescout).await;
+    hooks::reconciled(state, name, outcome).await;
+}
+
+async fn reconcile_once(
+    state: &AppState,
+    secrets: &Path,
+    name: &str,
+    freescout: &FreeScout,
+) -> Result<(Vec<String>, usize)> {
+    let key = hooks::secret(secrets, &freescout.api_key.secret).map_err(anyhow::Error::msg)?;
+    let owned = name.to_string();
+    let cursor = state.db.read(move |conn| cursor(conn, &owned)).await?;
+    let now = state.now();
+    let Some(since) = cursor.as_deref().and_then(millis) else {
+        let owned = name.to_string();
+        state.db.write(move |tx| keep_cursor(tx, &owned, now, now)).await?;
+        return Ok((Vec::new(), 0));
+    };
+    let from = since - OVERLAP;
+    let mut conversations = Vec::new();
+    let mut total = 0;
+    for page in 1..=PAGES_A_ROUND {
+        let query = [
+            ("updatedSince", rfc3339(from)),
+            ("sortField", "updatedAt".to_string()),
+            ("sortOrder", "asc".to_string()),
+            ("embed", "threads".to_string()),
+            ("page", page.to_string()),
+            ("pageSize", PAGE_SIZE.to_string()),
+        ];
+        let answer = get(freescout, &key, "conversations", &query).await?;
+        let (listed, pages, elements) = listed(&answer)?;
+        conversations.extend(listed);
+        total = elements;
+        if page >= pages {
+            break;
+        }
+    }
+    let held = total.saturating_sub(conversations.len());
+    let (repo, owned) = (state.repo(), name.to_string());
+    let read: Vec<Value> = conversations;
+    state
+        .db
+        .write(move |tx| {
+            let reported = report(tx, &repo, &owned, &read, from, now)?;
+            let newest = read
+                .iter()
+                .filter_map(|c| c["updatedAt"].as_str().and_then(millis))
+                .max();
+            if let Some(newest) = newest.filter(|newest| *newest > since) {
+                keep_cursor(tx, &owned, newest, now)?;
+            }
+            Ok((reported, held))
+        })
+        .await
+}
+
+/// Stores as synthetic events what `conversations`, as FreeScout's API lists them, hold since
+/// `from` that the host lacks: a new conversation, a thread, and a status other than the one
+/// last heard. Returns each reported event as its subject and id.
+pub fn report(
+    conn: &Connection,
+    repo: &Repo,
+    name: &str,
+    conversations: &[Value],
+    from: Millis,
+    now: Millis,
+) -> Result<Vec<String>> {
+    let mut reported = Vec::new();
+    for value in conversations {
+        let Ok(conversation) = serde_json::from_value::<Conversation>(value.clone()) else {
+            continue;
+        };
+        let Some(id) = conversation.id() else { continue };
+        let subject = format!("{name}:conversation/{id}");
+        let since =
+            |at: &Option<String>| at.as_deref().and_then(millis).is_some_and(|at| at >= from);
+        let mut events = Vec::new();
+        if since(&conversation.created_at) {
+            events.push(ticket_event(name, CREATED, &conversation, conversation.oldest(), now));
+        }
+        let oldest = conversation.oldest().map(|thread| thread.id);
+        let mut threads: Vec<&Thread> = conversation
+            .threads()
+            .iter()
+            .filter(|thread| Some(thread.id) != oldest && since(&thread.created_at))
+            .collect();
+        threads.sort_by_key(|thread| thread.id);
+        for thread in threads {
+            let kind = match thread.kind.as_deref() {
+                Some("customer") => CUSTOMER_REPLY,
+                Some("message") => AGENT_REPLY,
+                Some("note") => NOTE_ADDED,
+                _ => continue,
+            };
+            events.push(ticket_event(name, kind, &conversation, Some(thread), now));
+        }
+        let status = conversation.status.as_deref().map(one_line);
+        let heard = last_status(conn, name, &subject)?;
+        if let (Some(status), Some(heard)) = (&status, &heard)
+            && status != heard
+            && !status.is_empty()
+        {
+            events.push(ticket_event(name, STATUS_CHANGED, &conversation, None, now));
+        }
+        for mut event in events {
+            event.data["synthetic"] = json!(true);
+            let shown = format!("{} {}", event.subject, event.id);
+            if !matches!(router::route(conn, repo, &event, None, now)?, Routed::Duplicate) {
+                reported.push(shown);
+            }
+        }
+    }
+    Ok(reported)
+}
+
+fn last_status(conn: &Connection, name: &str, subject: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT json_extract(data, '$.conversation.status') FROM events
+             WHERE connector = ?1 AND subject = ?2
+               AND json_extract(data, '$.conversation.status') IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            params![name, subject],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Where FreeScout `name`'s last reconcile stopped, as an ISO 8601 time; none before its first.
+pub fn cursor(conn: &Connection, name: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT cursor FROM cursors WHERE connector = ?1", [name], |row| row.get(0))
+        .optional()?)
+}
+
+fn keep_cursor(conn: &Connection, name: &str, at: Millis, now: Millis) -> Result<()> {
+    conn.execute(
+        "INSERT INTO cursors (connector, cursor, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (connector) DO UPDATE SET cursor = ?2, updated_at = ?3",
+        params![name, rfc3339(at), now],
+    )?;
+    Ok(())
+}
+
+fn listed(answer: &Value) -> Result<(Vec<Value>, u64, usize)> {
+    let conversations = match &answer["_embedded"]["conversations"] {
+        Value::Array(list) => list.clone(),
+        Value::Null => Vec::new(),
+        _ => bail!("the API's list of conversations is no list"),
+    };
+    let pages = answer["page"]["totalPages"].as_u64().unwrap_or(1);
+    let elements = answer["page"]["totalElements"].as_u64().map_or(conversations.len(), |n| {
+        usize::try_from(n).unwrap_or(usize::MAX)
+    });
+    Ok((conversations, pages, elements))
+}
+
+fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(PATIENCE)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+fn api(freescout: &FreeScout, path: &str, query: &[(&str, String)]) -> Result<reqwest::Url> {
+    let url = format!("{}/api/{path}", freescout.url.trim_end_matches('/'));
+    Ok(reqwest::Url::parse_with_params(&url, query)?)
+}
+
+fn refused(url: &reqwest::Url, status: reqwest::StatusCode) -> anyhow::Error {
+    let at = format!("{}{}", url.origin().ascii_serialization(), url.path());
+    match status.as_u16() {
+        404 => anyhow!("{at} answers 404: FreeScout's API & Webhooks module is off, or the url \
+                        is wrong"),
+        401 | 403 => anyhow!("{at} refuses the API key ({status})"),
+        _ => anyhow!("{at} answers {status}"),
+    }
+}
+
+async fn answer_of(url: &reqwest::Url, mut response: reqwest::Response) -> Result<Value> {
+    let too_large = || anyhow!("{} answers with more than 4 MiB", url.path());
+    if response.content_length().is_some_and(|length| length > ANSWER_MAX as u64) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let reading = || format!("reading {}", url.path());
+    while let Some(chunk) = response.chunk().await.with_context(reading)? {
+        if bytes.len() + chunk.len() > ANSWER_MAX {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).with_context(|| format!("{} answers with no JSON", url.path()))
+}
+
+async fn get(
+    freescout: &FreeScout,
+    key: &str,
+    path: &str,
+    query: &[(&str, String)],
+) -> Result<Value> {
+    let url = api(freescout, path, query)?;
+    let response = client()?
+        .get(url.clone())
+        .header("X-FreeScout-API-Key", key)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .with_context(|| format!("reading {}", url.path()))?;
+    if !response.status().is_success() {
+        return Err(refused(&url, response.status()));
+    }
+    answer_of(&url, response).await
 }
 
 /// `html`, a thread's body, as text: tags gone, entities read, blank runs closed up.
