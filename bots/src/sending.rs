@@ -123,7 +123,7 @@ pub(crate) async fn send(state: &AppState, secrets: &Path, started: &Started) ->
         Ok(password) => password,
         Err(why) => return failed(why),
     };
-    let user = mailbox.user.clone();
+    let (user, mailbox) = (mailbox.user.clone(), mailbox.clone());
     drop(repo);
     let bytes = outgoing.message.as_bytes();
     let answer = match deliver(&smtp, &user, &password, &outgoing.from, &outgoing.to, bytes).await
@@ -147,10 +147,16 @@ pub(crate) async fn send(state: &AppState, secrets: &Path, started: &Started) ->
     if let Err(error) = recorded {
         eprintln!("codescope-bots: recording that {} sent: {error:#}", run_ref(run));
     }
+    let domain = outgoing.from.rsplit_once('@').map_or("localhost", |(_, domain)| domain);
+    let filed = match drafts::file_sent(secrets, &mailbox, case, domain, bytes).await {
+        Ok(folder) => format!("A copy is in {folder}, and the draft left Drafts."),
+        Err(error) => format!("The copy in Sent failed: {error:#}"),
+    };
     Ran {
         exit_code: Some(0),
         output: format!(
-            "Sent draft {version}, the reply to {} ({:?}), as <{}>. The server answered: {answer}",
+            "Sent draft {version}, the reply to {} ({:?}), as <{}>. The server answered: {answer}. \
+             {filed}",
             outgoing.to, outgoing.subject, outgoing.message_id
         ),
         ..Ran::default()
@@ -289,14 +295,17 @@ pub(crate) mod tests {
         pub secrets: PathBuf,
     }
 
-    /// A host with two mailboxes: `support` sends through the SMTP server on loopback port
-    /// `smtp`, and `info` has no SMTP server.
-    pub(crate) fn host(smtp: u16) -> Host {
+    /// A host with two mailboxes: `support` reads from the IMAP server at `imap` and sends
+    /// through the SMTP server at `smtp`, both on loopback, and `info` has no SMTP server. Both
+    /// log in as `bot` with `password`.
+    fn host_with(imap: &str, smtp: &str, password: &str) -> Host {
+        let ((imap_host, imap_port), (smtp_host, smtp_port)) =
+            (imap.rsplit_once(':').unwrap(), smtp.rsplit_once(':').unwrap());
         let connectors = format!(
             r#"{{
               "support": {{ "type": "mail",
-                            "imap": {{ "host": "127.0.0.1", "port": 1, "tls": false }},
-                            "smtp": {{ "host": "127.0.0.1", "port": {smtp}, "tls": false }},
+                            "imap": {{ "host": "{imap_host}", "port": {imap_port}, "tls": false }},
+                            "smtp": {{ "host": "{smtp_host}", "port": {smtp_port}, "tls": false }},
                             "user": "bot", "password": {{ "secret": "mail-password" }},
                             "address": "support@example.com", "authserv_id": "mx.example.com" }},
               "info": {{ "type": "mail", "imap": {{ "host": "imap.example.com" }}, "user": "info",
@@ -311,7 +320,7 @@ pub(crate) mod tests {
         std::fs::write(repo_dir.join("connectors.json"), connectors).unwrap();
         let secrets = dir.path().join("secrets");
         std::fs::create_dir_all(&secrets).unwrap();
-        std::fs::write(secrets.join("mail-password"), "pw-1").unwrap();
+        std::fs::write(secrets.join("mail-password"), password).unwrap();
         let repo = Repo::load(&repo_dir).unwrap();
         let db = Db::open(&dir.path().join("host.db")).unwrap();
         let state = AppState::new(db, repo, Arc::new(|| 1_000));
@@ -320,6 +329,12 @@ pub(crate) mod tests {
             state,
             secrets,
         }
+    }
+
+    /// A host whose `support` sends through the fake SMTP server on port `smtp`, as `bot` with
+    /// password `pw-1`, and has no IMAP server to reach.
+    pub(crate) fn host(smtp: u16) -> Host {
+        host_with("127.0.0.1:1", &format!("127.0.0.1:{smtp}"), "pw-1")
     }
 
     /// Case 1 with Ann's mail on `mailbox`, and `versions` drafts of the reply, saved by runs 1
@@ -454,6 +469,7 @@ pub(crate) mod tests {
         assert!(ran.output.contains("Sent draft 1, the reply to ann@customer.example"));
         assert!(ran.output.contains("as <cs-reply-c1-v1@example.com>"), "{}", ran.output);
         assert!(ran.output.contains("queued as 42"), "{}", ran.output);
+        assert!(ran.output.contains("The copy in Sent failed: connecting"), "{}", ran.output);
         let heard = session.await.unwrap();
         assert!(heard.commands.contains(&"MAIL FROM:<support@example.com>".to_string()));
         assert!(heard.commands.contains(&"RCPT TO:<ann@customer.example>".to_string()));
@@ -545,6 +561,42 @@ pub(crate) mod tests {
         let ran = run(&sent).await;
         assert!(ran.stale, "{ran:?}");
         assert!(ran.error.unwrap_or_default().contains("draft 1 was sent already, by r_4"));
+    }
+
+    async fn uids(host: &Host, folder: &str, search: &str) -> std::collections::HashSet<u32> {
+        let repo = host.state.repo();
+        let Some(Connector::Mail(mailbox)) = repo.connectors.get("support") else { panic!() };
+        let mut session = crate::imap::login(&host.secrets, mailbox).await.unwrap();
+        session.select(folder).await.unwrap();
+        let found = session.uid_search(format!("HEADER Message-ID \"{search}\"")).await.unwrap();
+        session.logout().await.unwrap();
+        found
+    }
+
+    /// Against the lab: its Dovecot, named by `CS_MAIL_LAB` (`127.0.0.1:1143`, user `bot`,
+    /// password `lab-pw-1`), and an SMTP server that takes that login, named by `CS_SMTP_LAB`
+    /// (`127.0.0.1:1025`): `cargo test -- --ignored sending`.
+    #[tokio::test]
+    #[ignore]
+    async fn a_lab_server_takes_the_reply_its_copy_lands_in_sent_and_its_draft_leaves_drafts() {
+        let lab = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is unset"));
+        let host = host_with(&lab("CS_MAIL_LAB"), &lab("CS_SMTP_LAB"), "lab-pw-1");
+        drafted(&host, "support", 1).await;
+        let draft = host.state.db.read(|conn| drafts::current(conn, 1)).await.unwrap().unwrap();
+        let repo = host.state.repo();
+        let Some(Connector::Mail(mailbox)) = repo.connectors.get("support") else { panic!() };
+        let copy_id = "cs-draft-c1-v1@example.com";
+        let copy = drafts::message("support@example.com", &draft.reply, &draft.text, copy_id, 0);
+        drafts::mirror(&host.secrets, mailbox, 1, 1, &copy.unwrap()).await.unwrap();
+        assert!(!uids(&host, "Drafts", "cs-draft-c1-").await.is_empty(), "the copy is there");
+        let before = uids(&host, "Sent", "cs-reply-c1-v1@example.com").await;
+
+        let ran = sending(&host).await;
+        assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+        assert!(ran.output.contains("A copy is in Sent, and the draft left Drafts."), "{ran:?}");
+        let after = uids(&host, "Sent", "cs-reply-c1-v1@example.com").await;
+        assert_eq!(after.difference(&before).count(), 1, "one more copy in Sent");
+        assert!(uids(&host, "Drafts", "cs-draft-c1-").await.is_empty(), "the draft left");
     }
 
     async fn host_with_sent_draft() -> Host {

@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+use async_imap::types::NameAttribute;
 use futures_util::StreamExt;
 use lettre::message::header::ContentType;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -365,18 +366,54 @@ pub async fn mirror(
     bytes: &[u8],
 ) -> Result<String> {
     let mut session = imap::login(secrets, mailbox).await?;
-    let folder = drafts_folder(&mut session).await?;
+    let folder = special_folder(&mut session, NameAttribute::Drafts, "\\Drafts").await?;
     within(session.append(&folder, Some("(\\Draft \\Seen)"), None, bytes))
         .await?
         .with_context(|| format!("appending to {folder:?}"))?;
-    within(session.select(&folder)).await??;
+    let domain = message_id(bytes).and_then(|id| id.rsplit_once('@').map(|(_, d)| d.to_string()));
+    if let Some(domain) = domain {
+        take_out(&mut session, &folder, case, &domain, Some(version)).await?;
+    }
+    let _ = within(session.logout()).await;
+    Ok(folder)
+}
+
+/// Puts `bytes`, the message sent for `case`'s draft, in the mailbox's Sent folder, and takes
+/// the draft's copies out of Drafts, where a mail client would offer to send them again; returns
+/// the Sent folder's name.
+pub async fn file_sent(
+    secrets: &Path,
+    mailbox: &Mailbox,
+    case: i64,
+    domain: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    let mut session = imap::login(secrets, mailbox).await?;
+    let sent = special_folder(&mut session, NameAttribute::Sent, "\\Sent").await?;
+    within(session.append(&sent, Some("(\\Seen)"), None, bytes))
+        .await?
+        .with_context(|| format!("appending to {sent:?}"))?;
+    let drafts = special_folder(&mut session, NameAttribute::Drafts, "\\Drafts").await?;
+    take_out(&mut session, &drafts, case, domain, None).await?;
+    let _ = within(session.logout()).await;
+    Ok(sent)
+}
+
+/// Takes the copies of `case`'s draft out of `folder`, every version but `keep`.
+async fn take_out(
+    session: &mut imap::Session,
+    folder: &str,
+    case: i64,
+    domain: &str,
+    keep: Option<i64>,
+) -> Result<()> {
+    within(session.select(folder)).await??;
     // HEADER matches a part of the field, so a match is only a candidate: each one's whole
-    // Message-ID must be one this host made for an earlier version of this case's draft.
+    // Message-ID must be one this host made for this case's draft.
     let search = format!("HEADER Message-ID \"cs-draft-c{case}-v\"");
     let candidates = within(session.uid_search(search)).await??;
-    let domain = message_id(bytes).and_then(|id| id.rsplit_once('@').map(|(_, d)| d.to_string()));
     let mut stale = Vec::new();
-    if let (Some(domain), false) = (domain, candidates.is_empty()) {
+    if !candidates.is_empty() {
         let set: Vec<String> = candidates.iter().map(u32::to_string).collect();
         let query = "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
         let headers = within(async {
@@ -392,8 +429,8 @@ pub async fn mirror(
         })
         .await??;
         for (uid, header) in headers {
-            if let Some(earlier) = message_id(&header).and_then(|id| version_of(&id, case, &domain))
-                && earlier != version
+            if let Some(found) = message_id(&header).and_then(|id| version_of(&id, case, domain))
+                && Some(found) != keep
             {
                 stale.push(uid.to_string());
             }
@@ -417,8 +454,7 @@ pub async fn mirror(
             .await??;
         }
     }
-    let _ = within(session.logout()).await;
-    Ok(folder)
+    Ok(())
 }
 
 /// The Message-ID of the message or header block `bytes`.
@@ -448,17 +484,18 @@ where
     Ok(())
 }
 
-/// The folder the server marks `\Drafts` (RFC 6154).
-async fn drafts_folder(session: &mut imap::Session) -> Result<String> {
+/// The folder the server marks with `attribute` (RFC 6154), which reads `shown`.
+async fn special_folder(
+    session: &mut imap::Session,
+    attribute: NameAttribute<'static>,
+    shown: &str,
+) -> Result<String> {
     let names: Vec<String> = within(async {
         let mut names = Vec::new();
         let mut listed = session.list(Some(""), Some("*")).await?;
         while let Some(name) = listed.next().await {
             let name = name?;
-            let drafts = name
-                .attributes()
-                .contains(&async_imap::types::NameAttribute::Drafts);
-            if drafts {
+            if name.attributes().contains(&attribute) {
                 names.push(name.name().to_string());
             }
         }
@@ -468,7 +505,7 @@ async fn drafts_folder(session: &mut imap::Session) -> Result<String> {
     names
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("the mailbox has no folder marked \\Drafts"))
+        .ok_or_else(|| anyhow!("the mailbox has no folder marked {shown}"))
 }
 
 /// What a case's draft is now, for a view: its reply, text, version and how its copy fared.
