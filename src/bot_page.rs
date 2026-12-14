@@ -493,6 +493,10 @@ fn run_line(data: &Value) -> Line {
         ("", host, _) => format!(" on {}", clip(host, LABEL_MAX)),
         (repo, ..) => format!(" from {}", clip(repo, LABEL_MAX)),
     };
+    let place = match text(data, "conversation") {
+        "" => place,
+        conversation => format!("{place} on {}", clip(conversation, LABEL_MAX)),
+    };
     let error = text(data, "error");
     let said = (!error.is_empty()).then(|| {
         let mut chars = error.chars();
@@ -1290,6 +1294,26 @@ mod tests {
         assert_eq!(title, "r_5 checks ansible.site from infra");
         assert_eq!((*chip, *tone), ("UNKNOWN", Tone::Bad));
         assert!(why.as_deref().unwrap().contains("unknown"), "{why:?}");
+    }
+
+    #[test]
+    fn a_ticket_post_reads_as_the_conversation_it_went_on() {
+        let post = |action: &str, to: Option<&str>| {
+            let mut data = json!({ "run": "r_8", "action": action, "argv": [],
+                "conversation": "#1017", "status": "done", "output": "Posted." });
+            if let Some(to) = to {
+                data["to"] = json!(to);
+            }
+            entry(1, "action", data)
+        };
+        let read = self::read(&[
+            post("ticket.note", None),
+            post("ticket.reply", Some("ann@customer.example")),
+        ]);
+        let Line::Run { title, .. } = &read[0] else { panic!("{:?}", read[0]) };
+        assert_eq!(title, "r_8 · ticket.note on #1017");
+        let Line::Run { title, .. } = &read[1] else { panic!("{:?}", read[1]) };
+        assert_eq!(title, "r_8 · ticket.reply to ann@customer.example on #1017");
     }
 
     #[test]

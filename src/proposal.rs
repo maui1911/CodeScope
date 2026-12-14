@@ -1,7 +1,7 @@
 //! A proposal on an ask, as CodeScope shows it (`docs/bots/host-api.md` §5): the action with
-//! its exact command, or the whole message a `mail.send` sends, where it runs, the check the
-//! host ran first, and where it stands. The host sends it as JSON on the ask; this reads it once,
-//! clipped but for a message's text, so drawing it is plain.
+//! its exact command, or the whole message a `mail.send` sends or text a ticket gets, where it
+//! runs, the check the host ran first, and where it stands. The host sends it as JSON on the
+//! ask; this reads it once, clipped but for a message's text, so drawing it is plain.
 
 use serde_json::{Map, Value};
 
@@ -76,6 +76,43 @@ impl MailView {
     }
 }
 
+/// What a `ticket.note` or `ticket.reply` proposal posts, as its ask shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TicketView {
+    /// The conversation: `#1017 · its subject`.
+    pub on: String,
+    /// The customer a reply goes to.
+    pub to: Option<String>,
+    /// A reply, which FreeScout mails; otherwise an internal note.
+    pub reply: bool,
+    /// The text, whole: choosing the option approves exactly it.
+    pub text: String,
+}
+
+impl TicketView {
+    fn read(data: &Value) -> Option<TicketView> {
+        let body = data.get("text").and_then(Value::as_str).filter(|text| !text.is_empty())?;
+        let named = match data.get("number").and_then(Value::as_u64) {
+            Some(number) => format!("#{number}"),
+            None => {
+                let conversation = data.get("conversation").and_then(Value::as_u64)?;
+                format!("{} {conversation}", text(data, "connector"))
+            }
+        };
+        let on = match text(data, "subject") {
+            "" => named,
+            subject => format!("{named} · {subject}"),
+        };
+        let to = data.get("to").and_then(Value::as_str).filter(|to| !to.is_empty());
+        Some(TicketView {
+            on: clip(&on, SUBJECT_MAX),
+            to: to.map(|to| clip(to, ADDRESS_MAX)),
+            reply: text(data, "kind") == "reply",
+            text: body.to_string(),
+        })
+    }
+}
+
 /// A proposal, read for drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProposalView {
@@ -102,7 +139,10 @@ pub(crate) struct ProposalView {
     pub input: Map<String, Value>,
     /// The message it sends, for a `mail.send`.
     pub mail: Option<MailView>,
-    /// It sends a message CodeScope cannot read, so CodeScope does not approve it.
+    /// What it posts on a FreeScout conversation, for a `ticket.note` or `ticket.reply`.
+    pub ticket: Option<TicketView>,
+    /// It sends a message or posts a text CodeScope cannot read, so CodeScope does not approve
+    /// it.
     pub unreadable: bool,
 }
 
@@ -148,6 +188,8 @@ impl ProposalView {
         });
         let mail = data.get("mail").and_then(MailView::read);
         let sends = data.get("mail").is_some() || text(data, "action") == "mail.send";
+        let ticket = data.get("ticket").and_then(TicketView::read);
+        let posts = data.get("ticket").is_some();
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
                 || output.lines().count() > CHECK_LINES
@@ -166,14 +208,20 @@ impl ProposalView {
             check,
             check_cut,
             input: data.get("input").and_then(Value::as_object).cloned().unwrap_or_default(),
-            unreadable: sends && mail.is_none(),
+            unreadable: (sends && mail.is_none()) || (posts && ticket.is_none()),
             mail,
+            ticket,
         })
     }
 
     /// Whether choosing its option now approves it.
     pub fn approvable(&self) -> bool {
         self.standing == Standing::Open && !self.hash.is_empty() && !self.unreadable
+    }
+
+    /// Whether its ask shows the command: it neither sends a message nor posts a text.
+    pub fn command_shown(&self) -> bool {
+        self.mail.is_none() && self.ticket.is_none() && !self.unreadable
     }
 
     /// Whether the owner can still edit it: it has an input, which the edit is of.
@@ -335,6 +383,37 @@ mod tests {
         assert!(unreadable.unreadable && !unreadable.approvable());
         data.as_object_mut().unwrap().remove("mail");
         assert!(!ProposalView::read(&data).unwrap().approvable(), "a send without its message");
+    }
+
+    #[test]
+    fn a_ticket_post_shows_its_conversation_and_whole_text_and_one_unread_is_not_approved() {
+        let text = format!("Dear Ann,\n\n{}", "The corrected invoice is attached. ".repeat(300));
+        let mut data = json!({
+            "option": "A", "action": "ticket.reply", "effect": "outward",
+            "input": { "text": text }, "argv": [],
+            "ticket": { "connector": "freescout", "conversation": 481, "number": 1017,
+                        "subject": "Invoice 2026-118 shows last month's hours",
+                        "to": "ann@customer.example", "kind": "reply", "text": text },
+            "id": "p_6", "hash": "sha256:01", "status": "open" });
+        let read = ProposalView::read(&data).unwrap();
+        let ticket = read.ticket.as_ref().unwrap();
+        assert_eq!(ticket.on, "#1017 · Invoice 2026-118 shows last month's hours");
+        assert_eq!(ticket.to.as_deref(), Some("ann@customer.example"));
+        assert!(ticket.reply);
+        assert_eq!(ticket.text, text, "the text is whole, however long");
+        assert!(read.approvable() && read.editable(), "{read:?}");
+
+        data["ticket"]["kind"] = json!("note");
+        data["ticket"]["to"] = Value::Null;
+        data["ticket"]["number"] = Value::Null;
+        data["ticket"]["subject"] = Value::Null;
+        let note = ProposalView::read(&data).unwrap();
+        let ticket = note.ticket.unwrap();
+        assert_eq!((ticket.on.as_str(), ticket.to, ticket.reply), ("freescout 481", None, false));
+
+        data["ticket"] = json!({ "kind": "reply", "conversation": 481 });
+        let unreadable = ProposalView::read(&data).unwrap();
+        assert!(unreadable.unreadable && !unreadable.approvable(), "a post without its text");
     }
 
     #[test]
