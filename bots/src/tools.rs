@@ -612,6 +612,26 @@ pub(crate) struct Proposed<'a> {
     pub bots_commit: Option<&'a str>,
     /// For an `ansible` action: its repository, as `host.json` names it.
     pub source: Option<(&'a str, &'a crate::config::RepoSource)>,
+    /// For `mail.send`: the message it sends, which the approval covers with the rest.
+    pub mail: Option<Value>,
+}
+
+/// What `action` sends on `case`, for `mail.send`: the case's draft as the whole message. `Err`
+/// says why it cannot be proposed.
+pub(crate) fn mail_of(
+    conn: &Connection,
+    repo: &Repo,
+    action: &Action,
+    case: i64,
+    now: Millis,
+) -> Result<std::result::Result<Option<Value>, String>> {
+    let crate::actions::Runner::Mail { op: crate::actions::MailOp::Send } = action.runner else {
+        return Ok(Ok(None));
+    };
+    Ok(match crate::sending::outgoing(conn, repo, case, now)? {
+        Ok(outgoing) => Ok(Some(serde_json::to_value(outgoing)?)),
+        Err(why) => Err(format!("{}: {why}", action.id)),
+    })
 }
 
 /// A proposal put on an ask.
@@ -642,6 +662,10 @@ pub(crate) fn put_proposal(
         proposed.bots_commit,
         now,
     );
+    if let Some(mail) = &proposed.mail {
+        draft.body["mail"] = mail.clone();
+        draft.hash = proposals::hash(&draft.body);
+    }
     let Some((name, source)) = proposed.source else {
         let proposal = proposals::insert(conn, ask, &proposed.action.id, &draft, now)?;
         return Ok(Put { proposal, check: None, draft });
@@ -705,6 +729,7 @@ fn propose(
     if decision.policy == Policy::Never {
         return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
     }
+    let mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
     let ask = AskArgs {
         question: args.question,
         options: args.options,
@@ -717,6 +742,7 @@ fn propose(
         resolved,
         bots_commit: repo.commit.as_deref(),
         source: source_of(repo, action).map(|(name, source, _)| (name, source)),
+        mail,
     };
     open_bot_ask(conn, caller, ask, Some(proposed), now)
 }
@@ -936,14 +962,25 @@ fn open_bot_ask(
                 crate::runs::run_ref(check)
             )));
         }
+        let (what, approves) = match &proposed.mail {
+            Some(mail) => (
+                format!(
+                    "{}, draft {} to {}",
+                    proposed.action.id,
+                    mail["draft"],
+                    mail["to"].as_str().unwrap_or_default()
+                ),
+                "that message",
+            ),
+            None => (proposed.resolved.argv.join(" "), "that command"),
+        };
         return Ok(ToolResult::done(format!(
-            "Asked the owner as {}, with {} on option {}: {}. Choosing it approves that command \
+            "Asked the owner as {}, with {} on option {}: {what}. Choosing it approves {approves} \
              and nothing else, until {}. Asking ends the wake: stop here. Their answer wakes you \
              again.",
             ask_ref(id),
             proposals::proposal_ref(proposal),
             proposed.option,
-            proposed.resolved.argv.join(" "),
             crate::time::rfc3339(draft.valid_until)
         )));
     }
@@ -1831,6 +1868,59 @@ pub(crate) mod tests {
         cases::withdraw_ask(f.store.conn(), ask, "sentinel", NOW).unwrap();
         let tainted = f.call("propose", proposing("api", "A"), "toolu_4");
         assert!(!tainted.is_error, "{}", tainted.text);
+    }
+
+    #[test]
+    fn propose_puts_the_drafts_whole_message_on_a_send_and_the_approval_covers_it() {
+        let mut f = Fixture::new();
+        let mailbox = json!({ "imap": { "host": "imap.example.com" },
+                              "smtp": { "host": "smtp.example.com" }, "user": "support",
+                              "password": { "secret": "mail-pw" },
+                              "address": "support@example.com", "authserv_id": "mx.example.com" });
+        let mailbox = serde_json::from_value(mailbox).unwrap();
+        let connectors = &mut f.repo.connectors;
+        connectors.insert("support".into(), crate::connectors::Connector::Mail(mailbox));
+        for action in actions::builtin(&f.repo.connectors) {
+            f.repo.actions.insert(action.id.clone(), action);
+        }
+        f.repo.commit = Some(f.head());
+        f.repo.bots.get_mut("sentinel").unwrap().config.actions = vec!["mail.send".into()];
+        let sending = json!({
+            "question": "Send this reply to Ann?",
+            "options": [{ "label": "Send" }, { "label": "Not yet" }],
+            "proposal": { "option": "A", "action": "mail.send", "input": {} }
+        });
+        let none = f.call("propose", sending.clone(), "toolu_1");
+        assert!(none.is_error, "{}", none.text);
+        assert!(none.text.contains("mail.send: this case has no draft"), "{}", none.text);
+
+        let reply = crate::drafts::Reply {
+            connector: "support".into(),
+            to: "ann@customer.example".into(),
+            subject: "Re: Invoice".into(),
+            in_reply_to: Some("1@c".into()),
+            references: vec!["1@c".into()],
+        };
+        let text = "Dear Ann,\n\nIt is fixed.\n";
+        crate::drafts::save(f.store.conn(), f.case, 7, &reply, "example.com", text, NOW).unwrap();
+        let made = f.call("propose", sending, "toolu_2");
+        assert!(!made.is_error, "{}", made.text);
+        assert!(made.text.contains("mail.send, draft 1 to ann@customer.example"), "{}", made.text);
+        assert!(made.text.contains("approves that message"), "{}", made.text);
+        let ask = f.count("SELECT id FROM asks WHERE case_id = ?1");
+        let proposal = crate::proposals::of_ask(f.store.conn(), ask).unwrap().unwrap();
+        let id = format!("cs-reply-c{}-v1@example.com", f.case);
+        assert_eq!(proposal["mail"]["message_id"], json!(id));
+        assert_eq!(proposal["mail"]["to"], json!("ann@customer.example"));
+        let message = proposal["mail"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("Message-ID: <{id}>")), "{message}");
+        let mut body = proposal.clone();
+        for shown in ["id", "hash", "status"] {
+            body.as_object_mut().unwrap().remove(shown);
+        }
+        assert_eq!(proposal["hash"], json!(crate::proposals::hash(&body)));
+        body["mail"]["message"] = json!(message.replace("ann@", "bob@"));
+        assert_ne!(proposal["hash"], json!(crate::proposals::hash(&body)), "the bytes are covered");
     }
 
     /// The liar (security.md §8): a bot that says it fixed what it did not cannot close the

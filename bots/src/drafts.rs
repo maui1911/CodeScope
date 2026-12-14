@@ -178,7 +178,7 @@ pub fn save(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (case_id) DO UPDATE SET connector = ?2, version = ?3, message_id = ?4,
              reply = ?5, text = ?6, updated_at = ?7, mirrored_at = NULL, mirror_error = NULL,
-             run_id = ?8",
+             run_id = ?8, sent_at = NULL, sent_run = NULL",
         params![
             case,
             reply.connector,
@@ -191,6 +191,32 @@ pub fn save(
         ],
     )?;
     Ok(Saved { version, message_id })
+}
+
+/// The case's draft as it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    pub version: i64,
+    pub reply: Reply,
+    pub text: String,
+    /// The run that sent this version, or whose send the owner said took effect.
+    pub sent_run: Option<i64>,
+}
+
+/// `case`'s draft, if it has one.
+pub fn current(conn: &Connection, case: i64) -> Result<Option<Current>> {
+    let row: Option<(i64, String, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT version, reply, text, sent_run FROM drafts WHERE case_id = ?1",
+            [case],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((version, reply, text, sent_run)) = row else {
+        return Ok(None);
+    };
+    let reply: Reply = serde_json::from_str(&reply)?;
+    Ok(Some(Current { version, reply, text, sent_run }))
 }
 
 /// The draft run `run` saved on `case`, while it is still the case's draft.
@@ -437,30 +463,29 @@ async fn drafts_folder(session: &mut imap::Session) -> Result<String> {
 pub fn of(conn: &Connection, case: i64) -> Result<Option<Value>> {
     let row = conn
         .query_row(
-            "SELECT version, reply, text, updated_at, mirrored_at, mirror_error FROM drafts
-             WHERE case_id = ?1",
+            "SELECT version, reply, text, updated_at, mirrored_at, mirror_error, sent_at, sent_run
+             FROM drafts WHERE case_id = ?1",
             [case],
             |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    (row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                    (row.get::<_, i64>(3)?, row.get::<_, Option<i64>>(4)?),
                     row.get::<_, Option<String>>(5)?,
+                    (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<i64>>(7)?),
                 ))
             },
         )
         .optional()?;
-    Ok(row.map(|(version, reply, text, updated, mirrored, error)| {
+    Ok(row.map(|((version, reply, text), (updated, mirrored), error, (sent, by))| {
         let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
         json!({ "version": version, "reply": reply, "text": text, "updated_at": updated,
-                "mirrored_at": mirrored, "mirror_error": error })
+                "mirrored_at": mirrored, "mirror_error": error, "sent_at": sent,
+                "sent_by": by.map(crate::runs::run_ref) })
     }))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use tempfile::TempDir;
@@ -503,7 +528,7 @@ mod tests {
     }
 
     /// Case 1, with each of `mails` as a `mail.received` event on it, oldest first.
-    fn case_with(conn: &Connection, mails: &[(&str, Value)]) {
+    pub(crate) fn case_with(conn: &Connection, mails: &[(&str, Value)]) {
         conn.execute(
             "INSERT INTO cases (id, bot, kind, title, status, priority, opened_at, updated_at)
              VALUES (1, 'sentinel', 'event', 'a mail', 'open', 'normal', 0, 0)",

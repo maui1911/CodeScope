@@ -306,6 +306,10 @@ CREATE TABLE drafts (
     run_id       INTEGER
 );
 "#,
+    r#"
+ALTER TABLE drafts ADD COLUMN sent_at INTEGER;
+ALTER TABLE drafts ADD COLUMN sent_run INTEGER;
+"#,
 ];
 
 /// The host's open database.

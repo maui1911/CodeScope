@@ -292,6 +292,30 @@ fn a_mailbox_brings_its_draft_action_which_actions_json_cannot_redeclare() {
 }
 
 #[test]
+fn a_mailbox_brings_its_send_action_which_always_asks_and_never_runs_twice_by_itself() {
+    assert!(!catalog().contains_key(MAIL_SEND), "no mailbox, no mail.send");
+    let actions = with_mailbox(None).unwrap();
+    let send = &actions[MAIL_SEND];
+    assert_eq!(send.runner, Runner::Mail { op: MailOp::Send });
+    assert_eq!((send.effect, send.default), (Effect::Outward, Policy::Ask));
+    assert!(!send.idempotent && !send.auto_when_tainted && send.rules.is_empty());
+    let resolved = send.resolve(&json!({})).unwrap();
+    assert!(resolved.input.is_empty() && resolved.argv.is_empty());
+    for tainted in [false, true] {
+        let decided = decide(&bot(&[MAIL_SEND]), send, &resolved, tainted);
+        assert_eq!(decided.policy, Policy::Ask);
+    }
+    let error = send.resolve(&json!({ "to": "bob@elsewhere.example" })).unwrap_err();
+    assert!(error.contains("takes no input \"to\""), "{error}");
+
+    let redeclared = r#"[ { "id": "mail.send",
+        "runner": { "kind": "ssh-exec", "host": "desk-1", "argv": ["sendmail"] },
+        "effect": "outward", "policy": { "default": "auto" } } ]"#;
+    let error = format!("{:#}", with_mailbox(Some(redeclared)).unwrap_err());
+    assert!(error.contains("the mail connector's own"), "{error}");
+}
+
+#[test]
 fn free_text_takes_lines_but_no_other_control_and_no_more_than_its_limit() {
     let actions = with_mailbox(None).unwrap();
     let draft = &actions[MAIL_DRAFT];

@@ -183,6 +183,10 @@ fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
     if let Some(repo) = body["repo"]["name"].as_str() {
         entry["repo"] = json!(repo);
     }
+    if let Some(mail) = body.get("mail") {
+        entry["to"] = mail["to"].clone();
+        entry["message_id"] = mail["message_id"].clone();
+    }
     if kind == "check" {
         entry["check"] = json!(true);
     }
