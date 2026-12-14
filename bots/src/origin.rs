@@ -37,9 +37,10 @@ impl Origin {
     }
 }
 
-pub(crate) const IDENTITY_KINDS: [&str; 6] = [
+pub(crate) const IDENTITY_KINDS: [&str; 7] = [
     "codescope",
     "email",
+    "freescout",
     "matrix",
     "signal",
     "telegram",

@@ -1,6 +1,7 @@
 //! FreeScout: its signed webhook, a reconcile from the conversations updated since, and its two
 //! actions, `ticket.note` and `ticket.reply`. See `docs/bots/connectors.md` §8.1.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use crate::connectors::FreeScout;
 use crate::hooks;
 use crate::reads::clip;
 use crate::router::{self, Routed};
-use crate::time::{MINUTE, Millis, rfc3339};
+use crate::time::{MINUTE, Millis, SECOND, rfc3339};
 use crate::webhook::{Draft, Once};
 
 /// The header FreeScout signs a webhook's body in.
@@ -55,11 +56,19 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// The most an answer of FreeScout's API may hold, in bytes.
 pub const ANSWER_MAX: usize = 4 * 1024 * 1024;
 
-/// The conversations a page of the API's list holds.
+/// The conversations a page of the API's list holds. A page too large to read is listed again
+/// without threads and each of its conversations read alone; one too large is skipped and said.
 pub const PAGE_SIZE: u64 = 50;
 
-/// The pages one reconcile reads; what is left waits for its next round.
+/// The pages past its cursor one reconcile reads; what is left waits for its next round.
 pub const PAGES_A_ROUND: u64 = 4;
+
+/// The calls to the list one reconcile makes at most, the pages it reads again included.
+pub const CALLS_A_ROUND: u64 = 20;
+
+/// The identity kind of a FreeScout's people: `"<connector>:user/<id>"` for a FreeScout user, as
+/// `owner.json` names the owner's own, and `"<connector>:customer/<id>"` for a customer.
+pub const IDENTITY: &str = "freescout";
 
 /// How far before its cursor a reconcile reads again, so a conversation updated in the second
 /// the last round stopped at is not missed; what it reads twice is stored once.
@@ -85,6 +94,10 @@ struct Conversation {
     created_at: Option<String>,
     #[serde(default)]
     updated_at: Option<String>,
+    #[serde(default)]
+    cc: Value,
+    #[serde(default)]
+    bcc: Value,
     #[serde(default, rename = "_embedded")]
     embedded: Option<Embedded>,
 }
@@ -102,6 +115,8 @@ struct Thread {
     #[serde(default, rename = "type")]
     kind: Option<String>,
     #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     created_by: Option<Person>,
@@ -114,6 +129,11 @@ impl Thread {
         self.created_by
             .as_ref()
             .is_some_and(|by| by.kind.as_deref() == Some("user") && by.id == Some(user))
+    }
+
+    fn written(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("customer" | "message" | "note"))
+            && self.state.as_deref().is_none_or(|state| state == "published")
     }
 }
 
@@ -137,22 +157,23 @@ impl Conversation {
         self.id.as_u64().filter(|id| *id > 0)
     }
 
-    fn threads(&self) -> &[Thread] {
-        self.embedded
-            .as_ref()
-            .and_then(|embedded| embedded.threads.as_deref())
-            .unwrap_or_default()
+    fn threads(&self) -> impl Iterator<Item = &Thread> {
+        let all = self.embedded.as_ref().and_then(|embedded| embedded.threads.as_deref());
+        all.unwrap_or_default().iter().filter(|thread| thread.written())
     }
 
     fn oldest(&self) -> Option<&Thread> {
-        self.threads().iter().min_by_key(|thread| thread.id)
+        self.threads().min_by_key(|thread| thread.id)
     }
 
     fn newest(&self, kind: &str) -> Option<&Thread> {
         self.threads()
-            .iter()
             .filter(|thread| thread.kind.as_deref() == Some(kind))
             .max_by_key(|thread| thread.id)
+    }
+
+    fn latest(&self, own: u64) -> Option<&Thread> {
+        self.threads().filter(|thread| !thread.by_user(own)).max_by_key(|thread| thread.id)
     }
 
     fn named(&self) -> String {
@@ -171,6 +192,16 @@ impl Conversation {
 impl Person {
     fn is_customer(&self) -> bool {
         self.kind.as_deref() == Some("customer")
+    }
+
+    fn actor(&self, name: &str) -> Option<Value> {
+        let kind = match self.kind.as_deref() {
+            Some("customer") => "customer",
+            Some("user") => "user",
+            _ => return None,
+        };
+        let id = self.id.filter(|id| *id > 0)?;
+        Some(json!({ "freescout": format!("{name}:{kind}/{id}") }))
     }
 
     fn name(&self) -> String {
@@ -206,29 +237,47 @@ pub fn signs(secret: &str, body: &[u8], sent: &str) -> bool {
     mac.verify_slice(&sent).is_ok()
 }
 
-/// The event FreeScout connector `name`, posting as user `own`, makes of a webhook for `event`
-/// with `body`; none for an event it does not follow or a thread `own` posted. Why a body makes
-/// none is said to the sender.
+/// What a webhook of FreeScout's comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// An event to store.
+    Event(Draft),
+    /// Nothing to store, and why.
+    Ignored(&'static str),
+}
+
+/// What FreeScout connector `name`, posting as user `own`, hears in a webhook for `event` with
+/// `body`. A body that does not fit its event, whose name the signature leaves out, is left to
+/// the reconcile; why a body is refused is said to the sender.
 pub fn read(
     name: &str,
     own: u64,
     event: Option<&str>,
     body: &[u8],
     now: Millis,
-) -> Result<Option<Draft>, String> {
+) -> Result<Heard, String> {
     let Some(event) = event else {
         return Err(format!("the request names no event in {EVENT_HEADER}"));
     };
     let Some(kind) = kind_of(event) else {
-        return Ok(None);
+        return Ok(Heard::Ignored("the host does not follow this event"));
     };
     let conversation: Conversation = serde_json::from_slice(body)
         .map_err(|error| format!("the body is no conversation: {error}"))?;
     if conversation.id().is_none() {
         return Err("the body is no conversation: its id is no positive number".to_string());
     }
+    let latest = conversation.latest(own).map(|thread| thread.id);
     let thread = match kind {
-        CREATED => conversation.oldest(),
+        CREATED => {
+            if conversation.threads().filter(|thread| !thread.by_user(own)).count() > 1 {
+                return Ok(Heard::Ignored(
+                    "the conversation holds more than its first thread; the reconcile reports \
+                     what is new",
+                ));
+            }
+            conversation.oldest()
+        }
         STATUS_CHANGED => None,
         _ => {
             let wanted = thread_kind(kind);
@@ -236,17 +285,39 @@ pub fn read(
                 return Err(format!("the body of {event} holds no {wanted} thread"));
             };
             if found.by_user(own) {
-                return Ok(None);
+                return Ok(Heard::Ignored("the host posted this thread itself"));
+            }
+            if Some(found.id) != latest {
+                return Ok(Heard::Ignored(
+                    "a newer thread follows the event's own; the reconcile reports both",
+                ));
             }
             Some(found)
         }
     };
     let mut made = ticket_event(name, kind, &conversation, thread, now);
     made.data["event"] = json!(event);
-    Ok(Some(Draft {
+    Ok(Heard::Event(Draft {
         event: made,
         once: Once::Sent,
     }))
+}
+
+/// Stores and routes a FreeScout event: a status the host heard already, or one older than the
+/// last it heard, is a duplicate.
+pub fn store(conn: &Connection, repo: &Repo, draft: Draft, now: Millis) -> Result<Routed> {
+    let event = draft.event;
+    if event.kind == STATUS_CHANGED
+        && let Some((heard, at)) = last_status(conn, &event.connector, &event.subject)?
+    {
+        let status = event.data["conversation"]["status"].as_str();
+        let updated = event.data["conversation"]["updated_at"].as_str().and_then(millis);
+        let older = updated.zip(at.as_deref().and_then(millis)).is_some_and(|(u, a)| u < a);
+        if status == Some(heard.as_str()) || older {
+            return Ok(Routed::Duplicate);
+        }
+    }
+    router::route(conn, repo, &event, Some(IDENTITY), now)
 }
 
 fn kind_of(event: &str) -> Option<&'static str> {
@@ -280,28 +351,22 @@ fn ticket_event(
     let subject = conversation.subject();
     let status = one_line(conversation.status.as_deref().unwrap_or_default());
     let updated = conversation.updated_at.clone().unwrap_or_default();
-    let author = match kind {
-        CREATED => conversation.created_by.clone().or_else(|| thread?.created_by.clone()),
-        STATUS_CHANGED => None,
-        _ => thread.and_then(|thread| thread.created_by.clone()),
-    };
-    let actor = match (kind, &author) {
+    let author = match (kind, thread) {
         (STATUS_CHANGED, _) => None,
-        (_, Some(person)) if person.is_customer() => {
-            Some(json!({ "freescout": format!("customer/{}", person.id.unwrap_or_default()) }))
-        }
-        (_, Some(person)) if person.kind.as_deref() == Some("user") => None,
-        _ => Some(json!({ "freescout": "unknown" })),
+        (_, Some(thread)) => thread.created_by.clone(),
+        (CREATED, None) => conversation.created_by.clone(),
+        (_, None) => None,
     };
-    let about = subject.clone().unwrap_or_else(|| format!("FreeScout conversation {named}"));
-    let title = match kind {
-        CREATED | CUSTOMER_REPLY => about.clone(),
-        AGENT_REPLY => format!("Reply on {named}: {about}"),
-        NOTE_ADDED => format!("Note on {named}: {about}"),
-        _ => format!("{named} is {status}: {about}"),
+    let about = subject.as_ref().filter(|_| author.as_ref().is_some_and(Person::is_customer));
+    let title = match (kind, about) {
+        (CREATED | CUSTOMER_REPLY, Some(about)) => about.clone(),
+        (CREATED | CUSTOMER_REPLY, None) => format!("FreeScout conversation {named}"),
+        (AGENT_REPLY, _) => format!("Reply on {named}"),
+        (NOTE_ADDED, _) => format!("Note on {named}"),
+        _ => format!("{named} is {status}"),
     };
-    let heading = match &subject {
-        Some(subject) => format!("FreeScout conversation {named}: {subject}"),
+    let heading = match about {
+        Some(about) => format!("FreeScout conversation {named}: {about}"),
         None => format!("FreeScout conversation {named}"),
     };
     let text = match (kind, thread) {
@@ -330,7 +395,7 @@ fn ticket_event(
         connector: name.to_string(),
         kind: kind.to_string(),
         subject: format!("{name}:conversation/{id}"),
-        actor,
+        actor: author.as_ref().and_then(|person| person.actor(name)),
         to: None,
         occurred_at: when.and_then(millis).map(rfc3339).unwrap_or_else(|| rfc3339(now)),
         title: clip(&title, TITLE_MAX),
@@ -340,6 +405,7 @@ fn ticket_event(
                 "id": id, "number": conversation.number, "subject": subject,
                 "status": (!status.is_empty()).then_some(status),
                 "mailbox": conversation.mailbox_id, "updated_at": conversation.updated_at,
+                "cc": addresses(&conversation.cc), "bcc": addresses(&conversation.bcc),
             },
             "customer": customer,
             "thread": thread.map(|thread| json!({
@@ -359,6 +425,20 @@ pub async fn reconcile(state: &AppState, secrets: &Path, name: &str, freescout: 
     hooks::reconciled(state, name, outcome).await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kept {
+    at: Millis,
+    floor: Option<Millis>,
+}
+
+struct Round {
+    read: Vec<Value>,
+    next: Option<Millis>,
+    newest: Option<Millis>,
+    held: usize,
+    skipped: Vec<String>,
+}
+
 async fn reconcile_once(
     state: &AppState,
     secrets: &Path,
@@ -367,55 +447,161 @@ async fn reconcile_once(
 ) -> Result<(Vec<String>, usize)> {
     let key = hooks::secret(secrets, &freescout.api_key.secret).map_err(anyhow::Error::msg)?;
     let owned = name.to_string();
-    let cursor = state.db.read(move |conn| cursor(conn, &owned)).await?;
+    let kept = state.db.read(move |conn| cursor(conn, &owned)).await?;
     let now = state.now();
-    let Some(since) = cursor.as_deref().and_then(millis) else {
-        let owned = name.to_string();
-        state.db.write(move |tx| keep_cursor(tx, &owned, now, now)).await?;
+    let Some(kept) = kept else {
+        let (owned, start) = (name.to_string(), Kept { at: now, floor: None });
+        state.db.write(move |tx| keep_cursor(tx, &owned, start, now)).await?;
         return Ok((Vec::new(), 0));
     };
-    let from = since - OVERLAP;
-    let mut conversations = Vec::new();
-    let mut total = 0;
-    for page in 1..=PAGES_A_ROUND {
-        let query = [
-            ("updatedSince", rfc3339(from)),
-            ("sortField", "updatedAt".to_string()),
-            ("sortOrder", "asc".to_string()),
-            ("embed", "threads".to_string()),
-            ("page", page.to_string()),
-            ("pageSize", PAGE_SIZE.to_string()),
-        ];
-        let answer = get(freescout, &key, "conversations", &query).await?;
-        let (listed, pages, elements) = listed(&answer)?;
-        conversations.extend(listed);
-        total = elements;
-        if page >= pages {
-            break;
-        }
-    }
-    let held = total.saturating_sub(conversations.len());
+    let from = kept.at - OVERLAP;
+    let floor = kept.floor.map_or(from, |floor| floor.min(from));
+    let Round { read, next, newest, held, mut skipped } =
+        read_round(freescout, &key, kept.at, from).await?;
     let (repo, owned, own) = (state.repo(), name.to_string(), freescout.user);
-    let read: Vec<Value> = conversations;
-    state
+    let (reported, unread) = state
         .db
         .write(move |tx| {
-            let reported = report(tx, &repo, &owned, own, &read, from, now)?;
-            let newest = read
-                .iter()
-                .filter_map(|c| c["updatedAt"].as_str().and_then(millis))
-                .max();
-            if let Some(newest) = newest.filter(|newest| *newest > since) {
-                keep_cursor(tx, &owned, newest, now)?;
-            }
-            Ok((reported, held))
+            let reported = report(tx, &repo, &owned, own, &read, floor, now)?;
+            let moved = match next {
+                None => {
+                    let at = newest.map_or(kept.at, |newest| newest.max(kept.at));
+                    Kept { at, floor: None }
+                }
+                Some(next) => Kept { at: next.max(kept.at), floor: Some(floor) },
+            };
+            keep_cursor(tx, &owned, moved, now)?;
+            Ok(reported)
         })
-        .await
+        .await?;
+    skipped.extend(unread);
+    skipped.sort();
+    skipped.dedup();
+    if !skipped.is_empty() {
+        let at = place(&api(freescout, "conversations", &[])?);
+        bail!("{at} lists what the reconcile cannot read, so it skipped {}", skipped.join("; "));
+    }
+    Ok((reported, held))
+}
+
+async fn read_round(
+    freescout: &FreeScout,
+    key: &str,
+    since: Millis,
+    from: Millis,
+) -> Result<Round> {
+    let mut round =
+        Round { read: Vec::new(), next: Some(from), newest: None, held: 0, skipped: Vec::new() };
+    let mut seen = HashSet::new();
+    let (mut at, mut page) = (from, 1);
+    let (mut calls, mut onward) = (0, 0);
+    while onward < PAGES_A_ROUND {
+        if calls == CALLS_A_ROUND {
+            if at <= since {
+                let place = place(&api(freescout, "conversations", &[])?);
+                bail!(
+                    "{place} lists more conversations updated around {} than {CALLS_A_ROUND} \
+                     pages hold; the reconcile cannot get past them",
+                    rfc3339(at)
+                );
+            }
+            break;
+        }
+        calls += 1;
+        let mut left_out = HashSet::new();
+        let answer = match list_page(freescout, key, at, page, true).await {
+            Ok(answer) => answer,
+            Err(error) if too_much(&error) => {
+                one_by_one(freescout, key, at, page, &mut round.skipped, &mut left_out).await?
+            }
+            Err(error) => return Err(error),
+        };
+        let (listed, pages, elements) = listed(&answer)?;
+        let (count, mut latest, mut fresh) = (listed.len(), None, false);
+        for conversation in listed {
+            let updated = conversation["updatedAt"].as_str().and_then(millis);
+            latest = latest.max(updated);
+            let id = conversation["id"].to_string();
+            if seen.insert(id.clone()) && !left_out.contains(&id) {
+                fresh |= updated.is_some_and(|updated| updated > since);
+                round.read.push(conversation);
+            }
+        }
+        round.newest = round.newest.max(latest);
+        onward += u64::from(fresh);
+        if page >= pages || count == 0 {
+            round.next = None;
+            round.held = 0;
+            return Ok(round);
+        }
+        let past = usize::try_from(page * PAGE_SIZE).unwrap_or(usize::MAX);
+        round.held = elements.saturating_sub(past);
+        match latest {
+            Some(latest) if latest - SECOND > at => (at, page) = (latest - SECOND, 1),
+            _ => page += 1,
+        }
+        round.next = Some(at);
+    }
+    Ok(round)
+}
+
+async fn list_page(
+    freescout: &FreeScout,
+    key: &str,
+    since: Millis,
+    page: u64,
+    threads: bool,
+) -> Result<Value> {
+    let mut query = vec![
+        ("updatedSince", rfc3339(since)),
+        ("sortField", "updatedAt".to_string()),
+        ("sortOrder", "asc".to_string()),
+    ];
+    if threads {
+        query.push(("embed", "threads".to_string()));
+    }
+    query.extend([("page", page.to_string()), ("pageSize", PAGE_SIZE.to_string())]);
+    get(freescout, key, "conversations", &query).await
+}
+
+fn too_much(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<TooLarge>()
+            || cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
+async fn one_by_one(
+    freescout: &FreeScout,
+    key: &str,
+    since: Millis,
+    page: u64,
+    skipped: &mut Vec<String>,
+    left_out: &mut HashSet<String>,
+) -> Result<Value> {
+    let mut answer = list_page(freescout, key, since, page, false).await?;
+    let Some(listed) = answer["_embedded"]["conversations"].as_array_mut() else {
+        return Ok(answer);
+    };
+    for listing in listed.iter_mut() {
+        let Some(id) = listing["id"].as_u64() else { continue };
+        match conversation(freescout, key, id).await {
+            Ok(read) => *listing = read,
+            Err(error) if error.chain().any(|cause| cause.is::<TooLarge>()) => {
+                let named = listing["number"].as_u64().unwrap_or(id);
+                skipped.push(format!("#{named}, larger than 4 MiB with its threads"));
+                left_out.insert(listing["id"].to_string());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(answer)
 }
 
 /// Stores as synthetic events what `conversations`, as FreeScout's API lists them, hold since
 /// `from` that the host lacks: a new conversation, a thread not posted by user `own`, and a
-/// status other than the one last heard. Returns each reported event as its subject and id.
+/// status other than the one last heard. Returns each reported event as its subject and id, and
+/// each conversation it could not read.
 pub fn report(
     conn: &Connection,
     repo: &Repo,
@@ -424,13 +610,21 @@ pub fn report(
     conversations: &[Value],
     from: Millis,
     now: Millis,
-) -> Result<Vec<String>> {
-    let mut reported = Vec::new();
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut reported, mut unread) = (Vec::new(), Vec::new());
     for value in conversations {
-        let Ok(conversation) = serde_json::from_value::<Conversation>(value.clone()) else {
+        let named = clip(&value["id"].to_string(), 40);
+        let conversation = match serde_json::from_value::<Conversation>(value.clone()) {
+            Ok(conversation) => conversation,
+            Err(error) => {
+                unread.push(clip(&format!("conversation {named}, as {error}"), 200));
+                continue;
+            }
+        };
+        let Some(id) = conversation.id() else {
+            unread.push(format!("conversation {named}, whose id is no positive number"));
             continue;
         };
-        let Some(id) = conversation.id() else { continue };
         let subject = format!("{name}:conversation/{id}");
         let since =
             |at: &Option<String>| at.as_deref().and_then(millis).is_some_and(|at| at >= from);
@@ -441,7 +635,6 @@ pub fn report(
         let oldest = conversation.oldest().map(|thread| thread.id);
         let mut threads: Vec<&Thread> = conversation
             .threads()
-            .iter()
             .filter(|thread| Some(thread.id) != oldest && since(&thread.created_at))
             .filter(|thread| !thread.by_user(own))
             .collect();
@@ -456,7 +649,7 @@ pub fn report(
             events.push(ticket_event(name, kind, &conversation, Some(thread), now));
         }
         let status = conversation.status.as_deref().map(one_line);
-        let heard = last_status(conn, name, &subject)?;
+        let heard = last_status(conn, name, &subject)?.map(|(status, _)| status);
         if let (Some(status), Some(heard)) = (&status, &heard)
             && status != heard
             && !status.is_empty()
@@ -466,39 +659,50 @@ pub fn report(
         for mut event in events {
             event.data["synthetic"] = json!(true);
             let shown = format!("{} {}", event.subject, event.id);
-            if !matches!(router::route(conn, repo, &event, None, now)?, Routed::Duplicate) {
+            let routed = router::route(conn, repo, &event, Some(IDENTITY), now)?;
+            if !matches!(routed, Routed::Duplicate) {
                 reported.push(shown);
             }
         }
     }
-    Ok(reported)
+    Ok((reported, unread))
 }
 
-fn last_status(conn: &Connection, name: &str, subject: &str) -> Result<Option<String>> {
+fn last_status(
+    conn: &Connection,
+    name: &str,
+    subject: &str,
+) -> Result<Option<(String, Option<String>)>> {
     Ok(conn
         .query_row(
-            "SELECT json_extract(data, '$.conversation.status') FROM events
+            "SELECT json_extract(data, '$.conversation.status'),
+                    json_extract(data, '$.conversation.updated_at') FROM events
              WHERE connector = ?1 AND subject = ?2
                AND json_extract(data, '$.conversation.status') IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
+             ORDER BY json_extract(data, '$.conversation.updated_at') DESC, id DESC LIMIT 1",
             params![name, subject],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
 }
 
-/// Where FreeScout `name`'s last reconcile stopped, as an ISO 8601 time; none before its first.
-pub fn cursor(conn: &Connection, name: &str) -> Result<Option<String>> {
-    Ok(conn
+fn cursor(conn: &Connection, name: &str) -> Result<Option<Kept>> {
+    let stored: Option<String> = conn
         .query_row("SELECT cursor FROM cursors WHERE connector = ?1", [name], |row| row.get(0))
-        .optional()?)
+        .optional()?;
+    Ok(stored.and_then(|text| {
+        let kept: Value = serde_json::from_str(&text).ok()?;
+        let at = kept["at"].as_str().and_then(millis)?;
+        Some(Kept { at, floor: kept["floor"].as_str().and_then(millis) })
+    }))
 }
 
-fn keep_cursor(conn: &Connection, name: &str, at: Millis, now: Millis) -> Result<()> {
+fn keep_cursor(conn: &Connection, name: &str, kept: Kept, now: Millis) -> Result<()> {
+    let text = json!({ "at": rfc3339(kept.at), "floor": kept.floor.map(rfc3339) }).to_string();
     conn.execute(
         "INSERT INTO cursors (connector, cursor, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT (connector) DO UPDATE SET cursor = ?2, updated_at = ?3",
-        params![name, rfc3339(at), now],
+        params![name, text, now],
     )?;
     Ok(())
 }
@@ -542,8 +746,19 @@ fn refused(url: &reqwest::Url, status: reqwest::StatusCode) -> anyhow::Error {
     }
 }
 
+#[derive(Debug)]
+struct TooLarge(String);
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} answers with more than 4 MiB", self.0)
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 async fn answer_of(url: &reqwest::Url, mut response: reqwest::Response) -> Result<Value> {
-    let too_large = || anyhow!("{} answers with more than 4 MiB", url.path());
+    let too_large = || anyhow::Error::new(TooLarge(url.path().to_string()));
     if response.content_length().is_some_and(|length| length > ANSWER_MAX as u64) {
         return Err(too_large());
     }
@@ -644,7 +859,6 @@ pub fn posted_before(conversation: &Value, user: u64, kind: &str, text: &str) ->
     let words = |text: &str| one_line(text);
     let wanted = words(text);
     read.threads()
-        .iter()
         .filter(|thread| thread.kind.as_deref() == Some(kind) && thread.by_user(user))
         .find(|thread| words(&plain(thread.body.as_deref().unwrap_or(""))) == wanted)
         .map(|thread| thread.id)
@@ -686,6 +900,11 @@ fn plain(html: &str) -> String {
         kept.push(line);
     }
     kept.join("\n").trim().to_string()
+}
+
+fn addresses(list: &Value) -> Vec<String> {
+    let listed = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    listed.iter().filter_map(Value::as_str).map(one_line).filter(|a| !a.is_empty()).collect()
 }
 
 fn one_line(text: &str) -> String {

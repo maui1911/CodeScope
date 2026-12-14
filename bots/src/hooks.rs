@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Body;
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -24,14 +24,17 @@ use crate::api::{AppState, Failure, Segment};
 use crate::config::{HostConfig, Repo};
 use crate::connectors::{Auth, Connector, Part};
 use crate::router::{self, Routed};
+use crate::reads::clip;
 use crate::{freescout, kuma, store};
 use crate::time::{DAY, Millis};
 use crate::webhook::{self, Draft, Once};
 
-/// The largest body a hook takes, in bytes.
+/// The largest body a hook takes, in bytes; a FreeScout's takes as much as its API answers with.
 pub const MAX_BODY: usize = 1024 * 1024;
 
 const RETRY: Duration = Duration::from_secs(60);
+
+const EVENT_SHOWN: usize = 100;
 
 /// What the hooks need: the host's state and its secret store.
 #[derive(Clone)]
@@ -46,7 +49,6 @@ pub struct Hooks {
 pub fn router(hooks: Hooks) -> Router {
     Router::new()
         .route("/hooks/{name}", post(receive))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(hooks)
 }
 
@@ -168,12 +170,23 @@ async fn receive(
     State(hooks): State<Hooks>,
     Segment(name): Segment,
     headers: HeaderMap,
-    body: Bytes,
+    sent: Body,
 ) -> Result<Response, Failure> {
     let repo = hooks.state.repo();
     // A mailbox has no hook: it is read, and a post in its name is no mail.
     let Some(connector) = repo.connectors.get(&name).filter(|c| c.has_hook()) else {
         return Err(Failure::not_found("hook of that name"));
+    };
+    let most = match connector {
+        Connector::FreeScout(_) => freescout::ANSWER_MAX,
+        _ => MAX_BODY,
+    };
+    let Ok(body) = axum::body::to_bytes(sent, most).await else {
+        return Err(Failure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "The body is larger than this hook takes.",
+        ));
     };
     let keys = match keys(&hooks.secrets, connector.auth()) {
         Ok(keys) => keys,
@@ -208,9 +221,18 @@ async fn receive(
         Connector::FreeScout(service) => {
             let event = headers.get(freescout::EVENT_HEADER).and_then(|v| v.to_str().ok());
             match freescout::read(&name, service.user, event, &body, now) {
-                Ok(Some(draft)) => Ok(draft),
-                Ok(None) => {
-                    let data = json!({ "connector": name, "event": event });
+                Ok(freescout::Heard::Event(draft)) => {
+                    let routed = hooks
+                        .state
+                        .db
+                        .write(move |tx| freescout::store(tx, &repo, draft, now))
+                        .await?;
+                    let stored = !matches!(routed, Routed::Duplicate);
+                    return Ok(axum::Json(json!({ "stored": stored })).into_response());
+                }
+                Ok(freescout::Heard::Ignored(why)) => {
+                    let event = event.map(|event| clip(event, EVENT_SHOWN));
+                    let data = json!({ "connector": name, "event": event, "why": why });
                     note(&hooks.state, "hook.ignored", data).await;
                     let ignored = json!({ "stored": false, "followed": false });
                     return Ok((StatusCode::ACCEPTED, axum::Json(ignored)).into_response());
@@ -584,7 +606,9 @@ mod tests {
         let ignored = host.post("/hooks/freescout", &assigned, &body).await;
         assert_eq!(ignored, (202, json!({ "stored": false, "followed": false })));
         let logged = host.logged("hook.ignored").await;
-        assert_eq!(logged, [json!({ "connector": "freescout", "event": "convo.assigned" })]);
+        let why = "the host does not follow this event";
+        assert_eq!(logged, [json!({ "connector": "freescout", "event": "convo.assigned",
+                                    "why": why })]);
 
         let note = [("x-freescout-event", "convo.note.created"), headers[1]];
         let (status, refused) = host.post("/hooks/freescout", &note, &body).await;
@@ -601,6 +625,23 @@ mod tests {
         let ignored = host.post("/hooks/freescout", &own, &echo).await;
         assert_eq!(ignored, (202, json!({ "stored": false, "followed": false })));
         assert_eq!(host.events().await.len(), 1, "the host's own note came back");
+    }
+
+    #[tokio::test]
+    async fn a_freescout_hook_takes_a_conversation_larger_than_other_hooks_take() {
+        let host = Host::new();
+        let mut long = crate::freescout::tests::conversation();
+        long["_embedded"]["threads"][0]["body"] = json!("word ".repeat(MAX_BODY / 4));
+        let body = long.to_string();
+        assert!(body.len() > MAX_BODY);
+        let signed = freescout_signature("key-2", &body);
+        let headers = [("x-freescout-event", "convo.customer.reply.created"),
+                       ("x-freescout-signature", signed.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &body).await.0, 200);
+        let huge = "x".repeat(crate::freescout::ANSWER_MAX + 1);
+        let signed = freescout_signature("key-2", &huge);
+        let headers = [headers[0], ("x-freescout-signature", signed.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &huge).await.0, 413);
     }
 
     #[tokio::test]

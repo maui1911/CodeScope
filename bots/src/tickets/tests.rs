@@ -7,7 +7,7 @@ const SUBJECT: &str = "\"Invoice 2026-118 shows last month's hours\"";
 
 async fn opened(host: &Host) -> i64 {
     host.fake.hold(conversation());
-    host.hooked("convo.created", &conversation()).await;
+    host.hooked("convo.created", &crate::freescout::tests::opened()).await;
     let cases = host.rows("SELECT id || ' ' || kind FROM cases WHERE bot = 'sentinel'").await;
     assert_eq!(cases.len(), 1, "{cases:?}");
     assert!(cases[0].ends_with(" support"), "{cases:?}");

@@ -27,8 +27,6 @@ pub(crate) struct Served {
     pub conversations: BTreeMap<u64, Value>,
     /// What it answers every call with instead, when set.
     pub status: Option<u16>,
-    /// The pages its list says it has; one by default.
-    pub pages: Option<u64>,
     /// Each call heard: its method, path and query, and the API key it carried.
     pub heard: Vec<(String, Option<String>)>,
     /// The body of each thread posted.
@@ -59,18 +57,41 @@ impl Fake {
 }
 
 async fn list(State(fake): State<Fake>, query: RawQuery, headers: HeaderMap) -> Response {
-    let call = format!("GET /api/conversations?{}", query.0.unwrap_or_default());
-    if let Some(status) = fake.hear(call, &headers) {
+    let raw = query.0.unwrap_or_default();
+    if let Some(status) = fake.hear(format!("GET /api/conversations?{raw}"), &headers) {
         return status.into_response();
     }
+    let asked: BTreeMap<String, String> =
+        reqwest::Url::parse(&format!("http://fake/?{raw}")).unwrap().query_pairs().into_owned()
+            .collect();
+    let since = asked.get("updatedSince").map(|since| millis(since).unwrap());
+    let number = |key: &str, or: usize| asked.get(key).map_or(or, |n| n.parse().unwrap());
+    let (page, size) = (number("page", 1), number("pageSize", 50));
+    let threads = asked.get("embed").is_some_and(|embed| embed == "threads");
     let served = fake.0.lock().unwrap();
-    let mut conversations: Vec<Value> = served.conversations.values().cloned().collect();
-    conversations.sort_by_key(|c| c["updatedAt"].as_str().unwrap_or_default().to_string());
+    let updated = |c: &Value| c["updatedAt"].as_str().and_then(millis);
+    let mut conversations: Vec<Value> = served
+        .conversations
+        .values()
+        .filter(|c| since.is_none_or(|since| updated(c) >= Some(since)))
+        .cloned()
+        .collect();
+    conversations.sort_by_key(|c| (updated(c), c["id"].as_u64()));
     let total = conversations.len();
-    let page = json!({ "size": 50, "totalElements": total,
-                       "totalPages": served.pages.unwrap_or(1), "number": 1 });
-    axum::Json(json!({ "_embedded": { "conversations": conversations }, "page": page }))
-        .into_response()
+    let shown: Vec<Value> = conversations
+        .into_iter()
+        .skip((page - 1) * size)
+        .take(size)
+        .map(|mut c| {
+            if !threads {
+                c.as_object_mut().unwrap().remove("_embedded");
+            }
+            c
+        })
+        .collect();
+    let page = json!({ "size": size, "totalElements": total,
+                       "totalPages": total.div_ceil(size).max(1), "number": page });
+    axum::Json(json!({ "_embedded": { "conversations": shown }, "page": page })).into_response()
 }
 
 async fn one(
@@ -127,7 +148,7 @@ async fn thread(
 
 /// A host whose FreeScout `freescout` is a [`Fake`] on loopback.
 pub(crate) struct Host {
-    _dir: TempDir,
+    dir: TempDir,
     pub state: AppState,
     pub secrets: std::path::PathBuf,
     pub fake: Fake,
@@ -177,7 +198,7 @@ impl Host {
         let clock = Arc::new(AtomicI64::new(at_time("2026-12-14T09:20:00Z")));
         let reading = clock.clone();
         let state = AppState::new(db, repo, Arc::new(move || reading.load(Ordering::SeqCst)));
-        Host { _dir: dir, state, secrets, fake, clock }
+        Host { dir, state, secrets, fake, clock }
     }
 
     pub(crate) fn freescout(&self) -> FreeScout {
@@ -195,6 +216,31 @@ impl Host {
         reconcile(&self.state, &self.secrets, "freescout", &self.freescout()).await;
     }
 
+    /// Has `owner.json` name `ids` as the owner's FreeScout users.
+    pub(crate) fn owner_names(&self, ids: &str) {
+        let root = self.dir.path().join("repo");
+        let owner = root.join("owner.json");
+        let named = std::fs::read_to_string(&owner).unwrap().replace(
+            r#""email": ["me@example.com"]"#,
+            &format!(r#""email": ["me@example.com"], "freescout": {ids}"#),
+        );
+        std::fs::write(&owner, named).unwrap();
+        self.state.accept(Repo::load(&root).unwrap());
+    }
+
+    /// The reconcile's cursor: where it stopped, and since when it has been catching up.
+    pub(crate) async fn kept(&self) -> (String, Option<String>) {
+        let kept = json_of(&self.rows("SELECT cursor FROM cursors").await[0]);
+        let at = kept["at"].as_str().unwrap().to_string();
+        (at, kept["floor"].as_str().map(str::to_string))
+    }
+
+    /// Why the reconcile is failing.
+    pub(crate) fn problem(&self) -> String {
+        let status = self.state.connectors.of("freescout");
+        status.problems[&crate::connectors::Part::Reconcile].clone()
+    }
+
     /// Stores what FreeScout's webhook would have posted for `event` with `conversation`.
     pub(crate) async fn hooked(&self, event: &str, conversation: &Value) {
         let (repo, body, event) = (self.state.repo(), conversation.to_string(), event.to_string());
@@ -202,9 +248,11 @@ impl Host {
         self.state
             .db
             .write(move |tx| {
-                let draft = read("freescout", 7, Some(&event), body.as_bytes(), now);
-                let draft = draft.unwrap().unwrap();
-                crate::hooks::store(tx, &repo, draft, now)
+                let heard = read("freescout", 7, Some(&event), body.as_bytes(), now);
+                let Ok(Heard::Event(draft)) = heard else {
+                    panic!("{event} makes no event");
+                };
+                store(tx, &repo, draft, now)
             })
             .await
             .unwrap();
@@ -253,6 +301,31 @@ pub(crate) fn conversation() -> Value {
     })
 }
 
+/// The conversation when it was new: Ann's first mail and nothing more.
+pub(crate) fn opened() -> Value {
+    let mut opened = conversation();
+    opened["_embedded"]["threads"].as_array_mut().unwrap().remove(0);
+    opened["threadsCount"] = json!(1);
+    opened["updatedAt"] = json!("2026-12-14T09:00:00Z");
+    opened
+}
+
+/// Conversation `id`, opened by Ann before the host's first round, with her reply at `updated`.
+fn replied(id: u64, updated: &str) -> Value {
+    let mut replied = conversation();
+    replied["id"] = json!(id);
+    replied["number"] = json!(id + 1000);
+    replied["updatedAt"] = json!(updated);
+    replied["_embedded"]["threads"][0]["id"] = json!(id * 10 + 2);
+    replied["_embedded"]["threads"][0]["createdAt"] = json!(updated);
+    replied["_embedded"]["threads"][1]["id"] = json!(id * 10 + 1);
+    replied
+}
+
+fn later(time: &str, seconds: u64) -> String {
+    rfc3339(at_time(time) + i64::try_from(seconds).unwrap() * SECOND)
+}
+
 /// `thread` added as the newest thread of `conversation`, by FreeScout user 7.
 pub(crate) fn with_thread(mut conversation: Value, id: u64, kind: &str, body: &str) -> Value {
     let user = json!({ "id": 7, "type": "user", "firstName": "Bot", "lastName": "Host",
@@ -267,12 +340,15 @@ pub(crate) fn with_thread(mut conversation: Value, id: u64, kind: &str, body: &s
 
 const ANOTHER_USER: u64 = 8;
 
-fn posted(event: &str, conversation: &Value) -> Result<Option<Draft>, String> {
+fn posted(event: &str, conversation: &Value) -> Result<Heard, String> {
     read("freescout", ANOTHER_USER, Some(event), conversation.to_string().as_bytes(), NOW)
 }
 
 fn event(event: &str, conversation: &Value) -> Event {
-    posted(event, conversation).unwrap().unwrap().event
+    match posted(event, conversation) {
+        Ok(Heard::Event(draft)) => draft.event,
+        other => panic!("{event}: {other:?}"),
+    }
 }
 
 #[test]
@@ -289,13 +365,13 @@ fn a_signature_is_the_hmac_sha1_of_the_raw_body_in_base64() {
 
 #[test]
 fn a_new_conversation_is_a_ticket_from_its_customer_with_its_first_mail_as_text() {
-    let created = event("convo.created", &conversation());
+    let created = event("convo.created", &opened());
     assert_eq!(created.kind, CREATED);
     assert_eq!(created.id, "created/481");
     assert_eq!(created.connector, "freescout");
     assert_eq!(created.subject, "freescout:conversation/481");
     assert_eq!(created.title, "Invoice 2026-118 shows last month's hours");
-    assert_eq!(created.actor, Some(json!({ "freescout": "customer/12" })));
+    assert_eq!(created.actor, Some(json!({ "freescout": "freescout:customer/12" })));
     assert_eq!(created.occurred_at, "2026-12-14T09:00:00Z");
     assert!(created.body.contains("FreeScout conversation #1017"), "{}", created.body);
     assert!(created.body.contains("Ann Smith <ann@customer.example>"), "{}", created.body);
@@ -317,7 +393,7 @@ fn a_reply_is_the_newest_thread_of_its_kind_whatever_the_order_sent() {
         assert_eq!((reply.kind.as_str(), reply.id.as_str()), (CUSTOMER_REPLY, "thread/902"));
         assert!(reply.body.contains("Thanks, but the hours are still wrong."), "{}", reply.body);
         assert!(!reply.body.contains("bills last month"), "{}", reply.body);
-        assert_eq!(reply.actor, Some(json!({ "freescout": "customer/12" })));
+        assert_eq!(reply.actor, Some(json!({ "freescout": "freescout:customer/12" })));
         assert_eq!(reply.occurred_at, "2026-12-14T09:30:00Z");
     }
 }
@@ -326,13 +402,40 @@ fn a_reply_is_the_newest_thread_of_its_kind_whatever_the_order_sent() {
 fn the_hosts_own_note_or_reply_coming_back_is_no_news() {
     let noted = with_thread(conversation(), 903, "note", "<p>Checked the invoice run.</p>");
     let body = noted.to_string();
+    let mine = Ok(Heard::Ignored("the host posted this thread itself"));
     let own = read("freescout", 7, Some("convo.note.created"), body.as_bytes(), NOW);
-    assert_eq!(own, Ok(None), "the host's user 7 posted it");
+    assert_eq!(own, mine, "the host's user 7 posted it");
     let answered = with_thread(conversation(), 904, "message", "Fixed.").to_string();
     let own = read("freescout", 7, Some("convo.agent.reply.created"), answered.as_bytes(), NOW);
-    assert_eq!(own, Ok(None));
-    let theirs = read("freescout", 8, Some("convo.note.created"), body.as_bytes(), NOW);
-    assert_eq!(theirs.unwrap().unwrap().event.id, "thread/903", "a colleague's note is news");
+    assert_eq!(own, mine);
+    assert_eq!(event("convo.note.created", &noted).id, "thread/903", "a colleague's note is news");
+}
+
+#[test]
+fn a_body_that_does_not_fit_its_event_is_left_to_the_reconcile() {
+    let more =
+        "the conversation holds more than its first thread; the reconcile reports what is new";
+    assert_eq!(posted("convo.created", &conversation()), Ok(Heard::Ignored(more)));
+    let noted = with_thread(conversation(), 903, "note", "<p>Checked.</p>");
+    let newer = "a newer thread follows the event's own; the reconcile reports both";
+    assert_eq!(posted("convo.customer.reply.created", &noted), Ok(Heard::Ignored(newer)));
+    let own = read("freescout", 7, Some("convo.customer.reply.created"),
+                   noted.to_string().as_bytes(), NOW);
+    assert!(matches!(own, Ok(Heard::Event(_))), "the host's own note after it is no news: {own:?}");
+}
+
+#[test]
+fn a_draft_or_a_line_of_history_is_no_thread() {
+    let mut drafted = with_thread(conversation(), 905, "message", "<p>Dear Ann, half</p>");
+    drafted["_embedded"]["threads"][0]["state"] = json!("draft");
+    drafted["_embedded"]["threads"][0]["createdBy"]["id"] = json!(3);
+    let history = json!({ "id": 906, "type": "lineitem", "state": "published",
+                          "body": "Status changed to active",
+                          "createdAt": "2026-12-14T10:01:00Z" });
+    drafted["_embedded"]["threads"].as_array_mut().unwrap().insert(0, history);
+    assert_eq!(event("convo.customer.reply.created", &drafted).id, "thread/902");
+    let none = posted("convo.agent.reply.created", &drafted).unwrap_err();
+    assert!(none.contains("holds no message thread"), "{none}");
 }
 
 #[tokio::test]
@@ -342,51 +445,97 @@ async fn a_reconcile_skips_what_the_host_posted_itself() {
     let mine = with_thread(conversation(), 903, "note", "<p>Checked the invoice run.</p>");
     let mut theirs = with_thread(mine, 904, "note", "<p>I'll call Ann.</p>");
     theirs["_embedded"]["threads"][0]["createdBy"]["id"] = json!(8);
-    host.fake.hold(theirs);
+    let mut drafted = with_thread(theirs, 905, "message", "<p>Dear Ann, half</p>");
+    drafted["_embedded"]["threads"][0]["createdBy"]["id"] = json!(8);
+    drafted["_embedded"]["threads"][0]["state"] = json!("draft");
+    host.fake.hold(drafted);
     host.at("2026-12-14T10:05:00Z");
     host.reconcile().await;
     let events = host.rows("SELECT external_id FROM events ORDER BY id").await;
-    assert_eq!(events, ["thread/902", "thread/904"], "902 is Ann's, 904 a colleague's");
+    assert_eq!(events, ["thread/902", "thread/904"], "Ann's, a colleague's, and not the draft");
 }
 
 #[test]
-fn what_happened_in_freescout_itself_comes_from_no_one_outside() {
+fn a_freescout_user_is_named_and_only_a_customer_brings_the_subject_along() {
     let noted = with_thread(conversation(), 903, "note", "<p>Checked the invoice run.</p>");
     let note = event("convo.note.created", &noted);
     assert_eq!((note.kind.as_str(), note.id.as_str()), (NOTE_ADDED, "thread/903"));
-    assert_eq!(note.actor, None);
+    assert_eq!(note.actor, Some(json!({ "freescout": "freescout:user/7" })));
     assert!(note.body.contains("Checked the invoice run."), "{}", note.body);
     assert!(note.body.contains("Bot Host (FreeScout user 7)"), "{}", note.body);
-    assert_eq!(note.title, "Note on #1017: Invoice 2026-118 shows last month's hours");
+    assert_eq!(note.title, "Note on #1017");
+    assert!(!note.body.contains("Invoice 2026-118"), "{}", note.body);
 
     let answered = with_thread(conversation(), 904, "message", "Fixed, see the new invoice.");
     let reply = event("convo.agent.reply.created", &answered);
-    let shown = (reply.kind.as_str(), reply.id.as_str(), reply.actor);
-    assert_eq!(shown, (AGENT_REPLY, "thread/904", None));
+    let shown = (reply.kind.as_str(), reply.id.as_str(), reply.title.as_str());
+    assert_eq!(shown, (AGENT_REPLY, "thread/904", "Reply on #1017"));
 
     let mut closed = conversation();
     closed["status"] = json!("closed");
     let status = event("convo.status", &closed);
     assert_eq!(status.kind, STATUS_CHANGED);
     assert_eq!(status.id, "status/481/closed/2026-12-14T09:30:00Z");
-    assert_eq!(status.title, "#1017 is closed: Invoice 2026-118 shows last month's hours");
-    assert_eq!(status.actor, None);
+    assert_eq!(status.title, "#1017 is closed");
+    assert_eq!(status.actor, None, "no one is named, so the router counts it as outside");
     assert_eq!(status.data["thread"], Value::Null);
 
-    let mut by_agent = conversation();
-    by_agent["createdBy"] = json!({ "id": 3, "type": "user", "email": "me@example.com" });
-    assert_eq!(event("convo.created", &by_agent).actor, None, "the owner's staff opened it");
-    let mut by_nobody = conversation();
+    let mut around_a_mail = opened();
+    around_a_mail["createdBy"] = json!({ "id": 3, "type": "user", "email": "me@example.com" });
+    let created = event("convo.created", &around_a_mail);
+    let ann = Some(json!({ "freescout": "freescout:customer/12" }));
+    assert_eq!(created.actor, ann, "the mail it shows is Ann's");
+    let mut by_nobody = opened();
     by_nobody["createdBy"] = Value::Null;
-    by_nobody["_embedded"]["threads"][1]["createdBy"] = Value::Null;
+    by_nobody["_embedded"]["threads"][0]["createdBy"] = Value::Null;
     let unknown = event("convo.created", &by_nobody);
-    assert_eq!(unknown.actor, Some(json!({ "freescout": "unknown" })), "no author is outside");
+    assert_eq!(unknown.actor, None, "no author is outside");
+    assert_eq!(unknown.title, "FreeScout conversation #1017", "and brings no subject");
+}
+
+#[tokio::test]
+async fn a_freescout_user_the_owner_names_is_the_owner_and_anyone_else_is_outside() {
+    let host = Host::new().await;
+    let mut noted = with_thread(conversation(), 903, "note", "<p>Refund her.</p>");
+    noted["_embedded"]["threads"][0]["createdBy"]["id"] = json!(3);
+    host.hooked("convo.note.created", &noted).await;
+    host.owner_names(r#"["freescout:user/3"]"#);
+    let mut again = with_thread(noted, 904, "note", "<p>And close it.</p>");
+    again["_embedded"]["threads"][0]["createdBy"]["id"] = json!(3);
+    host.hooked("convo.note.created", &again).await;
+    let mut closed = conversation();
+    closed["status"] = json!("closed");
+    closed["updatedAt"] = json!("2026-12-14T10:30:00Z");
+    host.hooked("convo.status", &closed).await;
+    let origins = host.rows("SELECT external_id || ' ' || origin FROM events ORDER BY id").await;
+    assert_eq!(origins, ["thread/903 outsider", "thread/904 owner",
+                         "status/481/closed/2026-12-14T10:30:00Z outsider"]);
+}
+
+#[tokio::test]
+async fn a_status_heard_already_or_older_than_the_last_heard_is_not_stored_again() {
+    let host = Host::new().await;
+    let mut closed = conversation();
+    closed["status"] = json!("closed");
+    closed["updatedAt"] = json!("2026-12-14T09:40:00Z");
+    host.hooked("convo.status", &closed).await;
+    host.hooked("convo.status", &conversation()).await;
+    let mut retried = closed.clone();
+    retried["updatedAt"] = json!("2026-12-14T09:45:00Z");
+    host.hooked("convo.status", &retried).await;
+    let events = host.rows("SELECT external_id FROM events ORDER BY id").await;
+    assert_eq!(events, ["status/481/closed/2026-12-14T09:40:00Z"], "older, then the same again");
+    let mut active = conversation();
+    active["updatedAt"] = json!("2026-12-14T09:50:00Z");
+    host.hooked("convo.status", &active).await;
+    assert_eq!(host.rows("SELECT external_id FROM events").await.len(), 2, "a newer one is news");
 }
 
 #[test]
 fn an_event_the_host_does_not_follow_is_ignored_and_a_broken_one_refused() {
-    assert_eq!(posted("convo.assigned", &conversation()), Ok(None));
-    assert_eq!(posted("customer.created", &json!({ "id": 12 })), Ok(None));
+    let unfollowed = Ok(Heard::Ignored("the host does not follow this event"));
+    assert_eq!(posted("convo.assigned", &conversation()), unfollowed);
+    assert_eq!(posted("customer.created", &json!({ "id": 12 })), unfollowed);
     let none = read("freescout", ANOTHER_USER, None, b"{}", NOW).unwrap_err();
     assert!(none.contains("X-FreeScout-Event"), "{none}");
     let junk =
@@ -403,15 +552,15 @@ fn an_event_the_host_does_not_follow_is_ignored_and_a_broken_one_refused() {
 
 #[test]
 fn what_a_customer_wrote_reaches_a_title_as_one_short_line_and_the_text_clipped() {
-    let mut odd = conversation();
+    let mut odd = opened();
     odd["subject"] = json!(format!("Invoice\r\nBcc: x@evil.example {}", "x".repeat(400)));
-    odd["_embedded"]["threads"][1]["body"] = json!(format!("<p>{}</p>", "word ".repeat(9_000)));
+    odd["_embedded"]["threads"][0]["body"] = json!(format!("<p>{}</p>", "word ".repeat(9_000)));
     let created = event("convo.created", &odd);
     assert!(!created.title.contains(['\r', '\n']), "{}", created.title);
     assert!(created.title.starts_with("Invoice Bcc: x@evil.example"), "{}", created.title);
     assert!(created.title.chars().count() <= TITLE_MAX + 1, "{}", created.title.len());
     assert!(created.body.chars().count() <= TEXT_MAX + 1, "{}", created.body.len());
-    let mut no_subject = conversation();
+    let mut no_subject = opened();
     no_subject["subject"] = Value::Null;
     assert_eq!(event("convo.created", &no_subject).title, "FreeScout conversation #1017");
 }
@@ -426,7 +575,7 @@ async fn the_first_reconcile_starts_from_now_and_reads_nothing_of_the_past() {
     host.fake.hold(conversation());
     host.reconcile().await;
     assert!(host.fake.with(|served| served.heard.is_empty()), "no call");
-    assert_eq!(host.rows("SELECT cursor FROM cursors").await, ["2026-12-14T09:20:00Z"]);
+    assert_eq!(host.kept().await, ("2026-12-14T09:20:00Z".to_string(), None));
     assert!(host.rows("SELECT external_id FROM events").await.is_empty());
 }
 
@@ -451,7 +600,7 @@ async fn a_reconcile_reports_a_reply_the_hook_never_told_and_only_once() {
     let data = json_of(&host.rows("SELECT data FROM events").await[0]);
     assert_eq!(data["synthetic"], json!(true), "{data}");
     assert_eq!(host.rows("SELECT origin FROM events").await, ["outsider"]);
-    assert_eq!(host.rows("SELECT cursor FROM cursors").await, ["2026-12-14T09:30:00Z"]);
+    assert_eq!(host.kept().await, ("2026-12-14T09:30:00Z".to_string(), None));
     let logged = json_of(&host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'")
         .await[0]);
     assert_eq!(logged["reported"], json!(["freescout:conversation/481 thread/902"]));
@@ -503,30 +652,127 @@ async fn a_freescout_without_its_module_or_taking_another_key_says_so_as_its_hea
     host.fake.with(|served| served.status = Some(404));
     host.at("2026-12-14T09:35:00Z");
     host.reconcile().await;
-    let why = |host: &Host| {
-        host.state.connectors.of("freescout").problems[&crate::connectors::Part::Reconcile].clone()
-    };
-    assert!(why(&host).contains("API & Webhooks module is off"), "{}", why(&host));
-    assert!(why(&host).contains("/help/api/conversations"), "{}", why(&host));
+    let why = host.problem();
+    assert!(why.contains("API & Webhooks module is off"), "{why}");
+    assert!(why.contains("/help/api/conversations"), "{why}");
     std::fs::write(host.secrets.join("freescout-key"), "api-key-2").unwrap();
     host.fake.with(|served| served.status = None);
     host.reconcile().await;
-    assert!(why(&host).contains("refuses the API key (401"), "{}", why(&host));
-    assert!(!why(&host).contains("api-key"), "{}", why(&host));
-    assert_eq!(host.rows("SELECT cursor FROM cursors").await, ["2026-12-14T09:20:00Z"]);
+    let why = host.problem();
+    assert!(why.contains("refuses the API key (401"), "{why}");
+    assert!(!why.contains("api-key"), "{why}");
+    assert_eq!(host.kept().await, ("2026-12-14T09:20:00Z".to_string(), None));
+}
+
+fn backlog(host: &Host) {
+    for n in 0..230 {
+        host.fake.hold(replied(2000 + n, &later("2026-12-14T09:21:00Z", n * 10)));
+    }
+}
+
+async fn found(host: &Host, id: &'static str) -> bool {
+    let all = host.rows("SELECT external_id FROM events").await;
+    all.iter().any(|external| external == id)
 }
 
 #[tokio::test]
-async fn a_long_list_is_read_four_pages_a_round() {
+async fn a_backlog_is_read_four_pages_a_round_and_the_rest_in_the_next() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    backlog(&host);
+    host.at("2026-12-14T10:30:00Z");
+    host.reconcile().await;
+    assert_eq!(host.fake.with(|served| served.heard.len()), 4, "four pages past the cursor");
+    let first = host.rows("SELECT external_id FROM events").await.len();
+    assert!((190..230).contains(&first), "{first}");
+    let (at, floor) = host.kept().await;
+    assert_eq!(floor.as_deref(), Some("2026-12-14T09:18:00Z"), "it is catching up");
+    assert!(("2026-12-14T09:50:00Z".."2026-12-14T09:59:00Z").contains(&at.as_str()), "{at}");
+    let logged = host.rows("SELECT data FROM log WHERE type = 'connector.reconciled'").await;
+    assert!(json_of(&logged[0])["held"].as_u64().unwrap() > 0, "{}", logged[0]);
+    host.at("2026-12-14T10:35:00Z");
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT external_id FROM events").await.len(), 230, "each once");
+    assert_eq!(host.kept().await, ("2026-12-14T09:59:10Z".to_string(), None));
+}
+
+#[tokio::test]
+async fn a_reply_the_hook_missed_is_reported_after_a_backlog_moved_the_cursor_past_it() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    backlog(&host);
+    let mut touched = replied(6000, "2026-12-14T09:22:00Z");
+    touched["updatedAt"] = json!("2026-12-14T10:10:00Z");
+    host.fake.hold(touched);
+    host.at("2026-12-14T10:15:00Z");
+    host.reconcile().await;
+    assert!(!found(&host, "thread/60002").await, "it waits behind the backlog");
+    host.at("2026-12-14T10:20:00Z");
+    host.reconcile().await;
+    assert!(found(&host, "thread/60002").await, "its 09:22 reply predates the moved cursor");
+}
+
+#[tokio::test]
+async fn a_crowd_updated_in_one_second_is_paged_through() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    for n in 0..120 {
+        host.fake.hold(replied(3000 + n, "2026-12-14T09:30:00Z"));
+    }
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT external_id FROM events").await.len(), 120);
+    assert_eq!(host.kept().await, ("2026-12-14T09:30:00Z".to_string(), None));
+}
+
+#[tokio::test]
+async fn more_than_a_round_of_conversations_in_the_overlap_does_not_hold_it_up() {
+    let host = Host::new().await;
+    host.at("2026-12-14T09:30:00Z");
+    host.reconcile().await;
+    for n in 0..250 {
+        host.fake.hold(replied(4000 + n, "2026-12-14T09:29:30Z"));
+    }
+    host.fake.hold(replied(5000, "2026-12-14T09:31:00Z"));
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    assert!(found(&host, "thread/50002").await, "the conversation past the crowd is read");
+    assert_eq!(host.kept().await, ("2026-12-14T09:31:00Z".to_string(), None));
+}
+
+#[tokio::test]
+async fn a_page_too_large_is_read_one_conversation_at_a_time_and_one_too_large_is_said() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    for n in 0..30 {
+        host.fake.hold(replied(7000 + n, &later("2026-12-14T09:21:00Z", n)));
+    }
+    let mut huge = replied(7100, "2026-12-14T09:21:10Z");
+    huge["_embedded"]["threads"][0]["body"] = json!("x".repeat(ANSWER_MAX + 1));
+    host.fake.hold(huge);
+    host.at("2026-12-14T09:35:00Z");
+    host.reconcile().await;
+    assert_eq!(host.rows("SELECT external_id FROM events").await.len(), 30, "all but the huge");
+    let heard = host.fake.with(|served| served.heard.clone());
+    let bare = heard.iter().filter(|(call, _)| call.contains("?") && !call.contains("embed="));
+    assert_eq!(bare.count(), 1, "the page listed again without threads");
+    let why = host.problem();
+    assert!(why.contains("#8100, larger than 4 MiB with its threads"), "{why}");
+    assert_eq!(host.kept().await, ("2026-12-14T09:21:29Z".to_string(), None), "past it");
+}
+
+#[tokio::test]
+async fn a_conversation_the_reconcile_cannot_read_is_skipped_and_said() {
     let host = Host::new().await;
     host.reconcile().await;
     host.fake.hold(conversation());
-    host.fake.with(|served| served.pages = Some(6));
+    let mut odd = replied(8000, "2026-12-14T09:31:00Z");
+    odd["_embedded"]["threads"][0]["id"] = json!("80002");
+    host.fake.hold(odd);
     host.at("2026-12-14T09:35:00Z");
     host.reconcile().await;
-    let pages: Vec<String> = host.fake.with(|served| {
-        served.heard.iter().map(|(call, _)| call.split("page=").nth(1).unwrap()[..1].to_string())
-            .collect()
-    });
-    assert_eq!(pages, ["1", "2", "3", "4"]);
+    assert_eq!(host.rows("SELECT external_id FROM events").await, ["thread/902"]);
+    let why = host.problem();
+    assert!(why.contains("conversation 8000, as invalid type"), "{why}");
+    assert_eq!(host.kept().await.0, "2026-12-14T09:31:00Z", "it moves past it");
 }
