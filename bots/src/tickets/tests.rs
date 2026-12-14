@@ -59,7 +59,8 @@ async fn a_note_goes_on_the_cases_conversation_as_the_hosts_user_and_only_once()
     assert_eq!(first.exit_code, Some(0), "{first:?}");
     let said = format!("Posted the note on conversation #1017 ({SUBJECT}) as thread 903.");
     assert_eq!(first.output, said);
-    let html = "<p>Checked the run.<br>It &lt;b&gt;billed&lt;/b&gt; November.</p><p>The fix is in.</p>";
+    let html =
+        "<p>Checked the run.<br>It &lt;b&gt;billed&lt;/b&gt; November.</p><p>The fix is in.</p>";
     assert_eq!(posted(&host), [json!({ "type": "note", "text": html, "user": 7 })]);
     let calls: Vec<String> = host.fake.with(|served| {
         served.heard.iter().map(|(call, key)| format!("{call} {}", key.as_deref().unwrap_or("-")))
@@ -85,7 +86,8 @@ async fn a_reply_posts_the_approved_text_for_the_customer_and_never_a_second_tim
     let text = "Dear Ann,\n\nThe corrected invoice is attached.";
     let ticket = approved(&host, case, text).await;
     assert_eq!(ticket.to.as_deref(), Some("ann@customer.example"));
-    assert_eq!((ticket.number, ticket.conversation, ticket.kind.as_str()), (Some(1017), 481, "reply"));
+    let named = (ticket.number, ticket.conversation, ticket.kind.as_str());
+    assert_eq!(named, (Some(1017), 481, "reply"));
     assert_eq!(ticket.subject.as_deref(), Some("Invoice 2026-118 shows last month's hours"));
 
     let sent = ran(&host, started(case, TICKET_REPLY, "other text", Some(&ticket))).await;
