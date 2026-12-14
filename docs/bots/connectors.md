@@ -278,12 +278,13 @@ Built in. One connector per mailbox (`support@`, `info@`).
     the proposal in CodeScope is the draft. When the proposal changes,
     the host replaces the copy. Edits made to the copy are not read
     back.
-  - `mail.send` (`outward`, `ask`): SMTP, with the same headers and a
-    `Message-ID` the host derives from the idempotency key; a sent copy
-    goes to `\Sent`. The approved bytes are the full message. It is not
-    idempotent: SMTP cannot tell whether it saw a message before, so an
-    unknown outcome goes to the owner, who can look for that Message-ID
-    in Sent.
+  - `mail.send` (`outward`, `ask`): sends the case's draft over SMTP,
+    with the same headers and a `Message-ID` the host derives from the
+    case and the draft's version; a sent copy goes to `\Sent`. The
+    approved bytes are the full message. It is not idempotent: SMTP
+    cannot tell whether it saw a message before, so an unknown outcome
+    goes to the owner, who can look for that Message-ID in the server's
+    log or in Sent.
 - **Auth, as of December 2026:**
   - Own mail server: username and password, or a client certificate.
   - Gmail and Google Workspace: OAuth with SASL `XOAUTH2`, or an app
@@ -303,8 +304,10 @@ subjects (`support:thread/<root Message-ID>`):
   "support": {
     "type": "mail",
     "imap": { "host": "imap.example.com" },
+    "smtp": { "host": "smtp.example.com" },
     "user": "support@example.com",
     "password": { "secret": "support-mail" },
+    "address": "support@example.com",
     "authserv_id": "mx.example.com"
   }
 }
@@ -315,6 +318,12 @@ subjects (`support:thread/<root Message-ID>`):
   certificate against the web's roots. `"tls": false` is refused unless
   the host is `localhost`, `127.0.0.1` or `::1`, for a lab's server.
 - `folder` is `INBOX` unless it names another.
+- `smtp` is the server a reply goes out through, with the same `user`
+  and password. It takes `port` (465 by default, 25 with `"tls": false`)
+  and `tls` (true by default), with the same rules as `imap`. The host
+  speaks TLS from the first byte: a server that takes mail only through
+  STARTTLS, on port 587, cannot send for it. Without `smtp` the mailbox
+  drafts but does not send.
 - `address` is the address a reply goes out from. Without it the
   mailbox only reads: `mail.draft` refuses to draft for it.
 - The password, or an app password, comes from the secret store. OAuth
@@ -372,6 +381,45 @@ How a draft is made:
   `EXPUNGE` would take every message marked so, the owner's too. A
   copy that fails leaves the draft saved: the run says so and the bot
   hears it.
+
+How a reply is sent:
+
+- **`mail.send` comes with the mailbox**, as `mail.draft` does, and a
+  bot that may send lists it in its `bot.json`. It takes no input: it
+  sends the case's draft, the version the last `mail.draft` saved. It
+  always asks the owner, also on a tainted case, and is never retried
+  by itself.
+- **The proposal is the whole message.** It carries `mail`: the
+  mailbox, `from`, `to`, `subject`, the `draft` version, its
+  `message_id`, `text`, and `message`, the bytes that go out. The
+  approval's hash covers all of it, so the owner approves what is sent
+  to the byte. The Message-ID is `cs-reply-c<case>-v<version>@<domain of
+  address>`: the same draft always goes as the same message.
+- **The host proposes it** only for a case whose draft has not been
+  sent, from a mailbox with an `address` and an `smtp` server. The bot
+  hears why otherwise.
+- **Before it sends**, the host checks that the draft is still the
+  version the owner approved, and unsent. A draft replaced or sent since
+  makes the run `stale`: nothing goes out, and the bot hears why.
+- **A refusal sends nothing.** No connection, a refused login, a refused
+  recipient, or a 4xx or 5xx answer to the message fail the run, and the
+  bot hears the server's answer.
+- **A lost answer is unknown.** When the message has gone out and the
+  server hangs up or stays silent for two minutes, whether it took the
+  message is unknown, and so is a send the host stopped during. The run
+  is `unknown`, and the host asks the owner, naming the address, the
+  draft and the Message-ID to look for. *It did* counts the draft as
+  sent. *It did not* leaves it unsent, and the bot can propose the send
+  again. Either answer wakes the bot.
+- **After the server takes it**, the draft counts as sent, by its run.
+  The host appends the message to the folder the server marks `\Sent`,
+  flagged `\Seen`, and takes every copy of the case's draft out of
+  `\Drafts`, as it does for an earlier version. A server that files
+  what it sends by itself, as many hosted ones do, may then hold two
+  copies. A copy that fails leaves the run done: its output says so.
+- **The case closes on it.** When the bot resolves a support case
+  whose draft went out, and no mail came in on the case after it, the
+  host closes the case without asking the owner.
 
 ## 8. Tickets
 
