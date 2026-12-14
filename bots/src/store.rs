@@ -336,6 +336,9 @@ ALTER TABLE filed ADD COLUMN polled_at INTEGER;
 ALTER TABLE filed ADD COLUMN comments_since TEXT;
 ALTER TABLE filed ADD COLUMN closed_at INTEGER;
 "#,
+    r#"
+ALTER TABLE case_events ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// The host's open database.

@@ -338,6 +338,14 @@ pub struct Watch {
     /// A paused watch matches no event and its schedule never comes due.
     #[serde(default)]
     pub paused: bool,
+    /// Whether a matching event wakes the bot; `false` only puts it on the open case, for the
+    /// next wake to read. True by default.
+    #[serde(default = "wakes")]
+    pub wake: bool,
+}
+
+fn wakes() -> bool {
+    true
 }
 
 /// When a scheduled watch fires.
@@ -614,6 +622,12 @@ fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
             && parse_duration(text).is_none()
         {
             bail!("{at}: reopen_within {text:?} is not a duration like 24h");
+        }
+        if !watch.wake && (watch.case != CaseMode::Attach || watch.schedule.is_some()) {
+            bail!(
+                "{at}: \"wake\": false only puts an event on a case that is open already, \
+                 so it takes \"case\": \"attach\" and an \"on\""
+            );
         }
         if watch.kind == CaseKind::Host {
             bail!("{at}: only the host opens a host case");
