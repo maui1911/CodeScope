@@ -9,7 +9,7 @@ use lettre::transport::smtp::client::{AsyncSmtpConnection, CertificateStore, Tls
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use lettre::transport::smtp::response::Severity;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::api::AppState;
@@ -181,6 +181,30 @@ pub fn went_out(conn: &Connection, ask: i64, now: Millis) -> Result<()> {
         (true, Some(version)) => drafts::sent(conn, case, version, run, now),
         _ => Ok(()),
     }
+}
+
+/// The run that sent `case`'s reply, when no mail came in on the case after it: the evidence
+/// a support case closes on.
+pub fn answered(conn: &Connection, case: i64) -> Result<Option<i64>> {
+    let sent: Option<(i64, Millis)> = conn
+        .query_row(
+            "SELECT sent_run, sent_at FROM drafts
+             WHERE case_id = ?1 AND sent_run IS NOT NULL AND sent_at IS NOT NULL",
+            [case],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((run, at)) = sent else {
+        return Ok(None);
+    };
+    let later: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM case_events JOIN events ON events.id = case_events.event_id
+         WHERE case_events.case_id = ?1 AND events.kind = 'mail.received'
+           AND events.received_at > ?2",
+        params![case, at],
+        |row| row.get(0),
+    )?;
+    Ok((later == 0).then_some(run))
 }
 
 /// How a message fared at the SMTP server.
@@ -665,6 +689,38 @@ pub(crate) mod tests {
         settled(&undone, "B").await;
         assert!(draft_of(&undone).await["sent_by"].is_null(), "it did not: the draft waits");
         assert_eq!(proposed(&undone).await.unwrap().draft, 1);
+    }
+
+    #[tokio::test]
+    async fn a_sent_reply_answers_its_case_until_the_next_mail_comes_in() {
+        let sent = host_with_sent_draft().await;
+        async fn answered_on(host: &Host) -> Option<i64> {
+            host.state.db.read(|conn| answered(conn, 1)).await.unwrap()
+        }
+        assert_eq!(answered_on(&sent).await, Some(4));
+        sent.state
+            .db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO events (connector, external_id, kind, subject, origin,
+                                         occurred_at, received_at, title, body, data)
+                     VALUES ('support', 'uid/1/9', 'mail.received', 'support:thread/t',
+                             'outsider', '', 3000, 'Re: Re: Invoice', 'Still wrong.', '{}')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO case_events (case_id, bot, event_id, priority)
+                     VALUES (1, 'sentinel', last_insert_rowid(), 'normal')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(answered_on(&sent).await, None, "the customer wrote back");
+        let unsent = host(1);
+        drafted(&unsent, "support", 1).await;
+        assert_eq!(answered_on(&unsent).await, None);
     }
 
     async fn host_with_sent_draft() -> Host {

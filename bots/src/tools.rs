@@ -511,6 +511,16 @@ fn case_update(
         }
         crate::verify::Evidence::None => {}
     }
+    if case.kind == CaseKind::Support
+        && let Some(run) = crate::sending::answered(conn, case.id)?
+    {
+        let run = crate::runs::run_ref(run);
+        cases::resolve(conn, case.id, &format!("{}, on {run}", caller.bot), now)?;
+        return Ok(ToolResult::done(format!(
+            "{updated}Resolved: {run} sent the reply, and no mail came in after it. You can end \
+             the wake."
+        )));
+    }
     let ask = match cases::open_host_ask(conn, case.id, HostPurpose::ConfirmResolved)? {
         Some(ask) => ask,
         None => cases::open_ask(
@@ -1427,6 +1437,39 @@ pub(crate) mod tests {
         assert!(reason.contains("resolved"), "{reason}");
         let reason = refused(f.call("case_update", json!({ "status": "open" }), "toolu_5"));
         assert!(reason.contains("only"), "{reason}");
+    }
+
+    #[test]
+    fn a_support_case_whose_reply_went_out_resolves_and_an_incident_with_one_asks() {
+        let f = Fixture::new();
+        f.store
+            .conn()
+            .execute(
+                "INSERT INTO drafts (case_id, connector, version, message_id, reply, text,
+                                     updated_at, sent_at, sent_run)
+                 VALUES (?1, 'support', 1, 'cs-draft-c1-v1@example.com', '{}', 'Hi.', 2000,
+                         3000, 7)",
+                [f.case],
+            )
+            .unwrap();
+        let asked = f.call("case_update", json!({ "status": "resolved" }), "toolu_1");
+        assert!(asked.text.contains("asked the owner"), "{}", asked.text);
+        f.store
+            .conn()
+            .execute(
+                "UPDATE cases SET kind = 'support', status = 'open' WHERE id = ?1",
+                [f.case],
+            )
+            .unwrap();
+        let done = f.call("case_update", json!({ "status": "resolved" }), "toolu_2");
+        assert_eq!(
+            done,
+            ToolResult::done(
+                "Resolved: r_7 sent the reply, and no mail came in after it. You can end the \
+                 wake."
+            )
+        );
+        assert_eq!(f.case().status, CaseStatus::Resolved);
     }
 
     #[test]
