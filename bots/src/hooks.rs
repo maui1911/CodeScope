@@ -205,9 +205,9 @@ async fn receive(
             kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
         }
         Connector::Mail(_) => return Err(Failure::not_found("hook of that name")),
-        Connector::FreeScout(_) => {
+        Connector::FreeScout(service) => {
             let event = headers.get(freescout::EVENT_HEADER).and_then(|v| v.to_str().ok());
-            match freescout::read(&name, event, &body, now) {
+            match freescout::read(&name, service.user, event, &body, now) {
                 Ok(Some(draft)) => Ok(draft),
                 Ok(None) => {
                     let data = json!({ "connector": name, "event": event });
@@ -591,6 +591,16 @@ mod tests {
         assert_eq!(status, 422, "{refused}");
         assert!(refused.to_string().contains("holds no note thread"), "{refused}");
         assert_eq!(host.events().await.len(), 1);
+
+        let conversation = crate::freescout::tests::conversation();
+        let echo = crate::freescout::tests::with_thread(conversation, 903, "note", "Checked.");
+        let echo = echo.to_string();
+        let signed = freescout_signature("key-2", &echo);
+        let own = [("x-freescout-event", "convo.note.created"),
+                   ("x-freescout-signature", signed.as_str())];
+        let ignored = host.post("/hooks/freescout", &own, &echo).await;
+        assert_eq!(ignored, (202, json!({ "stored": false, "followed": false })));
+        assert_eq!(host.events().await.len(), 1, "the host's own note came back");
     }
 
     #[tokio::test]

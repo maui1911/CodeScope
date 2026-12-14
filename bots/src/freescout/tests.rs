@@ -202,7 +202,8 @@ impl Host {
         self.state
             .db
             .write(move |tx| {
-                let draft = read("freescout", Some(&event), body.as_bytes(), now).unwrap().unwrap();
+                let draft = read("freescout", 7, Some(&event), body.as_bytes(), now);
+                let draft = draft.unwrap().unwrap();
                 crate::hooks::store(tx, &repo, draft, now)
             })
             .await
@@ -264,8 +265,10 @@ pub(crate) fn with_thread(mut conversation: Value, id: u64, kind: &str, body: &s
     conversation
 }
 
+const ANOTHER_USER: u64 = 8;
+
 fn posted(event: &str, conversation: &Value) -> Result<Option<Draft>, String> {
-    read("freescout", Some(event), conversation.to_string().as_bytes(), NOW)
+    read("freescout", ANOTHER_USER, Some(event), conversation.to_string().as_bytes(), NOW)
 }
 
 fn event(event: &str, conversation: &Value) -> Event {
@@ -320,6 +323,33 @@ fn a_reply_is_the_newest_thread_of_its_kind_whatever_the_order_sent() {
 }
 
 #[test]
+fn the_hosts_own_note_or_reply_coming_back_is_no_news() {
+    let noted = with_thread(conversation(), 903, "note", "<p>Checked the invoice run.</p>");
+    let body = noted.to_string();
+    let own = read("freescout", 7, Some("convo.note.created"), body.as_bytes(), NOW);
+    assert_eq!(own, Ok(None), "the host's user 7 posted it");
+    let answered = with_thread(conversation(), 904, "message", "Fixed.").to_string();
+    let own = read("freescout", 7, Some("convo.agent.reply.created"), answered.as_bytes(), NOW);
+    assert_eq!(own, Ok(None));
+    let theirs = read("freescout", 8, Some("convo.note.created"), body.as_bytes(), NOW);
+    assert_eq!(theirs.unwrap().unwrap().event.id, "thread/903", "a colleague's note is news");
+}
+
+#[tokio::test]
+async fn a_reconcile_skips_what_the_host_posted_itself() {
+    let host = Host::new().await;
+    host.reconcile().await;
+    let mine = with_thread(conversation(), 903, "note", "<p>Checked the invoice run.</p>");
+    let mut theirs = with_thread(mine, 904, "note", "<p>I'll call Ann.</p>");
+    theirs["_embedded"]["threads"][0]["createdBy"]["id"] = json!(8);
+    host.fake.hold(theirs);
+    host.at("2026-12-14T10:05:00Z");
+    host.reconcile().await;
+    let events = host.rows("SELECT external_id FROM events ORDER BY id").await;
+    assert_eq!(events, ["thread/902", "thread/904"], "902 is Ann's, 904 a colleague's");
+}
+
+#[test]
 fn what_happened_in_freescout_itself_comes_from_no_one_outside() {
     let noted = with_thread(conversation(), 903, "note", "<p>Checked the invoice run.</p>");
     let note = event("convo.note.created", &noted);
@@ -357,9 +387,10 @@ fn what_happened_in_freescout_itself_comes_from_no_one_outside() {
 fn an_event_the_host_does_not_follow_is_ignored_and_a_broken_one_refused() {
     assert_eq!(posted("convo.assigned", &conversation()), Ok(None));
     assert_eq!(posted("customer.created", &json!({ "id": 12 })), Ok(None));
-    let none = read("freescout", None, b"{}", NOW).unwrap_err();
+    let none = read("freescout", ANOTHER_USER, None, b"{}", NOW).unwrap_err();
     assert!(none.contains("X-FreeScout-Event"), "{none}");
-    let junk = read("freescout", Some("convo.created"), b"not json", NOW).unwrap_err();
+    let junk =
+        read("freescout", ANOTHER_USER, Some("convo.created"), b"not json", NOW).unwrap_err();
     assert!(junk.contains("no conversation"), "{junk}");
     for id in [json!(0), json!("481"), json!(-1), Value::Null] {
         let mut odd = conversation();

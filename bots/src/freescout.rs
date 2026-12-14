@@ -109,6 +109,14 @@ struct Thread {
     created_at: Option<String>,
 }
 
+impl Thread {
+    fn by_user(&self, user: u64) -> bool {
+        self.created_by
+            .as_ref()
+            .is_some_and(|by| by.kind.as_deref() == Some("user") && by.id == Some(user))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Person {
@@ -198,10 +206,12 @@ pub fn signs(secret: &str, body: &[u8], sent: &str) -> bool {
     mac.verify_slice(&sent).is_ok()
 }
 
-/// The event FreeScout connector `name` makes of a webhook for `event` with `body`; none for an
-/// event it does not follow. Why a body makes none is said to the sender.
+/// The event FreeScout connector `name`, posting as user `own`, makes of a webhook for `event`
+/// with `body`; none for an event it does not follow or a thread `own` posted. Why a body makes
+/// none is said to the sender.
 pub fn read(
     name: &str,
+    own: u64,
     event: Option<&str>,
     body: &[u8],
     now: Millis,
@@ -222,11 +232,13 @@ pub fn read(
         STATUS_CHANGED => None,
         _ => {
             let wanted = thread_kind(kind);
-            let found = conversation.newest(wanted);
-            if found.is_none() {
+            let Some(found) = conversation.newest(wanted) else {
                 return Err(format!("the body of {event} holds no {wanted} thread"));
+            };
+            if found.by_user(own) {
+                return Ok(None);
             }
-            found
+            Some(found)
         }
     };
     let mut made = ticket_event(name, kind, &conversation, thread, now);
@@ -383,12 +395,12 @@ async fn reconcile_once(
         }
     }
     let held = total.saturating_sub(conversations.len());
-    let (repo, owned) = (state.repo(), name.to_string());
+    let (repo, owned, own) = (state.repo(), name.to_string(), freescout.user);
     let read: Vec<Value> = conversations;
     state
         .db
         .write(move |tx| {
-            let reported = report(tx, &repo, &owned, &read, from, now)?;
+            let reported = report(tx, &repo, &owned, own, &read, from, now)?;
             let newest = read
                 .iter()
                 .filter_map(|c| c["updatedAt"].as_str().and_then(millis))
@@ -402,12 +414,13 @@ async fn reconcile_once(
 }
 
 /// Stores as synthetic events what `conversations`, as FreeScout's API lists them, hold since
-/// `from` that the host lacks: a new conversation, a thread, and a status other than the one
-/// last heard. Returns each reported event as its subject and id.
+/// `from` that the host lacks: a new conversation, a thread not posted by user `own`, and a
+/// status other than the one last heard. Returns each reported event as its subject and id.
 pub fn report(
     conn: &Connection,
     repo: &Repo,
     name: &str,
+    own: u64,
     conversations: &[Value],
     from: Millis,
     now: Millis,
@@ -430,6 +443,7 @@ pub fn report(
             .threads()
             .iter()
             .filter(|thread| Some(thread.id) != oldest && since(&thread.created_at))
+            .filter(|thread| !thread.by_user(own))
             .collect();
         threads.sort_by_key(|thread| thread.id);
         for thread in threads {
@@ -631,12 +645,7 @@ pub fn posted_before(conversation: &Value, user: u64, kind: &str, text: &str) ->
     let wanted = words(text);
     read.threads()
         .iter()
-        .filter(|thread| thread.kind.as_deref() == Some(kind))
-        .filter(|thread| {
-            thread.created_by.as_ref().is_some_and(|by| {
-                by.kind.as_deref() == Some("user") && by.id == Some(user)
-            })
-        })
+        .filter(|thread| thread.kind.as_deref() == Some(kind) && thread.by_user(user))
         .find(|thread| words(&plain(thread.body.as_deref().unwrap_or(""))) == wanted)
         .map(|thread| thread.id)
 }
