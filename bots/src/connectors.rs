@@ -129,6 +129,9 @@ pub struct Mailbox {
     /// The address a reply goes out from; a draft needs it.
     #[serde(default)]
     pub address: Option<String>,
+    /// The SMTP server a reply is sent through; `mail.send` needs it.
+    #[serde(default)]
+    pub smtp: Option<Smtp>,
     /// That user's password, or an app password.
     pub password: SecretRef,
     /// The authserv-id the owner's receiving server writes into `Authentication-Results`; only
@@ -163,6 +166,26 @@ impl Imap {
     /// The port: the one named, else 993 with TLS and 143 without.
     pub fn port(&self) -> u16 {
         self.port.unwrap_or(if self.tls { 993 } else { 143 })
+    }
+}
+
+/// An SMTP server: TLS from the first byte (RFC 8314), on 465 unless `port` says otherwise. The
+/// host logs in with the mailbox's user and password.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smtp {
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// False only for a server on this machine's loopback, where a lab runs one without TLS.
+    #[serde(default = "yes")]
+    pub tls: bool,
+}
+
+impl Smtp {
+    /// The port: the one named, else 465 with TLS and 25 without.
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(if self.tls { 465 } else { 25 })
     }
 }
 
@@ -413,21 +436,32 @@ fn check_mapping(at: &str, map: &Mapping) -> Result<()> {
     Ok(())
 }
 
-fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
-    let host = &mailbox.imap.host;
-    let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic());
+fn plain(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic())
+}
+
+fn check_server(at: &str, kind: &str, host: &str, tls: bool, port: Option<u16>) -> Result<()> {
     let colon = host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err();
     if !plain(host) || host.contains(['/', '@']) || colon {
-        bail!("{at}: imap.host {host:?} is no host name such as \"imap.example.com\"");
+        bail!("{at}: {kind}.host {host:?} is no host name such as \"{kind}.example.com\"");
     }
-    if !mailbox.imap.tls && !is_loopback(host) {
+    if !tls && !is_loopback(host) {
         bail!(
-            "{at}: imap.tls is false for {host:?}: a password goes in the clear only to a server \
-             on this machine (localhost, 127.0.0.1 or ::1)"
+            "{at}: {kind}.tls is false for {host:?}: a password goes in the clear only to a \
+             server on this machine (localhost, 127.0.0.1 or ::1)"
         );
     }
-    if mailbox.imap.port == Some(0) {
-        bail!("{at}: imap.port 0 is no port");
+    if port == Some(0) {
+        bail!("{at}: {kind}.port 0 is no port");
+    }
+    Ok(())
+}
+
+fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
+    let imap = &mailbox.imap;
+    check_server(at, "imap", &imap.host, imap.tls, imap.port)?;
+    if let Some(smtp) = &mailbox.smtp {
+        check_server(at, "smtp", &smtp.host, smtp.tls, smtp.port)?;
     }
     if mailbox.user.is_empty() || mailbox.user.chars().any(char::is_control) {
         bail!("{at}: user is empty or holds a control character");
@@ -593,6 +627,37 @@ pub(crate) mod tests {
         }
         let odd = mailbox.replace("\"authserv_id\"", "\"folder\": \"a\\\"b\", \"authserv_id\"");
         assert!(refusal(&odd).contains("folder"), "{odd}");
+    }
+
+    #[test]
+    fn a_mailbox_sends_through_its_smtp_server_over_tls_unless_it_is_a_lab_on_loopback() {
+        let mailbox = |smtp: &str| {
+            format!(
+                r#"{{ "support": {{ "type": "mail", "imap": {{ "host": "imap.example.com" }},
+                     "smtp": {smtp}, "user": "support@example.com",
+                     "password": {{ "secret": "mail-pw" }}, "address": "support@example.com",
+                     "authserv_id": "mx.example.com" }} }}"#
+            )
+        };
+        let smtp_of = |text: &str| {
+            let connectors = load_text(text).unwrap();
+            let Connector::Mail(read) = &connectors["support"] else { panic!() };
+            read.smtp.clone().unwrap()
+        };
+        let sending = smtp_of(&mailbox(r#"{ "host": "smtp.example.com" }"#));
+        assert_eq!((sending.port(), sending.tls), (465, true));
+        let lab = smtp_of(&mailbox(r#"{ "host": "127.0.0.1", "port": 1025, "tls": false }"#));
+        assert_eq!((lab.port(), lab.tls), (1025, false));
+        assert_eq!(smtp_of(&mailbox(r#"{ "host": "::1", "tls": false }"#)).port(), 25);
+
+        let clear = mailbox(r#"{ "host": "smtp.example.com", "tls": false }"#);
+        assert!(refusal(&clear).contains("smtp.tls is false"), "{}", refusal(&clear));
+        let odd = mailbox(r#"{ "host": "smtp.example.com:465" }"#);
+        assert!(refusal(&odd).contains("smtp.host"), "{}", refusal(&odd));
+        let zero = mailbox(r#"{ "host": "smtp.example.com", "port": 0 }"#);
+        assert!(refusal(&zero).contains("smtp.port 0"), "{}", refusal(&zero));
+        let starttls = mailbox(r#"{ "host": "smtp.example.com", "starttls": true }"#);
+        assert!(refusal(&starttls).contains("unknown field `starttls`"));
     }
 
     #[test]

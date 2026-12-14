@@ -468,6 +468,7 @@ mod tests {
             },
             user: "bot".into(),
             address: Some("support@example.com".into()),
+            smtp: None,
             password: crate::connectors::SecretRef {
                 secret: "mail-password".into(),
             },
