@@ -88,7 +88,8 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
     };
     finish(conn, slow, &ran, 8_000).unwrap();
     assert_eq!(status(conn, slow), "unknown", "a run stopped at its limit may have taken effect");
-    assert!(cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome).unwrap().is_some());
+    let purpose = HostPurpose::UnknownOutcome { run: Some(slow) };
+    assert!(cases::open_host_ask(conn, case, purpose).unwrap().is_some());
 }
 
 /// The stale-approver (security.md §8): a run approved before the bots repo, its policy or its
@@ -135,14 +136,19 @@ fn after_a_restart_an_idempotent_run_starts_again_and_any_other_asks_the_owner()
     let entry = timeline(conn, case).pop().unwrap();
     assert!(entry["error"].as_str().unwrap().contains("might do it twice"), "{entry}");
 
-    let ask = cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome)
+    let ask = cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome { run: Some(once) })
         .unwrap()
         .expect("the host asks the owner");
     let question: String = conn
         .query_row("SELECT question FROM asks WHERE id = ?1", [ask], |row| row.get(0))
         .unwrap();
     assert!(question.contains("docker restart api"), "{question}");
-    assert_eq!(count(conn, "SELECT COUNT(*) FROM asks WHERE status = 'open'"), 1, "one ask");
+    let open = "SELECT COUNT(*) FROM asks WHERE status = 'open'";
+    assert_eq!(count(conn, open), 2, "an ask for each run, the one after three tries too");
+    let asked: i64 = conn
+        .query_row("SELECT run_id FROM asks WHERE id = ?1", [ask], |row| row.get(0))
+        .unwrap();
+    assert_eq!(asked, once, "the ask names its run");
     let before = count(conn, CASE_EVENTS);
     cases::answer_ask(conn, ask, &Answer::Option("B".into()), "codescope:d_1", 9_000).unwrap();
     assert_eq!(count(conn, CASE_EVENTS), before + 1, "the answer goes to the bot");

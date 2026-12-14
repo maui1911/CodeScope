@@ -78,7 +78,7 @@ pub fn reply_of(
         let Some(to) = to.filter(|to| !to.eq_ignore_ascii_case(address)) else {
             continue;
         };
-        if to.parse::<lettre::Address>().is_err() {
+        if !deliverable(&to) || to.parse::<lettre::Address>().is_err() {
             continue;
         }
         let in_reply_to = text("message_id");
@@ -179,7 +179,7 @@ pub fn save(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (case_id) DO UPDATE SET connector = ?2, version = ?3, message_id = ?4,
              reply = ?5, text = ?6, updated_at = ?7, mirrored_at = NULL, mirror_error = NULL,
-             run_id = ?8, sent_at = NULL, sent_run = NULL",
+             run_id = ?8, sent_at = NULL, sent_run = NULL, tidied_at = NULL",
         params![
             case,
             reply.connector,
@@ -243,6 +243,36 @@ pub fn sent(conn: &Connection, case: i64, version: i64, run: i64, now: Millis) -
         params![case, version, now, run],
     )?;
     Ok(())
+}
+
+/// Records that the copies of `case`'s sent draft, `version`, are out of the mailbox's Drafts.
+pub fn tidied(conn: &Connection, case: i64, version: i64, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE drafts SET tidied_at = ?3 WHERE case_id = ?1 AND version = ?2",
+        params![case, version, now],
+    )?;
+    Ok(())
+}
+
+/// Whether the host sends to `address`: a dot-atom local part and a host name of at least two
+/// labels, so no quoted local part, no address literal and nothing that reads as two addresses.
+pub fn deliverable(address: &str) -> bool {
+    let Some((local, host)) = address.split_once('@') else {
+        return false;
+    };
+    let atext = |c: char| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    let label = |label: &str| {
+        !label.is_empty()
+            && label.chars().count() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    };
+    address.chars().count() <= 254
+        && local.chars().count() <= 64
+        && local.split('.').all(|atom| !atom.is_empty() && atom.chars().all(atext))
+        && host.split('.').count() >= 2
+        && host.split('.').all(label)
 }
 
 /// Records how the copy of `version` of `case`'s draft fared, unless a newer version replaced
@@ -378,25 +408,31 @@ pub async fn mirror(
     Ok(folder)
 }
 
-/// Puts `bytes`, the message sent for `case`'s draft, in the mailbox's Sent folder, and takes
-/// the draft's copies out of Drafts, where a mail client would offer to send them again; returns
-/// the Sent folder's name.
-pub async fn file_sent(
-    secrets: &Path,
-    mailbox: &Mailbox,
-    case: i64,
-    domain: &str,
-    bytes: &[u8],
-) -> Result<String> {
+/// Puts `bytes`, a message the host sent, in the mailbox's Sent folder, flagged `\Seen`; returns
+/// the folder's name.
+pub async fn file_in_sent(secrets: &Path, mailbox: &Mailbox, bytes: &[u8]) -> Result<String> {
     let mut session = imap::login(secrets, mailbox).await?;
     let sent = special_folder(&mut session, NameAttribute::Sent, "\\Sent").await?;
     within(session.append(&sent, Some("(\\Seen)"), None, bytes))
         .await?
         .with_context(|| format!("appending to {sent:?}"))?;
+    let _ = within(session.logout()).await;
+    Ok(sent)
+}
+
+/// Takes every copy of `case`'s draft, made with Message-IDs at `domain`, out of the mailbox's
+/// Drafts, where a mail client would offer to send it again; returns the folder's name.
+pub async fn clear_drafts(
+    secrets: &Path,
+    mailbox: &Mailbox,
+    case: i64,
+    domain: &str,
+) -> Result<String> {
+    let mut session = imap::login(secrets, mailbox).await?;
     let drafts = special_folder(&mut session, NameAttribute::Drafts, "\\Drafts").await?;
     take_out(&mut session, &drafts, case, domain, None).await?;
     let _ = within(session.logout()).await;
-    Ok(sent)
+    Ok(drafts)
 }
 
 /// Takes the copies of `case`'s draft out of `folder`, every version but `keep`.

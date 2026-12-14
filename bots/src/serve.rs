@@ -148,6 +148,11 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         Git::new(&repo_dir),
         crate::schedules::TICK,
     ));
+    tokio::spawn(crate::sending::tidy(
+        state.clone(),
+        paths.secrets_dir(),
+        crate::sending::TIDY_EVERY,
+    ));
     tokio::spawn(crate::governor::serve(
         state.clone(),
         paths.secrets_dir(),

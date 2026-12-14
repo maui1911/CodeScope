@@ -361,7 +361,10 @@ pub enum HostPurpose {
     SyncStopped,
     /// A run's outcome is unknown; any answer wakes the bot with it, and A, *it did*, counts a
     /// `mail.send`'s draft as sent.
-    UnknownOutcome,
+    UnknownOutcome {
+        /// The run; `None` on an ask in a database from before asks named their run.
+        run: Option<i64>,
+    },
     /// The plan stops an urgent wake: A runs it on the bot's fallback, B lets it wait, C drops
     /// it.
     PlanWait {
@@ -378,7 +381,7 @@ impl HostPurpose {
             HostPurpose::RetryWake { .. } => "retry_wake",
             HostPurpose::ConfirmResolved => "confirm_resolved",
             HostPurpose::SyncStopped => "sync_stopped",
-            HostPurpose::UnknownOutcome => "unknown_outcome",
+            HostPurpose::UnknownOutcome { .. } => "unknown_outcome",
             HostPurpose::PlanWait { .. } => "plan_wait",
             HostPurpose::SignedOut => "signed_out",
         }
@@ -389,17 +392,24 @@ impl HostPurpose {
             HostPurpose::RetryWake { wake } | HostPurpose::PlanWait { wake } => Some(wake),
             HostPurpose::ConfirmResolved
             | HostPurpose::SyncStopped
-            | HostPurpose::UnknownOutcome
+            | HostPurpose::UnknownOutcome { .. }
             | HostPurpose::SignedOut => None,
         }
     }
 
-    fn parse(text: &str, wake: Option<i64>) -> Option<Self> {
+    fn run(self) -> Option<i64> {
+        match self {
+            HostPurpose::UnknownOutcome { run } => run,
+            _ => None,
+        }
+    }
+
+    fn parse(text: &str, wake: Option<i64>, run: Option<i64>) -> Option<Self> {
         match (text, wake) {
             ("retry_wake", Some(wake)) => Some(HostPurpose::RetryWake { wake }),
             ("confirm_resolved", None) => Some(HostPurpose::ConfirmResolved),
             ("sync_stopped", None) => Some(HostPurpose::SyncStopped),
-            ("unknown_outcome", None) => Some(HostPurpose::UnknownOutcome),
+            ("unknown_outcome", None) => Some(HostPurpose::UnknownOutcome { run }),
             ("plan_wait", Some(wake)) => Some(HostPurpose::PlanWait { wake }),
             ("signed_out", None) => Some(HostPurpose::SignedOut),
             _ => None,
@@ -472,8 +482,8 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
     let options = serde_json::to_string(&ask.options)?;
     conn.execute(
         "INSERT INTO asks (case_id, asker, question, options, status, opened_at, expires_at,
-                           on_expiry, purpose, wake_id)
-         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9)",
+                           on_expiry, purpose, wake_id, run_id)
+         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             ask.case,
             asker,
@@ -483,7 +493,8 @@ pub fn open_ask(conn: &Connection, ask: &NewAsk, now: Millis) -> Result<i64> {
             ask.expires_at,
             ask.on_expiry,
             purpose.map(HostPurpose::as_str),
-            purpose.and_then(HostPurpose::wake)
+            purpose.and_then(HostPurpose::wake),
+            purpose.and_then(HostPurpose::run)
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -526,7 +537,8 @@ pub struct AskState {
 pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
     let row = conn
         .query_row(
-            "SELECT case_id, asker, status, purpose, wake_id, answer FROM asks WHERE id = ?1",
+            "SELECT case_id, asker, status, purpose, wake_id, answer, run_id FROM asks
+             WHERE id = ?1",
             [id],
             |row| {
                 Ok((
@@ -536,11 +548,12 @@ pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((case, asker, status, purpose, wake, answer)) = row else {
+    let Some((case, asker, status, purpose, wake, answer, run)) = row else {
         return Ok(None);
     };
     let answer = answer.map(|text| serde_json::from_str(&text)).transpose()?;
@@ -548,7 +561,7 @@ pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
         None => None,
         Some(text) => Some(store::decode(
             &text,
-            |t| HostPurpose::parse(t, wake),
+            |t| HostPurpose::parse(t, wake, run),
             "ask purpose",
         )?),
     };
@@ -566,8 +579,8 @@ pub fn open_host_ask(conn: &Connection, case: i64, purpose: HostPurpose) -> Resu
     store::optional_i64(
         conn,
         "SELECT id FROM asks WHERE case_id = ?1 AND status = 'open' AND asker = ?2
-         AND purpose = ?3 AND wake_id IS ?4 ORDER BY id LIMIT 1",
-        params![case, HOST, purpose.as_str(), purpose.wake()],
+         AND purpose = ?3 AND wake_id IS ?4 AND run_id IS ?5 ORDER BY id LIMIT 1",
+        params![case, HOST, purpose.as_str(), purpose.wake(), purpose.run()],
     )
 }
 
@@ -634,7 +647,7 @@ struct OpenAsk {
 fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
     let row = conn
         .query_row(
-            "SELECT case_id, asker, purpose, options, on_expiry, status, wake_id
+            "SELECT case_id, asker, purpose, options, on_expiry, status, wake_id, run_id
              FROM asks WHERE id = ?1",
             [id],
             |row| {
@@ -646,11 +659,12 @@ fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((case, asker, purpose, options, on_expiry, status, wake)) = row else {
+    let Some((case, asker, purpose, options, on_expiry, status, wake, run)) = row else {
         bail!("no ask {}", ask_ref(id));
     };
     if store::decode(&status, AskStatus::parse, "ask status")? != AskStatus::Open {
@@ -660,7 +674,7 @@ fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
         None => None,
         Some(text) => Some(store::decode(
             &text,
-            |t| HostPurpose::parse(t, wake),
+            |t| HostPurpose::parse(t, wake, run),
             "ask purpose",
         )?),
     };
@@ -871,9 +885,9 @@ fn follow_answer(
             true
         }
         Some(HostPurpose::SyncStopped | HostPurpose::SignedOut) => return Ok(()),
-        Some(HostPurpose::UnknownOutcome) => {
-            if answer["option"] == "A" {
-                crate::sending::went_out(conn, id, now)?;
+        Some(HostPurpose::UnknownOutcome { run }) => {
+            if let (true, Some(run)) = (answer["option"] == "A", run) {
+                crate::sending::went_out(conn, run)?;
             }
             true
         }

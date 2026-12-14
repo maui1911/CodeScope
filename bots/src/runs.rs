@@ -421,7 +421,8 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
     if cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved) {
         return Ok(());
     }
-    if cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome)?.is_some() {
+    let purpose = HostPurpose::UnknownOutcome { run: Some(id) };
+    if cases::open_host_ask(conn, case, purpose)?.is_some() {
         return Ok(());
     }
     let body: String = conn.query_row("SELECT body FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
@@ -463,7 +464,7 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         conn,
         &NewAsk {
             case,
-            asker: Asker::Host(HostPurpose::UnknownOutcome),
+            asker: Asker::Host(purpose),
             question: &question,
             options: vec![
                 option("A", "It did", "the bot carries on from there"),
