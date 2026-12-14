@@ -747,6 +747,8 @@ pub(crate) mod tests {
         assert!(ran.error.unwrap_or_default().contains("draft 1 was sent already, by r_4"));
     }
 
+    static LAB_MAILBOX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn uids(host: &Host, folder: &str, search: &str) -> std::collections::HashSet<u32> {
         let repo = host.state.repo();
         let Some(Connector::Mail(mailbox)) = repo.connectors.get("support") else { panic!() };
@@ -763,6 +765,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore]
     async fn a_lab_server_takes_the_reply_its_copy_lands_in_sent_and_its_draft_leaves_drafts() {
+        let _turn = LAB_MAILBOX.lock().await;
         let lab = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is unset"));
         let host = host_with(&lab("CS_MAIL_LAB"), &lab("CS_SMTP_LAB"), "lab-pw-1");
         drafted(&host, "support", 1).await;
@@ -1061,6 +1064,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore]
     async fn a_lab_mailbox_loses_the_drafts_copy_after_the_owner_says_it_went() {
+        let _turn = LAB_MAILBOX.lock().await;
         let lab = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is unset"));
         let host = host_with(&lab("CS_MAIL_LAB"), &lab("CS_SMTP_LAB"), "lab-pw-1");
         drafted(&host, "support", 1).await;
