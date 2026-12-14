@@ -78,6 +78,8 @@ pub struct Shared {
     pub connectors: Health,
     /// The secret store, once `serve` names it: what a handler that reaches a service needs.
     secrets: std::sync::OnceLock<std::path::PathBuf>,
+    /// Held while an owner's draft is copied to Drafts.
+    mirroring: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -93,6 +95,7 @@ impl AppState {
             plan: Notify::new(),
             connectors: Health::default(),
             secrets: std::sync::OnceLock::new(),
+            mirroring: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -911,6 +914,11 @@ async fn revise(
                     "a text edits only the draft a mail.send sends; edit the input of {action_id}"
                 )));
             }
+            if sends && request.text.is_none() {
+                return Ok(Revising::Refused(
+                    "a mail.send sends the case's draft: edit its text".to_string(),
+                ));
+            }
             // A send's input is empty: what it sends is the draft, which the text replaces.
             let input = if sends { json!({}) } else { request.input.clone() };
             let resolved = match action.resolve(&input) {
@@ -934,22 +942,41 @@ async fn revise(
                 if let Err(why) = crate::actions::check_text(draft) {
                     return Ok(Revising::Refused(format!("the draft {why}")));
                 }
+                let shown: Option<i64> = tx.query_row(
+                    "SELECT json_extract(body, '$.mail.draft') FROM proposals WHERE id = ?1",
+                    [old],
+                    |r| r.get(0),
+                )?;
+                let Some(shown) = shown else {
+                    return Ok(Revising::Refused(format!("{name} shows no draft to edit")));
+                };
+                // A refusal after this takes the edit back: only a proposal makes it the draft.
+                tx.execute_batch("SAVEPOINT draft_edit")?;
                 let (saved, mailbox, bytes) =
-                    match crate::drafts::edit(tx, &repo, case.id, draft, now)? {
+                    match crate::drafts::edit(tx, &repo, case.id, shown, draft, now)? {
                         Ok(edited) => edited,
                         Err(why) => return Ok(Revising::Refused(why)),
                     };
                 let version = saved.version;
                 mirror = Some(Box::new(Mirror { mailbox, case: case.id, version, bytes }));
             }
+            let undo = |why: String| -> anyhow::Result<Revising> {
+                if mirror.is_some() {
+                    tx.execute_batch("ROLLBACK TO draft_edit; RELEASE draft_edit")?;
+                }
+                Ok(Revising::Refused(why))
+            };
             let mail = match crate::tools::mail_of(tx, &repo, action, case.id, now)? {
                 Ok(mail) => mail,
-                Err(why) => return Ok(Revising::Refused(why)),
+                Err(why) => return undo(why),
             };
             let ticket = match crate::tools::ticket_of(tx, &repo, action, &resolved, case.id)? {
                 Ok(ticket) => ticket,
-                Err(why) => return Ok(Revising::Refused(why)),
+                Err(why) => return undo(why),
             };
+            if mirror.is_some() {
+                tx.execute_batch("RELEASE draft_edit")?;
+            }
             let proposed = crate::tools::Proposed {
                 option,
                 action,
@@ -1006,6 +1033,16 @@ async fn revise(
 /// records how that went; a failed copy leaves the draft as it is.
 async fn mirror_draft(state: AppState, mirror: Box<Mirror>) {
     let Mirror { mailbox, case, version, bytes } = *mirror;
+    // One copy at a time, and only of the draft still current: an older one finishing late
+    // must not stand in Drafts beside, or in place of, the one after it.
+    let _turn = state.0.mirroring.lock().await;
+    let current = state.db.read(move |conn| crate::drafts::current(conn, case)).await;
+    let still = |draft: &crate::drafts::Current| {
+        draft.version == version && draft.sent_run.is_none()
+    };
+    if !matches!(current, Ok(Some(ref draft)) if still(draft)) {
+        return;
+    }
     let error = match state.secrets_dir() {
         Some(secrets) => crate::drafts::mirror(&secrets, &mailbox, case, version, &bytes)
             .await

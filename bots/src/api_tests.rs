@@ -1572,6 +1572,74 @@ async fn the_owner_edits_the_draft_a_send_proposes_and_approves_their_own_words(
     assert!(body.contains("a corrected invoice follows"), "{body}");
 }
 
+/// An edit the host refuses leaves the draft and the proposal as they were: a send's input, an
+/// empty request, a send the mailbox can no longer make, and the edit of a draft the bot has
+/// drafted again since, which would go to whoever the newer one answers.
+#[tokio::test]
+async fn a_refused_edit_changes_no_draft_and_an_older_drafts_edit_is_refused() {
+    let api = Api::new();
+    api.serve_mail();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    api.propose_send(&case, &ask, "The bot's words.\n").await;
+    let case_id = parse_ref("c", &case).unwrap();
+    let path = format!("/v1/asks/{ask}/revise");
+    let standing = || async {
+        api.state
+            .db
+            .read(move |conn| {
+                let draft = crate::drafts::current(conn, case_id)?.unwrap();
+                let open: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM proposals WHERE status = 'open'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let all: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM proposals", [], |r| r.get(0))?;
+                Ok((draft.version, draft.text, open, all))
+            })
+            .await
+            .unwrap()
+    };
+    let before = (1, "The bot's words.\n".to_string(), 1, 1);
+
+    let input = json!({ "input": { "text": "Mine.\n" } });
+    let (status, body) = api.post(&path, &approve, input).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a send's input: {body}");
+    let (status, body) = api.post(&path, &approve, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "nothing to edit: {body}");
+    assert_eq!(standing().await, before);
+
+    let mut repo = (*api.state.repo()).clone();
+    if let Some(crate::connectors::Connector::Mail(mailbox)) = repo.connectors.get_mut("support") {
+        mailbox.smtp = None;
+    }
+    api.state.accept(repo);
+    let (status, body) = api.post(&path, &approve, json!({ "text": "Mine.\n" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no smtp to send with: {body}");
+    assert_eq!(standing().await, before, "the refused edit is not the draft");
+
+    api.serve_mail();
+    let repo = api.state.repo();
+    let now = api.state.now();
+    api.state
+        .db
+        .write(move |tx| {
+            let mut reply = crate::drafts::current(tx, case_id)?.unwrap().reply;
+            reply.to = "bob@customer.example".into();
+            crate::drafts::save(tx, case_id, 5, &reply, "example.com", "To Bob.\n", now)?;
+            let _ = &repo;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = api.post(&path, &approve, json!({ "text": "Mine.\n" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "p_1 shows draft 1: {body}");
+    assert!(body.to_string().contains("draft 2"), "{body}");
+    assert_eq!(standing().await, (2, "To Bob.\n".to_string(), 1, 1));
+}
+
 impl Api {
     /// How the copy of `version` of `case`'s draft fared, once it did: its error, empty when it
     /// is in Drafts.

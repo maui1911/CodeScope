@@ -97,7 +97,7 @@ pub fn outgoing(
 
 /// Why draft `version` of `case`, sent by `sent_run` if at all, may not go now: it went already,
 /// or a send of it has an unknown outcome the owner has not answered *it did not*.
-fn held_back(
+pub(crate) fn held_back(
     conn: &Connection,
     case: i64,
     version: i64,
