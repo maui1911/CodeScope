@@ -884,6 +884,72 @@ pub(crate) mod tests {
         assert!(file("bots/herald/SOUL.md").contains("\n## Never\n"));
     }
 
+    fn copy_tree(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                fs::create_dir_all(&target).unwrap();
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Concierge starts read-only, and stays quiet in a copy of the example: its watches name
+    /// the front desk's connectors, which the example leaves out. With the connectors as
+    /// connectors.md documents them, it takes every action the front desk brings.
+    #[test]
+    fn the_example_concierge_starts_read_only_and_takes_the_front_desks_actions() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("example-repo");
+        let repo = Repo::load(&example).unwrap();
+        let concierge = &repo.bots["concierge"];
+        assert!(concierge.config.actions.is_empty(), "Concierge starts read-only");
+        let named: std::collections::BTreeSet<&str> = concierge
+            .watches
+            .iter()
+            .filter_map(|w| w.on.as_ref().map(|on| on.connector.as_str()))
+            .collect();
+        assert_eq!(named, ["board", "freescout", "support"].into());
+        assert!(named.iter().all(|name| !repo.connectors.contains_key(*name)));
+        let soul = fs::read_to_string(example.join("bots/concierge/SOUL.md")).unwrap();
+        assert!(soul.contains("\n## Never\n"));
+        let skills = ["answer-a-customer", "file-a-bug"].map(|skill| {
+            let file = example.join(format!("bots/concierge/skills/{skill}/SKILL.md"));
+            crate::instructions::skill_description(&fs::read_to_string(file).unwrap())
+        });
+        assert!(skills.iter().all(|description| !description.is_empty()), "{skills:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(&example, dir.path());
+        let mut connectors: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("connectors.json")).unwrap())
+                .unwrap();
+        let documented = |after: &str| {
+            let text = documented_json("connectors.md", after);
+            // The board's block is documented as a member, without the braces around it.
+            let whole = text.trim_start().starts_with('{');
+            let text = if whole { text } else { format!("{{{text}}}") };
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        for (name, after) in [
+            ("support", r#""type": "mail","#),
+            ("freescout", r#""freescout": { "type": "freescout""#),
+            ("board", r#""type": "board","#),
+        ] {
+            connectors[name] = documented(after)[name].clone();
+        }
+        fs::write(dir.path().join("connectors.json"), connectors.to_string()).unwrap();
+        let bot = dir.path().join("bots/concierge/bot.json");
+        let all = r#""actions": ["mail.draft", "mail.send", "ticket.note", "ticket.reply",
+                                "board.file"]"#;
+        let text = fs::read_to_string(&bot).unwrap().replace(r#""actions": []"#, all);
+        fs::write(&bot, text).unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        assert_eq!(repo.bots["concierge"].config.actions.len(), 5);
+    }
+
     #[test]
     fn the_documented_reads_fit_the_documented_bot() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,0 +1,10 @@
+{
+  "name": "Concierge",
+  "purpose": "Answers the front desk: reads each customer's mail or ticket, drafts the reply, and files the bugs it finds on the board.",
+  "backend": { "agent": "claude", "fallback": "claude-api", "effort": "medium" },
+  "sandbox": { "kind": "container" },
+  "actions": [],
+  "priority": "normal",
+  "budgets": { "wake_minutes": 10, "wakes_per_hour": 20, "parallel_wakes": 2,
+               "turns": 30 }
+}

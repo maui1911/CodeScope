@@ -1,0 +1,20 @@
+[
+  { "id": "new-mail", "on": { "connector": "support", "kind": "mail.received" },
+    "case": "open", "kind": "support", "reopen_within": "7d",
+    "prompt": "A customer wrote to the support mailbox. Read the thread, say in one line what they need, and draft the reply." },
+  { "id": "new-ticket", "on": { "connector": "freescout", "kind": "ticket.created" },
+    "case": "open", "kind": "support",
+    "prompt": "A new ticket. Read the conversation, say in one line what the customer needs, and draft the reply." },
+  { "id": "customer-reply", "on": { "connector": "freescout", "kind": "ticket.customer_reply" },
+    "case": "open", "kind": "support", "reopen_within": "7d",
+    "prompt": "The customer answered on the ticket. Read what they added and draft the next reply." },
+  { "id": "ticket-team", "on": { "connector": "freescout" },
+    "case": "attach", "wake": false,
+    "prompt": "A colleague replied on the ticket, wrote a note, or changed its status. It asks you nothing; take it into account." },
+  { "id": "fix-in", "on": { "connector": "board", "kind": "issue.closed" },
+    "case": "attach",
+    "prompt": "The issue you filed for this case was closed. If it was fixed, draft the customer a short word that it is." },
+  { "id": "board", "on": { "connector": "board" },
+    "case": "attach", "wake": false,
+    "prompt": "Someone commented on the issue you filed, or a pull request names it. It asks you nothing; take it into account." }
+]
