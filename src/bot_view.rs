@@ -689,13 +689,15 @@ impl AppShell {
                         .child(div().flex_grow())
                         .child(when_line(&entry.at, now)),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font(theme::font_mono())
-                        .text_color(theme::ink_dim(theme))
-                        .child(SharedString::from(format!("$ {command}"))),
-                )
+                .when(!command.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .text_size(px(12.0))
+                            .font(theme::font_mono())
+                            .text_color(theme::ink_dim(theme))
+                            .child(SharedString::from(format!("$ {command}"))),
+                    )
+                })
                 .children(why.clone().map(|why| quiet_line(why, tone_color(*tone))))
                 .when(!output.is_empty(), |s| {
                     s.child(
