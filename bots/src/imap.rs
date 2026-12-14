@@ -36,7 +36,7 @@ pub const FETCH_MAX: u32 = 1024 * 1024;
 /// Messages fetched per command, so a long backlog never sits in memory at once.
 const BATCH: usize = 20;
 /// How long the server may take over one answer.
-const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// The longest wait before connecting again.
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// How often the host looks for mailboxes added to, changed in or gone from `connectors.json`.

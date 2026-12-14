@@ -235,6 +235,15 @@ fn saved_by(conn: &Connection, case: i64, run: i64) -> Result<Option<(Reply, Sav
     Ok(Some((reply, Saved { version, message_id })))
 }
 
+/// Records that run `run` sent `version` of `case`'s draft, or that the owner said it did.
+pub fn sent(conn: &Connection, case: i64, version: i64, run: i64, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE drafts SET sent_at = ?3, sent_run = ?4 WHERE case_id = ?1 AND version = ?2",
+        params![case, version, now, run],
+    )?;
+    Ok(())
+}
+
 /// Records how the copy of `version` of `case`'s draft fared, unless a newer version replaced
 /// it meanwhile.
 pub fn mirrored(
@@ -265,6 +274,9 @@ impl Runner for MailHands {
         Box::pin(async move {
             match started.body["action"].as_str() {
                 Some(crate::actions::MAIL_DRAFT) => draft(&state, &secrets, &started).await,
+                Some(crate::actions::MAIL_SEND) => {
+                    crate::sending::send(&state, &secrets, &started).await
+                }
                 other => Ran {
                     error: Some(format!("the mail runner has no action {other:?}")),
                     ..Ran::default()
