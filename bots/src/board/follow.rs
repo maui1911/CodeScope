@@ -13,7 +13,7 @@ use crate::api::AppState;
 use crate::connectors::{Board, GitKind};
 use crate::hooks;
 use crate::router::{self, Routed};
-use crate::time::{Millis, rfc3339};
+use crate::time::{Millis, parse_rfc3339, rfc3339};
 
 /// The kind of identity the board reports: `<host>:<login>`, such as `github:ann`.
 pub const IDENTITY: &str = "git";
@@ -61,6 +61,10 @@ async fn reconcile_once(
     let (mut reported, mut failures) = (Vec::new(), Vec::new());
     for issue in followed {
         let named = format!("{}#{}", issue.repo, issue.number);
+        // Read or not, the issue goes to the back of the line, so one that keeps failing
+        // starves none behind it.
+        let (id, now) = (issue.id, state.now());
+        state.db.write(move |tx| tried(tx, id, now)).await?;
         let Some((host_name, owner, repo)) = repo_parts(&issue.repo) else {
             failures.push(format!("{named} is no <host>/<owner>/<repo>"));
             continue;
@@ -108,6 +112,11 @@ async fn account(board: &Board, secrets: &std::path::Path, name: &str) -> Accoun
     let api = Api::new(host, token).map_err(|e| format!("{e:#}"))?;
     let login = api.login().await.map_err(|e| e.to_string())?;
     Ok((api, login))
+}
+
+fn tried(conn: &Connection, id: i64, now: Millis) -> Result<()> {
+    conn.execute("UPDATE filed SET polled_at = ?2 WHERE id = ?1", params![id, now])?;
+    Ok(())
 }
 
 fn followed(conn: &Connection, connector: &str) -> Result<Vec<Followed>> {
@@ -163,21 +172,22 @@ struct Read {
     gone: Option<String>,
 }
 
-/// Every page of `path`, a list, up to [`PAGES`]; `path` has a query already.
-async fn pages(api: &Api, path: &str) -> Result<Vec<Value>> {
+/// Every page of `path`, a list, up to [`PAGES`]; `path` has a query already. True with them
+/// when the last page read was full, so that more may be left.
+async fn pages(api: &Api, path: &str) -> Result<(Vec<Value>, bool)> {
     let size = if api.kind == GitKind::GitHub { 100 } else { 50 };
     let field = if api.kind == GitKind::GitHub { "per_page" } else { "limit" };
-    let mut all = Vec::new();
+    let (mut all, mut full) = (Vec::new(), false);
     for page in 1..=PAGES {
         let read = api.get(&format!("{path}&{field}={size}&page={page}")).await?;
         let read = read.as_array().cloned().unwrap_or_default();
-        let full = read.len() >= size;
+        full = read.len() >= size;
         all.extend(read);
         if !full {
             break;
         }
     }
-    Ok(all)
+    Ok((all, full))
 }
 
 async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
@@ -192,17 +202,18 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
         }
         Err(failed) => return Err(failed.into()),
     };
-    let comments = pages(api, &format!("{base}/comments?since={}", issue.since)).await?;
-    let timeline = pages(api, &format!("{base}/timeline?")).await?;
+    // Gitea writes times with the server's offset, so the cursor is a time, not a text.
+    let since = parse_rfc3339(&issue.since).unwrap_or_default();
+    let path = format!("{base}/comments?since={}", rfc3339(since));
+    let (comments, more) = pages(api, &path).await?;
+    let (timeline, _) = pages(api, &format!("{base}/timeline?")).await?;
     let subject = at.subject(number);
     let named = format!("{}#{number}", at.key());
     let mut events = Vec::new();
-    let mut newest = issue.since.clone();
+    let mut newest = since;
     for comment in &comments {
-        let updated = comment["updated_at"].as_str().unwrap_or_default();
-        if updated > newest.as_str() {
-            newest = updated.to_string();
-        }
+        let updated = comment["updated_at"].as_str().and_then(parse_rfc3339);
+        newest = newest.max(updated.unwrap_or_default());
         let login = comment["user"]["login"].as_str();
         let (Some(id), Some(login)) = (comment["id"].as_u64(), login) else { continue };
         if login.eq_ignore_ascii_case(at.login) {
@@ -222,17 +233,31 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             data: json!({ "issue": named, "url": comment["html_url"] }),
         });
     }
-    for (pull, merged, author, at_time) in pulls(api.kind, &timeline) {
+    // Both hosts list comments in the order they were written. With pages left, every comment
+    // not read was written at or after the last one read, so the cursor goes no further: an old
+    // comment edited since would otherwise carry it past them.
+    let last = comments.last().and_then(|c| c["created_at"].as_str().and_then(parse_rfc3339));
+    let cursor = if more { last.map_or(since, |last| last.max(since)) } else { newest };
+    for (pull, merged, named_by, at_time) in pulls(api.kind, &timeline) {
         let url = pull["html_url"].as_str().unwrap_or_default();
-        let Some(pull_named) = pull_name(url) else { continue };
+        let Some((pull_owner, pull_repo, pull_number)) = pull_name(url) else { continue };
+        let pull_named = format!("{pull_owner}/{pull_repo}#{pull_number}");
+        // The merge is whoever merged it, on the pull request's own page; unknown, outside.
+        let merged_by = if merged {
+            let path = format!("repos/{pull_owner}/{pull_repo}/pulls/{pull_number}");
+            let page = api.get(&path).await.ok();
+            page.and_then(|p| p["merged_by"]["login"].as_str().map(str::to_string))
+        } else {
+            None
+        };
         let title = pull["title"].as_str().unwrap_or_default();
         let data = json!({ "issue": named, "pull": pull_named, "url": url, "merged": merged });
-        let event = |id: String, kind: &str, said: String| Event {
+        let event = |id: String, kind: &str, said: String, by: Option<&str>| Event {
             id,
             connector: at.connector.to_string(),
             kind: kind.to_string(),
             subject: subject.clone(),
-            actor: at.actor(author.as_deref()),
+            actor: at.actor(by),
             to: None,
             occurred_at: at_time.clone(),
             title: line(&said),
@@ -240,10 +265,12 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             data: data.clone(),
         };
         let said = format!("Pull request {pull_named} names {named}");
-        events.push(event(format!("{named}/pr/{pull_named}"), PULL_REQUEST, said));
+        let id = format!("{named}/pr/{pull_named}");
+        events.push(event(id, PULL_REQUEST, said, named_by.as_deref()));
         if merged {
             let said = format!("Pull request {pull_named}, which names {named}, was merged");
-            events.push(event(format!("{named}/pr-merged/{pull_named}"), MERGED, said));
+            let id = format!("{named}/pr-merged/{pull_named}");
+            events.push(event(id, MERGED, said, merged_by.as_deref()));
         }
     }
     let closed = now["state"].as_str() == Some("closed");
@@ -275,11 +302,11 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             data: json!({ "issue": named, "url": now["html_url"], "reason": reason }),
         });
     }
-    Ok(Read { events, since: newest, closed, gone: None })
+    Ok(Read { events, since: rfc3339(cursor), closed, gone: None })
 }
 
-/// The pull requests `timeline` says name the issue: each with whether it was merged, its
-/// author, and when it named the issue.
+/// The pull requests `timeline` says name the issue: each with whether it was merged, who named
+/// the issue, and when.
 fn pulls(kind: GitKind, timeline: &[Value]) -> Vec<(Value, bool, Option<String>, String)> {
     let mut found: Vec<(Value, bool, Option<String>, String)> = Vec::new();
     for event in timeline {
@@ -301,21 +328,29 @@ fn pulls(kind: GitKind, timeline: &[Value]) -> Vec<(Value, bool, Option<String>,
         if found.iter().any(|(seen, ..)| seen["html_url"].as_str() == Some(url)) {
             continue;
         }
-        let author = pull["user"]["login"].as_str().map(str::to_string);
+        let by = match kind {
+            GitKind::GitHub => &event["actor"]["login"],
+            GitKind::Gitea => &event["user"]["login"],
+        };
+        let author = by.as_str().map(str::to_string);
         let at = event["created_at"].as_str().unwrap_or_default().to_string();
         found.push((pull.clone(), merged, author, at));
     }
     found
 }
 
-/// `owner/repo#n` from a pull request's page, `https://<host>/<owner>/<repo>/pull(s)/<n>`.
-fn pull_name(url: &str) -> Option<String> {
+/// Owner, repository and number from a pull request's page,
+/// `https://<host>/<owner>/<repo>/pull(s)/<n>`.
+fn pull_name(url: &str) -> Option<(String, String, u64)> {
     let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
     let [number, "pull" | "pulls", repo, owner] = parts.as_slice() else {
         return None;
     };
-    number.parse::<u64>().ok()?;
-    Some(format!("{owner}/{repo}#{number}"))
+    // The parts go into the address the merge is read at, so each is a name and no more.
+    if !super::is_part(owner) || !super::is_part(repo) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string(), number.parse().ok()?))
 }
 
 fn line(text: &str) -> String {

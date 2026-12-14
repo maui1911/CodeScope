@@ -51,6 +51,8 @@ struct Served {
     timeline: Vec<Value>,
     /// The issues whose page answers 404, as a deleted one does.
     deleted: Vec<u64>,
+    /// Who merged every pull request, as its own page answers it.
+    merged_by: Option<String>,
 }
 
 impl Fake {
@@ -232,6 +234,16 @@ async fn issue_page(
     json_of(200, state.unwrap_or_else(|| json!({ "state": "open", "html_url": url })))
 }
 
+async fn pull_page(
+    State(fake): State<Fake>,
+    Segment((owner, repo, number)): Segment<(String, String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    fake.hear(format!("GET repos/{owner}/{repo}/pulls/{number}"), &headers);
+    let by = fake.with(|s| s.merged_by.clone());
+    json_of(200, json!({ "number": number, "merged_by": by.map(|l| json!({ "login": l })) }))
+}
+
 async fn comments(
     State(fake): State<Fake>,
     Segment((owner, repo, number)): Segment<(String, String, u64)>,
@@ -338,6 +350,8 @@ impl Host {
             .route("/gh/repos/{owner}/{repo}/issues", get(issues).post(open))
             .route("/gh/graphql", post(graphql))
             .route("/gh/repos/{owner}/{repo}/issues/{number}", get(issue_page))
+            .route("/gh/repos/{owner}/{repo}/pulls/{number}", get(pull_page))
+            .route("/gt/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull_page))
             .route("/gh/repos/{owner}/{repo}/issues/{number}/comments", get(comments))
             .route("/gh/repos/{owner}/{repo}/issues/{number}/timeline", get(timeline))
             .route("/gt/api/v1/repos/{owner}/{repo}/issues/{number}", get(issue_page))
@@ -770,7 +784,9 @@ async fn a_filed_issues_comments_pull_request_and_close_come_back_to_its_case() 
                            "user": { "login": "ann" },
                            "pull_request": { "merged_at": "2026-12-14T11:00:00Z" } });
         s.timeline = vec![json!({ "event": "cross-referenced", "created_at": "2026-12-14T10:30:00Z",
+                                  "actor": { "login": "ann" },
                                   "source": { "type": "issue", "issue": pull } })];
+        s.merged_by = Some("ann".into());
         s.states.insert(11, json!({ "state": "closed", "closed_at": "2026-12-14T11:00:05Z",
                                     "state_reason": "completed", "closed_by": { "login": "ann" },
                                     "html_url": "https://git.test/acme/portal/issues/11" }));
@@ -926,8 +942,65 @@ async fn an_issue_in_a_repository_the_host_no_longer_reads_is_its_health() {
     follow(&host).await;
     let problems = host.state.connectors.of("board").problems;
     assert_eq!(problems.len(), 1, "{problems:?}");
+    let tried = host
+        .state
+        .db
+        .read(|c| {
+            let at = c.query_row("SELECT polled_at FROM filed", [], |r| r.get::<_, Option<i64>>(0));
+            Ok(at?)
+        })
+        .await
+        .unwrap();
+    assert!(tried.is_some(), "a failed read goes to the back of the line, so it starves no other");
     follow(&host).await;
     assert_eq!(host.heard("GET repos/acme/portal/issues/11"), 2, "still followed");
+}
+
+#[tokio::test]
+async fn an_old_comment_edited_while_more_comments_wait_skips_none() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    let at = |n: u64| format!("2026-12-14T{:02}:{:02}:{:02}Z", 10 + n / 3600, n / 60 % 60, n % 60);
+    host.fake.with(|s| {
+        s.comments = (1..=600).map(|n| comment(n, "carol", "more", &at(n))).collect();
+        s.comments[0]["updated_at"] = json!("2026-12-14T23:00:00Z");
+    });
+    follow(&host).await;
+    follow(&host).await;
+    assert_eq!(on_case(&host).await.len(), 600);
+}
+
+#[tokio::test]
+async fn a_merge_is_whoever_merged_and_a_reference_whoever_made_it() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        let pull = json!({ "number": 12, "title": "Fix", "user": { "login": "ann" },
+                           "html_url": "https://github.com/acme/portal/pull/12",
+                           "pull_request": { "merged_at": "2026-12-14T11:00:00Z" } });
+        s.timeline = vec![json!({ "event": "cross-referenced", "created_at": "2026-12-14T10:30:00Z",
+                                  "actor": { "login": "carol" }, "source": { "issue": pull } })];
+        s.merged_by = Some("carol".into());
+    });
+    follow(&host).await;
+    let origins: Vec<String> = on_case(&host).await.into_iter().map(|(_, o, _)| o).collect();
+    assert_eq!(origins, ["outsider", "outsider"], "ann wrote it; carol named the issue and merged");
+}
+
+#[tokio::test]
+async fn gitea_times_with_an_offset_move_the_comment_cursor_by_the_clock() {
+    let host = Host::new().await;
+    host.run(host.queued("git/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = vec![
+            comment(1, "carol", "first", "2026-12-14T10:30:00Z"),
+            comment(2, "carol", "second", "2026-12-14T11:00:00+01:00"),
+        ];
+    });
+    follow(&host).await;
+    follow(&host).await;
+    let next = "GET repos/acme/portal/issues/11/comments?since=2026-12-14T10:30:00Z";
+    assert_eq!(host.heard(next), 1);
 }
 
 #[tokio::test]

@@ -814,12 +814,18 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     leaves out its own account's.
   - `issue.pull_request`: a pull request that names the issue (GitHub's
     `cross-referenced` timeline event, Gitea's `pull_ref`), once per
-    pull request; `issue.pull_request_merged` when it is merged.
+    pull request, as the account that named the issue;
+    `issue.pull_request_merged` when it is merged, as the account that
+    merged it (from the pull request's own page; outside when that
+    page does not say).
   - `issue.closed`, with GitHub's reason (*completed*, *not planned*).
     The host follows the issue no further: a reopened issue is not
     read.
 
-  A round reads up to five pages of comments and of the timeline. An
+  A round reads up to five pages of comments and of the timeline.
+  Comments left over wait for the next round: the cursor then stops at
+  the last comment read, not at the newest edit. Timeline events past
+  five pages are not read. An
   issue whose page answers 404 or 410 while its repository still
   answers was deleted or moved: the host follows it no further and says
   so on the case. When the repository does not answer either, the token
