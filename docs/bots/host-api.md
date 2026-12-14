@@ -36,12 +36,15 @@ sides.
   device route stays on loopback. There a connection carries one
   request, has 10 seconds to send its headers and a minute to be
   answered, and at most 256 are open at once, so whoever reaches the
-  address cannot tie up the host. A body is at most 1 MiB. A hook
+  address cannot tie up the host. A body is at most 1 MiB, or 4 MiB for
+  a FreeScout hook, and a larger one is answered 413 `too_large`. A hook
   answers 404 for a name `connectors.json` lacks, 401 without its token
   or signature, 503 while the secret store lacks a key it needs, 422
   with why for a body its connector cannot read, 202 for the bots
-  repo's push hook, and else 200 with `{"stored": true}`, or `false`
-  for a second delivery. While the address cannot be bound, the host
+  repo's push hook, 202 with `{"stored": false, "followed": false}` for
+  a delivery its connector takes no event from (logged as
+  `hook.ignored`), and else 200 with `{"stored": true}`, or `false` for
+  a second delivery. While the address cannot be bound, the host
   logs `hooks.off` and tries again every minute. A host in a dev slot
   leaves the address to the real host and logs `hooks.off` with why.
 
@@ -183,6 +186,7 @@ The host sends every change as one message:
 | `repo.sync_off`, `repo.sync_failed`, `repo.sync_resumed` | the bots repo does not sync, and why: the clone follows nothing (`off`), or a fetch or a push failed; once per reason, and tried again every minute. `resumed` when a round works again |
 | `repo.loaded`, `repo.refused` | the host serves the configuration at a commit, or refuses the one at `HEAD` and keeps the one it had (`kept`), with why, the host's secrets left out |
 | `hooks.on`, `hooks.off` | the host serves the hooks on `host.json`'s `hooks.listen`, or cannot bind it, and why; it tries again every minute |
+| `hook.ignored` | a hook delivery the host took no event from: the `connector`, the `event` it named, cut at 100 characters, and `why`, such as an event the host does not follow or a thread it posted itself |
 | `connector.failing`, `connector.ok` | a connector has a problem on a part, `hook` (a key the secret store lacks, checked at start, every five minutes and on each post) `reconcile` (its service cannot be read) or `intake` (a mailbox cannot be read), with why; once per reason, and `ok` when the part works again |
 | `mail.started`, `mail.skipped` | a mailbox's intake started reading a folder after its last message (`after_uid`), the first time or after its UIDVALIDITY changed; a message it moved past without an event, by `uid`, with why |
 | `connector.reconciled` | a reconcile found what the connector's service says and the host had not heard: the subjects it `reported` as synthetic events, and how many more it `held` for the next round when it found more than a round reports; a reconcile that finds nothing new is not logged |
@@ -261,7 +265,7 @@ A timeline entry is one of:
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
 | `revision` | the owner's edit of a proposal: the `ask`, the proposal it replaced (`from`) and the new one (`to`), the `input` as edited, and through which device |
-| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, or the draft a `mail.send` was to send changed or went already, so it did not run) or `unknown` (the host stopped between intent and result, or a sent message's answer was lost). Each names the `action`, its `argv` and `host`, a `mail.send` the address it goes `to` and its `message_id`, and a ticket action the `conversation` it posts on (`#1017`) and a reply's `to`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
+| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, or the draft a `mail.send` was to send changed or went already, or a ticket action's conversation, or a reply's customer, copies or blind copies, are no longer the approved ones, or the same reply is on the conversation already, so it did not run) or `unknown` (the host stopped between intent and result, or a sent message's or posted reply's answer was lost). Each names the `action`, its `argv` and `host`, a `mail.send` the address it goes `to` and its `message_id`, and a ticket action the `conversation` it posts on (`#1017`) and a reply's `to`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
 | `verify` | one entry per step of a verify `v_N` of run `r_N`: `waiting` with the `monitor`, how many `readings` and `first_at`/`last_at`; each reading with `reading` and `of`, its `status` (`up`, `down`, `pending`, `maintenance`, `missing` or `unreadable`, with `why`); then the verdict `held`, `failed` or `unverified` with all `readings`. A case with no monitor of the probe's connector gets one entry, `unverified` with `why`. The verdict reaches the bot as an event `verify.held`, `verify.failed` or `verify.unverified`, unless `held` closed the case its bot asked to close |
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which bot or which board issue |
@@ -305,9 +309,12 @@ proposal has `mail`: the `connector`, `from`, `to`, `subject`, the
 `draft` version, `message_id`, `text`, and `message`, the whole message
 as it goes out ([connectors.md §7](connectors.md#7-mail)). A
 `ticket.note` or `ticket.reply` proposal has `ticket`: the `connector`,
-the `conversation` id, its `number` and `subject`, `to` for a reply,
-`kind` (`note` or `reply`) and `text`
-([connectors.md §8.1](connectors.md#81-freescout)). An `ansible`
+the `conversation` id, its `number` and `subject`, `to`, `cc` and `bcc`
+for a reply, `kind` (`note` or `reply`) and `text`
+([connectors.md §8.1](connectors.md#81-freescout)). CodeScope approves
+only a proposal it reads whole: one that holds a key it does not know,
+or runs no command and has neither `mail` nor `ticket`, it shows as
+unreadable. An `ansible`
 action's proposal has `repo` (`name`, `url`, `branch`), `check_first`,
 the commit its check run pinned under `commits`, and `check`: the
 check's `output`, secrets out and cut at 16 000 characters, `clipped`,

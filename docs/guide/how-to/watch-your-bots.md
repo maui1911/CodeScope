@@ -71,8 +71,8 @@ ask's options. The card then shows the proposal under the options:
 - the exact command, `$ docker restart api`, or for a reply by mail (`mail.send`) the message
   itself: *To*, *From*, *Subject*, its whole text, and the Message-ID it goes out with;
 - for a FreeScout reply or note (`ticket.reply`, `ticket.note`), the *Ticket* it goes on, `#1017`
-  and its subject, whether it is a reply FreeScout mails to the customer, with their address, or
-  an internal note the customer never sees, and its whole text;
+  and its subject, whether it is a reply FreeScout mails to the customer, with their address and
+  any copies (*cc*, *bcc*), or an internal note the customer never sees, and its whole text;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.
@@ -83,8 +83,9 @@ refuses and the card says why. After its hour, the host does not approve it and 
 again.
 
 The button is dimmed, with a line that says why, while the host still checks the proposal, when
-its check failed, for a pairing without `approve`, and for a reply whose message CodeScope can't
-read.
+its check failed, for a pairing without `approve`, and for a proposal CodeScope can't read whole:
+*CodeScope can't read what this does, so it can't approve it.* A newer host can propose something
+this CodeScope doesn't know how to show; update CodeScope to approve it.
 
 An *irreversible* proposal asks for your PIN first: the six digits `ctl pair --pin` printed for
 this device (see [Pair with a bot host](pair-a-bot-host.md#a-pin-for-irreversible-actions)). Type
@@ -98,7 +99,8 @@ what you want and click *Propose the edit*. The host checks your edit as it chec
 puts it on the ask as a new proposal with its own hash; a playbook's is checked again first. The
 old one can no longer be approved, and the case's timeline says *You edited p_1; p_2 takes its
 place*. When the host refuses the edit, the dialog says why and keeps what you typed. A proposal
-without an input, such as a reply by mail, has no *Edit*.
+without an input, such as a reply by mail, has no *Edit*, and neither has one whose text runs over
+more than one line, such as most FreeScout replies.
 
 ## Open cases
 
