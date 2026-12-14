@@ -305,10 +305,12 @@ pub fn went_out(conn: &Connection, run: i64) -> Result<()> {
     }
 }
 
-/// The run that sent `case`'s reply, when no mail came in on the case after it and the case was
-/// not reopened since: the evidence a support case closes on.
+/// The run that sent `case`'s reply, by mail or on its FreeScout conversation, when the
+/// customer wrote nothing on the case after it and the case was not reopened since: the
+/// evidence a support case closes on. A reply whose outcome was unknown counts once the owner
+/// answered that it went out.
 pub fn answered(conn: &Connection, case: i64) -> Result<Option<i64>> {
-    let sent: Option<(i64, Millis)> = conn
+    let mailed: Option<(i64, Millis)> = conn
         .query_row(
             "SELECT sent_run, sent_at FROM drafts
              WHERE case_id = ?1 AND sent_run IS NOT NULL AND sent_at IS NOT NULL",
@@ -316,12 +318,27 @@ pub fn answered(conn: &Connection, case: i64) -> Result<Option<i64>> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((run, at)) = sent else {
+    let posted: Option<(i64, Millis)> = conn
+        .query_row(
+            "SELECT r.id, COALESCE(r.finished_at, r.started_at, r.queued_at) FROM runs r
+             WHERE r.case_id = ?1 AND r.action = ?2
+               AND (r.status = 'done'
+                    OR (r.status = 'unknown' AND EXISTS (
+                        SELECT 1 FROM asks a WHERE a.run_id = r.id
+                          AND a.purpose = 'unknown_outcome'
+                          AND json_extract(a.answer, '$.option') = 'A')))
+             ORDER BY r.id DESC LIMIT 1",
+            params![case, crate::actions::TICKET_REPLY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((run, at)) = mailed.into_iter().chain(posted).max_by_key(|(_, at)| *at) else {
         return Ok(None);
     };
     let later: i64 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM case_events JOIN events ON events.id = case_events.event_id
-                 WHERE case_events.case_id = ?1 AND events.kind = 'mail.received'
+                 WHERE case_events.case_id = ?1
+                   AND events.kind IN ('mail.received', 'ticket.customer_reply')
                    AND events.received_at > ?2)
               + (SELECT COUNT(*) FROM timeline
                  WHERE case_id = ?1 AND kind = 'status' AND at >= ?2

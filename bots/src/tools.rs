@@ -517,8 +517,8 @@ fn case_update(
         let run = crate::runs::run_ref(run);
         cases::resolve(conn, case.id, &format!("{}, on {run}", caller.bot), now)?;
         return Ok(ToolResult::done(format!(
-            "{updated}Resolved: {run} sent the reply, and no mail came in after it. You can end \
-             the wake."
+            "{updated}Resolved: {run} sent the reply, and the customer has not written since. You \
+             can end the wake."
         )));
     }
     let ask = match cases::open_host_ask(conn, case.id, HostPurpose::ConfirmResolved)? {
@@ -1510,8 +1510,8 @@ pub(crate) mod tests {
         assert_eq!(
             done,
             ToolResult::done(
-                "Resolved: r_7 sent the reply, and no mail came in after it. You can end the \
-                 wake."
+                "Resolved: r_7 sent the reply, and the customer has not written since. You \
+                 can end the wake."
             )
         );
         assert_eq!(f.case().status, CaseStatus::Resolved);

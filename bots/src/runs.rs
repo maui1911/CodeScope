@@ -453,14 +453,20 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         (None, Some(ticket)) => {
             let why: Option<String> =
                 conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let why = clip(why.as_deref().unwrap_or("it did not finish"), 300);
+            let (what, asked) = match ticket["kind"].as_str() {
+                Some("note") => ("the note".to_string(), "Was it posted?"),
+                _ => {
+                    let to = ticket["to"].as_str().unwrap_or("the customer");
+                    (format!("the reply to {to}"), "Did it go out?")
+                }
+            };
             format!(
-                "Whether FreeScout took {}, the reply to {} on conversation {}, is unknown: {}. \
-                 Look for it on that conversation in FreeScout. The host does not post it again \
-                 by itself. Did it go out?",
+                "Whether FreeScout took {}, {what} on conversation {}, is unknown: {why}. Look \
+                 for it on that conversation in FreeScout. The host does not post it again by \
+                 itself. {asked}",
                 run_ref(id),
-                ticket["to"].as_str().unwrap_or("the customer"),
                 conversation_of(ticket),
-                clip(why.as_deref().unwrap_or("it did not finish"), 300)
             )
         }
         (Some(mail), _) => {

@@ -14,14 +14,18 @@ async fn opened(host: &Host) -> i64 {
     cases[0].split(' ').next().unwrap().parse().unwrap()
 }
 
-async fn approved(host: &Host, case: i64, text: &str) -> Posting {
+async fn posting_of(
+    host: &Host,
+    case: i64,
+    op: TicketOp,
+    text: &str,
+) -> std::result::Result<Posting, String> {
     let (repo, text) = (host.state.repo(), text.to_string());
-    host.state
-        .db
-        .read(move |conn| posting(conn, &repo, case, TicketOp::Reply, &text))
-        .await
-        .unwrap()
-        .unwrap()
+    host.state.db.read(move |conn| posting(conn, &repo, case, op, &text)).await.unwrap()
+}
+
+async fn approved(host: &Host, case: i64, text: &str) -> Posting {
+    posting_of(host, case, TicketOp::Reply, text).await.unwrap()
 }
 
 fn started(case: i64, action: &str, text: &str, ticket: Option<&Posting>) -> Started {
@@ -96,8 +100,8 @@ async fn a_reply_posts_the_approved_text_for_the_customer_and_never_a_second_tim
                                      #1017"), "{}", sent.output);
     assert!(sent.output.ends_with("as thread 903. FreeScout mails it to the customer."));
     let html = "<p>Dear Ann,</p><p>The corrected invoice is attached.</p>";
-    assert_eq!(posted(&host), [json!({ "type": "message", "text": html, "user": 7 })],
-               "the approved text, not the input beside it");
+    let sent = json!({ "type": "message", "text": html, "user": 7, "cc": [], "bcc": [] });
+    assert_eq!(posted(&host), [sent], "the approved text, not the input beside it");
 
     let twice = ran(&host, started(case, TICKET_REPLY, text, Some(&ticket))).await;
     assert!(twice.stale, "{twice:?}");
@@ -160,8 +164,75 @@ async fn a_case_without_a_conversation_or_a_freescout_that_cannot_be_read_posts_
     let lost = ran(&host, started(case, TICKET_NOTE, "A note.", None)).await;
     let error = lost.error.unwrap();
     assert!(error.starts_with("reading conversation #1017"), "{error}");
+    assert!(error.contains("answers 404: the conversation is not there, deleted or merged"));
     assert!(error.contains("API & Webhooks module is off"), "{error}");
     assert!(posted(&host).is_empty());
+}
+
+#[tokio::test]
+async fn a_conversation_read_without_its_threads_or_as_another_posts_nothing() {
+    let host = Host::new().await;
+    let case = opened(&host).await;
+    let mut bare = conversation();
+    bare.as_object_mut().unwrap().remove("_embedded");
+    host.fake.hold(bare);
+    let note = ran(&host, started(case, TICKET_NOTE, "A note.", None)).await;
+    let error = note.error.unwrap();
+    assert!(error.ends_with("its answer holds no threads; nothing was posted"), "{error}");
+    assert!(posted(&host).is_empty());
+    let other = freescout::posted_before(&conversation(), 999, 7, "note", "A note.");
+    assert_eq!(other, Err("its answer is another conversation than 999".to_string()));
+}
+
+#[tokio::test]
+async fn a_reply_goes_only_where_it_was_approved_to_go() {
+    let host = Host::new().await;
+    let case = opened(&host).await;
+    let mut copied = conversation();
+    copied["cc"] = json!(["carol@customer.example"]);
+    host.hooked("convo.customer.reply.created", &copied).await;
+    let ticket = approved(&host, case, "Dear Ann, it is fixed.").await;
+    assert_eq!((ticket.cc.as_slice(), ticket.bcc.len()), (["carol@customer.example".into()]
+                                                              .as_slice(), 0));
+
+    let mut moved = copied.clone();
+    moved["customer"]["email"] = json!("bob@other.example");
+    host.fake.hold(moved);
+    let sent = ran(&host, started(case, TICKET_REPLY, "", Some(&ticket))).await;
+    assert!(sent.stale, "{sent:?}");
+    let error = sent.error.unwrap();
+    let wanted = "goes to bob@other.example now, not the approved ann@customer.example; nothing";
+    assert!(error.contains(wanted), "{error}");
+
+    host.fake.hold(conversation());
+    let sent = ran(&host, started(case, TICKET_REPLY, "", Some(&ticket))).await;
+    assert!(sent.stale, "{sent:?}");
+    let error = sent.error.unwrap();
+    assert!(error.starts_with("the copies of a reply on conversation #1017"), "{error}");
+    assert!(error.ends_with("changed since it was approved; nothing was posted"), "{error}");
+    assert!(posted(&host).is_empty());
+
+    host.fake.hold(copied);
+    let sent = ran(&host, started(case, TICKET_REPLY, "", Some(&ticket))).await;
+    assert_eq!(sent.exit_code, Some(0), "{sent:?}");
+    let said = "Posted the reply to ann@customer.example (cc carol@customer.example) on";
+    assert!(sent.output.starts_with(said), "{}", sent.output);
+    assert_eq!(posted(&host)[0]["cc"], json!(["carol@customer.example"]));
+    assert_eq!(posted(&host)[0]["bcc"], json!([]));
+}
+
+#[tokio::test]
+async fn a_reply_to_an_address_the_host_does_not_show_is_not_proposed_but_a_note_is() {
+    let host = Host::new().await;
+    let case = opened(&host).await;
+    let mut odd = conversation();
+    odd["customer"]["email"] = json!("\"ann@customer.example, and no one else\"@evil.example");
+    host.hooked("convo.customer.reply.created", &odd).await;
+    let refused = posting_of(&host, case, TicketOp::Reply, "Dear Ann,").await.unwrap_err();
+    let wanted = "a reply on #1017 would go to an address the host does not show";
+    assert!(refused.starts_with(wanted), "{refused}");
+    assert!(!refused.contains("evil"), "{refused}");
+    assert!(posting_of(&host, case, TicketOp::Note, "Odd address.").await.is_ok());
 }
 
 #[tokio::test]
@@ -171,7 +242,7 @@ async fn a_post_that_never_reaches_freescout_is_refused_and_says_where() {
         "webhook_secret": { "secret": "h" }
     }))
     .unwrap();
-    let posted = freescout::post(&unreachable, "k", 481, "note", "A note.").await;
+    let posted = freescout::post(&unreachable, "k", 481, "note", "A note.", &[], &[]).await;
     let Posted::Refused(why) = posted else { panic!("{posted:?}") };
     let wanted = "connecting to FreeScout at http://127.0.0.1:1/help/api/conversations/481/threads";
     assert!(why.starts_with(wanted), "{why}");
@@ -237,21 +308,28 @@ async fn a_proposed_reply_shows_where_it_goes_and_its_run_posts_what_was_approve
     let body: Value = serde_json::from_str(&body[0]).unwrap();
     let ticket = json!({ "connector": "freescout", "conversation": 481, "number": 1017,
                          "subject": "Invoice 2026-118 shows last month's hours",
-                         "to": "ann@customer.example", "kind": "reply", "text": text });
+                         "to": "ann@customer.example", "cc": [], "bcc": [], "kind": "reply",
+                         "text": text });
     assert_eq!(body["ticket"], ticket);
     let hashed = host.rows("SELECT hash FROM proposals").await;
     assert_eq!(hashed[0], crate::proposals::hash(&body), "the approval covers the block");
 
     let started = taken(&host, case, body, Some(1)).await;
     assert_eq!(started.runner, "freescout");
+    let run = started.id;
     let ran = ran(&host, started).await;
     assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    let finished = ran.clone();
+    host.state.db.write(move |tx| crate::runs::finish(tx, run, &finished, 3)).await.unwrap();
     let html = "<p>Dear Ann,</p><p>The corrected invoice is attached.</p>";
     assert_eq!(posted(&host)[0]["text"], json!(html));
     let line = host.rows("SELECT data FROM timeline WHERE kind = 'action'").await;
     let line: Value = serde_json::from_str(&line[0]).unwrap();
     assert_eq!((&line["conversation"], &line["to"]), (&json!("#1017"),
                                                       &json!("ann@customer.example")));
+    let closed = tool(&host, case, wake, "case_update", json!({ "status": "resolved" })).await;
+    let wanted = "Resolved: r_1 sent the reply, and the customer has not written since";
+    assert!(closed.contains(wanted), "{closed}");
 }
 
 #[tokio::test]
@@ -314,13 +392,57 @@ async fn a_reply_whose_outcome_is_unknown_asks_the_owner_to_look_on_the_conversa
             crate::runs::finish(tx, run, &lost, 3)?;
             let purpose = crate::cases::HostPurpose::UnknownOutcome { run: Some(run) };
             let ask = crate::cases::open_host_ask(tx, case, purpose)?.unwrap();
-            Ok(tx.query_row("SELECT question FROM asks WHERE id = ?1", [ask], |r| r.get(0))?)
+            let question = tx.query_row("SELECT question FROM asks WHERE id = ?1", [ask],
+                                        |r| r.get(0))?;
+            Ok((ask, question))
         })
         .await
         .unwrap();
     let wanted = "Whether FreeScout took r_1, the reply to ann@customer.example on conversation \
                   #1017, is unknown: help.example.com answers 502 Bad Gateway, after the request \
                   went out. Look for it on that conversation in FreeScout.";
-    let question: String = question;
+    let (ask, question): (i64, String) = question;
     assert!(question.starts_with(wanted), "{question}");
+    assert!(question.ends_with("Did it go out?"), "{question}");
+    let evidence = host
+        .state
+        .db
+        .write(move |tx| {
+            let before = crate::sending::answered(tx, case)?;
+            let it_did = crate::cases::Answer::Option("A".into());
+            crate::cases::answer_ask(tx, ask, &it_did, "codescope", 4)?;
+            Ok((before, crate::sending::answered(tx, case)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(evidence, (None, Some(1)), "the owner's it did makes it the sent reply");
+}
+
+#[tokio::test]
+async fn a_note_whose_outcome_is_unknown_is_asked_about_as_a_note() {
+    let host = Host::new().await;
+    let case = opened(&host).await;
+    let ticket = posting_of(&host, case, TicketOp::Note, "Billing run checked.").await.unwrap();
+    let body = json!({ "action": "ticket.note", "input": { "text": "Billing run checked." },
+                       "argv": [], "ticket": ticket });
+    let question: String = host
+        .state
+        .db
+        .write(move |tx| {
+            let run = crate::runs::queue(tx, case, "sentinel", None, None, &body, "freescout",
+                                         false, 1)?;
+            crate::runs::take(tx, None, 2)?.unwrap();
+            let lost = Ran { error: Some("the host stopped".into()), uncertain: true,
+                             ..Ran::default() };
+            crate::runs::finish(tx, run, &lost, 3)?;
+            let purpose = crate::cases::HostPurpose::UnknownOutcome { run: Some(run) };
+            let ask = crate::cases::open_host_ask(tx, case, purpose)?.unwrap();
+            Ok(tx.query_row("SELECT question FROM asks WHERE id = ?1", [ask], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    let wanted = "Whether FreeScout took r_1, the note on conversation #1017, is unknown: the \
+                  host stopped.";
+    assert!(question.starts_with(wanted), "{question}");
+    assert!(question.ends_with("Was it posted?") && !question.contains("reply"), "{question}");
 }

@@ -15,6 +15,7 @@ use crate::actions::{TICKET_NOTE, TICKET_REPLY, TicketOp};
 use crate::api::AppState;
 use crate::config::Repo;
 use crate::connectors::Connector;
+use crate::drafts::deliverable;
 use crate::freescout::{self, Posted};
 use crate::runs::{Ran, Runner, Started};
 
@@ -31,6 +32,12 @@ pub struct Posting {
     pub subject: Option<String>,
     /// The customer's address a reply goes to; none for a note.
     pub to: Option<String>,
+    /// The addresses a reply goes to as copies; none for a note.
+    #[serde(default)]
+    pub cc: Vec<String>,
+    /// The addresses a reply goes to as blind copies; none for a note.
+    #[serde(default)]
+    pub bcc: Vec<String>,
     /// `note` or `reply`.
     pub kind: String,
     /// The text posted, as the bot wrote it.
@@ -50,6 +57,41 @@ impl Posting {
             Some(subject) => format!("conversation {} ({subject:?})", self.named()),
             None => format!("conversation {}", self.named()),
         }
+    }
+
+    fn copies(&self) -> String {
+        let list = |label: &str, to: &[String]| match to {
+            [] => None,
+            to => Some(format!("{label} {}", to.join(", "))),
+        };
+        let listed: Vec<String> =
+            [list("cc", &self.cc), list("bcc", &self.bcc)].into_iter().flatten().collect();
+        match listed.as_slice() {
+            [] => String::new(),
+            listed => format!(" ({})", listed.join("; ")),
+        }
+    }
+}
+
+fn listed(value: &Value) -> Vec<String> {
+    let all = value.as_array().map(Vec::as_slice).unwrap_or_default();
+    all.iter().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn same(one: &[String], other: &[String]) -> bool {
+    let folded = |list: &[String]| {
+        let mut folded: Vec<String> = list.iter().map(|a| a.to_lowercase()).collect();
+        folded.sort();
+        folded
+    };
+    folded(one) == folded(other)
+}
+
+fn shown(address: Option<&str>) -> String {
+    match address {
+        Some(address) if deliverable(address) => address.to_string(),
+        Some(_) => "an address the host does not show".to_string(),
+        None => "no address".to_string(),
     }
 }
 
@@ -81,16 +123,31 @@ pub fn posting(
             continue;
         };
         let data: Value = serde_json::from_str(&data).unwrap_or_default();
-        let to = match op {
-            TicketOp::Reply => data["customer"]["email"].as_str().map(str::to_string),
-            TicketOp::Note => None,
+        let number = data["conversation"]["number"].as_u64();
+        let (to, cc, bcc) = match op {
+            TicketOp::Note => (None, Vec::new(), Vec::new()),
+            TicketOp::Reply => {
+                let to = data["customer"]["email"].as_str().unwrap_or_default().to_string();
+                let cc = listed(&data["conversation"]["cc"]);
+                let bcc = listed(&data["conversation"]["bcc"]);
+                if !std::iter::once(&to).chain(&cc).chain(&bcc).all(|a| deliverable(a)) {
+                    let named = number.map_or(format!("{connector} {id}"), |n| format!("#{n}"));
+                    return Ok(Err(format!(
+                        "a reply on {named} would go to an address the host does not show, so \
+                         the host does not post one there; a ticket.note still can"
+                    )));
+                }
+                (Some(to), cc, bcc)
+            }
         };
         return Ok(Ok(Posting {
             connector,
             conversation: id,
-            number: data["conversation"]["number"].as_u64(),
+            number,
             subject: data["conversation"]["subject"].as_str().map(str::to_string),
             to,
+            cc,
+            bcc,
             kind: kind_of(op).to_string(),
             text: text.to_string(),
         }));
@@ -134,6 +191,14 @@ fn failed(why: String) -> Ran {
     }
 }
 
+fn stale(why: String) -> Ran {
+    Ran {
+        stale: true,
+        error: Some(why),
+        ..Ran::default()
+    }
+}
+
 async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
     let op = match started.body["action"].as_str() {
         Some(TICKET_NOTE) => TicketOp::Note,
@@ -162,15 +227,11 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         (Ok(Ok(now)), Some(approved))
             if (&now.connector, now.conversation) != (&approved.connector, approved.conversation) =>
         {
-            return Ran {
-                stale: true,
-                error: Some(format!(
-                    "the case's conversation is {} now, not the approved {}; nothing was posted",
-                    now.named(),
-                    approved.named()
-                )),
-                ..Ran::default()
-            };
+            return stale(format!(
+                "the case's conversation is {} now, not the approved {}; nothing was posted",
+                now.named(),
+                approved.named()
+            ));
         }
         (Ok(Ok(_)), Some(approved)) => approved,
         (Ok(Ok(now)), None) => now,
@@ -188,7 +249,13 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         Ok(read) => read,
         Err(error) => return failed(format!("reading {about}: {error:#}; nothing was posted")),
     };
-    if let Some(thread) = freescout::posted_before(&read, service.user, kind, &posting.text) {
+    let user = service.user;
+    let before = freescout::posted_before(&read, posting.conversation, user, kind, &posting.text);
+    let before = match before {
+        Ok(before) => before,
+        Err(why) => return failed(format!("reading {about}: {why}; nothing was posted")),
+    };
+    if let Some(thread) = before {
         let there = format!(
             "the same {} is on {about} already, as thread {thread}; it was not posted again",
             posting.kind
@@ -199,22 +266,37 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
                 output: capitalized(&there) + ".",
                 ..Ran::default()
             },
-            TicketOp::Reply => Ran {
-                stale: true,
-                error: Some(there),
-                ..Ran::default()
-            },
+            TicketOp::Reply => stale(there),
         };
     }
-    let posted = freescout::post(service, &key, posting.conversation, kind, &posting.text).await;
+    if op == TicketOp::Reply {
+        let (to, cc, bcc) = freescout::recipients(&read);
+        let approved = posting.to.as_deref();
+        if to.as_deref().map(str::to_lowercase) != approved.map(str::to_lowercase) {
+            return stale(format!(
+                "a reply on {about} goes to {} now, not the approved {}; nothing was posted",
+                shown(to.as_deref()),
+                shown(approved)
+            ));
+        }
+        if !same(&cc, &posting.cc) || !same(&bcc, &posting.bcc) {
+            return stale(format!(
+                "the copies of a reply on {about} changed since it was approved; nothing was \
+                 posted"
+            ));
+        }
+    }
+    let (id, text) = (posting.conversation, &posting.text);
+    let posted = freescout::post(service, &key, id, kind, text, &posting.cc, &posting.bcc).await;
     match (posted, op) {
         (Posted::Thread(thread), _) => {
             let thread = thread.map(|id| format!(" as thread {id}")).unwrap_or_default();
             let output = match op {
                 TicketOp::Note => format!("Posted the note on {about}{thread}."),
                 TicketOp::Reply => format!(
-                    "Posted the reply{} on {about}{thread}. FreeScout mails it to the customer.",
-                    posting.to.as_deref().map(|to| format!(" to {to}")).unwrap_or_default()
+                    "Posted the reply{}{} on {about}{thread}. FreeScout mails it to the customer.",
+                    posting.to.as_deref().map(|to| format!(" to {to}")).unwrap_or_default(),
+                    posting.copies()
                 ),
             };
             Ran {

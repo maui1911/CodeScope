@@ -738,9 +738,12 @@ fn place(url: &reqwest::Url) -> String {
 
 fn refused(url: &reqwest::Url, status: reqwest::StatusCode) -> anyhow::Error {
     let at = place(url);
+    let listed = url.path().trim_end_matches('/').ends_with("/api/conversations");
     match status.as_u16() {
-        404 => anyhow!("{at} answers 404: FreeScout's API & Webhooks module is off, or the url \
-                        is wrong"),
+        404 if listed => anyhow!("{at} answers 404: FreeScout's API & Webhooks module is off, or \
+                                  the url is wrong"),
+        404 => anyhow!("{at} answers 404: the conversation is not there, deleted or merged in \
+                        FreeScout, or the API & Webhooks module is off"),
         401 | 403 => anyhow!("{at} refuses the API key ({status})"),
         _ => anyhow!("{at} answers {status}"),
     }
@@ -811,8 +814,17 @@ pub enum Posted {
 }
 
 /// Posts `text` on conversation `id` as a thread of `kind` (`note` or `message`) by the host's
-/// user. The text is HTML-escaped, its blank lines paragraphs and its line breaks kept.
-pub async fn post(freescout: &FreeScout, key: &str, id: u64, kind: &str, text: &str) -> Posted {
+/// user; a message names its copies `cc` and blind copies `bcc`. The text is HTML-escaped, its
+/// blank lines paragraphs and its line breaks kept.
+pub async fn post(
+    freescout: &FreeScout,
+    key: &str,
+    id: u64,
+    kind: &str,
+    text: &str,
+    cc: &[String],
+    bcc: &[String],
+) -> Posted {
     let url = match api(freescout, &format!("conversations/{id}/threads"), &[]) {
         Ok(url) => url,
         Err(error) => return Posted::Refused(format!("{error:#}")),
@@ -821,7 +833,11 @@ pub async fn post(freescout: &FreeScout, key: &str, id: u64, kind: &str, text: &
         Ok(client) => client,
         Err(error) => return Posted::Refused(format!("{error:#}")),
     };
-    let body = json!({ "type": kind, "text": html(text), "user": freescout.user });
+    let mut body = json!({ "type": kind, "text": html(text), "user": freescout.user });
+    if kind == "message" {
+        body["cc"] = json!(cc);
+        body["bcc"] = json!(bcc);
+    }
     let sent = client
         .post(url.clone())
         .header("X-FreeScout-API-Key", key)
@@ -852,16 +868,39 @@ pub async fn post(freescout: &FreeScout, key: &str, id: u64, kind: &str, text: &
     Posted::Refused(format!("{:#}", refused(&url, status)))
 }
 
-/// The thread of `kind` that FreeScout user `user` posted on `conversation` with the words of
-/// `text`, read as the API sends it; none when there is no such thread.
-pub fn posted_before(conversation: &Value, user: u64, kind: &str, text: &str) -> Option<u64> {
-    let read: Conversation = serde_json::from_value(conversation.clone()).ok()?;
+/// The thread of `kind` that FreeScout user `user` posted on `conversation`, conversation `id`
+/// as the API sends it, with the words of `text`; none when there is no such thread. Why an
+/// answer is no such conversation with its threads is the error.
+pub fn posted_before(
+    conversation: &Value,
+    id: u64,
+    user: u64,
+    kind: &str,
+    text: &str,
+) -> Result<Option<u64>, String> {
+    let read: Conversation = serde_json::from_value(conversation.clone())
+        .map_err(|error| format!("its answer is no conversation: {error}"))?;
+    if read.id() != Some(id) {
+        return Err(format!("its answer is another conversation than {id}"));
+    }
+    if read.embedded.as_ref().and_then(|embedded| embedded.threads.as_ref()).is_none() {
+        return Err("its answer holds no threads".to_string());
+    }
     let words = |text: &str| one_line(text);
     let wanted = words(text);
-    read.threads()
+    Ok(read
+        .threads()
         .filter(|thread| thread.kind.as_deref() == Some(kind) && thread.by_user(user))
         .find(|thread| words(&plain(thread.body.as_deref().unwrap_or(""))) == wanted)
-        .map(|thread| thread.id)
+        .map(|thread| thread.id))
+}
+
+/// Who FreeScout mails a reply on `conversation` to, read as the API sends it: the customer's
+/// address, the copies and the blind copies.
+pub fn recipients(conversation: &Value) -> (Option<String>, Vec<String>, Vec<String>) {
+    let to = conversation["customer"]["email"].as_str().map(one_line);
+    let to = to.filter(|to| !to.is_empty());
+    (to, addresses(&conversation["cc"]), addresses(&conversation["bcc"]))
 }
 
 /// `text` as the HTML of a thread: escaped, a paragraph for each run of lines between blank
