@@ -217,7 +217,9 @@ async fn receive(
         Connector::Kuma(kuma) => {
             kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
         }
-        Connector::Mail(_) => return Err(Failure::not_found("hook of that name")),
+        Connector::Mail(_) | Connector::Board(_) => {
+            return Err(Failure::not_found("hook of that name"));
+        }
         Connector::FreeScout(service) => {
             let event = headers.get(freescout::EVENT_HEADER).and_then(|v| v.to_str().ok());
             match freescout::read(&name, service.user, event, &body, now) {

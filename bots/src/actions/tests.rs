@@ -374,3 +374,35 @@ fn a_freescout_brings_a_note_that_runs_by_itself_and_a_reply_that_always_asks() 
     let error = format!("{:#}", with_freescout(Some(redeclared)).unwrap_err());
     assert!(error.contains("is the freescout connector's own"), "{error}");
 }
+
+#[test]
+fn a_board_brings_board_file_for_its_repositories_with_a_title_of_one_line() {
+    assert!(!catalog().contains_key(BOARD_FILE), "no board, no board.file");
+    let dir = tempfile::tempdir().unwrap();
+    let board = r#"{ "board": { "type": "board",
+        "hosts": { "github": { "kind": "github", "token": { "secret": "board-github" } } },
+        "repos": { "github/acme/portal": { "board": "https://github.com/orgs/acme/projects/1" },
+                   "github/acme/infra": { "board": "https://github.com/orgs/acme/projects/1" } }
+    } }"#;
+    fs::write(dir.path().join("connectors.json"), board).unwrap();
+    let connectors = crate::connectors::load(dir.path()).unwrap();
+    let actions = load(dir.path(), &connectors).unwrap();
+    let file = &actions[BOARD_FILE];
+    assert_eq!(file.runner.kind(), "board");
+    assert_eq!((file.effect, file.default), (Effect::Change, Policy::Auto));
+    assert!(file.auto_when_tainted && file.idempotent);
+    let summary = file.summary();
+    assert!(summary.contains("repo one of github/acme/infra, github/acme/portal"), "{summary}");
+    assert!(summary.contains("title one line") && summary.contains("text free text"));
+    let input = |repo: &str, title: &str| {
+        file.resolve(&json!({ "repo": repo, "title": title, "text": "What Ann saw." }))
+    };
+    let resolved = input("github/acme/portal", "- Invoice PDF: last year's VAT").unwrap();
+    assert!(resolved.argv.is_empty() && resolved.host.is_none());
+    let decided = decide(&bot(&[BOARD_FILE]), file, &resolved, true);
+    assert_eq!(decided.policy, Policy::Auto, "a tainted case still files, in a private repo");
+    assert!(input("github/acme/site", "t").unwrap_err().contains("is not one of"));
+    assert!(input("github/acme/portal", "two\nlines").unwrap_err().contains("more than one line"));
+    let long = "a".repeat(LINE_MAX + 1);
+    assert!(input("github/acme/portal", &long).unwrap_err().contains("longer than 200"));
+}

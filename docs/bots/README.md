@@ -935,9 +935,10 @@ Orca's mechanics, with the lab's suspicion:
 
 ### 5.8 Handing off
 
-- **To the board.** Code work never happens in a bot. `handoff` with
-  `board` files an issue with the case's evidence in a private
-  repository and adds it to the board in *Todo*. The host files with a
+- **To the board.** Code work never happens in a bot. The action
+  `board.file` files an issue with the case's evidence in a private
+  repository and adds it to the board in *Todo*
+  ([connectors.md §13](connectors.md#13-the-board)). The host files with a
   Git-host account of its own, and *Todo* is no trigger column, so
   nothing dispatches: moving the issue into *Research* or *Ready* is
   your move on the board, the only kind the board dispatches on
@@ -1244,9 +1245,8 @@ crates it brings in are in ADR-0040.
    signed webhook, reconcile, reading a conversation, and
    `ticket.note` and `ticket.reply`, tested on replayed payloads and a
    fake API until it runs against an instance with the module.
-6. The board: `handoff` to the board, `board.file` on GitHub and on
-   Gitea into *Todo* in a private repository, and the issue's events
-   on its case.
+6. The board: `board.file` on GitHub and on Gitea into *Todo* in a
+   private repository (6a), and the issue's events on its case (6b).
 7. Concierge: its folder, soul, skills and watches; the *launderer* and
    *echo* stubs.
 8. CodeScope: a draft in its ask, edited there and approved; the guide.

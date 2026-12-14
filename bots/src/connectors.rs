@@ -36,6 +36,64 @@ pub enum Connector {
     /// FreeScout: its signed webhook, a reconcile from its API, and notes and replies.
     #[serde(rename = "freescout")]
     FreeScout(FreeScout),
+    /// The board: issues filed on GitHub or Gitea with an account of the host's own.
+    Board(Board),
+}
+
+/// The board's settings: the Git hosts the host files issues on, and the repositories
+/// `board.file` may file in, each with the board its issues go on.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Board {
+    /// Each Git host, by a name the owner picks, which starts a repository's name.
+    pub hosts: BTreeMap<String, GitHost>,
+    /// Each repository, by `<host>/<owner>/<repo>`.
+    pub repos: BTreeMap<String, BoardRepo>,
+}
+
+/// A Git host and the host's own account there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHost {
+    /// `github` or `gitea`.
+    pub kind: GitKind,
+    /// Where its API answers. For GitHub `https://api.github.com` unless given; for Gitea the
+    /// server's address, `https://git.example.com`, its API under `api/v1/`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The token of the host's own account there, never the owner's.
+    pub token: SecretRef,
+}
+
+impl GitHost {
+    /// Where its API answers.
+    pub fn api(&self) -> String {
+        let url = match (self.kind, &self.url) {
+            (_, Some(url)) => url.as_str(),
+            (GitKind::GitHub, None) => "https://api.github.com",
+            (GitKind::Gitea, None) => "",
+        };
+        url.trim_end_matches('/').to_string()
+    }
+}
+
+/// Which Git host it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum GitKind {
+    /// GitHub, or GitHub Enterprise Server by its `url`.
+    #[serde(rename = "github")]
+    GitHub,
+    /// Gitea 28 or later.
+    #[serde(rename = "gitea")]
+    Gitea,
+}
+
+/// A repository `board.file` may file in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardRepo {
+    /// The board its issues go on, by the address of its page.
+    pub board: String,
 }
 
 /// A secret in the host's secret store, by its file name there.
@@ -236,7 +294,7 @@ impl Connector {
                 signature: push.signature.as_ref(),
                 freescout: None,
             },
-            Connector::Mail(_) => Auth {
+            Connector::Mail(_) | Connector::Board(_) => Auth {
                 token: None,
                 signature: None,
                 freescout: None,
@@ -254,9 +312,10 @@ impl Connector {
         matches!(self, Connector::Kuma(_) | Connector::FreeScout(_))
     }
 
-    /// Whether it is heard on a hook; a mailbox is read, never posted to.
+    /// Whether it is heard on a hook; a mailbox is read, never posted to, and the board is only
+    /// written to.
     pub fn has_hook(&self) -> bool {
-        !matches!(self, Connector::Mail(_))
+        !matches!(self, Connector::Mail(_) | Connector::Board(_))
     }
 
     /// The `type` it has in `connectors.json`.
@@ -267,6 +326,7 @@ impl Connector {
             Connector::RepoPush(_) => "repo-push",
             Connector::Mail(_) => "mail",
             Connector::FreeScout(_) => "freescout",
+            Connector::Board(_) => "board",
         }
     }
 
@@ -280,6 +340,9 @@ impl Connector {
             Connector::Kuma(kuma) => names.push(&kuma.metrics_key.secret),
             Connector::Mail(mailbox) => names.push(&mailbox.password.secret),
             Connector::FreeScout(freescout) => names.push(&freescout.api_key.secret),
+            Connector::Board(board) => {
+                names.extend(board.hosts.values().map(|host| host.token.secret.as_str()));
+            }
             _ => {}
         }
         names
@@ -412,12 +475,21 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
             Connector::RepoPush(_) => {}
             Connector::Mail(mailbox) => check_mailbox(&at, mailbox)?,
             Connector::FreeScout(freescout) => check_freescout(&at, freescout)?,
+            Connector::Board(board) => check_board(&at, board)?,
         }
         let auth = connector.auth();
         let unsigned = auth.token.is_none() && auth.signature.is_none() && auth.freescout.is_none();
         if connector.has_hook() && unsigned {
             bail!("{at}: a hook needs a token, a signature or both");
         }
+    }
+    let boards: Vec<&str> = connectors
+        .iter()
+        .filter(|(_, c)| matches!(c, Connector::Board(_)))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if boards.len() > 1 {
+        bail!("connectors.json: {} are each a board; the host has one", boards.join(" and "));
     }
     Ok(connectors)
 }
@@ -519,6 +591,65 @@ fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
     let folder = &mailbox.folder;
     if folder.is_empty() || folder.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         bail!("{at}: folder {folder:?} is empty or holds a quote, backslash or control character");
+    }
+    Ok(())
+}
+
+fn check_board(at: &str, board: &Board) -> Result<()> {
+    for (name, host) in &board.hosts {
+        if !is_name(name) {
+            bail!(
+                "{at}: Git host {name:?}: a name takes lowercase letters, digits and '-', starts \
+                 with a letter, and is at most 32 long"
+            );
+        }
+        if host.kind == GitKind::Gitea && host.url.is_none() {
+            bail!(
+                "{at}: Git host {name}: a Gitea host needs its url, such as \
+                 \"https://git.example.com\""
+            );
+        }
+        let api = host.api();
+        check_url(at, &api)?;
+        let url = reqwest::Url::parse(&api)?;
+        if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback) {
+            bail!(
+                "{at}: Git host {name}: url {api:?} is http, and its token goes in a header: use \
+                 https, or http only to a server on this machine"
+            );
+        }
+    }
+    if board.repos.is_empty() {
+        bail!("{at}: repos names no repository to file in");
+    }
+    for (key, repo) in &board.repos {
+        let Some((host, owner, name)) = crate::board::repo_parts(key) else {
+            bail!(
+                "{at}: repos: {key:?} is no <host>/<owner>/<repo>, such as \"github/acme/portal\""
+            );
+        };
+        let Some(git) = board.hosts.get(host) else {
+            bail!("{at}: repos: {key} is on {host:?}, which hosts does not name");
+        };
+        let Some(on) = crate::board::board_at(git, &repo.board) else {
+            let like = match git.kind {
+                GitKind::GitHub => "https://github.com/orgs/acme/projects/1".to_string(),
+                GitKind::Gitea => format!("{}/acme/-/projects/1", git.api()),
+            };
+            bail!(
+                "{at}: repos: {key}: board {:?} is no board's address, such as {like:?}",
+                repo.board
+            );
+        };
+        if let crate::board::BoardAt::Gitea { owner: of, repo: Some(only), .. } = &on
+            && !(of.eq_ignore_ascii_case(owner) && only.eq_ignore_ascii_case(name))
+        {
+            bail!(
+                "{at}: repos: {key}: board {:?} is another repository's, which holds only its \
+                 own issues",
+                repo.board
+            );
+        }
     }
     Ok(())
 }

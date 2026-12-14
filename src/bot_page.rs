@@ -456,6 +456,10 @@ pub(crate) fn lines(
                 let tone = if stops { Tone::Bad } else { Tone::Quiet };
                 note(format!("{bot} {}", text(data, "text")), tone)
             }
+            "handoff" => {
+                let (issue, title) = (text(data, "issue"), clip(text(data, "title"), NOTE_MAX));
+                note(format!("Filed {issue} for the board: \"{title}\""), Tone::Good)
+            }
             "attach" => match text(data, "outcome") {
                 "started" => note("You opened this case in a terminal".to_string(), Tone::Quiet),
                 _ => note(format!("The terminal closed: {}", text(data, "why")), Tone::Quiet),
@@ -1204,6 +1208,9 @@ mod tests {
             entry(13, "attach", json!({ "wake": "w_9", "bot": "sentinel", "outcome": "started" })),
             entry(14, "attach", json!({ "wake": "w_9", "bot": "sentinel", "outcome": "ended",
                 "why": "thirty minutes passed without a message" })),
+            entry(15, "handoff", json!({ "to": "board", "issue": "github/acme/portal#11",
+                "title": "Invoice PDF shows last year's VAT", "run": "r_4",
+                "url": "https://github.com/acme/portal/issues/11" })),
         ]);
         assert_eq!(
             read,
@@ -1235,6 +1242,11 @@ mod tests {
                 note(
                     "The terminal closed: thirty minutes passed without a message",
                     Tone::Quiet,
+                ),
+                note(
+                    "Filed github/acme/portal#11 for the board: \"Invoice PDF shows last year's \
+                     VAT\"",
+                    Tone::Good,
                 ),
             ]
         );

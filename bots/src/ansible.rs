@@ -314,6 +314,8 @@ pub struct Hands {
     pub mail: crate::drafts::MailHands,
     /// `freescout`, the FreeScout connector's own actions.
     pub freescout: crate::tickets::TicketHands,
+    /// `board`, the board's own action.
+    pub board: crate::board::BoardHands,
 }
 
 impl Runner for Hands {
@@ -322,6 +324,7 @@ impl Runner for Hands {
             "ansible" => self.ansible.run(started),
             "mail" => self.mail.run(started),
             "freescout" => self.freescout.run(started),
+            "board" => self.board.run(started),
             _ => self.ssh.run(started),
         }
     }

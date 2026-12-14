@@ -143,7 +143,7 @@ pub fn host_case(conn: &Connection, now: Millis) -> Result<i64> {
     )
 }
 
-fn hold_subject(conn: &Connection, case: i64, subject: &str, now: Millis) -> Result<()> {
+pub(crate) fn hold_subject(conn: &Connection, case: i64, subject: &str, now: Millis) -> Result<()> {
     let held = store::optional_i64(
         conn,
         "SELECT 1 FROM case_subjects WHERE case_id = ?1 AND subject = ?2 AND until IS NULL",

@@ -27,6 +27,10 @@ pub const MAIL_SEND: &str = "mail.send";
 pub const TICKET_NOTE: &str = "ticket.note";
 /// FreeScout's own action: a reply on the case's conversation, which FreeScout mails out.
 pub const TICKET_REPLY: &str = "ticket.reply";
+/// The board's action, which files an issue and puts it on the board in *Todo*.
+pub const BOARD_FILE: &str = "board.file";
+/// The longest line a one-line input takes, in characters: a title.
+pub const LINE_MAX: usize = 200;
 const VERIFY_READINGS_MAX: u32 = 20;
 
 /// How far an action reaches, from least to most.
@@ -81,6 +85,8 @@ pub enum Input {
     /// Free text of several lines, such as a reply. Only the host's own actions take it, and
     /// never as a word of a command.
     Text,
+    /// One line of free text, such as a title; as `Text`, only for the host's own actions.
+    Line,
 }
 
 impl Input {
@@ -95,6 +101,15 @@ impl Input {
             }
             if value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
                 return Err("holds a control character other than a line break or a tab".into());
+            }
+            return Ok(());
+        }
+        if *self == Input::Line {
+            if value.chars().count() > LINE_MAX {
+                return Err(format!("is longer than {LINE_MAX} characters"));
+            }
+            if value.chars().any(char::is_control) {
+                return Err("is more than one line, or holds a control character".into());
             }
             return Ok(());
         }
@@ -121,7 +136,7 @@ impl Input {
             Input::Container => Slot::Container.check(value, &none),
             Input::Unit => Slot::Unit.check(value, &none),
             // Checked above, before the rules for a word of a command.
-            Input::Text => Ok(()),
+            Input::Text | Input::Line => Ok(()),
             Input::OneOf(words) => {
                 if words.iter().any(|word| word == value) {
                     Ok(())
@@ -174,6 +189,8 @@ pub enum Runner {
         /// What it posts there.
         op: TicketOp,
     },
+    /// The host's own board: an issue filed in a repository of `connectors.json`'s board.
+    Board,
 }
 
 /// What the mail runner does.
@@ -202,6 +219,7 @@ impl Runner {
             Runner::Ansible { .. } => "ansible",
             Runner::Mail { .. } => "mail",
             Runner::FreeScout { .. } => "freescout",
+            Runner::Board => "board",
         }
     }
 }
@@ -323,7 +341,7 @@ impl Action {
                 argv.extend(args.iter().map(fill));
                 (None, argv)
             }
-            Runner::Mail { .. } | Runner::FreeScout { .. } => (None, Vec::new()),
+            Runner::Mail { .. } | Runner::FreeScout { .. } | Runner::Board => (None, Vec::new()),
         };
         Ok(Resolved {
             action: self.id.clone(),
@@ -355,6 +373,7 @@ impl Action {
                     line.push_str(&format!("; {name} one of {}", words.join(", ")));
                 }
                 Input::Text => line.push_str(&format!("; {name} free text")),
+                Input::Line => line.push_str(&format!("; {name} one line")),
                 _ => {}
             }
         }
@@ -540,7 +559,38 @@ pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
     if connectors.values().any(|c| matches!(c, Connector::FreeScout(_))) {
         actions.extend(ticket_actions());
     }
+    let boards = connectors.values().filter_map(|c| match c {
+        Connector::Board(board) => Some(board),
+        _ => None,
+    });
+    let repos: Vec<String> = boards.flat_map(|board| board.repos.keys().cloned()).collect();
+    if !repos.is_empty() {
+        actions.push(board_action(repos));
+    }
     actions
+}
+
+fn board_action(repos: Vec<String>) -> Action {
+    Action {
+        id: BOARD_FILE.to_string(),
+        description: "Files an issue with title and text, the case's evidence, in one of the \
+                      private repositories of the board, as the host's own account, and puts it \
+                      on the board in Todo. Moving it on is the owner's."
+            .to_string(),
+        runner: Runner::Board,
+        input: BTreeMap::from([
+            ("repo".to_string(), Input::OneOf(repos)),
+            ("title".to_string(), Input::Line),
+            ("text".to_string(), Input::Text),
+        ]),
+        hosts: Vec::new(),
+        effect: Effect::Change,
+        default: Policy::Auto,
+        rules: Vec::new(),
+        verify: None,
+        idempotent: true,
+        auto_when_tainted: true,
+    }
 }
 
 fn ticket_actions() -> [Action; 2] {
@@ -773,7 +823,7 @@ fn check(
             std::iter::once(host).chain(argv).filter_map(input_of).collect()
         }
         Runner::Ansible { args, .. } => args.iter().filter_map(input_of).collect(),
-        Runner::Mail { .. } | Runner::FreeScout { .. } => Vec::new(),
+        Runner::Mail { .. } | Runner::FreeScout { .. } | Runner::Board => Vec::new(),
     };
     if let Some(unused) = input.keys().find(|name| !used.contains(name)) {
         return Err(format!("input {unused} is never used by the runner"));

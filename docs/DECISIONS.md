@@ -2168,3 +2168,37 @@ mail is the owner's rests on reading its headers exactly
 * Mail threading and identity are tested on raw messages, without a
   server; the IMAP and SMTP parts are tested against a local server in
   the lab.
+
+## ADR-0041 — The bot host files on the board over HTTP, not through gh and gt
+
+**Date:** 2026-12-14
+**Status:** Accepted
+
+The bots' board connector ([connectors.md §13](bots/connectors.md#13-the-board))
+files an issue in a private repository and puts it on the board in
+*Todo*, on GitHub and on Gitea. The design had it call `gh` and `gt`
+(ADR-0036), as CodeScope does, with tokens from the host's secret store,
+and left open how `gt` 2.x takes a token on a server with no keyring.
+
+**Decision:** the host speaks GitHub's REST and GraphQL APIs and
+Gitea's REST API itself, through the `reqwest` client it already has,
+with the token in a header. It makes six kinds of call: who the account
+is, the repository's privacy, the account's newest issues, a new issue,
+the board's *Todo*, and the issue onto the board.
+
+**Alternatives:**
+
+* `gh` and `gt` as child processes: two more programs to install and
+  keep current on the server, a token in an environment variable or a
+  config file per call, and `gt`'s token handling without a keyring
+  still to verify. Not chosen.
+* Linking `core`'s board adapters: they work through `gh` and `gt` for
+  the same reasons, and the host does not link CodeScope's `core`.
+
+**Consequences:**
+
+* The host is tested against fakes of both APIs on loopback, and
+  against a real Gitea 28.4.0 in the lab. GitHub's side is tested only
+  against the fake until it files with a real account.
+* CodeScope and its agents still reach the board through `gh` and `gt`;
+  this concerns the bot host alone.
