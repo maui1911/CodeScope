@@ -1,6 +1,7 @@
-//! A text box of several lines: the bot page's composer (#630). It wraps its text to its width,
-//! grows to [`ROWS_MAX`] rows and then scrolls to keep the caret in view, keeps the line breaks it
-//! is given, and moves the caret up and down across wrapped rows.
+//! A text box of several lines: the bot page's composer (#630) and a proposal's draft. It wraps
+//! its text to its width, grows to [`ROWS_MAX`] rows, or the most it was made with, and then
+//! scrolls to keep the caret in view, keeps the line breaks it is given, and moves the caret up
+//! and down across wrapped rows.
 //!
 //! The single-line [`crate::text_field::TextField`] stays as it is for the dialogs: a name or a
 //! URL wants its pasted line breaks joined, a message wants them kept.
@@ -110,6 +111,8 @@ fn vertical(rows: &dyn Rows, caret: usize, down: bool, end: usize) -> usize {
 pub struct TextArea {
     text: String,
     caret: usize,
+    /// The most rows it grows to; [`ROWS_MAX`] when 0.
+    rows_max: usize,
     painted: Arc<Mutex<Option<Painted>>>,
 }
 
@@ -122,6 +125,17 @@ impl std::fmt::Debug for TextArea {
 impl TextArea {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A box that grows to `rows` rows before it scrolls, holding `text`, its caret at the end.
+    pub fn with_rows(rows: usize, text: impl Into<String>) -> Self {
+        let mut area = TextArea { rows_max: rows, ..Self::default() };
+        area.set_text(text);
+        area
+    }
+
+    fn rows_max(&self) -> usize {
+        if self.rows_max == 0 { ROWS_MAX } else { self.rows_max }
     }
 
     pub fn text(&self) -> &str {
@@ -290,6 +304,7 @@ pub fn render_text_area(
     div().w_full().child(TextAreaElement {
         text: area.text().to_string().into(),
         caret: area.caret(),
+        rows_max: area.rows_max(),
         placeholder,
         style,
         painted: area.painted.clone(),
@@ -302,6 +317,7 @@ const CARET_HEIGHT: f32 = 16.0;
 struct TextAreaElement {
     text: SharedString,
     caret: usize,
+    rows_max: usize,
     placeholder: SharedString,
     style: CaretStyle,
     painted: Arc<Mutex<Option<Painted>>>,
@@ -375,6 +391,7 @@ impl gpui::Element for TextAreaElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let (text, ink, face) = (self.text.clone(), self.style.ink, Type::of(window));
+        let rows_max = self.rows_max;
         let measure = move |known: Size<Option<Pixels>>,
                             space: Size<AvailableSpace>,
                             window: &mut Window,
@@ -387,7 +404,7 @@ impl gpui::Element for TextAreaElement {
                 .iter()
                 .map(|line| line.wrap_boundaries().len() + 1)
                 .sum();
-            size(width, face.line_height * rows.clamp(1, ROWS_MAX) as f32)
+            size(width, face.line_height * rows.clamp(1, rows_max) as f32)
         };
         (window.request_measured_layout(style, measure), ())
     }

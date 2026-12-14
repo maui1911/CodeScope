@@ -1,6 +1,7 @@
-//! The proposal dialog, in one of two modes: the PIN an `irreversible` approval needs, or the
-//! owner's edit of a proposal's input, which the host makes a new proposal with its own hash
-//! (`docs/bots/host-api.md` §3, `POST /v1/asks/{ask}/revise`).
+//! The proposal dialog, in one of three modes: the PIN an `irreversible` approval needs, the
+//! owner's edit of a command's input, field by field, or of a whole text: the draft a
+//! `mail.send` sends or what a ticket action posts. The host makes the edit a new proposal with
+//! its own hash (`docs/bots/host-api.md` §3, `POST /v1/asks/{ask}/revise`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,20 +15,35 @@ use gpui::{
 };
 
 use crate::app::AppShell;
-use crate::proposal::{InputField, ProposalView, input_fields, input_from};
+use crate::proposal::{Edit, InputField, ProposalView, input_from};
+use crate::text_area::{TextArea, render_text_area};
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
 use crate::theme;
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
+/// An edit as the host takes it.
+enum Revision {
+    /// A proposal's whole input.
+    Input(serde_json::Value),
+    /// The text of the draft a `mail.send` sends.
+    Draft(String),
+}
+
 /// How many digits a PIN from `ctl pair --pin` has.
 const PIN_DIGITS: usize = 6;
+
+/// The rows a text being edited grows to before it scrolls: most of a short reply in view.
+const TEXT_ROWS: usize = 16;
 
 pub enum ProposalMode {
     /// Approving option `key` of an `irreversible` proposal, whose `hash` was shown.
     Pin { key: String, hash: String, pin: TextField },
     /// Editing the proposal's input, field by field.
     Edit { fields: Vec<InputField>, texts: Vec<TextField> },
+    /// Editing a whole text: the draft a send sends, when `input` is None, or else `input`'s
+    /// `text`, the rest of `input` kept.
+    Text { area: TextArea, input: Option<serde_json::Map<String, serde_json::Value>> },
 }
 
 pub struct ProposalDialogState {
@@ -52,12 +68,13 @@ impl ProposalDialogState {
         match &mut self.mode {
             ProposalMode::Pin { pin, .. } => Some(pin),
             ProposalMode::Edit { texts, .. } => texts.get_mut(self.focused),
+            ProposalMode::Text { .. } => None,
         }
     }
 
     fn fields(&self) -> usize {
         match &self.mode {
-            ProposalMode::Pin { .. } => 1,
+            ProposalMode::Pin { .. } | ProposalMode::Text { .. } => 1,
             ProposalMode::Edit { texts, .. } => texts.len(),
         }
     }
@@ -122,8 +139,20 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fields = input_fields(&shown.input);
-        let texts = fields.iter().map(|field| TextField::with_text(field.text.clone())).collect();
+        let mode = match shown.edit() {
+            Some(Edit::Fields(fields)) => {
+                let texts = fields.iter().map(|f| TextField::with_text(f.text.clone())).collect();
+                ProposalMode::Edit { fields, texts }
+            }
+            Some(Edit::Draft(text)) => {
+                ProposalMode::Text { area: TextArea::with_rows(TEXT_ROWS, text), input: None }
+            }
+            Some(Edit::Text(text)) => ProposalMode::Text {
+                area: TextArea::with_rows(TEXT_ROWS, text),
+                input: Some(shown.input.clone()),
+            },
+            None => return,
+        };
         self.open_proposal_dialog(
             |focus_handle| ProposalDialogState {
                 focus_handle,
@@ -131,7 +160,7 @@ impl AppShell {
                 ask,
                 title: format!("{} · {}", shown.id, shown.action),
                 command: shown.command_shown().then(|| shown.command.clone()),
-                mode: ProposalMode::Edit { fields, texts },
+                mode,
                 focused: 0,
                 error: None,
                 sending: None,
@@ -182,50 +211,100 @@ impl AppShell {
                         field
                     })
                     .collect();
-                let input = match input_from(&edited) {
-                    Ok(input) => input,
+                match input_from(&edited) {
+                    Ok(input) => self.send_revision(Revision::Input(input), cx),
                     Err(why) => {
                         state.error = Some(why);
                         cx.notify();
-                        return;
                     }
-                };
-                let Some(host) = self.bots.live(state.follow).map(|live| live.host.clone()) else {
-                    state.error = Some("CodeScope no longer follows this host.".to_string());
+                }
+            }
+            ProposalMode::Text { area, input } => {
+                let edited = area.text().to_string();
+                if edited.trim().is_empty() {
+                    let why = "An empty text says nothing; Cancel keeps the bot's.";
+                    state.error = Some(why.to_string());
                     cx.notify();
                     return;
+                }
+                let revision = match input {
+                    None => Revision::Draft(edited),
+                    Some(input) => {
+                        let mut input = input.clone();
+                        input.insert("text".into(), serde_json::Value::String(edited));
+                        Revision::Input(serde_json::Value::Object(input))
+                    }
                 };
-                let revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
-                let (follow, ask) = (state.follow, state.ask.clone());
-                state.sending = Some(revision);
-                state.error = None;
-                cx.notify();
-                cx.spawn(async move |this, cx| {
-                    let revised = cx
-                        .background_spawn(async move {
-                            bot_hosts::revise(&host, env!("CARGO_PKG_VERSION"), &ask, &input)
-                        })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        let open = this
-                            .proposal_dialog
-                            .as_mut()
-                            .filter(|state| state.sending == Some(revision));
-                        match (revised, open) {
-                            (Ok(_), Some(_)) => this.proposal_dialog = None,
-                            (Err(err), Some(state)) => {
-                                state.sending = None;
-                                state.error = Some(err.to_string());
-                            }
-                            (_, None) => {}
-                        }
-                        this.read_lists(follow, cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.send_revision(revision, cx);
             }
         }
+    }
+
+    /// Sends the open dialog's edit to the host, and closes the dialog once the host took it.
+    fn send_revision(&mut self, revision: Revision, cx: &mut Context<Self>) {
+        let Some(state) = self.proposal_dialog.as_mut() else {
+            return;
+        };
+        let Some(host) = self.bots.live(state.follow).map(|live| live.host.clone()) else {
+            state.error = Some("CodeScope no longer follows this host.".to_string());
+            cx.notify();
+            return;
+        };
+        let sent = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        let (follow, ask) = (state.follow, state.ask.clone());
+        state.sending = Some(sent);
+        state.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let revised = cx
+                .background_spawn(async move {
+                    let version = env!("CARGO_PKG_VERSION");
+                    match &revision {
+                        Revision::Input(input) => bot_hosts::revise(&host, version, &ask, input),
+                        Revision::Draft(text) => {
+                            bot_hosts::revise_draft(&host, version, &ask, text)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let open =
+                    this.proposal_dialog.as_mut().filter(|state| state.sending == Some(sent));
+                match (revised, open) {
+                    (Ok(_), Some(_)) => this.proposal_dialog = None,
+                    (Err(err), Some(state)) => {
+                        state.sending = None;
+                        state.error = Some(err.to_string());
+                    }
+                    (_, None) => {}
+                }
+                this.read_lists(follow, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn edit_proposal_text(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut TextArea) -> bool,
+    ) {
+        let Some(state) = self.proposal_dialog.as_mut() else {
+            return;
+        };
+        if state.sending.is_some() {
+            return;
+        }
+        let ProposalMode::Text { area, .. } = &mut state.mode else {
+            return;
+        };
+        if !edit(area) {
+            return;
+        }
+        state.error = None;
+        self.wake_text_blink(cx);
+        cx.notify();
     }
 
     fn edit_proposal_field(
@@ -278,25 +357,32 @@ impl AppShell {
         let accent = theme::accent(theme);
         let canvas = theme::canvas(theme);
         let can_submit = state.sending.is_none();
-        let pinning = matches!(state.mode, ProposalMode::Pin { .. });
+        let writing = matches!(state.mode, ProposalMode::Text { .. });
 
-        let (eyebrow, heading, hint, ok) = if pinning {
-            (
+        let (eyebrow, heading, hint, ok) = match &state.mode {
+            ProposalMode::Pin { .. } => (
                 "APPROVE",
                 "Your PIN",
                 "This action is irreversible. Type the six digits codescope-bots ctl pair --pin \
                  printed for this device; five wrong in a row and it approves nothing \
                  irreversible until it is paired again.",
                 "Approve",
-            )
-        } else {
-            (
+            ),
+            ProposalMode::Text { input: None, .. } => (
+                "EDIT",
+                "Edit the draft",
+                "The host keeps your text as the case's next draft, to the same address, puts \
+                 it in the mailbox's Drafts in place of the bot's, and proposes sending it; \
+                 the old proposal can no longer be approved.",
+                "Propose the edit",
+            ),
+            _ => (
                 "EDIT",
                 "Edit the proposal",
                 "The host checks the edit as it checked the bot's, and puts a new proposal with \
                  its own hash on the ask; the old one can no longer be approved.",
                 "Propose the edit",
-            )
+            ),
         };
         let header = div()
             .flex()
@@ -380,6 +466,49 @@ impl AppShell {
                     body = body.child(label("This action takes no input to edit.".to_string()));
                 }
             }
+            ProposalMode::Text { area, input } => {
+                let style = focused_caret_style(theme, self.text_blink_phase);
+                let shown = if input.is_none() { "draft" } else { "text" };
+                let box_ = div()
+                    .id("proposal-text")
+                    .px_3()
+                    .py_2()
+                    .bg(canvas)
+                    .border_1()
+                    .border_color(accent)
+                    .rounded(px(6.0))
+                    .text_size(px(13.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let at = event.position;
+                            this.edit_proposal_text(cx, |area| {
+                                let Some(index) = area.index_for_window_point(at) else {
+                                    return false;
+                                };
+                                area.set_caret(index);
+                                true
+                            });
+                        }),
+                    )
+                    .child(render_text_area(
+                        area,
+                        SharedString::from(""),
+                        style.typing(&state.focus_handle),
+                    ));
+                body = body
+                    .child(label(shown.to_string()))
+                    .child(box_)
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .text_size(px(10.5))
+                            .font(theme::font_mono())
+                            .text_color(ink_ghost)
+                            .child("⏎ new line · Ctrl+⏎ propose"),
+                    );
+            }
         }
 
         let message: Option<(SharedString, gpui::Hsla)> =
@@ -431,7 +560,7 @@ impl AppShell {
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(560.0))
+            .w(px(if writing { 680.0 } else { 560.0 }))
             .bg(theme::elevated(theme))
             .border_1()
             .border_color(divider)
@@ -488,8 +617,12 @@ fn handle_key_down(
     cx: &mut Context<AppShell>,
 ) {
     cx.stop_propagation();
-    let pinning =
-        matches!(shell.proposal_dialog.as_ref().map(|s| &s.mode), Some(ProposalMode::Pin { .. }));
+    let mode = shell.proposal_dialog.as_ref().map(|s| &s.mode);
+    if matches!(mode, Some(ProposalMode::Text { .. })) {
+        text_key(shell, event, cx);
+        return;
+    }
+    let pinning = matches!(mode, Some(ProposalMode::Pin { .. }));
     // A PIN takes digits only, at most six.
     let keep = move |typed: &str, field: &TextField| -> String {
         if !pinning {
@@ -537,6 +670,48 @@ fn handle_key_down(
                     let kept = keep(&typed, field);
                     !kept.is_empty() && field.insert_str(&kept)
                 });
+            }
+        }
+    }
+}
+
+/// Keys typed in a whole text: Enter breaks the line, Ctrl+Enter proposes the edit.
+fn text_key(shell: &mut AppShell, event: &KeyDownEvent, cx: &mut Context<AppShell>) {
+    let keystroke = &event.keystroke;
+    if crate::text_field::is_paste_chord(keystroke) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            shell.edit_proposal_text(cx, |area| area.insert_str(&text));
+        }
+        return;
+    }
+    let mods = &keystroke.modifiers;
+    match keystroke.key.as_str() {
+        "escape" => shell.cancel_proposal_dialog(cx),
+        "enter" if mods.control || mods.platform => shell.submit_proposal_dialog(cx),
+        _ if mods.control || mods.alt || mods.platform => {}
+        "enter" => shell.edit_proposal_text(cx, TextArea::newline),
+        "up" => shell.edit_proposal_text(cx, TextArea::move_up),
+        "down" => shell.edit_proposal_text(cx, TextArea::move_down),
+        "backspace" => shell.edit_proposal_text(cx, TextArea::backspace),
+        "delete" => shell.edit_proposal_text(cx, TextArea::delete_forward),
+        "left" => shell.edit_proposal_text(cx, TextArea::move_left),
+        "right" => shell.edit_proposal_text(cx, TextArea::move_right),
+        "home" => shell.edit_proposal_text(cx, TextArea::move_home),
+        "end" => shell.edit_proposal_text(cx, TextArea::move_end),
+        "space" => shell.edit_proposal_text(cx, |area| {
+            area.insert_char(' ');
+            true
+        }),
+        _ => {
+            let typed: String = keystroke
+                .key_char
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            if !typed.is_empty() {
+                shell.edit_proposal_text(cx, |area| area.insert_str(&typed));
             }
         }
     }

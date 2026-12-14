@@ -402,7 +402,27 @@ pub fn revise(
     ask: &str,
     input: &Value,
 ) -> Result<Value, HostError> {
-    let request = ReviseRequest { input: input.clone(), text: None };
+    revise_with(host, app_version, ask, ReviseRequest { input: input.clone(), text: None })
+}
+
+/// Proposes the owner's `text` as the draft the `mail.send` on ask `ask` sends: the host keeps
+/// it as the case's next draft and answers the new proposal on the ask.
+pub fn revise_draft(
+    host: &BotHost,
+    app_version: &str,
+    ask: &str,
+    text: &str,
+) -> Result<Value, HostError> {
+    let request = ReviseRequest { input: Value::Null, text: Some(text.to_string()) };
+    revise_with(host, app_version, ask, request)
+}
+
+fn revise_with(
+    host: &BotHost,
+    app_version: &str,
+    ask: &str,
+    request: ReviseRequest,
+) -> Result<Value, HostError> {
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
     let endpoint = endpoint(host, &["v1", "asks", ask, "revise"])?;

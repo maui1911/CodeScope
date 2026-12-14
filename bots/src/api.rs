@@ -1013,6 +1013,10 @@ async fn mirror_draft(state: AppState, mirror: Box<Mirror>) {
             .map(|error| format!("{error:#}")),
         None => Some("the host has no secret store to log in with".to_string()),
     };
+    if let Some(why) = &error {
+        // Nobody waits on the copy: the owner's edit is saved and sends without it.
+        eprintln!("codescope-bots: c_{case}'s draft {version} is not in Drafts: {why}");
+    }
     let now = state.now();
     let recorded = state
         .db

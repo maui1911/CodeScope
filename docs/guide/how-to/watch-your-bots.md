@@ -98,9 +98,16 @@ left; five wrong in a row, and this device approves nothing irreversible until y
 what you want and click *Propose the edit*. The host checks your edit as it checks the bot's, and
 puts it on the ask as a new proposal with its own hash; a playbook's is checked again first. The
 old one can no longer be approved, and the case's timeline says *You edited p_1; p_2 takes its
-place*. When the host refuses the edit, the dialog says why and keeps what you typed. A proposal
-without an input, such as a reply by mail, has no *Edit*, and neither has one whose text runs over
-more than one line, such as most FreeScout replies.
+place*. When the host refuses the edit, the dialog says why and keeps what you typed. A command
+whose input has a value of more than one line has no *Edit*.
+
+A reply by mail (`mail.send`) or a FreeScout reply or note opens its whole text instead, in a box
+that keeps its line breaks: `Enter` starts a new line, and `Ctrl+Enter` or *Propose the edit*
+proposes it. For a mail, the host keeps your text as the case's next draft, to the same address
+and in the same thread, and puts it in the mailbox's *Drafts* in place of the bot's; the new
+proposal sends your words, and its Message-ID is the new version's. An empty text is refused:
+*Cancel* keeps the bot's. Should the bot draft again after your edit, its draft replaces yours,
+and approving your proposal then sends nothing: the case says the draft was replaced.
 
 ## Open cases
 

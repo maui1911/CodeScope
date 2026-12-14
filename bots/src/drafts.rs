@@ -800,6 +800,48 @@ pub(crate) mod tests {
         assert_eq!(left.len(), 2, "the first version's copy is gone");
     }
 
+    /// The owner's edit is the draft after the bot's, to the same reply, and no run's; a case
+    /// without a draft, or whose draft went out, has none to edit, so an edit never clears
+    /// the mark that keeps a sent draft from going twice.
+    #[tokio::test]
+    async fn the_owner_edits_the_next_version_but_not_a_draft_that_went_out() {
+        let host = host();
+        let repo = host.state.repo();
+        let edited = host
+            .state
+            .db
+            .write(move |tx| {
+                let mail = json!({ "from": "ann@customer.example", "message_id": "1@c",
+                                   "subject": "Invoice" });
+                case_with(tx, &[("support", mail)]);
+                let none = edit(tx, &repo, 1, "Mine.", 2_000)?.unwrap_err();
+                let (reply, _) = reply_of(tx, &repo, 1)?.unwrap();
+                save(tx, 1, 7, &reply, "example.com", "The bot's.", 1_500)?;
+                let (saved, mailbox, bytes) = edit(tx, &repo, 1, "Mine.\n", 2_000)?.unwrap();
+                let draft = current(tx, 1)?.unwrap();
+                let run: Option<i64> =
+                    tx.query_row("SELECT run_id FROM drafts WHERE case_id = 1", [], |r| r.get(0))?;
+                tx.execute("UPDATE drafts SET sent_run = 9 WHERE case_id = 1", [])?;
+                let sent = edit(tx, &repo, 1, "Later.", 3_000)?.unwrap_err();
+                let left = current(tx, 1)?.unwrap();
+                Ok((none, saved, mailbox, bytes, (draft, run), reply, sent, left))
+            })
+            .await
+            .unwrap();
+        let (none, saved, mailbox, bytes, (draft, run), reply, sent, left) = edited;
+        assert!(none.contains("no draft"), "{none}");
+        assert_eq!((saved.version, draft.version), (2, 2));
+        assert_eq!(saved.message_id, "cs-draft-c1-v2@example.com");
+        assert_eq!((draft.text.as_str(), run), ("Mine.\n", None), "the owner's, no run's");
+        assert_eq!(draft.reply, reply, "to whom the bot's went");
+        assert_eq!(mailbox.address.as_deref(), Some("support@example.com"));
+        let bytes = String::from_utf8(bytes).unwrap();
+        assert!(bytes.contains("Message-ID: <cs-draft-c1-v2@example.com>"), "{bytes}");
+        assert!(bytes.contains("To: ann@customer.example") && bytes.contains("Mine."), "{bytes}");
+        assert!(sent.contains("draft 2 went out already"), "{sent}");
+        assert_eq!((left.version, left.sent_run), (2, Some(9)), "the sent mark stays");
+    }
+
     #[test]
     fn only_a_message_id_this_host_made_for_the_case_names_a_version() {
         assert_eq!(version_of("cs-draft-c41-v3@example.com", 41, "example.com"), Some(3));

@@ -283,15 +283,43 @@ impl ProposalView {
         self.mail.is_none() && self.ticket.is_none() && !self.unreadable
     }
 
-    /// Whether the owner can still edit it: it has an input, which the edit is of, and no value
-    /// with a line break, which the edit's one-line fields cannot hold.
+    /// Whether the owner can still edit it.
     pub fn editable(&self) -> bool {
+        self.edit().is_some()
+    }
+
+    /// What the owner edits of it while it is not settled: the draft a send sends, the text a
+    /// ticket action posts, or a command's input, field by field, when no value has a line
+    /// break, which a one-line field cannot hold. None for one it cannot read whole.
+    pub fn edit(&self) -> Option<Edit> {
+        let open =
+            matches!(self.standing, Standing::Open | Standing::Checking | Standing::CheckFailed);
+        if !open || self.unreadable {
+            return None;
+        }
+        if let Some(mail) = &self.mail {
+            return Some(Edit::Draft(mail.text.clone()));
+        }
+        if self.ticket.is_some() {
+            let text = self.input.get("text").and_then(Value::as_str)?;
+            return Some(Edit::Text(text.to_string()));
+        }
         let one_line =
             |value: &Value| value.as_str().is_none_or(|text| !text.contains(['\n', '\r']));
-        matches!(self.standing, Standing::Open | Standing::Checking | Standing::CheckFailed)
-            && !self.input.is_empty()
-            && self.input.values().all(one_line)
+        (!self.input.is_empty() && self.input.values().all(one_line))
+            .then(|| Edit::Fields(input_fields(&self.input)))
     }
+}
+
+/// What the owner edits of a proposal, and so how the host takes the edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Edit {
+    /// A command's input, field by field.
+    Fields(Vec<InputField>),
+    /// The draft a `mail.send` sends, whole: the host keeps the edit as the case's next draft.
+    Draft(String),
+    /// The text a ticket action posts, whole: its input `text`.
+    Text(String),
 }
 
 /// `argv` as one line that keeps each argument whole: an argument with a space, a quote or a
@@ -439,11 +467,12 @@ mod tests {
         assert_eq!(mail.text, text, "the text is whole, however long");
         assert_eq!(mail.message_id, "cs-reply-c1-v2@example.com");
         assert!(read.approvable(), "{read:?}");
-        assert!(!read.editable(), "it has no input to edit");
+        assert_eq!(read.edit(), Some(Edit::Draft(text.clone())), "its draft is edited, whole");
 
         data["mail"] = json!({ "to": "ann@customer.example" });
         let unreadable = ProposalView::read(&data).unwrap();
         assert!(unreadable.unreadable && !unreadable.approvable());
+        assert!(!unreadable.editable(), "a message it cannot read is no draft to edit");
         data.as_object_mut().unwrap().remove("mail");
         assert!(!ProposalView::read(&data).unwrap().approvable(), "a send without its message");
     }
@@ -465,7 +494,7 @@ mod tests {
         assert!(ticket.reply);
         assert_eq!(ticket.text, text, "the text is whole, however long");
         assert!(read.approvable(), "{read:?}");
-        assert!(!read.editable(), "its text has line breaks, which a field cannot hold");
+        assert_eq!(read.edit(), Some(Edit::Text(text.clone())), "its text is edited, whole");
         assert_eq!(ticket.goes(), "A reply: FreeScout mails it to ann@customer.example.");
         data["ticket"]["cc"] = json!(["carol@customer.example", "dan@customer.example"]);
         data["ticket"]["bcc"] = json!(["files@example.com"]);
@@ -477,7 +506,8 @@ mod tests {
         assert!(ProposalView::read(&data).unwrap().unreadable, "a kind it does not know");
         data["input"] = json!({ "text": "One line." });
         data["ticket"]["kind"] = json!("reply");
-        assert!(ProposalView::read(&data).unwrap().editable(), "one line is a field");
+        let one = ProposalView::read(&data).unwrap().edit();
+        assert_eq!(one, Some(Edit::Text("One line.".into())), "one line is a text too");
 
         data["ticket"]["kind"] = json!("note");
         data["ticket"]["to"] = Value::Null;
