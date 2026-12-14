@@ -225,7 +225,7 @@ async fn receive(
                     let routed = hooks
                         .state
                         .db
-                        .write(move |tx| freescout::store(tx, &repo, draft, now))
+                        .write(move |tx| freescout::store(tx, &repo, *draft, now))
                         .await?;
                     let stored = !matches!(routed, Routed::Duplicate);
                     return Ok(axum::Json(json!({ "stored": stored })).into_response());

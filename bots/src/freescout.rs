@@ -241,7 +241,7 @@ pub fn signs(secret: &str, body: &[u8], sent: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Heard {
     /// An event to store.
-    Event(Draft),
+    Event(Box<Draft>),
     /// Nothing to store, and why.
     Ignored(&'static str),
 }
@@ -297,10 +297,10 @@ pub fn read(
     };
     let mut made = ticket_event(name, kind, &conversation, thread, now);
     made.data["event"] = json!(event);
-    Ok(Heard::Event(Draft {
+    Ok(Heard::Event(Box::new(Draft {
         event: made,
         once: Once::Sent,
-    }))
+    })))
 }
 
 /// Stores and routes a FreeScout event: a status the host heard already, or one older than the

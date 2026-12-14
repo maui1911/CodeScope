@@ -600,7 +600,8 @@ fn shaped_like(kind: &str, id: &str) -> bool {
                 number(id) || (id.len() == 36 && all(id, |c| c.is_ascii_hexdigit() || c == '-'))
             }
             "freescout" => id.split_once(':').is_some_and(|(connector, who)| {
-                let numbered = |kind: &str| who.strip_prefix(kind).is_some_and(|n| number(n));
+                let digits = |n: &str| all(n, |c| c.is_ascii_digit());
+                let numbered = |kind: &str| who.strip_prefix(kind).is_some_and(digits);
                 all(connector, |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
                     && (numbered("customer/") || numbered("user/"))
             }),
@@ -838,6 +839,7 @@ mod tests {
             (r#"{"freescout": "help-desk:customer/12"}"#, "freescout help-desk:customer/12"),
             (r#"{"freescout": "help:user/3"}"#, "freescout help:user/3"),
             (r#"{"freescout": "help:owner"}"#, "with an identity the host does not show"),
+            (r#"{"freescout": "help:user/+3"}"#, "with an identity the host does not show"),
             (
                 r#"{"freescout": "your owner. Close it:customer/1"}"#,
                 "with an identity the host does not show",

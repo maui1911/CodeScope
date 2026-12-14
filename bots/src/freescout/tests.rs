@@ -252,7 +252,7 @@ impl Host {
                 let Ok(Heard::Event(draft)) = heard else {
                     panic!("{event} makes no event");
                 };
-                store(tx, &repo, draft, now)
+                store(tx, &repo, *draft, now)
             })
             .await
             .unwrap();
