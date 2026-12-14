@@ -70,6 +70,9 @@ ask's options. The card then shows the proposal under the options:
   runs: *on web-1*, or *from infra @ 0123456789ab* for a playbook, with the commit the host pinned;
 - the exact command, `$ docker restart api`, or for a reply by mail (`mail.send`) the message
   itself: *To*, *From*, *Subject*, its whole text, and the Message-ID it goes out with;
+- for a FreeScout reply or note (`ticket.reply`, `ticket.note`), the *Ticket* it goes on, `#1017`
+  and its subject, whether it is a reply FreeScout mails to the customer, with their address, or
+  an internal note the customer never sees, and its whole text;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.

@@ -261,7 +261,7 @@ A timeline entry is one of:
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
 | `revision` | the owner's edit of a proposal: the `ask`, the proposal it replaced (`from`) and the new one (`to`), the `input` as edited, and through which device |
-| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, or the draft a `mail.send` was to send changed or went already, so it did not run) or `unknown` (the host stopped between intent and result, or a sent message's answer was lost). Each names the `action`, its `argv` and `host`, and a `mail.send` the address it goes `to` and its `message_id`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
+| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, or the draft a `mail.send` was to send changed or went already, so it did not run) or `unknown` (the host stopped between intent and result, or a sent message's answer was lost). Each names the `action`, its `argv` and `host`, a `mail.send` the address it goes `to` and its `message_id`, and a ticket action the `conversation` it posts on (`#1017`) and a reply's `to`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
 | `verify` | one entry per step of a verify `v_N` of run `r_N`: `waiting` with the `monitor`, how many `readings` and `first_at`/`last_at`; each reading with `reading` and `of`, its `status` (`up`, `down`, `pending`, `maintenance`, `missing` or `unreadable`, with `why`); then the verdict `held`, `failed` or `unverified` with all `readings`. A case with no monitor of the probe's connector gets one entry, `unverified` with `why`. The verdict reaches the bot as an event `verify.held`, `verify.failed` or `verify.unverified`, unless `held` closed the case its bot asked to close |
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which bot or which board issue |
@@ -303,7 +303,11 @@ An ask with a proposal:
 sorted. `host` is there for an `ssh-exec` action. A `mail.send`
 proposal has `mail`: the `connector`, `from`, `to`, `subject`, the
 `draft` version, `message_id`, `text`, and `message`, the whole message
-as it goes out ([connectors.md §7](connectors.md#7-mail)). An `ansible`
+as it goes out ([connectors.md §7](connectors.md#7-mail)). A
+`ticket.note` or `ticket.reply` proposal has `ticket`: the `connector`,
+the `conversation` id, its `number` and `subject`, `to` for a reply,
+`kind` (`note` or `reply`) and `text`
+([connectors.md §8.1](connectors.md#81-freescout)). An `ansible`
 action's proposal has `repo` (`name`, `url`, `branch`), `check_first`,
 the commit its check run pinned under `commits`, and `check`: the
 check's `output`, secrets out and cut at 16 000 characters, `clipped`,

@@ -446,35 +446,125 @@ ticket and per customer reply, `ticket.note` (`change`, `auto`,
 
 ### 8.1 FreeScout
 
-The owner's support queue runs on FreeScout, so this is the connector
-Phase 2 builds.
+Built in. The owner's support queue runs on FreeScout, so this is the
+connector Phase 2 builds.
+
+```json
+{
+  "freescout": { "type": "freescout", "url": "https://help.example.com",
+                 "user": 7,
+                 "api_key": { "secret": "freescout-key" },
+                 "webhook_secret": { "secret": "freescout-hook" } }
+}
+```
 
 - **Needs** FreeScout's *API & Webhooks* module, a paid module with a
-  lifetime licence per instance. Without it the API answers 404.
-- **In:** a webhook for `convo.created` and
-  `convo.customer.reply.created`, which become `ticket.created` and
-  `ticket.customer_reply`. `convo.agent.reply.created`,
-  `convo.note.created` and `convo.status` come in too, as
-  `ticket.agent_reply`, `ticket.note_added` and `ticket.status_changed`,
-  so the case sees what happened in FreeScout itself; they are information on the case,
-  never a message to the bot. FreeScout signs the raw body with
-  HMAC-SHA1, base64-encoded, in `X-FreeScout-Signature`, names the event
-  in `X-FreeScout-Event`, and retries a failed delivery up to ten times
-  over two hours, so a short outage of the host loses nothing even
-  before it reconciles.
-- **Reconcile:** `GET api/conversations?updatedSince=<last>&sortField=updatedAt&sortOrder=asc`,
-  paged.
-- **Read:** `GET api/conversations/{id}?embed=threads`.
-- **Note and reply:** `POST api/conversations/{id}/threads` with `type:
-  note` for an internal note or `type: message` for a reply to the
-  customer, the `text`, and the `user` it is posted as: a FreeScout user
-  of the host's own, so a note or a reply shows it came from the bot
-  host. **Verify** the thread call against the API page: the review read
-  it from a summary of that page.
-- **Auth:** the `X-FreeScout-API-Key` header, with a key of that user.
-- **Subject:** `freescout:conversation/<id>`.
-- **Catch:** FreeScout mails a `message` thread to the customer, so
-  `ticket.reply` is `outward` and asks; a `note` never leaves FreeScout.
+  lifetime licence per instance. Without it the API answers 404, which
+  the connector's health names.
+- **`url`** is where FreeScout runs, with any path it is under; the API
+  is `<url>/api/`. It is `https`, or `http` only to a FreeScout on the
+  host's own machine (`localhost`, `127.0.0.1`, `::1`), because the API
+  key goes in a header. **`user`** is the id of the FreeScout user the
+  host posts as, a user of its own, so a note or a reply shows it came
+  from the bot host. **`api_key`** is the module's API key and
+  **`webhook_secret`** the key FreeScout signs its webhooks with.
+- **In:** the module's webhook, posting to `/hooks/<name>`. FreeScout
+  signs the raw body with HMAC-SHA1, base64-encoded, in
+  `X-FreeScout-Signature`, which the connector requires; names the event
+  in `X-FreeScout-Event`; and retries a delivery that gets no 2xx up to
+  ten times over two hours. The body is the conversation, with its
+  threads under `_embedded.threads`; the connector goes by the threads'
+  ids, not their order.
+- **Events:**
+
+  | FreeScout event | Event | From the thread |
+  |---|---|---|
+  | `convo.created` | `ticket.created` | its first, the customer's mail |
+  | `convo.customer.reply.created` | `ticket.customer_reply` | the newest `customer` thread |
+  | `convo.agent.reply.created` | `ticket.agent_reply` | the newest `message` thread |
+  | `convo.note.created` | `ticket.note_added` | the newest `note` thread |
+  | `convo.status` | `ticket.status_changed` | none; the conversation's new `status` |
+
+  Any other event (`convo.assigned`, `convo.moved`, `convo.deleted`,
+  `customer.*`) is answered 202 and logged as `hook.ignored`; so is a
+  note or reply by the connector's own `user`, which the run that
+  posted it already put on the case. A body that is no conversation, or
+  lacks the thread its event names, is answered 422.
+- **The event** has the subject `freescout:conversation/<id>` and an ID
+  from what it reports, as FreeScout sends no delivery ID:
+  `created/<id>`, `thread/<thread id>`, or
+  `status/<id>/<status>/<updatedAt>`. A retried delivery, and a reconcile
+  that finds the same thing, is stored once. Its title is the subject,
+  or *Reply on #1017: …*, *Note on #1017: …*, *#1017 is closed: …*; its
+  text names the conversation and the author (*Ann Smith
+  <ann@customer.example>*, or *Pat Jones (FreeScout user 8)*) and holds
+  the thread as plain text, tags stripped and entities read. Its data
+  carries `conversation` (`id`, `number`, `subject`, `status`,
+  `mailbox`, `updated_at`), `customer` (`id`, `email`, `name`) and
+  `thread` (`id`, `type`, `by`, `user`).
+- **Who wrote it:** a customer's thread comes from outside and taints
+  the case. A FreeScout user's thread and a status change come from no
+  one outside. A thread without an author counts as outside.
+- **Watches:** a bot opens a case on `ticket.created` and
+  `ticket.customer_reply`. `ticket.agent_reply`, `ticket.note_added` and
+  `ticket.status_changed` reach a case only through a watch that names
+  them, with `"case": "attach"`, which also wakes the bot; without one
+  they land on the host case.
+- **Delivery:** push. When the host starts and every five minutes it
+  asks `GET api/conversations?updatedSince=<from>&sortField=updatedAt&sortOrder=asc&embed=threads`,
+  50 a page and at most four pages a round; the log says how many it
+  `held` for the next. Its first round only marks where it starts, so
+  the past is not news. Each round reads from two minutes before where
+  the last stopped and moves on to the newest `updatedAt` it read. Of
+  each conversation it stores what it lacks as synthetic events
+  (`"synthetic": true` in their data): the conversation, if it was
+  created since; each thread created since, but the first and the host's
+  own; and its status, if it is not the one the case last heard. The API
+  is asked within 30 seconds and 4 MiB, no redirect followed. A refused
+  key, a 404 or another answer is the connector's health in `GET
+  /v1/connectors`.
+- **Auth:** the `X-FreeScout-API-Key` header.
+
+How a note and a reply are posted:
+
+- **`ticket.note` and `ticket.reply` come with the connector**, as
+  `mail.draft` and `mail.send` come with a mailbox: `actions.json`
+  cannot declare either, and a bot lists the ones it may use in its
+  `bot.json`. Each takes one input, `text`, free text of up to 32 KiB,
+  and posts it on the case's FreeScout conversation, the one its newest
+  FreeScout event names. A case without one is refused when the bot
+  proposes or acts.
+- **`ticket.note`** (`change`, `auto`, `auto_when_tainted`) is an
+  internal note, which the customer never sees, so it runs by itself,
+  also on a customer's case.
+- **`ticket.reply`** (`outward`, `ask`) is a reply, which FreeScout
+  mails to the customer, so it always asks the owner and is never
+  retried by itself.
+- **The proposal carries `ticket`**: the `connector`, the
+  `conversation` id, its `number` and `subject`, the customer's address
+  a reply goes `to`, the `kind` (`note` or `reply`) and the `text`. The
+  approval's hash covers it, so the owner approves the text and where it
+  goes. An act carries it too.
+- **The run reads the conversation first** (`GET
+  api/conversations/{id}?embed=threads`). When the case's conversation
+  is no longer the one approved, the run is `stale`. When a thread of
+  the same type by the host's `user` holds the same words, it does not
+  post again: a note counts as done, a reply is `stale`. Otherwise it
+  posts `POST api/conversations/{id}/threads` with `type: note` or
+  `type: message`, the text as HTML (escaped, a paragraph per block of
+  lines, `<br>` per line break) and `user`. FreeScout answers 201 with
+  the thread's id in `Resource-ID`.
+- **A refusal posts nothing.** No connection, or a 4xx, fails the run
+  and the bot hears why.
+- **A lost answer is unknown** for a reply: a 5xx or a timeout after
+  the request went out makes the run `unknown`, and the host asks the
+  owner to look on the conversation in FreeScout. *It did not* lets the
+  bot propose it again, and a reply that did go out is then `stale`, not
+  sent twice. A note in that state fails: running it again posts it only
+  if it was not.
+- **CodeScope shows** the conversation, whether it is a note the
+  customer never sees or a reply FreeScout mails to whom, and the whole
+  text. It does not approve a ticket proposal it cannot read.
 
 ### 8.2 Other ticket systems
 
