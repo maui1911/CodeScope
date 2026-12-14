@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::actions::BOARD_FILE;
@@ -25,6 +25,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const ANSWER_MAX: usize = 4 * 1024 * 1024;
 /// How many of its account's newest issues a run reads for one it filed already.
 const LOOK_BACK: u32 = 50;
+/// How long a run waits before it looks a second time for an issue whose answer was lost.
+const SETTLE_PAUSE: Duration = Duration::from_secs(2);
 
 /// A board, as the address of its page names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,7 +301,9 @@ impl Api {
         let issues = listed.as_array().map(Vec::as_slice).unwrap_or_default();
         let mine = issues.iter().find(|issue| {
             issue["pull_request"].is_null()
-                && issue["body"].as_str().is_some_and(|body| body.contains(marker))
+                // Only at the end, which the host writes: the bot's text, a customer's words
+                // in it, comes before and could carry any run's marker.
+                && issue["body"].as_str().is_some_and(|body| body.trim_end().ends_with(marker))
         });
         Ok(mine.and_then(|issue| self.issue(issue)))
     }
@@ -329,6 +333,37 @@ impl Api {
         self.issue(&made).ok_or_else(|| {
             Failed::Unknown(format!("{} answered with no issue", self.place(&url)))
         })
+    }
+
+    /// Whether `issue` of `owner/repo` is on `board` already, in whatever column.
+    async fn on_board(
+        &self,
+        board: &BoardAt,
+        issue: &Issue,
+        owner: &str,
+        repo: &str,
+    ) -> Result<bool> {
+        match board {
+            BoardAt::GitHub { org, login, number } => {
+                let (project, _, _) = self.github_board(*org, login, *number).await?;
+                let query = "query($issue: ID!) { node(id: $issue) { ... on Issue {
+                    projectItems(first: 50) { nodes { project { id } } } } } }";
+                let found = self.graphql(query, json!({ "issue": issue.id })).await?;
+                let nodes = found["node"]["projectItems"]["nodes"].as_array();
+                let nodes = nodes.map(Vec::as_slice).unwrap_or_default();
+                Ok(nodes.iter().any(|n| n["project"]["id"].as_str() == Some(project.as_str())))
+            }
+            BoardAt::Gitea { id, .. } => {
+                let number = issue.number;
+                let path = format!("repos/{owner}/{repo}/issues/{number}/timeline?limit=50");
+                let events = self.get(&path).await?;
+                let events = events.as_array().map(Vec::as_slice).unwrap_or_default();
+                Ok(events.iter().any(|e| {
+                    matches!(e["type"].as_str(), Some("project" | "project_board"))
+                        && e["project_id"].as_u64() == Some(*id)
+                }))
+            }
+        }
     }
 
     /// Puts `issue` on `board` in its *Todo*; answers the column's name.
@@ -363,13 +398,13 @@ impl Api {
         }
     }
 
-    async fn put_on_github(
+    /// GitHub board `number` of `owner`: its id, its Status field's id, and the Todo option.
+    async fn github_board(
         &self,
         org: bool,
         owner: &str,
         number: u64,
-        issue: &Issue,
-    ) -> Result<String> {
+    ) -> Result<(String, String, Value)> {
         let owner_field = if org { "organization" } else { "user" };
         let query = format!(
             "query($login: String!, $number: Int!) {{ owner: {owner_field}(login: $login) {{
@@ -386,6 +421,17 @@ impl Api {
             .iter()
             .find(|o| o["name"].as_str().is_some_and(is_todo))
             .context("the board's Status has no Todo, To do or Backlog")?;
+        Ok((project_id.to_string(), field_id.to_string(), todo.clone()))
+    }
+
+    async fn put_on_github(
+        &self,
+        org: bool,
+        owner: &str,
+        number: u64,
+        issue: &Issue,
+    ) -> Result<String> {
+        let (project_id, field_id, todo) = self.github_board(org, owner, number).await?;
         let add = "mutation($project: ID!, $content: ID!) {
             addProjectV2ItemById(input: { projectId: $project, contentId: $content }) {
               item { id } } }";
@@ -453,9 +499,10 @@ fn the_board(connectors: &std::collections::BTreeMap<String, Connector>) -> Opti
     })
 }
 
-/// The line a filed issue's text ends with, by which a run finds the issue it filed before.
-pub fn marker(case: i64, run: i64) -> String {
-    format!("<!-- codescope-bots case={} run={} -->", case_ref(case), run_ref(run))
+/// The line a filed issue's text ends with, by which a run finds the issue it filed before. It
+/// names the host's install, as a host installed afresh counts its cases and runs from 1 again.
+pub fn marker(host: &str, case: i64, run: i64) -> String {
+    format!("<!-- codescope-bots host={host} case={} run={} -->", case_ref(case), run_ref(run))
 }
 
 async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
@@ -484,27 +531,41 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         Err(error) => return failed(format!("{error:#}; nothing was filed")),
     };
     let (case, run) = (started.case, started.id);
-    let bot = state
+    let known = state
         .db
-        .read(move |conn| Ok(crate::cases::get(conn, case)?.map(|c| c.bot)))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "a bot".to_string());
-    let marker = marker(case, run);
+        .write(move |tx| {
+            let bot = crate::cases::get(tx, case)?.map(|c| c.bot);
+            Ok((crate::devices::host_id(tx)?, bot))
+        })
+        .await;
+    let (host_id, bot) = match known {
+        Ok(known) => known,
+        Err(error) => return failed(format!("reading the host's id: {error:#}; nothing was filed")),
+    };
+    let bot = bot.unwrap_or_else(|| "a bot".to_string());
+    let marker = marker(&host_id, case, run);
     let body = format!(
         "{}\n\n---\nFiled by the bot {bot} from case {} on its bots host.\n{marker}\n",
         text.trim_end(),
         case_ref(case)
     );
-    let refused = |failed: Failed| match failed {
-        Failed::Refused(why) => self::failed(format!("{why}; nothing was filed")),
-        Failed::Unknown(why) => self::failed(format!("{why}; nothing was filed")),
-    };
+    let refused = |failed: Failed| self::failed(format!("{failed}; nothing was filed"));
     let login = match api.login().await {
         Ok(login) => login,
         Err(why) => return refused(why),
     };
+    let kept = state.db.read(move |conn| kept(conn, run)).await;
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(error) => return failed(format!("reading what the run filed: {error:#}")),
+    };
+    if let Some((issue, column)) = kept {
+        // A run retried after a restart, its issue kept: the issue may be past the newest the
+        // look-back reads, and on the board where the owner moved it since.
+        let key = key.clone();
+        let settling = Settle { key, title, on, owner, name, login, issue, column };
+        return settle(state, &api, settling).await;
+    }
     match api.private(owner, name).await {
         Ok(None) => {}
         Ok(Some(why)) => {
@@ -524,12 +585,29 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         None => match api.open(owner, name, &title, &body).await {
             Ok(issue) => issue,
             Err(Failed::Refused(why)) => return failed(format!("{why}; nothing was filed")),
-            Err(Failed::Unknown(why)) => {
-                return failed(format!(
-                    "{why}, after the request went out: whether the issue was filed is unknown, \
-                     and running it again files it only if it was not"
-                ));
-            }
+            // A failed run is not run again, and the bot's next try is a run of its own with
+            // another marker: so the run settles here whether its issue is there.
+            Err(Failed::Unknown(why)) => match look_again(&api, owner, name, &login, &marker)
+                .await
+            {
+                Ok(Some(issue)) => issue,
+                Ok(None) => {
+                    return failed(format!(
+                        "{why}, after the request went out, and no issue of this run is in \
+                         {owner}/{name}: nothing was filed"
+                    ));
+                }
+                Err(looking) => {
+                    return Ran {
+                        error: Some(format!(
+                            "{why}, after the request went out, and looking for the issue \
+                             failed ({looking}): whether the issue was filed is unknown"
+                        )),
+                        uncertain: true,
+                        ..Ran::default()
+                    };
+                }
+            },
         },
     };
     let named = format!("{key}#{}", issue.number);
@@ -539,6 +617,7 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         connector: connector.to_string(),
         repo: key.clone(),
         number: i64::try_from(issue.number).unwrap_or(i64::MAX),
+        issue_id: issue.id.clone(),
         url: issue.url.clone(),
         title: title.clone(),
     };
@@ -546,6 +625,11 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
     let held = state.db.write(move |tx| record(tx, &filed, now)).await;
     if let Err(error) = held {
         return failed(format!("filed {named}, but the host could not keep it: {error:#}"));
+    }
+    if again {
+        let (key, column) = (key.clone(), None);
+        let settling = Settle { key, title, on, owner, name, login, issue, column };
+        return settle(state, &api, settling).await;
     }
     let placed = api.put_on(&on, &issue, &login).await;
     let (number, now) = (i64::try_from(issue.number).unwrap_or(i64::MAX), state.now());
@@ -555,11 +639,7 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         .db
         .write(move |tx| placement(tx, &key_kept, number, &outcome, now))
         .await;
-    let filed = if again {
-        format!("{named} was filed already, by this run before the host stopped")
-    } else {
-        format!("Filed {named}")
-    };
+    let filed = format!("Filed {named}");
     let output = match placed {
         Ok(column) => format!(
             "{filed}: {title:?}, {}. It is on the board in {column}; moving it on is the owner's.",
@@ -574,6 +654,91 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
     Ran { exit_code: Some(0), output, ..Ran::default() }
 }
 
+/// The issue `run` filed and the host kept, with the column it went into.
+fn kept(conn: &Connection, run: i64) -> Result<Option<(Issue, Option<String>)>> {
+    let row = conn
+        .query_row(
+            "SELECT number, issue_id, url, column_name FROM filed WHERE run_id = ?1",
+            [run],
+            |row| {
+                let number: i64 = row.get(0)?;
+                let issue = Issue {
+                    number: u64::try_from(number).unwrap_or_default(),
+                    id: row.get(1)?,
+                    url: row.get(2)?,
+                };
+                Ok((issue, row.get(3)?))
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Looks for the run's issue after the answer to filing it was lost, a second time after a
+/// pause when it is not there at once.
+async fn look_again(
+    api: &Api,
+    owner: &str,
+    repo: &str,
+    login: &str,
+    marker: &str,
+) -> Result<Option<Issue>, Failed> {
+    if let Some(issue) = api.filed_before(owner, repo, login, marker).await? {
+        return Ok(Some(issue));
+    }
+    tokio::time::sleep(SETTLE_PAUSE).await;
+    api.filed_before(owner, repo, login, marker).await
+}
+
+/// A run that found the issue it filed before: what it reports, and the board step only when
+/// the issue is on no board yet.
+struct Settle<'a> {
+    key: String,
+    title: String,
+    on: BoardAt,
+    owner: &'a str,
+    name: &'a str,
+    login: String,
+    issue: Issue,
+    column: Option<String>,
+}
+
+async fn settle(state: &AppState, api: &Api, settle: Settle<'_>) -> Ran {
+    let Settle { key, title, on, owner, name, login, issue, column } = settle;
+    let filed = format!(
+        "{key}#{} was filed already, by this run before the host stopped: {title:?}, {}.",
+        issue.number, issue.url
+    );
+    let output = match column {
+        Some(column) => format!("{filed} It went on the board in {column} then."),
+        None => match api.on_board(&on, &issue, owner, name).await {
+            Ok(true) => format!(
+                "{filed} It is on the board already; the host left it where it is, as the owner \
+                 may have moved it."
+            ),
+            Ok(false) => {
+                let placed = api.put_on(&on, &issue, &login).await;
+                let outcome = placed.as_ref().map(String::clone).map_err(|e| format!("{e:#}"));
+                let number = i64::try_from(issue.number).unwrap_or(i64::MAX);
+                let (kept_key, now) = (key.clone(), state.now());
+                let _ = state
+                    .db
+                    .write(move |tx| placement(tx, &kept_key, number, &outcome, now))
+                    .await;
+                match placed {
+                    Ok(column) => format!("{filed} It is on the board in {column} now."),
+                    Err(error) => format!("{filed} Putting it on the board failed: {error:#}."),
+                }
+            }
+            Err(error) => format!(
+                "{filed} Whether it is on the board could not be read ({error:#}), so the host \
+                 left the board alone."
+            ),
+        },
+    };
+    Ran { exit_code: Some(0), output, ..Ran::default() }
+}
+
 /// An issue a run filed.
 struct Filed {
     case: i64,
@@ -581,6 +746,7 @@ struct Filed {
     connector: String,
     repo: String,
     number: i64,
+    issue_id: String,
     url: String,
     title: String,
 }
@@ -588,14 +754,16 @@ struct Filed {
 /// Keeps `filed`, has its case hold the issue's subject, and notes the handoff on the case.
 fn record(conn: &Connection, filed: &Filed, now: Millis) -> Result<()> {
     let inserted = conn.execute(
-        "INSERT INTO filed (case_id, run_id, connector, repo, number, url, title, filed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (repo, number) DO NOTHING",
+        "INSERT INTO filed (case_id, run_id, connector, repo, number, issue_id, url, title,
+                            filed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (repo, number) DO NOTHING",
         params![
             filed.case,
             filed.run,
             filed.connector,
             filed.repo,
             filed.number,
+            filed.issue_id,
             filed.url,
             filed.title,
             now

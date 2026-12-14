@@ -450,6 +450,21 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         .unwrap_or_default();
     let place = body["host"].as_str().map(|h| format!(" on {h}")).unwrap_or_default();
     let question = match (body.get("mail"), body.get("ticket")) {
+        _ if body["action"].as_str() == Some(crate::actions::BOARD_FILE) => {
+            let why: Option<String> =
+                conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let input = |name: &str| body["input"][name].as_str().unwrap_or_default().to_string();
+            format!(
+                "Whether {} filed the issue {:?} in {} is unknown: {}. Look among that \
+                 repository's issues for one whose text ends with \"{}\". The host does not file \
+                 it again by itself. Was it filed?",
+                run_ref(id),
+                clip(&input("title"), 200),
+                input("repo"),
+                clip(why.as_deref().unwrap_or("it did not finish"), 300),
+                crate::board::marker(&crate::devices::host_id(conn)?, case, id)
+            )
+        }
         (None, Some(ticket)) => {
             let why: Option<String> =
                 conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;

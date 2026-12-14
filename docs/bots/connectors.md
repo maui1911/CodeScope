@@ -778,14 +778,19 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     issue.
   - **The issue** has the bot's text and a footer: *Filed by the bot
     concierge from case c_41 on its bots host*, and a comment naming
-    the case and the run.
-  - **Once per run.** Before it files, the host reads its account's 50
-    newest issues in the repository for one with the run's comment. A
-    run the host retries after a restart, or after an answer lost on the
-    way, finds the issue it filed and files no second one. A connection
-    lost after the request went out fails the run, saying so; the run is
-    idempotent, so the host runs it again after a restart and it files
-    only if it did not.
+    the host's install (its `host_id`, as a host installed afresh
+    counts from 1 again), the case and the run.
+  - **Once per run.** A run the host retries after a restart first
+    takes the issue it kept in `filed`. Before it files, a run reads its
+    account's 50 newest issues in the repository for one whose text
+    ends with the run's comment; only the end counts, as the bot's text
+    before it may carry anything. When the answer to filing is lost on
+    the way, the run looks at once, and again after two seconds: it
+    takes the issue it finds, or fails saying nothing was filed. When
+    it cannot look, the outcome is unknown, and the host asks the owner
+    where to look; it never files again by itself.
+  - **A retried run leaves the board alone** when its issue is on the
+    board already, wherever the owner moved it since.
   - **On the board in *Todo*.** On GitHub the host adds the issue to
     the project and sets its *Status* to the option whose name is
     *Todo*, *To do* or *Backlog* (case, punctuation and emoji aside); on

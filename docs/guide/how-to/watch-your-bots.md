@@ -168,7 +168,8 @@ github/acme/portal#11 for the board*, and the run's card has the issue's link. W
 cannot put it on the board, the card says why; the issue is there, and you can add it yourself.
 
 The host files at most once per run: when it stopped while filing, it finds the issue it filed
-before it files one.
+before it files one, and leaves it where it is on the board. When it cannot tell whether an issue
+went in, it asks you, and names the comment the issue's text ends with.
 
 ## The bell
 

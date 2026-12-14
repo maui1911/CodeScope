@@ -320,6 +320,7 @@ CREATE TABLE filed (
     connector   TEXT NOT NULL,
     repo        TEXT NOT NULL,
     number      INTEGER NOT NULL,
+    issue_id    TEXT NOT NULL,
     url         TEXT NOT NULL,
     title       TEXT NOT NULL,
     filed_at    INTEGER NOT NULL,

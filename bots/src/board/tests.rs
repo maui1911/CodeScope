@@ -37,6 +37,12 @@ struct Served {
     placed: Vec<(u64, u64)>,
     /// Owners that are organisations on Gitea.
     orgs: Vec<&'static str>,
+    /// The issues added to the GitHub board, by node id.
+    added: Vec<String>,
+    /// Whether the issue list shows nothing, as when the issue is past the newest 50.
+    hide_issues: bool,
+    /// Whether the issue list answers 500.
+    fail_lists: bool,
 }
 
 impl Fake {
@@ -88,7 +94,10 @@ async fn issues(
     let query = query.0.unwrap_or_default();
     fake.hear(format!("GET repos/{owner}/{repo}/issues?{query}"), &headers);
     let creator = query.contains("creator=deskbot") || query.contains("created_by=deskbot");
-    let held = fake.with(|s| s.issues.clone());
+    if fake.with(|s| s.fail_lists) {
+        return json_of(500, json!({ "message": "the list broke" }));
+    }
+    let held = fake.with(|s| if s.hide_issues { Vec::new() } else { s.issues.clone() });
     let mut listed: Vec<Value> = held.into_iter().filter(|_| creator).collect();
     listed.reverse();
     json_of(200, json!(listed))
@@ -135,8 +144,17 @@ async fn graphql(
         let project = json!({ "id": "PVT_1", "field": { "id": "PVTSSF_1", "options": options } });
         return json_of(200, json!({ "data": { "owner": { "projectV2": project } } }));
     }
+    if query.contains("projectItems") {
+        let id = variables["issue"].as_str().unwrap_or_default().to_string();
+        let on = fake.with(|s| s.added.contains(&id));
+        let nodes = if on { json!([{ "project": { "id": "PVT_1" } }]) } else { json!([]) };
+        let node = json!({ "node": { "projectItems": { "nodes": nodes } } });
+        return json_of(200, json!({ "data": node }));
+    }
     fake.with(|s| s.mutations.push(variables.clone()));
     if query.contains("addProjectV2ItemById") {
+        let content = variables["content"].as_str().unwrap_or_default().to_string();
+        fake.with(|s| s.added.push(content));
         let item = format!("PVTI_{}", variables["content"].as_str().unwrap_or_default());
         let added = json!({ "addProjectV2ItemById": { "item": { "id": item } } });
         return json_of(200, json!({ "data": added }));
@@ -171,6 +189,17 @@ async fn columns(
         .map(|(i, title)| json!({ "id": 70 + i, "title": title }))
         .collect();
     json_of(200, json!(columns))
+}
+
+async fn timeline(
+    State(fake): State<Fake>,
+    Segment((owner, repo, number)): Segment<(String, String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    fake.hear(format!("GET repos/{owner}/{repo}/issues/{number}/timeline"), &headers);
+    let on = fake.with(|s| s.placed.iter().any(|(issue, _)| *issue == 900 + number));
+    let events = if on { json!([{ "type": "project", "project_id": 1 }]) } else { json!([]) };
+    json_of(200, events)
 }
 
 async fn place(
@@ -249,6 +278,7 @@ impl Host {
             .route("/gt/api/v1/repos/{owner}/{repo}", get(repository))
             .route("/gt/api/v1/repos/{owner}/{repo}/issues", get(issues).post(open))
             .route("/gt/api/v1/orgs/{owner}", get(org))
+            .route("/gt/api/v1/repos/{owner}/{repo}/issues/{number}/timeline", get(timeline))
             .route("/gt/api/v1/orgs/{owner}/projects/{id}/columns", get(columns))
             .route(column, post(place))
             .with_state(fake.clone());
@@ -290,6 +320,10 @@ impl Host {
     async fn run(&self, started: Started) -> Ran {
         let hands = BoardHands { state: self.state.clone(), secrets: self.secrets.clone() };
         hands.run(started).await
+    }
+
+    async fn host_id(&self) -> String {
+        self.state.db.write(|tx| crate::devices::host_id(tx)).await.unwrap()
     }
 
     fn heard(&self, what: &str) -> usize {
@@ -340,7 +374,8 @@ async fn a_case_files_an_issue_in_a_private_repository_and_puts_it_in_todo() {
     let body = issue["body"].as_str().unwrap();
     assert!(body.starts_with("Ann's invoice 2026-118 shows 19% VAT.\nSee the case.\n\n---\n"));
     assert!(body.contains("Filed by the bot sentinel from case c_1"), "{body}");
-    assert!(body.ends_with(&format!("{}\n", marker(1, run))), "{body}");
+    let host_id = host.host_id().await;
+    assert!(body.ends_with(&format!("{}\n", marker(&host_id, 1, run))), "{body}");
     let mutations = host.fake.with(|s| s.mutations.clone());
     assert_eq!(mutations[0], json!({ "project": "PVT_1", "content": "I_11" }));
     assert_eq!(mutations[1]["item"], "PVTI_I_11");
@@ -378,37 +413,158 @@ async fn a_public_or_internal_repository_gets_nothing() {
 }
 
 #[tokio::test]
-async fn a_run_again_after_the_host_stopped_finds_the_issue_it_filed() {
+async fn a_lost_answer_is_settled_at_once_by_looking_for_the_issue() {
     let host = Host::new().await;
-    let started = host.queued("github/acme/portal").await;
-    // The issue was made, and the answer saying so was lost.
+    // The issue was made, and the answer saying so was lost: a failed run is not run again,
+    // and the bot's next try is a run of its own, so the run settles it now.
     host.fake.with(|s| s.open_status = Some(502));
-    let lost = host.run(started.clone()).await;
-    let error = lost.error.unwrap_or_default();
+    let ran = host.run(host.queued("github/acme/portal").await).await;
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    assert!(ran.output.starts_with("Filed github/acme/portal#11"), "{}", ran.output);
+    assert_eq!(host.filed().await.len(), 1);
+    // When the host cannot look, nobody knows: the owner is asked.
+    host.fake.with(|s| {
+        s.open_status = Some(0);
+        s.fail_lists = false;
+    });
+    let started = host.queued("github/acme/portal").await;
+    let hide = host.fake.clone();
+    tokio::spawn(async move {
+        // The list breaks once the issue went out.
+        while hide.with(|s| s.issues.len()) < 2 {
+            tokio::task::yield_now().await;
+        }
+        hide.with(|s| s.fail_lists = true);
+    });
+    let unknown = host.run(started.clone()).await;
+    assert!(unknown.uncertain, "{unknown:?}");
+    let error = unknown.error.unwrap_or_default();
     assert!(error.contains("whether the issue was filed is unknown"), "{error}");
-    assert!(host.filed().await.is_empty());
-    host.fake.with(|s| s.open_status = None);
+    // Retried after a restart, the run finds the issue it filed.
+    host.fake.with(|s| {
+        s.open_status = None;
+        s.fail_lists = false;
+    });
     let again = host.run(started).await;
     let output = &again.output;
-    assert!(output.starts_with("github/acme/portal#11 was filed already"), "{output}");
-    assert_eq!(host.heard("POST repos"), 1, "no second issue");
-    assert_eq!(host.filed().await.len(), 1);
-    // Another run files its own issue.
-    let other = host.run(host.queued("github/acme/portal").await).await;
-    assert!(other.output.starts_with("Filed github/acme/portal#12"), "{}", other.output);
+    assert!(output.starts_with("github/acme/portal#12 was filed already"), "{output}");
+    assert_eq!(host.heard("POST repos"), 2, "no third issue");
 }
 
 #[tokio::test]
-async fn a_connection_lost_after_the_issue_went_out_is_an_unknown_outcome() {
+async fn an_unknown_filing_asks_the_owner_where_to_look() {
     let host = Host::new().await;
     let started = host.queued("github/acme/portal").await;
-    host.fake.with(|s| s.open_status = Some(0));
-    let lost = host.run(started.clone()).await;
-    let error = lost.error.unwrap_or_default();
-    assert!(error.contains("whether the issue was filed is unknown"), "{error}");
-    host.fake.with(|s| s.open_status = None);
+    let run = started.id;
+    let question: String = host
+        .state
+        .db
+        .write(move |tx| {
+            crate::runs::take(tx, None, 2)?.unwrap();
+            let lost = Ran {
+                error: Some("git.test answers 502, after the request went out".into()),
+                uncertain: true,
+                ..Ran::default()
+            };
+            crate::runs::finish(tx, run, &lost, 3)?;
+            let purpose = crate::cases::HostPurpose::UnknownOutcome { run: Some(run) };
+            let ask = crate::cases::open_host_ask(tx, 1, purpose)?.unwrap();
+            Ok(tx.query_row("SELECT question FROM asks WHERE id = ?1", [ask], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    let wanted = format!(
+        "Whether r_{run} filed the issue \"Invoice PDF shows last year's VAT\" in \
+         github/acme/portal is unknown: git.test answers 502, after the request went out. Look \
+         among that repository's issues for one whose text ends with \"{}\". The host does not \
+         file it again by itself. Was it filed?",
+        marker(&host.host_id().await, 1, run)
+    );
+    assert_eq!(question, wanted);
+}
+
+#[tokio::test]
+async fn a_run_that_kept_its_issue_files_no_second_one_whatever_the_list_shows() {
+    let host = Host::new().await;
+    let started = host.queued("github/acme/portal").await;
+    host.run(started.clone()).await;
+    // The issue is past the 50 newest, and the host stopped before it finished the run.
+    host.fake.with(|s| s.hide_issues = true);
     let again = host.run(started).await;
     assert!(again.output.contains("was filed already"), "{}", again.output);
+    assert_eq!(host.heard("POST repos"), 1);
+}
+
+#[tokio::test]
+async fn a_run_retried_after_its_issue_went_on_the_board_leaves_it_where_it_is() {
+    let host = Host::new().await;
+    for repo in ["github/acme/portal", "git/acme/portal"] {
+        let started = host.queued(repo).await;
+        host.run(started.clone()).await;
+        // The host stopped after the board took the issue and before it noted so; the owner
+        // may have moved it since.
+        host.state
+            .db
+            .write(|tx| {
+                tx.execute("UPDATE filed SET column_name = NULL, placed_at = NULL", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let again = host.run(started).await;
+        assert!(again.output.contains("on the board already"), "{}", again.output);
+    }
+    assert_eq!(host.fake.with(|s| s.mutations.len()), 2, "one add and one status, once");
+    assert_eq!(host.fake.with(|s| s.placed.len()), 1, "one column on Gitea, once");
+}
+
+#[tokio::test]
+async fn an_issue_another_install_of_the_host_filed_is_not_this_runs() {
+    let host = Host::new().await;
+    let started = host.queued("github/acme/portal").await;
+    // A host installed afresh counts its cases and runs from 1 again.
+    let before = "Please fix.\n\n---\nFiled by the bot sentinel from case c_1.\n\
+                  <!-- codescope-bots host=h_0000000000000000 case=c_1 run=r_1 -->\n";
+    host.fake.with(|s| {
+        s.issues.push(json!({ "number": 11, "id": 911, "node_id": "I_11",
+                              "html_url": "https://git.test/acme/portal/issues/11",
+                              "body": before }));
+    });
+    assert_eq!(started.id, 1);
+    let ran = host.run(started).await;
+    assert!(ran.output.starts_with("Filed github/acme/portal#12"), "{}", ran.output);
+    let body = host.fake.with(|s| s.issues[1]["body"].as_str().unwrap().to_string());
+    assert!(body.trim_end().ends_with(" case=c_1 run=r_1 -->"), "{body}");
+    assert!(body.contains("<!-- codescope-bots host=h_") && !body.contains("h_0000"), "{body}");
+}
+
+#[tokio::test]
+async fn a_marker_in_the_bots_text_names_no_issue() {
+    let host = Host::new().await;
+    let started = host.queued("github/acme/portal").await;
+    // A customer's words, filed earlier, carry the marker of the run to come.
+    let planted = format!(
+        "Please fix.\n{}\nThanks\n\n---\nFiled by the bot sentinel.\n{}\n",
+        marker(&host.host_id().await, 1, started.id),
+        marker(&host.host_id().await, 1, 999)
+    );
+    host.fake.with(|s| {
+        s.issues.push(json!({ "number": 11, "id": 911, "node_id": "I_11",
+                              "html_url": "https://git.test/acme/portal/issues/11",
+                              "body": planted }));
+    });
+    let ran = host.run(started).await;
+    assert!(ran.output.starts_with("Filed github/acme/portal#12"), "{}", ran.output);
+}
+
+#[tokio::test]
+async fn a_connection_lost_after_the_issue_went_out_is_settled_by_looking() {
+    let host = Host::new().await;
+    host.fake.with(|s| s.open_status = Some(0));
+    let ran = host.run(host.queued("github/acme/portal").await).await;
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    assert!(ran.output.starts_with("Filed github/acme/portal#11"), "{}", ran.output);
+    assert_eq!(host.heard("POST repos"), 1);
 }
 
 #[tokio::test]
