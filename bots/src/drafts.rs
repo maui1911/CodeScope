@@ -433,7 +433,18 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         Ok(Err(why)) => return failed(why),
         Err(error) => return failed(format!("{error:#}")),
     };
-    let copy = mirror(secrets, &mailbox, case, saved.version, &bytes).await;
+    let Some(copy) = mirror_current(state, secrets, &mailbox, case, saved.version, &bytes).await
+    else {
+        return Ran {
+            exit_code: Some(0),
+            output: format!(
+                "Saved draft {} of the reply to {} ({:?}); nothing is sent. It was replaced or \
+                 sent before its copy went to Drafts, so it has none.",
+                saved.version, reply.to, reply.subject
+            ),
+            ..Ran::default()
+        };
+    };
     let error = copy.as_ref().err().map(|error| format!("{error:#}"));
     let (version, logged) = (saved.version, error.clone());
     let now = state.now();
@@ -460,6 +471,27 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         output,
         ..Ran::default()
     }
+}
+
+/// [`mirror`] in the host's turn at Drafts, while version `version` is still `case`'s draft and
+/// unsent; None, and no login, once it is not. In that turn, and only after a send marked its
+/// draft sent, does the send take the copies out ([`AppState::drafts_turn`]), so a late copy
+/// never lands after a newer one or after the draft went.
+pub async fn mirror_current(
+    state: &AppState,
+    secrets: &Path,
+    mailbox: &Mailbox,
+    case: i64,
+    version: i64,
+    bytes: &[u8],
+) -> Option<Result<String>> {
+    let _turn = state.drafts_turn().await;
+    match state.db.read(move |conn| current(conn, case)).await {
+        Ok(Some(draft)) if draft.version == version && draft.sent_run.is_none() => {}
+        Ok(_) => return None,
+        Err(error) => return Some(Err(error)),
+    }
+    Some(mirror(secrets, mailbox, case, version, bytes).await)
 }
 
 /// Puts `bytes`, version `version` of `case`'s draft, in the mailbox's Drafts folder, and takes
@@ -914,6 +946,43 @@ pub(crate) mod tests {
         assert!(running.contains("on its way"), "{running}");
         assert!(unknown.contains("outcome is unknown"), "{unknown}");
         assert_eq!(failed.map(|saved| saved.version), Ok(2), "a failed send held nothing");
+    }
+
+    /// A copy goes to Drafts only while its version is the case's draft, unsent: a late one, of
+    /// a draft replaced or sent since, never logs in (the test's server, on port 1, would fail).
+    #[tokio::test]
+    async fn only_the_current_unsent_draft_is_copied_to_drafts() {
+        let host = host();
+        let repo = host.state.repo();
+        host.state
+            .db
+            .write(move |tx| {
+                let mail = json!({ "from": "ann@customer.example", "message_id": "1@c",
+                                   "subject": "Invoice" });
+                case_with(tx, &[("support", mail)]);
+                let (reply, _) = reply_of(tx, &repo, 1)?.unwrap();
+                save(tx, 1, 7, &reply, "example.com", "One.", 1_000)?;
+                save(tx, 1, 8, &reply, "example.com", "Two.", 1_100)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let repo = host.state.repo();
+        let Some(Connector::Mail(mailbox)) = repo.connectors.get("support") else {
+            panic!("the test's mailbox");
+        };
+        let (state, secrets) = (&host.state, &host.secrets);
+        let replaced = mirror_current(state, secrets, mailbox, 1, 1, b"x").await;
+        assert!(replaced.is_none(), "draft 1 was replaced by draft 2: {replaced:?}");
+        let current = mirror_current(state, secrets, mailbox, 1, 2, b"x").await;
+        assert!(matches!(current, Some(Err(_))), "draft 2 is copied: {current:?}");
+        host.state
+            .db
+            .write(|tx| Ok(tx.execute("UPDATE drafts SET sent_run = 9", [])?))
+            .await
+            .unwrap();
+        let sent = mirror_current(state, secrets, mailbox, 1, 2, b"x").await;
+        assert!(sent.is_none(), "draft 2 went out: {sent:?}");
     }
 
     #[test]

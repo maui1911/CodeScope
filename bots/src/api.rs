@@ -78,8 +78,8 @@ pub struct Shared {
     pub connectors: Health,
     /// The secret store, once `serve` names it: what a handler that reaches a service needs.
     secrets: std::sync::OnceLock<std::path::PathBuf>,
-    /// Held while an owner's draft is copied to Drafts.
-    mirroring: tokio::sync::Mutex<()>,
+    /// Held while a draft's copy goes into Drafts or a sent draft's copies come out.
+    drafts: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -95,13 +95,19 @@ impl AppState {
             plan: Notify::new(),
             connectors: Health::default(),
             secrets: std::sync::OnceLock::new(),
-            mirroring: tokio::sync::Mutex::new(()),
+            drafts: tokio::sync::Mutex::new(()),
         }))
     }
 
     /// Names the secret store, once.
     pub fn set_secrets_dir(&self, dir: std::path::PathBuf) {
         let _ = self.0.secrets.set(dir);
+    }
+
+    /// The host's turn at a mailbox's Drafts: one copy goes in, or a sent draft's come out, at
+    /// a time.
+    pub async fn drafts_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.drafts.lock().await
     }
 
     /// The secret store, if `serve` named it.
@@ -1033,21 +1039,17 @@ async fn revise(
 /// records how that went; a failed copy leaves the draft as it is.
 async fn mirror_draft(state: AppState, mirror: Box<Mirror>) {
     let Mirror { mailbox, case, version, bytes } = *mirror;
-    // One copy at a time, and only of the draft still current: an older one finishing late
-    // must not stand in Drafts beside, or in place of, the one after it.
-    let _turn = state.0.mirroring.lock().await;
-    let current = state.db.read(move |conn| crate::drafts::current(conn, case)).await;
-    let still = |draft: &crate::drafts::Current| {
-        draft.version == version && draft.sent_run.is_none()
-    };
-    if !matches!(current, Ok(Some(ref draft)) if still(draft)) {
-        return;
-    }
     let error = match state.secrets_dir() {
-        Some(secrets) => crate::drafts::mirror(&secrets, &mailbox, case, version, &bytes)
-            .await
-            .err()
-            .map(|error| format!("{error:#}")),
+        Some(secrets) => {
+            let copy = crate::drafts::mirror_current(
+                &state, &secrets, &mailbox, case, version, &bytes,
+            );
+            // None: replaced or sent before its turn, so it has no copy to keep.
+            match copy.await {
+                Some(copy) => copy.err().map(|error| format!("{error:#}")),
+                None => return,
+            }
+        }
         None => Some("the host has no secret store to log in with".to_string()),
     };
     if let Some(why) = &error {
