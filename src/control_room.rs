@@ -598,7 +598,7 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
     };
     let standing = match (&proposal.standing, left) {
         (Standing::Open, _) if proposal.unreadable => Some(
-            "CodeScope can't read what this sends, so it can't approve it.".to_string(),
+            "CodeScope can't read what this does, so it can't approve it.".to_string(),
         ),
         (Standing::Open, Some(left)) => Some(format!(
             "Choosing {} approves exactly this {what}, for another {left}{}.",
@@ -709,17 +709,12 @@ fn ticket_block(ticket: &TicketView, theme: &Arc<Theme>) -> gpui::Div {
             .child(div().w(px(56.0)).text_color(theme::text_faint()).child(label.to_string()))
             .child(div().text_color(theme::ink(theme)).child(SharedString::from(value.to_string())))
     };
-    let said = match (&ticket.to, ticket.reply) {
-        (_, false) => "An internal note: the customer never sees it.".to_string(),
-        (Some(to), true) => format!("A reply: FreeScout mails it to {to}."),
-        (None, true) => "A reply: FreeScout mails it to the customer.".to_string(),
-    };
     div()
         .flex()
         .flex_col()
         .gap(px(4.0))
         .child(header("Ticket", &ticket.on))
-        .child(quiet_line(said, theme::ink_dim(theme)))
+        .child(quiet_line(ticket.goes(), theme::ink_dim(theme)))
         .child(
             div()
                 .p(px(8.0))

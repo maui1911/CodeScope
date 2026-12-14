@@ -37,7 +37,8 @@ pub struct ProposalDialogState {
     pub ask: String,
     /// `p_2 · docker.restart`, and the command, for the header.
     pub title: String,
-    pub command: String,
+    /// None for a proposal that sends a message or posts a text, which has no command.
+    pub command: Option<String>,
     pub mode: ProposalMode,
     /// The field typed into: the PIN, or the edit's field at this index.
     pub focused: usize,
@@ -101,7 +102,7 @@ impl AppShell {
                 follow,
                 ask,
                 title: format!("{} · {}", shown.id, shown.action),
-                command: shown.command.clone(),
+                command: shown.command_shown().then(|| shown.command.clone()),
                 mode: ProposalMode::Pin { key, hash, pin: TextField::new() },
                 focused: 0,
                 error: None,
@@ -129,7 +130,7 @@ impl AppShell {
                 follow,
                 ask,
                 title: format!("{} · {}", shown.id, shown.action),
-                command: shown.command.clone(),
+                command: shown.command_shown().then(|| shown.command.clone()),
                 mode: ProposalMode::Edit { fields, texts },
                 focused: 0,
                 error: None,
@@ -310,7 +311,10 @@ impl AppShell {
                     .text_size(px(12.0))
                     .font(theme::font_mono())
                     .text_color(ink_dim)
-                    .child(SharedString::from(format!("{}  $ {}", state.title, state.command))),
+                    .child(SharedString::from(match &state.command {
+                        Some(command) => format!("{}  $ {command}", state.title),
+                        None => state.title.clone(),
+                    })),
             )
             .child(div().text_size(px(12.0)).text_color(theme::ink_muted(theme)).child(hint));
 
