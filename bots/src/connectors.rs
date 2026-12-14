@@ -307,9 +307,10 @@ impl Connector {
         }
     }
 
-    /// Whether the host reads its service's state every five minutes: Kuma and FreeScout.
+    /// Whether the host reads its service's state every five minutes: Kuma, FreeScout, and the
+    /// issues the board filed.
     pub fn reconciles(&self) -> bool {
-        matches!(self, Connector::Kuma(_) | Connector::FreeScout(_))
+        matches!(self, Connector::Kuma(_) | Connector::FreeScout(_) | Connector::Board(_))
     }
 
     /// Whether it is heard on a hook; a mailbox is read, never posted to, and the board is only

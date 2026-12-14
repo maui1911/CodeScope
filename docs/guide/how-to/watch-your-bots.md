@@ -167,6 +167,12 @@ any issue, and only your own move starts CodeScope's work on it. The case shows 
 github/acme/portal#11 for the board*, and the run's card has the issue's link. When the host
 cannot put it on the board, the card says why; the issue is there, and you can add it yourself.
 
+What happens to the issue comes back to the case that filed it, read every five minutes until
+the issue is closed: each comment, a pull request that names it and its merge, and the close. Your
+own comments count as yours when the bots repo's `owner.json` names your account, such as
+`"git": ["github:ann"]`; anyone else's count as outside text. A bot that should hear the others has
+a watch on the board, so it can tell the customer when the fix is in.
+
 The host files at most once per run: when it stopped while filing, it finds the issue it filed
 before it files one, and leaves it where it is on the board. When it cannot tell whether an issue
 went in, it asks you, and names the comment the issue's text ends with.

@@ -307,7 +307,7 @@ impl Keys {
 }
 
 /// At once and then every five minutes, until `stopping`: checks each connector's secrets and
-/// reconciles each Kuma and FreeScout.
+/// reconciles each Kuma and FreeScout, and the board's issues.
 pub async fn watch(hooks: Hooks, mut stopping: tokio::sync::watch::Receiver<bool>) {
     loop {
         check(&hooks).await;
@@ -319,6 +319,10 @@ pub async fn watch(hooks: Hooks, mut stopping: tokio::sync::watch::Receiver<bool
                 }
                 Connector::FreeScout(freescout) => {
                     freescout::reconcile(&hooks.state, &hooks.secrets, name, freescout).await;
+                }
+                Connector::Board(board) => {
+                    crate::board::follow::reconcile(&hooks.state, &hooks.secrets, name, board)
+                        .await;
                 }
                 _ => {}
             }
