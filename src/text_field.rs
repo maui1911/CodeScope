@@ -330,10 +330,17 @@ fn byte_offset(text: &str, units: usize) -> usize {
 ///
 /// It keeps no composition of its own: GPUI only asks while the field is focused, and a dialog
 /// that handles every key press leaves an IME nothing to compose, as before.
-struct TypedText {
+pub(crate) struct TypedText {
     text: String,
     caret: usize,
     caret_bounds: Bounds<Pixels>,
+}
+
+impl TypedText {
+    /// For a field of `text` with its caret at byte `caret`, drawn at `caret_bounds`.
+    pub(crate) fn new(text: String, caret: usize, caret_bounds: Bounds<Pixels>) -> Self {
+        Self { text, caret, caret_bounds }
+    }
 }
 
 impl InputHandler for TypedText {
@@ -695,14 +702,14 @@ impl gpui::Element for TextFieldElement {
             window.paint_quad(quad);
         }
         if let Some(focus) = self.style.typing.as_ref() {
-            let input = TypedText {
-                text: self.text.to_string(),
-                caret: self.caret_byte,
-                caret_bounds: Bounds::new(
+            let input = TypedText::new(
+                self.text.to_string(),
+                self.caret_byte,
+                Bounds::new(
                     point(bounds.left() + caret_x, bounds.top()),
                     size(px(self.style.caret_width), line_h),
                 ),
-            };
+            );
             window.handle_input(focus, input, cx);
         }
     }
