@@ -9,7 +9,7 @@ use lettre::transport::smtp::client::{AsyncSmtpConnection, CertificateStore, Tls
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use lettre::transport::smtp::response::Severity;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::api::AppState;
@@ -132,11 +132,7 @@ pub(crate) async fn send(state: &AppState, secrets: &Path, started: &Started) ->
         Delivery::NotSent(why) => return failed(why),
         Delivery::Unknown(why) => {
             return Ran {
-                error: Some(format!(
-                    "{why}, after the message went out; whether the server took it is unknown. \
-                     Its Message-ID is <{}>",
-                    outgoing.message_id
-                )),
+                error: Some(format!("{why}, after the message went out")),
                 uncertain: true,
                 ..Ran::default()
             };
@@ -160,6 +156,30 @@ pub(crate) async fn send(state: &AppState, secrets: &Path, started: &Started) ->
             outgoing.to, outgoing.subject, outgoing.message_id
         ),
         ..Ran::default()
+    }
+}
+
+/// After the owner answered *it did* to unknown-outcome ask `ask`: when the run it asked about
+/// was a `mail.send`, its draft counts as sent, so it is not proposed again. That run is the
+/// newest one on the case whose outcome went unknown by the time the ask opened.
+pub fn went_out(conn: &Connection, ask: i64, now: Millis) -> Result<()> {
+    let run: Option<(i64, i64, String, String)> = conn
+        .query_row(
+            "SELECT runs.id, runs.case_id, runs.action, runs.body FROM runs
+             JOIN asks ON asks.case_id = runs.case_id
+             WHERE asks.id = ?1 AND runs.status = 'unknown' AND runs.finished_at <= asks.opened_at
+             ORDER BY runs.id DESC LIMIT 1",
+            [ask],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((run, case, action, body)) = run else {
+        return Ok(());
+    };
+    let body: serde_json::Value = serde_json::from_str(&body)?;
+    match (action == crate::actions::MAIL_SEND, body["mail"]["draft"].as_i64()) {
+        (true, Some(version)) => drafts::sent(conn, case, version, run, now),
+        _ => Ok(()),
     }
 }
 
@@ -517,8 +537,7 @@ pub(crate) mod tests {
         let ran = sending(&host).await;
         assert!(ran.uncertain, "{ran:?}");
         let error = ran.error.clone().unwrap_or_default();
-        assert!(error.contains("whether the server took it is unknown"), "{error}");
-        assert!(error.contains("Message-ID is <cs-reply-c1-v1@example.com>"), "{error}");
+        assert!(error.ends_with("after the message went out"), "{error}");
         assert!(!session.await.unwrap().message.is_empty(), "the message went out");
         assert!(draft_of(&host).await["sent_by"].is_null());
     }
@@ -597,6 +616,55 @@ pub(crate) mod tests {
         let after = uids(&host, "Sent", "cs-reply-c1-v1@example.com").await;
         assert_eq!(after.difference(&before).count(), 1, "one more copy in Sent");
         assert!(uids(&host, "Drafts", "cs-draft-c1-").await.is_empty(), "the draft left");
+    }
+
+    /// Run 1 sends case 1's draft and its outcome goes unknown; the owner answers `option`.
+    /// Returns the question the owner was asked.
+    async fn settled(host: &Host, option: &'static str) -> String {
+        let outgoing = proposed(host).await.unwrap();
+        host.state
+            .db
+            .write(move |tx| {
+                let body = json!({ "action": "mail.send", "input": {}, "argv": [],
+                                   "commits": { "bots": null }, "mail": outgoing });
+                let run = crate::runs::queue(tx, 1, "sentinel", None, None, &body, "mail", false,
+                                             2_000)?;
+                crate::runs::take(tx, None, 2_000)?.unwrap();
+                let lost = Ran {
+                    error: Some("127.0.0.1:1025: network error, after the message went out".into()),
+                    uncertain: true,
+                    ..Ran::default()
+                };
+                crate::runs::finish(tx, run, &lost, 3_000)?;
+                let purpose = crate::cases::HostPurpose::UnknownOutcome;
+                let ask = crate::cases::open_host_ask(tx, 1, purpose)?.unwrap();
+                let question: String =
+                    tx.query_row("SELECT question FROM asks WHERE id = ?1", [ask], |r| r.get(0))?;
+                let answer = crate::cases::Answer::Option(option.into());
+                crate::cases::answer_ask(tx, ask, &answer, "codescope:d_1", 4_000)?;
+                Ok(question)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_owner_settles_a_send_whose_outcome_is_unknown_and_did_counts_it_sent() {
+        let went = host(1);
+        drafted(&went, "support", 1).await;
+        let question = settled(&went, "A").await;
+        assert!(question.contains("Whether the mail server took r_1, the reply to ann@"));
+        assert!(question.contains("unknown: 127.0.0.1:1025: network error, after the message"));
+        assert!(question.contains("Message-ID <cs-reply-c1-v1@example.com>"), "{question}");
+        assert_eq!(draft_of(&went).await["sent_by"], json!("r_1"));
+        let again = proposed(&went).await.unwrap_err();
+        assert!(again.contains("draft 1 was sent already, by r_1"), "{again}");
+
+        let undone = host(1);
+        drafted(&undone, "support", 1).await;
+        settled(&undone, "B").await;
+        assert!(draft_of(&undone).await["sent_by"].is_null(), "it did not: the draft waits");
+        assert_eq!(proposed(&undone).await.unwrap().draft, 1);
     }
 
     async fn host_with_sent_draft() -> Host {

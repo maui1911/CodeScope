@@ -431,12 +431,28 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         .map(|words| words.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let place = body["host"].as_str().map(|h| format!(" on {h}")).unwrap_or_default();
-    let question = format!(
-        "The host stopped while it ran {}{place}: {}. Whether it took effect is unknown, and the \
-         host does not run it again by itself. Did it?",
-        run_ref(id),
-        clip(&argv.join(" "), 300)
-    );
+    let question = match body.get("mail") {
+        Some(mail) => {
+            let why: Option<String> =
+                conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            format!(
+                "Whether the mail server took {}, the reply to {} (draft {}), is unknown: {}. Look \
+                 for Message-ID <{}> in the server's log, or in Sent if the server files what it \
+                 sends there. The host does not send it again by itself. Did it go out?",
+                run_ref(id),
+                mail["to"].as_str().unwrap_or_default(),
+                mail["draft"],
+                clip(why.as_deref().unwrap_or("it did not finish"), 300),
+                mail["message_id"].as_str().unwrap_or_default()
+            )
+        }
+        None => format!(
+            "The host stopped while it ran {}{place}: {}. Whether it took effect is unknown, and \
+             the host does not run it again by itself. Did it?",
+            run_ref(id),
+            clip(&argv.join(" "), 300)
+        ),
+    };
     let option = |key: &str, label: &str, detail: &str| AskOption {
         key: key.into(),
         label: label.into(),

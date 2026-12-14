@@ -359,7 +359,8 @@ pub enum HostPurpose {
     /// Syncing the bots repo stopped at a commit it cannot put on the remote's; option B drops
     /// the clone's own commits, any other syncs again. The sync reads the answer itself.
     SyncStopped,
-    /// A run started and the host stopped before its result; any answer wakes the bot with it.
+    /// A run's outcome is unknown; any answer wakes the bot with it, and A, *it did*, counts a
+    /// `mail.send`'s draft as sent.
     UnknownOutcome,
     /// The plan stops an urgent wake: A runs it on the bot's fallback, B lets it wait, C drops
     /// it.
@@ -870,7 +871,12 @@ fn follow_answer(
             true
         }
         Some(HostPurpose::SyncStopped | HostPurpose::SignedOut) => return Ok(()),
-        Some(HostPurpose::UnknownOutcome) => true,
+        Some(HostPurpose::UnknownOutcome) => {
+            if answer["option"] == "A" {
+                crate::sending::went_out(conn, id, now)?;
+            }
+            true
+        }
         Some(HostPurpose::PlanWait { wake }) => {
             return crate::governor::answered(conn, wake, &answer, now);
         }

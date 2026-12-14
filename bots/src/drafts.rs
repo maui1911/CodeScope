@@ -580,7 +580,7 @@ pub(crate) mod tests {
     pub(crate) fn case_with(conn: &Connection, mails: &[(&str, Value)]) {
         conn.execute(
             "INSERT INTO cases (id, bot, kind, title, status, priority, opened_at, updated_at)
-             VALUES (1, 'sentinel', 'event', 'a mail', 'open', 'normal', 0, 0)",
+             VALUES (1, 'sentinel', 'support', 'a mail', 'open', 'normal', 0, 0)",
             [],
         )
         .unwrap();
