@@ -40,6 +40,24 @@ pub fn enqueue(
     queue(conn, case, bot, priority, now).map(Some)
 }
 
+/// Puts `event` on `case` for the next wake of `bot` to read, and queues none: a watch with
+/// `"wake": false`.
+pub fn attach_quietly(
+    conn: &Connection,
+    case: i64,
+    bot: &str,
+    event: i64,
+    watch: &str,
+    priority: Priority,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO case_events (case_id, bot, event_id, priority, watch, quiet)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+        params![case, bot, event, priority.as_str(), watch],
+    )?;
+    Ok(())
+}
+
 /// The case events a tidy-up's wake takes, and an ordinary wake leaves: the host's `tidy` events.
 const TIDY_EVENT: &str =
     "event_id IN (SELECT id FROM events WHERE connector = 'host' AND kind = 'tidy')";
@@ -284,8 +302,10 @@ fn is_held(conn: &Connection, wake: &Queued) -> Result<bool> {
     }
     let passes = store::optional_i64(
         conn,
+        // A quiet event passes no ask: it wakes no one, so it lets no waiting wake start.
         "SELECT 1 FROM case_events ce JOIN events e ON e.id = ce.event_id
          WHERE ce.case_id = ?1 AND ce.bot = ?2 AND (ce.wake_id IS NULL OR ce.wake_id = ?3)
+           AND ce.quiet = 0
            AND (e.origin = 'owner' OR e.connector = 'host' OR ce.priority = 'urgent')
          LIMIT 1",
         params![wake.case, wake.bot, wake.id],
@@ -491,7 +511,8 @@ pub(crate) fn queue_left_over(conn: &Connection, case: i64, bot: &str, now: Mill
     let waiting: Vec<String> = {
         let mut stmt = conn.prepare(&format!(
             "SELECT priority FROM case_events
-             WHERE case_id = ?1 AND bot = ?2 AND wake_id IS NULL AND NOT {TIDY_EVENT}"
+             WHERE case_id = ?1 AND bot = ?2 AND wake_id IS NULL AND quiet = 0
+               AND NOT {TIDY_EVENT}"
         ))?;
         let rows = stmt.query_map(params![case, bot], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?

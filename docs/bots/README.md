@@ -541,7 +541,11 @@ the clone's own config names for it (`origin` by default), so
    one if there is one (*follows case 41*). A watch with `"case":
    "attach"` only joins an open case and never reopens one, so a
    `monitor.up` after you resolved the case stays quiet; without an open
-   case its event is dropped, in the log. A message from you goes to
+   case its event is dropped, in the log. An attach watch with
+   `"wake": false` puts its event on the open case and wakes no one; the
+   case's next wake, for whatever reason, reads it, and an answered ask
+   queues none for it. That is for what needs no answer from the bot,
+   such as a colleague's note on a ticket. A message from you goes to
    the bot it names; without one, to whichever bot holds the case of
    its subject, so writing on a case reaches that case's bot; and only
    then through the watches and to `default_bot`. With no open or
@@ -1250,8 +1254,9 @@ crates it brings in are in ADR-0040.
    fake API until it runs against an instance with the module.
 6. The board: `board.file` on GitHub and on Gitea into *Todo* in a
    private repository (6a), and the issue's events on its case (6b).
-7. Concierge: its folder, soul, skills and watches; the *launderer* and
-   *echo* stubs.
+7. Concierge: its folder, soul, skills and watches; a watch that
+   attaches without a wake (`"wake": false`); the *launderer* and *echo*
+   stubs.
 8. CodeScope: a draft in its ask, edited there and approved; the guide.
 9. The *Done when* run, as Phase 1's.
 

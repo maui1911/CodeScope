@@ -253,6 +253,27 @@ in check mode, and the ask shows what it would change. It refuses a playbook wit
 sets `check_mode` to anything but true. When you approve, it runs the check again and runs
 the playbook only when the check shows the same at the same commit.
 
+## 9. Add the front desk
+
+Optional. Concierge, in `bots/concierge`, answers customers: it reads each mail or ticket,
+drafts the reply, and files the bugs it finds on your board. Its watches name three
+connectors the example leaves out, so it sleeps until you add them to `connectors.json` as
+[connectors.md](connectors.md) shows: `support`, a mailbox ([§7](connectors.md#7-mail));
+`freescout`, if your support runs there ([§8.1](connectors.md#81-freescout)); and `board`
+([§13](connectors.md#13-the-board)). Leave out the ones you don't use, and their watches with
+them. Put each connector's secrets in the store, as in step 3.
+
+Concierge starts with no actions, like Sentinel: it puts each draft in its reply to you. Give
+it hands one at a time in `bots/concierge/bot.json`:
+
+- `mail.draft` and `ticket.note` save the draft where you read it, and run by themselves.
+- `board.file` files a bug in *Todo* on the board, by itself.
+- `mail.send` and `ticket.reply` always ask: you approve the exact message.
+
+Name your own accounts in `owner.json` (`"email"`, `"freescout"`, `"git"`), so what you write
+counts as yours and the rest as a customer's. Then tell it, in `SOUL.md` and its memory, how
+you sign and which product is whose.
+
 ## Check it works
 
 Stop a container a monitor watches (`docker stop api` on `web-1`). Within a few minutes
@@ -273,5 +294,8 @@ If nothing comes:
 - Scheduled watches (`schedule`, such as a nightly look) are read but not run yet, so the
   example has none.
 - The example's Sentinel has no actions; step 8 gives a bot one.
+- Concierge reads what its case holds: the thread or conversation, and an earlier case this
+  one follows. It cannot search a customer's older cases yet; the `history` tool has no
+  phase.
 - CodeScope shows a proposal's ask but cannot approve it yet: its answer does not send the
   hash the host asks for. Until it does, an action runs only where its policy is `auto`.

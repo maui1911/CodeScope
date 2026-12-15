@@ -171,7 +171,9 @@ What happens to the issue comes back to the case that filed it, read every five 
 the issue is closed: each comment, a pull request that names it and its merge, and the close. Your
 own comments count as yours when the bots repo's `owner.json` names your account, such as
 `"git": ["github:ann"]`; anyone else's count as outside text. A bot that should hear the others has
-a watch on the board, so it can tell the customer when the fix is in.
+a watch on the board, so it can tell the customer when the fix is in. Concierge's wakes it when the
+issue closes; comments and pull requests only land on the case (`"wake": false`), for its next wake
+to read, and cost nothing until then.
 
 The host files at most once per run: when it stopped while filing, it finds the issue it filed
 before it files one, and leaves it where it is on the board. When it cannot tell whether an issue

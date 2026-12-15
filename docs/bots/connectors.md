@@ -529,8 +529,10 @@ connector Phase 2 builds.
 - **Watches:** a bot opens a case on `ticket.created` and
   `ticket.customer_reply`. `ticket.agent_reply`, `ticket.note_added` and
   `ticket.status_changed` reach a case only through a watch that names
-  them, with `"case": "attach"`, which also wakes the bot; without one
-  they land on the host case.
+  them, with `"case": "attach"`; without one they land on the host case.
+  Such a watch with `"wake": false` puts them on the open case for the
+  next wake to read, and wakes no one: a colleague's note needs no
+  answer from the bot ([README §5.1](README.md#51-from-event-to-case)).
 - **Delivery:** push. When the host starts and every five minutes it
   asks `GET api/conversations?updatedSince=<from>&sortField=updatedAt&sortOrder=asc&embed=threads`,
   50 a page. Its first round only marks where it starts, so the past is
@@ -840,6 +842,8 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
   watch on the connector, such as
   `{ "on": { "connector": "board" }, "case": "attach" }`, which joins
   the case while it is open; without one they land on the host's case.
+  Concierge's watches wake it for `issue.closed` and take the rest with
+  `"wake": false`.
   A read that fails is the connector's health, as a reconcile's is.
 
 ## 14. Writing a connector
