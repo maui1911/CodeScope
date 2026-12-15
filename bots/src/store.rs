@@ -386,6 +386,17 @@ ALTER TABLE devices ADD COLUMN passkey_key BLOB;
 ALTER TABLE devices ADD COLUMN passkey_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE devices ADD COLUMN open_until INTEGER;
 "#,
+    // Which asks a channel of the owner's reach was told of, and which of those are over there.
+    r#"
+CREATE TABLE notices (
+    ask_id  INTEGER NOT NULL REFERENCES asks (id),
+    channel TEXT NOT NULL,
+    told_at INTEGER NOT NULL,
+    over_at INTEGER,
+    PRIMARY KEY (ask_id, channel)
+) WITHOUT ROWID;
+CREATE INDEX notices_not_over ON notices (channel) WHERE over_at IS NULL;
+"#,
 ];
 
 /// The host's open database.

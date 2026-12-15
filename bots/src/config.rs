@@ -184,7 +184,7 @@ pub struct Reach {
     pub quiet: Option<Quiet>,
 }
 
-/// Quiet hours, in the host's local time.
+/// Quiet hours.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quiet {
@@ -192,9 +192,12 @@ pub struct Quiet {
     pub from: String,
     /// `HH:MM`; before `from` means the next day.
     pub to: String,
-    /// The priority that still gets through.
+    /// The priority that still gets through, with any more urgent one.
     #[serde(default)]
     pub except: Option<Priority>,
+    /// The IANA time zone they are in, `Europe/Amsterdam`; the machine's own without it.
+    #[serde(default)]
+    pub tz: Option<String>,
 }
 
 /// `bot.json`: what one bot is and may do.
@@ -718,6 +721,9 @@ fn check_owner(owner: &OwnerConfig) -> Result<()> {
             if parse_clock(time).is_none() {
                 bail!("owner.json: quiet hours take HH:MM, not {time:?}");
             }
+        }
+        if let Some(name) = &quiet.tz {
+            crate::reach::zone(name).context("owner.json: reach.quiet.tz")?;
         }
     }
     Ok(())

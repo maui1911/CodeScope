@@ -47,6 +47,7 @@ pub mod paths;
 pub mod phone;
 pub mod policy;
 pub mod proposals;
+pub mod reach;
 pub mod reads;
 pub mod remote;
 pub mod router;
