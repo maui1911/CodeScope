@@ -256,7 +256,7 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
     let path = format!("{base}/comments?since={}", rfc3339(since));
     let (comments, more) = pages(api, &path).await?;
     let (timeline, _) = pages(api, &format!("{base}/timeline?")).await?;
-    let edited = edited_by_others(api, &comments).await?;
+    let edited = edited_by_others(api, at, &comments).await?;
     let subject = at.subject(number);
     let named = format!("{}#{number}", at.key());
     let mut events = Vec::new();
@@ -365,29 +365,35 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
 }
 
 /// The ids of the `comments` whose text someone other than their author may have edited, as
-/// anyone with write access can. GitHub names the editors. Gitea has only the time of the last
-/// change, so there every edited comment is one.
-async fn edited_by_others(api: &Api, comments: &[Value]) -> Result<BTreeSet<u64>> {
-    let time = |comment: &Value, field: &str| comment[field].as_str().and_then(parse_rfc3339);
-    let changed: Vec<&Value> = comments
-        .iter()
-        .filter(|c| {
+/// anyone with write access can. GitHub names the editors, and is asked of every comment but the
+/// host's own: an edit within the second a comment was written leaves its times equal. Gitea has
+/// only those times, so there every comment that changed later is one.
+async fn edited_by_others(
+    api: &Api,
+    at: &Place<'_>,
+    comments: &[Value],
+) -> Result<BTreeSet<u64>> {
+    if api.kind == GitKind::Gitea {
+        let time = |comment: &Value, field: &str| comment[field].as_str().and_then(parse_rfc3339);
+        let changed = comments.iter().filter(|c| {
             let created = time(c, "created_at");
             created.is_none() || created != time(c, "updated_at")
-        })
-        .collect();
-    if api.kind == GitKind::Gitea {
-        return Ok(changed.iter().filter_map(|c| c["id"].as_u64()).collect());
+        });
+        return Ok(changed.filter_map(|c| c["id"].as_u64()).collect());
     }
+    let own = |c: &Value| {
+        c["user"]["login"].as_str().is_some_and(|login| login.eq_ignore_ascii_case(at.login))
+    };
+    let others: Vec<&Value> = comments.iter().filter(|c| !own(c)).collect();
     let mut edited = BTreeSet::new();
-    for changed in changed.chunks(100) {
+    for asked in others.chunks(100) {
         let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment {
             id lastEditedAt
             userContentEdits(first: 100) { totalCount nodes { editor { login } } } } } }";
-        let ids: Vec<&Value> = changed.iter().map(|c| &c["node_id"]).collect();
+        let ids: Vec<&Value> = asked.iter().map(|c| &c["node_id"]).collect();
         let said = api.graphql(query, json!({ "ids": ids })).await?;
         let nodes = said["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
-        for comment in changed {
+        for comment in asked {
             let node = nodes.iter().find(|n| n["id"].is_string() && n["id"] == comment["node_id"]);
             let author = comment["user"]["login"].as_str().unwrap_or_default();
             if !node.is_some_and(|node| is_authors_own(node, author)) {
@@ -399,9 +405,9 @@ async fn edited_by_others(api: &Api, comments: &[Value]) -> Result<BTreeSet<u64>
 }
 
 /// Whether GitHub's `comment` was never edited, or by `author` alone. An edit it does not show,
-/// or whose editor is gone, is someone else's.
+/// or whose editor is gone, is someone else's, and an answer without the fields proves nothing.
 fn is_authors_own(comment: &Value, author: &str) -> bool {
-    if comment["lastEditedAt"].is_null() {
+    if comment.get("lastEditedAt") == Some(&Value::Null) {
         return true;
     }
     let edits = &comment["userContentEdits"];

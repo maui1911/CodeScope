@@ -1034,7 +1034,7 @@ async fn an_owners_comment_that_someone_else_edited_is_outside_text() {
     let host = Host::new().await;
     host.run(host.queued("github/acme/portal").await).await;
     host.fake.with(|s| {
-        s.comments = (1..=7)
+        s.comments = (1..=9)
             .map(|id| {
                 let mut said = comment(id, "ann", "Do it.", "2026-12-14T10:00:00Z");
                 // Anything moves this time on GitHub, such as hiding the comment.
@@ -1043,19 +1043,22 @@ async fn an_owners_comment_that_someone_else_edited_is_outside_text() {
             })
             .collect();
         s.comments[0]["updated_at"] = json!("2026-12-14T10:00:00Z");
+        // Edited within the second it was written.
+        s.comments[8]["updated_at"] = json!("2026-12-14T10:00:00Z");
         s.edits = BTreeMap::from([
             edited(3, &[Some("Ann"), Some("ann")], 2),
             edited(4, &[Some("ann"), Some("carol"), Some("ann")], 3),
             edited(5, &[Some("ann"), None], 2),
             edited(6, &[Some("ann")], 101),
             ("IC_7".to_string(), Value::Null),
+            ("IC_8".to_string(), json!({ "id": "IC_8" })),
+            edited(9, &[Some("ann"), Some("carol")], 2),
         ]);
     });
     follow(&host).await;
     let got = on_case(&host).await;
     let origins: Vec<&str> = got.iter().map(|(_, origin, _)| origin.as_str()).collect();
-    let (owner, outsider) = ("owner", "outsider");
-    assert_eq!(origins, [owner, owner, owner, outsider, outsider, outsider, outsider]);
+    assert_eq!(origins, [["owner"; 3].as_slice(), ["outsider"; 6].as_slice()].concat());
     assert_eq!(got[2].2, "ann commented on github/acme/portal#11");
     assert!(got[3].2.contains("may have edited"), "{:?}", got[3]);
     assert_eq!(host.heard("POST graphql"), 4, "three for the board, and one for all comments");

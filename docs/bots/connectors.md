@@ -849,7 +849,8 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     when GitHub names nobody else among its editors. Otherwise it is
     outside text, the owner's too. Gitea tells that a comment changed
     and not who changed it, so there every edited comment is outside
-    text (#676). The host reads a comment once: an edit after that
+    text (#676), save one edited within the second it was written,
+    which Gitea's times do not show. The host reads a comment once: an edit after that
     reaches no case.
   - `issue.pull_request`: a pull request that names the issue (GitHub's
     `cross-referenced` timeline event, Gitea's `pull_ref`), once per
