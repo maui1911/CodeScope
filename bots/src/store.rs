@@ -609,7 +609,7 @@ mod tests {
                 "INSERT INTO filed (case_id, run_id, connector, repo, number, issue_id, url, title,
                                     filed_at, polled_at, comments_since, closed_at)
                  VALUES (1, 1, 'board', 'github/acme/portal', 11, 'a', 'u', 't', 5, 7, 's', NULL),
-                        (1, 2, 'board', 'github/acme/portal', 12, 'b', 'u', 't', 6000, 8, NULL, 9);",
+                        (1, 2, 'board', 'github/acme/portal', 12, 'b', 'u', 't', 6000, 8, NULL, 9)",
             )
             .unwrap();
         }

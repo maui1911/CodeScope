@@ -850,9 +850,9 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     pull request, as the account that named the issue;
     `issue.pull_request_merged` when it is merged, as the account that
     merged it (from the pull request's own page; outside when that
-    page does not say). The event holds the pull request's title only
-    when that account wrote it: under the owner's name, an outsider's
-    title would read as the owner's words.
+    page does not say). Neither holds the pull request's title: anyone
+    who can write in the repository can change it, and under the owner's
+    name it would read as the owner's words.
   - `issue.closed`, with GitHub's reason (*completed*, *not planned*).
     The host follows the issue no further: a reopened issue is not
     read, until a case follows it again.
