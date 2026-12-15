@@ -2202,3 +2202,61 @@ the board's *Todo*, and the issue onto the board.
   against the fake until it files with a real account.
 * CodeScope and its agents still reach the board through `gh` and `gt`;
   this concerns the bot host alone.
+
+## ADR-0042 — The phone gets a page the bot host serves, not a messenger
+
+**Date:** 2026-12-15
+**Status:** Accepted
+
+Phase 3 of the bots (ADR-0039) brings asks to the owner's phone. The plan
+had Telegram first, as it has buttons and needs no public address. Built
+on it, every customer mail and draft an ask shows would pass through
+Telegram, whose bot chats are not end-to-end encrypted, and a proposal
+over 4096 characters could not be approved there. The owner has an
+Android phone, and Tailscale that is often off to save its battery.
+
+**Decision:** the bot host serves a small web page for the phone, which
+goes on the home screen and gets notifications. The design is in
+[docs/bots/phone.md](bots/phone.md).
+
+* **An address of its own**, on loopback behind a TLS proxy, with a fixed
+  list of the API's routes.
+* **The phone does what CodeScope does**, but for pairing a device and
+  the terminal. The owner wants as much as possible there, and the
+  private network and the fingerprint carry that.
+* **A phone is a paired device** with a session of its own. Opening the
+  page takes a passkey, so the fingerprint or the screen lock, and holds
+  for 30 minutes. An approval, `irreversible` too, and a change to memory
+  or files take it again, over a challenge tied to that exact request.
+* **Web push** for notifications, encrypted to the phone. It arrives with
+  Tailscale off; opening the page then needs it on.
+* **Public through Tailscale Funnel is a switch that is off.** It is the
+  last part, and has a security review of its own before it is merged.
+  While it is on, `irreversible`, memory and files stay at the desk.
+* **Plain HTML, CSS and JavaScript in the host's binary**: no framework,
+  no build step. CodeScope itself stays GPUI; this page is the host's,
+  for a device CodeScope does not run on.
+* **Crates:** `webauthn-rs` (MPL-2.0) checks passkeys and
+  `web-push-native` (MIT or Apache-2.0) encrypts a push. Neither brings
+  in OpenSSL. `web-push`, the better-known one, needs it to build. The
+  part that adds a crate looks at its whole tree first.
+
+**Alternatives:**
+
+* **Telegram first**: works anywhere with nothing to install or open, at
+  the price above. It stays in the catalog as a later channel. Not
+  chosen as the first.
+* **An Android app**: a second codebase and a store or sideloading, for
+  little a page cannot do here. Not chosen.
+* **A relay of our own in the cloud**: one more server to run and to
+  trust. Not chosen.
+
+**Consequences:**
+
+* The host serves a user interface, and has to defend it as one: cookies,
+  origins, a content policy, text from strangers on screen.
+* With Funnel on, that code faces the internet with nothing in front.
+* Phase 3 no longer starts with the external connector protocol. That,
+  Telegram, Matrix, Signal and WhatsApp come when someone wants them.
+* Nothing is sent to Apple's or a store's review, and an update of the
+  host updates the page.

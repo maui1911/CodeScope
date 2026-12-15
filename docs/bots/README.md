@@ -21,6 +21,7 @@ bot.
 | [security.md](security.md) | the threat model and the rules the host enforces |
 | [connectors.md](connectors.md) | the connector protocol, and every connector in the first catalog |
 | [host-api.md](host-api.md) | the API between CodeScope and the bot host, and the host's data model |
+| [phone.md](phone.md) | the page the host serves to your phone: asks, cases, chat, notifications |
 | [agent-backends.md](agent-backends.md) | how the host runs Claude Code and Codex on a subscription |
 | [install-a-host.md](install-a-host.md) | running a host on Linux with Sentinel, from the example bots repo |
 | [`../design/html/CodeScope - Bots.html`](../design/html/CodeScope%20-%20Bots.html) | mockup: one bot, one outage, one decision |
@@ -1294,19 +1295,29 @@ crates it brings in are in ADR-0040.
 
 ### Phase 3 — Pocket
 
-- The external connector protocol, its conformance kit and an SDK page:
-  the phone channels after Telegram are external connectors.
+- The phone page ([phone.md](phone.md), ADR-0042): the cockpit on your
+  phone, served by the host itself, opened with your fingerprint, which
+  every approval asks for again.
+- Reach: escalation and quiet hours, with web push to that page.
+
+Done when: an urgent ask unanswered at the desk reaches your phone, and
+an approval there runs exactly as one in CodeScope.
+
+It is built in eight parts, listed in [phone.md §8](phone.md#8-the-parts).
+The last one, reaching the page without a VPN, is off by default and gets
+a security review of its own.
+
+### Later channels, when someone wants one
+
 - Telegram channel: chat with a bot — by name, by replying in a case's
-  thread, or your `default_bot` — asks as inline buttons,
-  escalation and quiet hours. It needs no public endpoint.
+  thread, or your `default_bot` — and asks as inline buttons. It needs no
+  public endpoint and no VPN, and what it shows passes through Telegram.
+- The external connector protocol, its conformance kit and an SDK page:
+  the channels after Telegram are external connectors.
 - Matrix, for an owner who runs a homeserver; Signal through
   `signal-cli`, with the caveats in [connectors.md
   §11](connectors.md#11-signal); WhatsApp last, and only with a business
   number ([§12](connectors.md#12-whatsapp)).
-
-Done when: an urgent ask unanswered at the desk reaches your phone, and
-an answer there acts exactly as one in CodeScope, within that channel's
-trust.
 
 ### Phase 4 — Crew
 

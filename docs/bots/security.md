@@ -157,14 +157,16 @@ what an answer on it is worth:
 | Channel | Identity from | May approve |
 |---|---|---|
 | CodeScope | a paired device token with the *approve* scope | everything; `irreversible` with the device's PIN |
+| The phone page | a paired phone's session, and a passkey on each approval ([phone.md §4](phone.md#4-the-fingerprint)) | everything; up to `outward` while the page is public |
 | Signal | the sender's number, end-to-end encrypted | up to `outward` |
 | Telegram | the user ID Telegram reports | up to `outward` |
 | Matrix | the sender's user ID on the owner's own homeserver | up to `outward` |
 | WhatsApp | the sender's number via the Cloud API | up to `change` |
 | Mail | the From address, with DMARC or aligned DKIM in your own server's `Authentication-Results` | nothing; answers to asks without a proposal only |
 
-So a customer reply can be approved from your phone, and deleting
-anything takes the desk.
+So a customer reply can be approved from any of your channels but
+WhatsApp and mail, and deleting anything takes CodeScope or the phone
+page.
 
 - **Trust is the host's.** The table is built into the host per kind of
   connector. `connectors.json` can lower it; a connector cannot raise
@@ -178,10 +180,11 @@ anything takes the desk.
   there are no buttons (Signal, Matrix), an approval must be a reply to
   the message that showed the proposal; a bare letter answers only when
   exactly one ask is open on that channel and it carries no proposal.
-- **The most dangerous effect needs the desk and a PIN.** `irreversible`
-  is approved only from a CodeScope device paired with the *approve*
-  scope, with the PIN set at pairing, so a stolen device token alone
-  cannot approve it.
+- **The most dangerous effect needs more than a token.** `irreversible`
+  is approved from a CodeScope device paired with the *approve* scope,
+  with the PIN set at pairing, or on the phone page with its passkey,
+  after the fingerprint or the screen lock. A stolen token or session
+  alone cannot approve it.
 
 `owner.json` can lower a channel's trust, never raise it above this
 table.
