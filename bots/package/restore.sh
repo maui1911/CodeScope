@@ -76,7 +76,7 @@ done
 mv -f -- "$BIN.new" "$BIN"
 trap - EXIT
 
-systemctl reset-failed codescope-bots || true
+systemctl reset-failed codescope-bots 2>/dev/null || true
 systemctl start codescope-bots
 sleep 3
 if ! systemctl is-active --quiet codescope-bots; then
