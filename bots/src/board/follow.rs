@@ -297,7 +297,8 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
         } else {
             None
         };
-        let title = pull["title"].as_str().unwrap_or_default();
+        let title = line(pull["title"].as_str().unwrap_or_default());
+        let author = pull["user"]["login"].as_str().unwrap_or_default();
         let data = json!({ "issue": named, "pull": pull_named, "url": url, "merged": merged });
         let event = |id: String, kind: &str, said: String, by: Option<&str>| Event {
             id,
@@ -308,7 +309,12 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             to: None,
             occurred_at: at_time.clone(),
             title: line(&said),
-            body: line(title),
+            // The title is its author's: under another's name, such as the owner's who merged
+            // it, an outsider's words would read as theirs.
+            body: match by {
+                Some(by) if by.eq_ignore_ascii_case(author) => title.clone(),
+                _ => String::new(),
+            },
             data: data.clone(),
         };
         let said = format!("Pull request {pull_named} names {named}");

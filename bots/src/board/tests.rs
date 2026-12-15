@@ -1340,6 +1340,36 @@ async fn a_merge_is_whoever_merged_and_a_reference_whoever_made_it() {
     assert_eq!(origins, ["outsider", "outsider"], "ann wrote it; carol named the issue and merged");
 }
 
+/// The body of an owner's event reads as the owner's own words.
+#[tokio::test]
+async fn a_pull_requests_title_stands_only_under_its_authors_name() {
+    for (author, bodies) in [("carol", ["", ""]), ("ann", ["Fix", "Fix"])] {
+        let host = Host::new().await;
+        host.run(host.queued("github/acme/portal").await).await;
+        host.fake.with(|s| {
+            let pull = json!({ "number": 12, "title": "Fix", "user": { "login": author },
+                               "html_url": "https://github.com/acme/portal/pull/12",
+                               "pull_request": { "merged_at": "2026-12-14T11:00:00Z" } });
+            s.timeline = vec![json!({ "event": "cross-referenced", "source": { "issue": pull },
+                                      "created_at": "2026-12-14T10:30:00Z",
+                                      "actor": { "login": "Ann" } })];
+            s.merged_by = Some("Ann".into());
+        });
+        follow(&host).await;
+        let got: Vec<String> = host
+            .state
+            .db
+            .read(|conn| {
+                let mut rows = conn.prepare("SELECT body FROM events ORDER BY id")?;
+                let rows = rows.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, bodies, "written by {author}, named and merged by the owner");
+    }
+}
+
 #[tokio::test]
 async fn gitea_times_with_an_offset_move_the_comment_cursor_by_the_clock() {
     let host = Host::new().await;
