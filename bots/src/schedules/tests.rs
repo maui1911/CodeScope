@@ -258,7 +258,10 @@ async fn a_tcp_precheck_says_whether_the_port_takes_a_connection() {
     let tcp = |address: &str| Precheck::Tcp { address: address.into(), expect: Expect::Fail };
     let probe = probe(&tcp(&open), &client(), &host.git, None).await;
     assert!(matches!(&probe, Probe::Ok(said) if said.contains("accepts")), "{probe:?}");
-    drop(listener);
-    let closed = super::probe(&tcp(&open), &client(), &host.git, None).await;
+    // Bound and not listening: it refuses, and no test next to this one gets the port.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let shut = held.local_addr().unwrap().to_string();
+    let closed = super::probe(&tcp(&shut), &client(), &host.git, None).await;
     assert!(matches!(closed, Probe::Fail(_)), "{closed:?}");
 }
