@@ -597,7 +597,10 @@ impl AppShell {
                 // A row sizes a bubble to its text on one line, so one that wraps gets a width
                 // of its own; else its lines spill under its border. That width is a basis the
                 // row shrinks, as the text's height is taken before a cap on it (#658).
-                let wraps = text.chars().count() > 60 || text.contains('\n');
+                // A character from Hangul on up counts as two: most there are full width.
+                let columns: usize =
+                    text.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum();
+                let wraps = columns > 60 || text.contains('\n');
                 let bubble = div()
                     .flex()
                     .flex_col()
