@@ -122,7 +122,7 @@ impl AppState {
 
     /// Serves `repo` from now on, in place of the one accepted before.
     pub fn accept(&self, repo: Repo) {
-        self.0.connectors.keep(&repo.connectors);
+        self.0.connectors.keep(&self.repo().connectors, &repo.connectors);
         *self.0.repo.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(repo);
     }
 

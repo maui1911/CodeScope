@@ -315,6 +315,59 @@ async fn the_reconcile_reports_a_monitor_down_the_hook_never_told() {
 }
 
 #[tokio::test]
+async fn a_monitor_the_connector_does_not_pick_is_never_news() {
+    let host = Host::new().await;
+    let picks = |monitors: &'static str| {
+        let repo = host.hooks.state.repo();
+        let mut repo = Repo::clone(&repo);
+        let Some(Connector::Kuma(kuma)) = repo.connectors.get_mut("kuma") else { panic!() };
+        kuma.monitors = serde_json::from_str(monitors).unwrap();
+        host.hooks.state.accept(repo);
+    };
+    picks(r#"["web-1 https"]"#);
+    host.reconcile().await;
+    let events = "SELECT kind || ' ' || subject FROM events ORDER BY id";
+    assert!(host.rows(events).await.is_empty(), "13 is down, and not picked");
+    assert!(host.hooks.state.connectors.of("kuma").problems.is_empty());
+    assert_eq!(host.post(BEAT_DOWN).await.0, 200);
+    assert_eq!(host.rows(events).await, ["monitor.down kuma:monitor/12"]);
+
+    picks("[13]");
+    let later = BEAT_DOWN.replace("10:00:00.123", "11:00:00.123");
+    let (status, answer) = host.post(&later).await;
+    assert_eq!(status, 202, "{answer}");
+    assert_eq!(json(&answer), serde_json::json!({ "stored": false, "followed": false }));
+    let cert = serde_json::json!({ "heartbeat": null, "monitor": null, "msg": CERT }).to_string();
+    assert_eq!(host.post(&cert).await.0, 202, "its certificate is no news either");
+    let ignored = host.rows("SELECT data FROM log WHERE type = 'hook.ignored'").await;
+    let kinds: Vec<Value> = ignored.iter().map(|data| json(data)["event"].clone()).collect();
+    assert_eq!(kinds, ["monitor.down", "monitor.cert_expiring"]);
+    let test = r#"{ "heartbeat": null, "monitor": null, "msg": "Sentinel Testing" }"#;
+    assert_eq!(host.post(test).await.0, 200, "a message about no monitor is kept");
+    host.reconcile().await;
+    let subjects = host.rows("SELECT subject FROM events ORDER BY id").await;
+    assert_eq!(subjects, ["kuma:monitor/12", "kuma:message", "kuma:monitor/13"]);
+
+    picks(r#"[13, "wbe-1 https"]"#);
+    host.reconcile().await;
+    host.reconcile().await;
+    let problems = host.hooks.state.connectors.of("kuma").problems;
+    let why = &problems[&Part::Monitors];
+    assert!(why.contains("no active monitor \"wbe-1 https\","), "{why}");
+    let failing = host.rows("SELECT data FROM log WHERE type = 'connector.failing'").await;
+    assert_eq!(failing.len(), 1, "said once: {failing:?}");
+    picks("[13, 12]");
+    assert!(host.hooks.state.connectors.of("kuma").problems.is_empty(), "of another choice");
+
+    host.kuma.answer(200, &METRICS.replace("\"5432\"} 0", "\"5432\"} 1"));
+    let before = host.kuma();
+    picks("[12]");
+    reconcile(&host.hooks.state, &host.hooks.secrets, "kuma", &before).await;
+    let last = host.rows("SELECT kind FROM events WHERE subject = 'kuma:monitor/13'").await;
+    assert_eq!(last, ["monitor.down"], "a round begun before the choice keeps to it");
+}
+
+#[tokio::test]
 async fn a_hook_heard_while_the_metrics_were_read_wins_over_them() {
     let host = Host::new().await;
     let (heard, newest) = host.hooks.state.db.read(|conn| heard(conn, "kuma")).await.unwrap();

@@ -482,7 +482,9 @@ fn a_message_from_the_owner_to_a_bot_opens_a_chat_and_never_waits() {
     let delivery = single(&routed);
     let case = host.case(delivery.case.unwrap());
     assert_eq!(case.kind, CaseKind::Chat);
-    assert_eq!(case.priority, Priority::Urgent);
+    assert_eq!(case.priority, Priority::Normal, "a question is no alarm");
+    let first = host.start_next(1_000).unwrap();
+    assert_eq!(first.priority, Priority::Urgent, "and is answered first");
     assert_eq!(case.title, "How is web-2?");
     assert!(!case.tainted);
     let on_case = host.route(
@@ -497,6 +499,23 @@ fn a_message_from_the_owner_to_a_bot_opens_a_chat_and_never_waits() {
     );
     assert_eq!(single(&on_case).how, How::Joined);
     assert_eq!(single(&on_case).case, Some(case.id));
+}
+
+#[test]
+fn a_message_from_the_owner_leaves_the_priority_of_the_case_it_joins() {
+    let mut host = Host::with_concierge();
+    let opened = host.route(&ticket("t0", 7, "a@example.com"), None, 1_000);
+    let case = single(&opened).case.unwrap();
+    assert_eq!(host.case(case).priority, Priority::Normal);
+    let say = owner_message("m1", Some("concierge"), &codescope_subject(case), "Any news?");
+    for kept in [Priority::Normal, Priority::Background] {
+        let set = "UPDATE cases SET priority = ?1 WHERE id = ?2";
+        host.store.conn().execute(set, rusqlite::params![kept.as_str(), case]).unwrap();
+        let say = Event { id: format!("m-{}", kept.as_str()), ..say.clone() };
+        host.route(&say, Some("codescope"), 1_001);
+        assert_eq!(host.case(case).priority, kept);
+    }
+    assert_eq!(host.start_next(1_002).unwrap().priority, Priority::Urgent);
 }
 
 #[test]

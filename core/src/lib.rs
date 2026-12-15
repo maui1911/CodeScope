@@ -27,6 +27,7 @@ pub mod diff;
 pub mod free_space;
 pub mod git;
 pub mod layout;
+pub mod markdown;
 pub mod memory_watchdog;
 pub mod overview;
 pub mod path_canon;

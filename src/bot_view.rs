@@ -7,6 +7,7 @@ use codescope_bots_proto::api::{BotView, CaseDetail, CaseView};
 use codescope_bots_proto::{CaseKind, CaseStatus, Priority};
 use codescope_core::Theme;
 use codescope_core::bot_hosts::CaseMove;
+use codescope_core::markdown::{self, Block};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -600,7 +601,10 @@ impl AppShell {
                 // A character from Hangul on up counts as two: most there are full width.
                 let columns: usize =
                     text.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum();
-                let wraps = columns > 60 || text.contains('\n');
+                // A bot writes Markdown; what you typed shows as you typed it.
+                let blocks = if mine { Vec::new() } else { markdown::blocks(text) };
+                let plain = blocks.iter().all(|block| matches!(block, Block::Paragraph(_)));
+                let wraps = columns > 60 || text.contains('\n') || !plain;
                 let bubble = div()
                     .flex()
                     .flex_col()
@@ -623,7 +627,17 @@ impl AppShell {
                             .child(SharedString::from(name))
                             .child(when_line(&entry.at, now)),
                     )
-                    .child(div().text_size(px(13.5)).child(SharedString::from(text.clone())));
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .text_size(px(13.5))
+                            .when(mine, |s| s.child(SharedString::from(text.clone())))
+                            .children(
+                                blocks.into_iter().map(|b| crate::bot_message::block(b, theme)),
+                            ),
+                    );
                 let room = div().flex_shrink_0().w(relative(0.25));
                 let row = div().flex().flex_row().items_start();
                 let row = match mine {

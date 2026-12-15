@@ -135,6 +135,47 @@ pub struct Kuma {
     pub token: SecretRef,
     /// The Kuma API key `/metrics` takes as basic auth with an empty user.
     pub metrics_key: SecretRef,
+    /// The monitors the host takes news of; every one when absent.
+    #[serde(default)]
+    pub monitors: Option<Vec<Picked>>,
+}
+
+impl Kuma {
+    /// Whether the host takes news of the monitor `id`, which Kuma names `name`.
+    pub fn follows(&self, id: u64, name: &str) -> bool {
+        self.monitors
+            .as_ref()
+            .is_none_or(|picked| picked.iter().any(|picked| picked.is(id, name)))
+    }
+}
+
+/// One of Kuma's monitors, as `connectors.json` picks it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, expecting = "a monitor is its name in Kuma or its number there")]
+pub enum Picked {
+    /// Its number, the last part of its page's address in Kuma.
+    Id(u64),
+    /// Its name, whole.
+    Name(String),
+}
+
+impl Picked {
+    /// Whether this is the monitor `id`, which Kuma names `name`.
+    pub fn is(&self, id: u64, name: &str) -> bool {
+        match self {
+            Picked::Id(picked) => *picked == id,
+            Picked::Name(picked) => picked == name,
+        }
+    }
+}
+
+impl std::fmt::Display for Picked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Picked::Id(id) => write!(f, "{id}"),
+            Picked::Name(name) => write!(f, "{name:?}"),
+        }
+    }
 }
 
 /// FreeScout's settings: its API, the user the host posts as, and the webhook's secret.
@@ -362,6 +403,8 @@ pub enum Part {
     Hook,
     /// Reading its service's state.
     Reconcile,
+    /// The monitors `connectors.json` picks from a Kuma.
+    Monitors,
     /// Reading a mailbox.
     Intake,
 }
@@ -372,6 +415,7 @@ impl Part {
         match self {
             Part::Hook => "hook",
             Part::Reconcile => "reconcile",
+            Part::Monitors => "monitors",
             Part::Intake => "intake",
         }
     }
@@ -411,9 +455,14 @@ impl Health {
         all.entry(connector.to_string()).or_default().reconciled_at = Some(at);
     }
 
-    /// Forgets what no longer holds for `connectors`: a connector gone, and the reconcile of
-    /// one that no longer reconciles.
-    pub fn keep(&self, connectors: &BTreeMap<String, Connector>) {
+    /// Forgets what no longer holds for `connectors`, which follow `before`: a connector gone,
+    /// the reconcile of one that no longer reconciles, and what was wrong with the monitors a
+    /// Kuma picked before its settings changed.
+    pub fn keep(
+        &self,
+        before: &BTreeMap<String, Connector>,
+        connectors: &BTreeMap<String, Connector>,
+    ) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|name, status| match connectors.get(name) {
             None => false,
@@ -423,6 +472,9 @@ impl Health {
                 if !connector.reconciles() {
                     status.problems.remove(&Part::Reconcile);
                     status.reconciled_at = None;
+                }
+                if before.get(name) != Some(connector) {
+                    status.problems.remove(&Part::Monitors);
                 }
                 if !matches!(connector, Connector::Mail(_)) {
                     status.problems.remove(&Part::Intake);
@@ -476,7 +528,12 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
             bail!("{at}: {:?} is no header name", signature.header);
         }
         match connector {
-            Connector::Kuma(kuma) => check_url(&at, &kuma.url)?,
+            Connector::Kuma(kuma) => {
+                check_url(&at, &kuma.url)?;
+                if kuma.monitors.as_ref().is_some_and(Vec::is_empty) {
+                    bail!("{at}: monitors picks none; leave it out to follow every monitor");
+                }
+            }
             Connector::Webhook(hook) => check_mapping(&at, &hook.map)?,
             Connector::RepoPush(_) => {}
             Connector::Mail(mailbox) => check_mailbox(&at, mailbox)?,
@@ -951,6 +1008,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_kuma_follows_the_monitors_it_picks_by_name_or_number() {
+        let kuma = |monitors: &str| {
+            let text = format!(
+                r#"{{ "kuma": {{ "type": "kuma", "url": "http://kuma.lan",
+                     "token": {{ "secret": "t" }}, "metrics_key": {{ "secret": "m" }}
+                     {monitors} }} }}"#
+            );
+            load_text(&text).map(|connectors| match &connectors["kuma"] {
+                Connector::Kuma(kuma) => kuma.clone(),
+                other => panic!("{other:?}"),
+            })
+        };
+        let every = kuma("").unwrap();
+        assert!(every.follows(1, "web-1 https"));
+        let some = kuma(r#", "monitors": ["web-1 https", 13]"#).unwrap();
+        assert!(some.follows(12, "web-1 https"));
+        assert!(some.follows(13, "renamed since"));
+        assert!(!some.follows(14, "web-1"), "a name is picked whole");
+        assert!(!some.follows(14, "13"), "a number is no name");
+        let error = format!("{:#}", kuma(r#", "monitors": []"#).unwrap_err());
+        assert!(error.contains("picks none"), "{error}");
+        let error = format!("{:#}", kuma(r#", "monitors": [1.5]"#).unwrap_err());
+        assert!(error.contains("its name in Kuma or its number"), "{error}");
+    }
+
+    #[test]
     fn a_webhook_map_takes_pointers_or_fixed_text() {
         let hook = |map: &str| {
             let token = r#"{ "secret": "t" }"#;
@@ -989,7 +1072,7 @@ pub(crate) mod tests {
         assert_eq!(health.of("other"), Status::default());
         health.fail("gone", Part::Hook, "no secret");
         let now = load_text(r#"{ "kuma": { "type": "repo-push", "token": { "secret": "t" } } }"#);
-        health.keep(&now.unwrap());
+        health.keep(&BTreeMap::new(), &now.unwrap());
         assert_eq!(health.of("gone"), Status::default(), "a connector gone is forgotten");
         assert_eq!(health.of("kuma"), Status::default(), "a repo-push does not reconcile");
 
@@ -1001,7 +1084,7 @@ pub(crate) mod tests {
                  "hooked": { "type": "mail", "imap": { "host": "imap.example.com" }, "user": "u",
                              "password": { "secret": "p" }, "authserv_id": "mx.example.com" } }"#,
         );
-        health.keep(&now.unwrap());
+        health.keep(&BTreeMap::new(), &now.unwrap());
         assert_eq!(health.of("inbox"), Status::default(), "a hook has no intake");
         assert_eq!(health.of("hooked"), Status::default(), "a mailbox has no hook");
     }

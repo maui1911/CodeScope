@@ -63,6 +63,8 @@ Then make it yours:
   machine's own addresses on the network Kuma is on, and keep port 7342: step 4 publishes it.
 - `connectors.json`: `kuma.url` is where the host reads Kuma's `/metrics`. The host's own
   `localhost` is its container, so name Kuma by an address or a name on your network.
+  `kuma.monitors` picks the monitors Sentinel hears of, by name or number. Without it, an
+  outage of any monitor in that Kuma wakes Sentinel, whether or not it posts to the host.
 - `bots/sentinel/bot.json`: `reach.ssh` and `reach.http` name the servers and sites
   Sentinel may read. A pattern's first label alone may hold `*` or `?`.
 - `bots/sentinel/SOUL.md` and `skills/`: how Sentinel works, in your words.
@@ -215,8 +217,8 @@ In Kuma, add a notification:
 - *Request Body*: Preset - application/json.
 - *Additional Headers*: `{ "Authorization": "Bearer <kuma-hook, as step 3 showed it>" }`.
 
-Apply it to the monitors Sentinel watches, and press *Test*. The host answers 200 and logs
-a `kuma.message` on its host case; no watch matches a test.
+Apply it to the monitors Sentinel watches, the same as in `kuma.monitors`, and press *Test*.
+The host answers 200 and logs a `kuma.message` on its host case; no watch matches a test.
 
 ## 7. Pair CodeScope
 

@@ -579,8 +579,10 @@ the clone's own config names for it (`origin` by default), so
 
 Every queued wake has a priority: **urgent** (alerts, a message
 from you), **normal** (support), **background** (briefings,
-look-arounds, tidy-ups). The scheduler starts the highest first, within
-these limits:
+look-arounds, tidy-ups). A case has the highest priority of the events
+its watches brought it; a message from you is answered first, and leaves
+the case's own priority as it is, *normal* for a chat. The scheduler
+starts the highest first, within these limits:
 
 - one wake per case at a time, and per bot `budgets.parallel_wakes`
   from `bot.json` (default 1) on different cases;

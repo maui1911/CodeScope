@@ -31,6 +31,24 @@ const QUEUED_WAKES: &str = "SELECT COUNT(*) FROM wakes WHERE status = 'queued'";
 const CASE_EVENTS: &str = "SELECT COUNT(*) FROM case_events";
 
 #[test]
+fn a_result_in_a_chat_is_as_pressing_as_the_owner_who_waits_for_it() {
+    for (kind, expected) in [("chat", "urgent"), ("support", "normal")] {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let (case, wake) = case_and_wake(conn);
+        conn.execute("UPDATE cases SET kind = ?1, priority = 'normal'", [kind]).unwrap();
+        let body = body("c1");
+        let run = queue(conn, case, "sentinel", Some(wake), None, &body, "ssh-exec", false, 2_000)
+            .unwrap();
+        take(conn, Some("c1"), 3_000).unwrap().unwrap();
+        finish(conn, run, &Ran { exit_code: Some(0), ..Ran::default() }, 4_000).unwrap();
+        let queued = "SELECT priority FROM wakes WHERE status = 'queued'";
+        let priority: String = conn.query_row(queued, [], |row| row.get(0)).unwrap();
+        assert_eq!(priority, expected, "{kind}");
+    }
+}
+
+#[test]
 fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
     let store = Store::in_memory().unwrap();
     let conn = store.conn();

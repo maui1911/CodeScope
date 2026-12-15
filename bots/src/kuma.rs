@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
 use crate::config::Repo;
-use crate::connectors::{Kuma, Part};
+use crate::connectors::{Connector, Kuma, Part, Picked};
 use crate::hooks;
 use crate::reads::clip;
 use crate::router::{self, Routed};
@@ -61,6 +61,15 @@ pub enum Posted {
     Message(Draft),
 }
 
+/// What becomes of a hook's post.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// The event to store.
+    Event(Box<Draft>),
+    /// News of a monitor `connectors.json` does not pick: the event's kind, and why it is left.
+    Ignored(String, String),
+}
+
 /// A certificate warning, as Kuma words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cert {
@@ -83,6 +92,31 @@ pub struct Monitor {
     pub status: f64,
     /// The other labels: `monitor_name`, `monitor_url`, `monitor_type` and so on.
     pub labels: BTreeMap<String, String>,
+}
+
+impl Monitor {
+    /// What Kuma names it.
+    pub fn name(&self) -> &str {
+        self.labels.get("monitor_name").map(String::as_str).unwrap_or_default()
+    }
+}
+
+/// What is wrong with the monitors `kuma` picks: those `/metrics` does not have among
+/// `monitors`, as nothing would ever be heard of them.
+pub fn unknown(kuma: &Kuma, monitors: &[Monitor]) -> Option<String> {
+    let missing: Vec<String> = kuma
+        .monitors
+        .iter()
+        .flatten()
+        .filter(|picked: &&Picked| !monitors.iter().any(|m| picked.is(m.id, m.name())))
+        .map(Picked::to_string)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "Kuma has no active monitor {}, which connectors.json picks: renamed, paused or gone",
+            missing.join(", ")
+        )
+    })
 }
 
 /// Reads what Kuma's hook connector `name` posted.
@@ -118,7 +152,7 @@ pub fn cert_event(
 ) -> Draft {
     let mut ids: Vec<u64> = monitors
         .iter()
-        .filter(|m| m.labels.get("monitor_name") == Some(&cert.monitor))
+        .filter(|m| m.name() == cert.monitor)
         .map(|m| m.id)
         .collect();
     ids.dedup();
@@ -484,8 +518,7 @@ pub fn report(
             Some(text) => json!(text),
         };
         let port = monitor.labels.get("monitor_port").and_then(|port| port.parse::<u16>().ok());
-        let named = monitor.labels.get("monitor_name").map(String::as_str).unwrap_or_default();
-        let shown = one_line(named, NAME_MAX);
+        let shown = one_line(monitor.name(), NAME_MAX);
         let shown = if shown.is_empty() { format!("monitor {}", monitor.id) } else { shown };
         let word = if *kind == DOWN { "down" } else { "up" };
         let status = if *kind == DOWN { 0 } else { 1 };
@@ -535,8 +568,15 @@ async fn reconcile_once(
     let owned = name.to_string();
     let (heard, newest) = state.db.read(move |conn| heard(conn, &owned)).await?;
     let settled = state.now() - SETTLE;
-    let monitors = monitors(kuma, &key).await?;
+    let mut monitors = monitors(kuma, &key).await?;
+    // The repo may have moved on during the read, and pick other monitors since, or another Kuma.
     let repo = state.repo();
+    let kuma = match repo.connectors.get(name) {
+        Some(Connector::Kuma(now)) if now.url == kuma.url => now,
+        _ => return Ok((Vec::new(), 0)),
+    };
+    hooks::health(state, name, Part::Monitors, unknown(kuma, &monitors)).await;
+    monitors.retain(|monitor| kuma.follows(monitor.id, monitor.name()));
     let owned = name.to_string();
     let now = state.now();
     state
@@ -550,18 +590,18 @@ async fn reconcile_once(
         .await
 }
 
-/// The event Kuma's hook connector `name` posted, asking `/metrics` for a certificate
-/// warning's monitor; why there is none is said to the sender.
+/// What Kuma's hook connector `name` posted, asking `/metrics` for a certificate warning's
+/// monitor; why it cannot be read is said to the sender.
 pub async fn draft(
     state: &AppState,
     secrets: &Path,
     name: &str,
     kuma: &Kuma,
     body: &[u8],
-) -> Result<Draft, String> {
+) -> Result<Heard, String> {
     let now = state.now();
     let cert = match read(name, body, now)? {
-        Posted::Beat(draft) | Posted::Message(draft) => return Ok(draft),
+        Posted::Beat(draft) | Posted::Message(draft) => return Ok(followed(kuma, draft)),
         Posted::Cert(cert) => cert,
     };
     let looked = match hooks::secret(secrets, &kuma.metrics_key.secret) {
@@ -581,7 +621,21 @@ pub async fn draft(
             Vec::new()
         }
     };
-    Ok(cert_event(name, &cert, &found, body, now))
+    Ok(followed(kuma, cert_event(name, &cert, &found, body, now)))
+}
+
+/// `draft`, unless it is about a monitor `kuma` does not pick. A message about none is kept.
+fn followed(kuma: &Kuma, draft: Draft) -> Heard {
+    let event = &draft.event;
+    let id = event.subject.rsplit_once(":monitor/").and_then(|(_, id)| id.parse().ok());
+    let name = event.data.pointer("/monitor/name").and_then(Value::as_str).unwrap_or_default();
+    match id {
+        Some(id) if !kuma.follows(id, name) => Heard::Ignored(
+            event.kind.clone(),
+            format!("connectors.json does not pick monitor {id} among this Kuma's monitors"),
+        ),
+        _ => Heard::Event(Box::new(draft)),
+    }
 }
 
 #[cfg(test)]
