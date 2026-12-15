@@ -339,6 +339,19 @@ ALTER TABLE filed ADD COLUMN closed_at INTEGER;
     r#"
 ALTER TABLE case_events ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0;
 "#,
+    // What each mail.draft run saved, and what the host said of its send.
+    r#"
+CREATE TABLE draft_runs (
+    run_id     INTEGER PRIMARY KEY,
+    case_id    INTEGER NOT NULL REFERENCES cases (id),
+    version    INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    reply      TEXT NOT NULL,
+    send       TEXT
+);
+INSERT INTO draft_runs (run_id, case_id, version, message_id, reply)
+    SELECT run_id, case_id, version, message_id, reply FROM drafts WHERE run_id IS NOT NULL;
+"#,
 ];
 
 /// The host's open database.

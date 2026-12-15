@@ -29,9 +29,11 @@ Use it on every support case, for the first reply and for each one after.
    - Without either action: the draft in your reply to your owner,
      between two lines of `---`.
 5. **Sending.** With `mail.send`, the host asks your owner to send each
-   draft `mail.draft` saves; do not propose it yourself. With
-   `ticket.reply`, propose it once the draft is saved. Your owner
-   approves the exact message.
+   draft `mail.draft` saves, and the draft's result names that ask.
+   Propose it yourself only when the result says the send is not
+   proposed, once what it names is out of the way. With `ticket.reply`,
+   propose it once the draft is saved. Your owner approves the exact
+   message.
 6. **When the customer answers**, read only what they added and start
    again at 1. A case closes when your owner says so, or when the
    reply went out and nothing is left to do.

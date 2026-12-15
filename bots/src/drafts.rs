@@ -296,20 +296,38 @@ pub fn current(conn: &Connection, case: i64) -> Result<Option<Current>> {
     Ok(Some(Current { version, reply, text, sent_run }))
 }
 
-/// The draft run `run` saved on `case`, while it is still the case's draft.
-fn saved_by(conn: &Connection, case: i64, run: i64) -> Result<Option<(Reply, Saved)>> {
-    let row: Option<(i64, String, String)> = conn
+/// What a `mail.draft` run saved: to whom, which version, and what the host said of its send.
+type SavedBy = (Reply, Saved, Option<String>);
+
+/// The draft run `run` saved, also once a newer one or the owner's edit took its place.
+fn saved_by(conn: &Connection, run: i64) -> Result<Option<SavedBy>> {
+    let row: Option<(i64, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT version, message_id, reply FROM drafts WHERE case_id = ?1 AND run_id = ?2",
-            params![case, run],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            "SELECT version, message_id, reply, send FROM draft_runs WHERE run_id = ?1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((version, message_id, reply)) = row else {
+    let Some((version, message_id, reply, send)) = row else {
         return Ok(None);
     };
     let reply: Reply = serde_json::from_str(&reply)?;
-    Ok(Some((reply, Saved { version, message_id })))
+    Ok(Some((reply, Saved { version, message_id }, send)))
+}
+
+/// Records that run `run` saved `saved` on `case`, and what the host said of its send.
+fn record_run(
+    conn: &Connection,
+    case: i64,
+    run: i64,
+    (reply, saved, send): (&Reply, &Saved, Option<&str>),
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO draft_runs (run_id, case_id, version, message_id, reply, send)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![run, case, saved.version, saved.message_id, serde_json::to_string(reply)?, send],
+    )?;
+    Ok(())
 }
 
 /// Records that run `run` sent `version` of `case`'s draft, or that the owner said it did.
@@ -406,15 +424,16 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         .db
         .write(move |tx| {
             // A run retried after a restart finishes the draft it saved, to whom it saved it:
-            // its text was written for that mail, whatever came in since.
-            if let Some((reply, saved)) = saved_by(tx, case, run)? {
+            // its text was written for that mail, whatever came in since. A draft that took
+            // its place meanwhile, the owner's edit too, stays.
+            if let Some((reply, saved, send)) = saved_by(tx, run)? {
                 let Some(Connector::Mail(mailbox)) = repo.connectors.get(&reply.connector) else {
                     return Ok(Err(format!("mailbox {} is gone from connectors.json",
                                           reply.connector)));
                 };
                 let from = mailbox.address.clone().unwrap_or_default();
                 let bytes = message(&from, &reply, &text, &saved.message_id, now)?;
-                return Ok(Ok((reply, mailbox.clone(), saved, bytes, None)));
+                return Ok(Ok((reply, mailbox.clone(), saved, bytes, send)));
             }
             let (reply, mailbox) = match reply_of(tx, &repo, case)? {
                 Ok(found) => found,
@@ -427,6 +446,7 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
             let bytes = message(&from, &reply, &text, &saved.message_id, now)?;
             // In the same transaction: a draft is never saved without its send asked.
             let send = crate::sending::propose_send(tx, &repo, case, now)?;
+            record_run(tx, case, run, (&reply, &saved, send.as_deref()))?;
             Ok(Ok((reply, mailbox, saved, bytes, send)))
         })
         .await;
@@ -1075,21 +1095,38 @@ pub(crate) mod tests {
             state: host.state.clone(),
             secrets: host.secrets.clone(),
         };
-        let ran = hands
-            .run(Started {
-                id: 1,
-                case: 1,
-                body: json!({ "action": "mail.draft", "input": { "text": "Dear Ann." } }),
-                runner: "mail".into(),
-                kind: "action".into(),
-            })
-            .await;
+        let started = || Started {
+            id: 1,
+            case: 1,
+            body: json!({ "action": "mail.draft", "input": { "text": "Dear Ann." } }),
+            runner: "mail".into(),
+            kind: "action".into(),
+        };
+        let asked = "The host asked your owner to send it, as a_1 with p_1";
+        let ran = hands.run(started()).await;
         assert_eq!(ran.exit_code, Some(0), "{ran:?}");
-        assert!(
-            ran.output.contains("The host asked your owner to send it, as a_1 with p_1"),
-            "{}",
-            ran.output
-        );
+        assert!(ran.output.contains(asked), "{}", ran.output);
+
+        // The owner edits the draft on that ask while its copy is on its way to Drafts, and the
+        // host restarts: the run again leaves their words and the ask, and says the same.
+        let repo = host.state.repo();
+        host.state
+            .db
+            .write(move |tx| Ok(edit(tx, &repo, 1, 1, "Mine.\n", 2_000)?.unwrap().0))
+            .await
+            .unwrap();
+        let ran = hands.run(started()).await;
+        assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+        assert!(ran.output.contains("Saved draft 1"), "{}", ran.output);
+        assert!(ran.output.contains(asked), "{}", ran.output);
+        let (draft, open) = host
+            .state
+            .db
+            .read(|conn| Ok((current(conn, 1)?.unwrap(), crate::cases::open_asks(conn, 1)?)))
+            .await
+            .unwrap();
+        assert_eq!((draft.version, draft.text.as_str()), (2, "Mine.\n"));
+        assert_eq!(open, vec![1]);
     }
 
     #[tokio::test]
