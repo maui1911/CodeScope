@@ -825,10 +825,10 @@ impl AppShell {
                 .text_size(px(11.5))
                 .font(theme::font_mono())
                 .text_color(tone_color(*tone))
-                .child(div().size(px(4.0)).rounded_full().bg(tone_color(*tone)))
-                .child(SharedString::from(text.clone()))
-                .child(div().flex_grow())
-                .child(when_line(&entry.at, now))
+                .child(div().size(px(4.0)).flex_shrink_0().rounded_full().bg(tone_color(*tone)))
+                // A long line wraps, and leaves the dot and the time their room.
+                .child(div().flex_1().min_w(px(0.0)).child(SharedString::from(text.clone())))
+                .child(div().flex_shrink_0().child(when_line(&entry.at, now)))
                 .into_any_element(),
         }
     }
