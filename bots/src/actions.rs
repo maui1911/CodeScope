@@ -383,6 +383,9 @@ impl Action {
             }
         }
         line.push_str(&format!("; policy {}", self.default.name()));
+        if self.default == Policy::Auto && self.auto_when_tainted {
+            line.push_str(", on a case with outside text too");
+        }
         if !self.rules.is_empty() {
             line.push_str(", narrower for some inputs");
         }
@@ -638,7 +641,8 @@ fn mail_actions() -> [Action; 2] {
         id: MAIL_DRAFT.to_string(),
         description: "Saves text as the reply to the case's mail thread: the case's draft, \
                       replacing the one before, with a copy in the mailbox's Drafts folder. \
-                      Nothing is sent."
+                      Nothing is sent: a draft goes out only by a proposal of mail.send that \
+                      the owner approves."
             .to_string(),
         runner: Runner::Mail { op: MailOp::Draft },
         input: BTreeMap::from([("text".to_string(), Input::Text)]),
