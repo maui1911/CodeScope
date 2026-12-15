@@ -18,7 +18,8 @@ use crate::app::AppShell;
 use crate::bot_page::{BotPage, BotTab, ChatOn, Entry, Line, Tone, Who, case_order, drawn, lines};
 use crate::bots::{LiveHost, now_secs};
 use crate::control_room::{age, badge, chip, column, label, quiet_line};
-use crate::text_field::{TextField, focused_caret_style, render_input_content};
+use crate::text_area::{TextArea, render_text_area};
+use crate::text_field::focused_caret_style;
 use crate::theme;
 
 pub(crate) fn button(
@@ -815,7 +816,8 @@ impl AppShell {
             .flex_grow()
             .min_w(px(0.0))
             .px_3()
-            .h(px(34.0))
+            .py(px(8.0))
+            .min_h(px(34.0))
             .overflow_hidden()
             .bg(theme::elevated(theme))
             .border_1()
@@ -823,7 +825,6 @@ impl AppShell {
             .rounded(px(6.0))
             .text_size(px(13.0))
             .flex()
-            .items_center()
             .track_focus(&page.focus)
             .on_key_down(cx.listener(composer_key))
             .on_mouse_down(
@@ -840,7 +841,7 @@ impl AppShell {
                     cx.notify();
                 }),
             )
-            .child(render_input_content(
+            .child(render_text_area(
                 &page.composer,
                 SharedString::from(placeholder),
                 caret.typing(&page.focus),
@@ -862,14 +863,14 @@ impl AppShell {
             None => None,
         };
         footer
-            .child(div().flex().flex_row().items_center().gap(px(8.0)).child(field).child(send))
+            .child(div().flex().flex_row().items_end().gap(px(8.0)).child(field).child(send))
             .child(
                 div()
                     .pt(px(4.0))
                     .text_size(px(10.5))
                     .font(theme::font_mono())
                     .text_color(theme::text_faint())
-                    .child("⏎ send"),
+                    .child("⏎ send · ⇧⏎ new line"),
             )
             .children(note.map(|(text, color)| quiet_line(text, color)))
     }
@@ -887,8 +888,7 @@ fn composer_key(
     if crate::text_field::is_paste_chord(keystroke) {
         cx.stop_propagation();
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let line = text.replace(['\r', '\n'], " ");
-            shell.edit_bot_composer(cx, |field| field.insert_str(&line));
+            shell.edit_bot_composer(cx, |field| field.insert_str(&text));
         }
         return;
     }
@@ -897,17 +897,20 @@ fn composer_key(
         return;
     }
     let handled = match keystroke.key.as_str() {
+        "enter" if mods.shift => edit(shell, cx, TextArea::newline),
         "enter" => {
             shell.send_bot_message(cx);
             true
         }
+        "up" => edit(shell, cx, TextArea::move_up),
+        "down" => edit(shell, cx, TextArea::move_down),
         "escape" => false,
-        "backspace" => edit(shell, cx, TextField::backspace),
-        "delete" => edit(shell, cx, TextField::delete_forward),
-        "left" => edit(shell, cx, TextField::move_left),
-        "right" => edit(shell, cx, TextField::move_right),
-        "home" => edit(shell, cx, TextField::move_home),
-        "end" => edit(shell, cx, TextField::move_end),
+        "backspace" => edit(shell, cx, TextArea::backspace),
+        "delete" => edit(shell, cx, TextArea::delete_forward),
+        "left" => edit(shell, cx, TextArea::move_left),
+        "right" => edit(shell, cx, TextArea::move_right),
+        "home" => edit(shell, cx, TextArea::move_home),
+        "end" => edit(shell, cx, TextArea::move_end),
         "space" => edit(shell, cx, |field| {
             field.insert_char(' ');
             true
@@ -931,7 +934,7 @@ fn composer_key(
 fn edit(
     shell: &mut AppShell,
     cx: &mut Context<AppShell>,
-    change: impl FnOnce(&mut TextField) -> bool,
+    change: impl FnOnce(&mut TextArea) -> bool,
 ) -> bool {
     shell.edit_bot_composer(cx, change);
     true

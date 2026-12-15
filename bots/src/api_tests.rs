@@ -22,6 +22,7 @@ use crate::connectors::Part;
 use crate::db::Db;
 use crate::devices;
 use crate::store::{self, parse_ref};
+use rusqlite::{OptionalExtension, params};
 use crate::stream::{REPLAY, REVOKED};
 use crate::time::{DAY, MINUTE};
 
@@ -1453,6 +1454,291 @@ async fn the_stale_approver_cannot_approve_an_edited_proposal_by_its_old_hash() 
 
     let (status, body) = api.post(&path, &approve, edit("api")).await;
     assert_eq!(status, StatusCode::CONFLICT, "the ask is answered: {body}");
+}
+
+impl Api {
+    /// A mailbox `support`, whose server refuses at once, and Sentinel with its mail actions.
+    fn serve_mail(&self) {
+        self.serve_mailbox(json!({ "imap": { "host": "127.0.0.1", "port": 1, "tls": false },
+                                   "smtp": { "host": "127.0.0.1", "port": 1, "tls": false },
+                                   "user": "support", "password": { "secret": "mail-pw" },
+                                   "address": "support@example.com",
+                                   "authserv_id": "mx.example.com" }));
+    }
+
+    /// `mailbox` as the mailbox `support`, and Sentinel with its mail actions.
+    fn serve_mailbox(&self, mailbox: Value) {
+        let mut repo = (*self.state.repo()).clone();
+        let mailbox = serde_json::from_value(mailbox).unwrap();
+        repo.connectors.insert("support".into(), crate::connectors::Connector::Mail(mailbox));
+        for action in crate::actions::builtin(&repo.connectors) {
+            repo.actions.insert(action.id.clone(), action);
+        }
+        let sentinel = repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["mail.draft".into(), "mail.send".into()];
+        self.state.accept(repo);
+    }
+
+    /// A draft of `text` on `case` to Ann, and its send proposed on `ask`: the proposal's hash.
+    async fn propose_send(&self, case: &str, ask: &str, text: &'static str) -> String {
+        let (case, ask) = (parse_ref("c", case).unwrap(), parse_ref("a", ask).unwrap());
+        let (repo, now) = (self.state.repo(), self.state.now());
+        self.state
+            .db
+            .write(move |tx| {
+                let reply = crate::drafts::Reply {
+                    connector: "support".into(),
+                    to: "ann@customer.example".into(),
+                    subject: "Re: Invoice".into(),
+                    in_reply_to: Some("1@c".into()),
+                    references: vec!["1@c".into()],
+                };
+                crate::drafts::save(tx, case, 1, &reply, "example.com", text, now)?;
+                let action = &repo.actions["mail.send"];
+                let resolved = action.resolve(&json!({})).unwrap();
+                let mail = crate::tools::mail_of(tx, &repo, action, case, now)?.unwrap();
+                let proposed = crate::tools::Proposed {
+                    option: "A".into(),
+                    action,
+                    resolved,
+                    bots_commit: repo.commit.as_deref(),
+                    source: None,
+                    mail,
+                    ticket: None,
+                };
+                crate::tools::put_proposal(tx, ask, case, "sentinel", None, &proposed, now)?;
+                Ok(crate::proposals::of_ask(tx, ask)?.unwrap()["hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_string())
+            })
+            .await
+            .unwrap()
+    }
+}
+
+/// The owner changes a sentence of the draft a `mail.send` proposes: the host keeps it as the
+/// case's next draft, to the same address, and proposes sending that. Only its hash approves,
+/// and the send carries the owner's words.
+#[tokio::test]
+async fn the_owner_edits_the_draft_a_send_proposes_and_approves_their_own_words() {
+    let api = Api::new();
+    api.serve_mail();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    let old = api.propose_send(&case, &ask, "Dear Ann,\n\nIt is fixed.\n").await;
+    let path = format!("/v1/asks/{ask}/revise");
+    let edited = "Dear Ann,\n\nIt is fixed, and a corrected invoice follows.\n";
+
+    let (status, body) = api.post(&path, &approve, json!({ "text": "  " })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an empty draft: {body}");
+    let both = json!({ "text": edited, "input": { "text": edited } });
+    let (status, body) = api.post(&path, &approve, both).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "text or input, not both: {body}");
+
+    let (status, body) = api.post(&path, &approve, json!({ "text": edited })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mail = &body["proposal"]["mail"];
+    assert_eq!(body["proposal"]["id"], json!("p_2"));
+    assert_eq!(mail["text"], json!(edited));
+    assert_eq!(mail["to"], json!("ann@customer.example"), "the address stays the draft's");
+    assert_eq!(mail["draft"], json!(2));
+    assert!(mail["message"].as_str().unwrap().contains("a corrected invoice follows"));
+    let new = body["proposal"]["hash"].as_str().unwrap().to_string();
+    let case_id = parse_ref("c", &case).unwrap();
+    let draft = api
+        .state
+        .db
+        .read(move |conn| Ok(crate::drafts::current(conn, case_id)?.unwrap()))
+        .await
+        .unwrap();
+    assert_eq!((draft.version, draft.text.as_str()), (2, edited));
+
+    let copied = api.draft_copy(case_id, 2).await;
+    assert!(copied.is_some_and(|error| error.contains("secret store")), "the copy's fate is kept");
+
+    let answer = format!("/v1/asks/{ask}/answer");
+    let (status, body) = api.post(&answer, &approve, json!({ "option": "A", "hash": old })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the draft before the edit: {body}");
+    let (status, _) = api.post(&answer, &approve, json!({ "option": "A", "hash": new })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let body = api
+        .state
+        .db
+        .read(|conn| Ok(conn.query_row("SELECT body FROM runs", [], |r| r.get::<_, String>(0))?))
+        .await
+        .unwrap();
+    assert!(body.contains("a corrected invoice follows"), "{body}");
+}
+
+/// An edit the host refuses leaves the draft and the proposal as they were: a send's input, an
+/// empty request, a send the mailbox can no longer make, and the edit of a draft the bot has
+/// drafted again since, which would go to whoever the newer one answers.
+#[tokio::test]
+async fn a_refused_edit_changes_no_draft_and_an_older_drafts_edit_is_refused() {
+    let api = Api::new();
+    api.serve_mail();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    api.propose_send(&case, &ask, "The bot's words.\n").await;
+    let case_id = parse_ref("c", &case).unwrap();
+    let path = format!("/v1/asks/{ask}/revise");
+    let standing = || async {
+        api.state
+            .db
+            .read(move |conn| {
+                let draft = crate::drafts::current(conn, case_id)?.unwrap();
+                let open: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM proposals WHERE status = 'open'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let all: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM proposals", [], |r| r.get(0))?;
+                Ok((draft.version, draft.text, open, all))
+            })
+            .await
+            .unwrap()
+    };
+    let before = (1, "The bot's words.\n".to_string(), 1, 1);
+
+    let input = json!({ "input": { "text": "Mine.\n" } });
+    let (status, body) = api.post(&path, &approve, input).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a send's input: {body}");
+    let (status, body) = api.post(&path, &approve, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "nothing to edit: {body}");
+    assert_eq!(standing().await, before);
+
+    let mut repo = (*api.state.repo()).clone();
+    if let Some(crate::connectors::Connector::Mail(mailbox)) = repo.connectors.get_mut("support") {
+        mailbox.smtp = None;
+    }
+    api.state.accept(repo);
+    let (status, body) = api.post(&path, &approve, json!({ "text": "Mine.\n" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no smtp to send with: {body}");
+    assert_eq!(standing().await, before, "the refused edit is not the draft");
+
+    api.serve_mail();
+    let repo = api.state.repo();
+    let now = api.state.now();
+    api.state
+        .db
+        .write(move |tx| {
+            let mut reply = crate::drafts::current(tx, case_id)?.unwrap().reply;
+            reply.to = "bob@customer.example".into();
+            crate::drafts::save(tx, case_id, 5, &reply, "example.com", "To Bob.\n", now)?;
+            let _ = &repo;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = api.post(&path, &approve, json!({ "text": "Mine.\n" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "p_1 shows draft 1: {body}");
+    assert!(body.to_string().contains("draft 2"), "{body}");
+    assert_eq!(standing().await, (2, "To Bob.\n".to_string(), 1, 1));
+}
+
+impl Api {
+    /// How the copy of `version` of `case`'s draft fared, once it did: its error, empty when it
+    /// is in Drafts.
+    async fn draft_copy(&self, case: i64, version: i64) -> Option<String> {
+        for _ in 0..200 {
+            let fared = self
+                .state
+                .db
+                .read(move |conn| {
+                    let row = conn.query_row(
+                        "SELECT mirrored_at, mirror_error FROM drafts
+                         WHERE case_id = ?1 AND version = ?2",
+                        params![case, version],
+                        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
+                    );
+                    Ok(row.optional()?)
+                })
+                .await
+                .unwrap();
+            match fared {
+                Some((_, Some(error))) => return Some(error),
+                Some((Some(_), None)) => return Some(String::new()),
+                _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        None
+    }
+}
+
+/// Against the lab's Dovecot, named by `CS_MAIL_LAB` (`127.0.0.1:1143`, user `bot`, password
+/// `lab-pw-1`): the owner's edit takes the bot's draft's place in Drafts.
+#[tokio::test]
+#[ignore]
+async fn a_lab_mailboxs_drafts_holds_the_owners_edit_in_place_of_the_bots() {
+    let lab = std::env::var("CS_MAIL_LAB").expect("CS_MAIL_LAB names the lab's IMAP server");
+    let (host, port) = lab.rsplit_once(':').unwrap();
+    let api = Api::new();
+    let secrets = api.dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(secrets.join("lab-mail"), "lab-pw-1").unwrap();
+    api.state.set_secrets_dir(secrets.clone());
+    // A domain of its own, so copies from earlier runs are not this run's.
+    let domain = format!("run{}.example", std::process::id());
+    let mailbox = json!({ "imap": { "host": host, "port": port.parse::<u16>().unwrap(),
+                                    "tls": false },
+                          "smtp": { "host": "127.0.0.1", "port": 1, "tls": false },
+                          "user": "bot", "password": { "secret": "lab-mail" },
+                          "address": format!("support@{domain}"),
+                          "authserv_id": "mx.example.com" });
+    api.serve_mailbox(mailbox.clone());
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    api.propose_send(&case, &ask, "The bot's words.\n").await;
+    let case_id = parse_ref("c", &case).unwrap();
+    let mailbox: crate::connectors::Mailbox = serde_json::from_value(mailbox).unwrap();
+    let reply = crate::drafts::Reply {
+        connector: "support".into(),
+        to: "ann@customer.example".into(),
+        subject: "Re: Invoice".into(),
+        in_reply_to: Some("1@c".into()),
+        references: vec!["1@c".into()],
+    };
+    let first = format!("cs-draft-c{case_id}-v1@{domain}");
+    let from = format!("support@{domain}");
+    let bytes = crate::drafts::message(&from, &reply, "The bot's words.\n", &first, 0).unwrap();
+    crate::drafts::mirror(&secrets, &mailbox, case_id, 1, &bytes).await.unwrap();
+
+    let path = format!("/v1/asks/{ask}/revise");
+    let edited = "The owner's words.\n";
+    let (status, body) = api.post(&path, &approve, json!({ "text": edited })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.draft_copy(case_id, 2).await.as_deref(), Some(""), "the copy went in");
+
+    let mut session = crate::imap::login(&secrets, &mailbox).await.unwrap();
+    session.select("Drafts").await.unwrap();
+    let ours = format!("HEADER Message-ID \"cs-draft-c{case_id}-\"");
+    let ours = format!("{ours} HEADER Message-ID \"@{domain}\"");
+    let left = session.uid_search(ours).await.unwrap();
+    let second = format!("HEADER Message-ID \"cs-draft-c{case_id}-v2@{domain}\"");
+    let second = session.uid_search(second).await.unwrap();
+    assert_eq!(left.len(), 1, "only one copy is left");
+    assert_eq!(left, second, "and it is the owner's");
+    let _ = session.logout().await;
+}
+
+/// A text edits only a draft: a proposal that runs a command takes its input.
+#[tokio::test]
+async fn a_text_edits_only_the_draft_of_a_send() {
+    let api = Api::new();
+    api.serve_restart();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    api.propose(&ask, "change").await;
+    let path = format!("/v1/asks/{ask}/revise");
+    let (status, body) = api.post(&path, &approve, json!({ "text": "web" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("mail.send"), "{body}");
 }
 
 #[tokio::test]

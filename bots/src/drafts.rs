@@ -168,6 +168,82 @@ pub fn save(
     text: &str,
     now: Millis,
 ) -> Result<Saved> {
+    save_by(conn, case, Some(run), reply, domain, text, now)
+}
+
+/// A draft the owner edited, saved: its version, the mailbox it goes out from, and the message
+/// its copy in Drafts is.
+pub type Edited = (Saved, Mailbox, Vec<u8>);
+
+/// A draft the owner edited: the next version of `case`'s draft, to whom the one before went,
+/// with `text`, and the message its copy in Drafts is, from the mailbox it goes out from. The
+/// edit is of draft `shown`, the one the owner's proposal showed: once the bot drafted again,
+/// the draft may answer someone else. `Err` says why there is none to edit, which is also so
+/// while a send of the draft is on its way or its outcome is unsettled: the mark that it went
+/// is kept by its version.
+pub fn edit(
+    conn: &Connection,
+    repo: &Repo,
+    case: i64,
+    shown: i64,
+    text: &str,
+    now: Millis,
+) -> Result<std::result::Result<Edited, String>> {
+    let Some(before) = current(conn, case)? else {
+        return Ok(Err("this case has no draft to edit".into()));
+    };
+    if before.version != shown {
+        return Ok(Err(format!(
+            "the proposal shows draft {shown}, and the case's draft is draft {} now; edit the \
+             proposal that shows it",
+            before.version
+        )));
+    }
+    if before.sent_run.is_some() {
+        return Ok(Err(format!("draft {} went out already", before.version)));
+    }
+    let sending: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM runs WHERE case_id = ?1 AND action = ?3
+               AND status IN ('queued', 'running')
+               AND json_extract(body, '$.mail.draft') = ?2 LIMIT 1",
+            params![case, before.version, crate::actions::MAIL_SEND],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(run) = sending {
+        return Ok(Err(format!(
+            "draft {} is on its way, with {}",
+            before.version,
+            crate::runs::run_ref(run)
+        )));
+    }
+    if let Some(why) = crate::sending::held_back(conn, case, before.version, None)? {
+        return Ok(Err(why));
+    }
+    let Some(Connector::Mail(mailbox)) = repo.connectors.get(&before.reply.connector) else {
+        return Ok(Err(format!("mailbox {} is gone from connectors.json",
+                              before.reply.connector)));
+    };
+    let Some(from) = mailbox.address.clone() else {
+        return Ok(Err(format!("mailbox {} has no address", before.reply.connector)));
+    };
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let saved = save_by(conn, case, None, &before.reply, domain, text, now)?;
+    let bytes = message(&from, &before.reply, text, &saved.message_id, now)?;
+    Ok(Ok((saved, mailbox.clone(), bytes)))
+}
+
+/// Saves the next version of `case`'s draft: `run`'s, or the owner's edit without one.
+fn save_by(
+    conn: &Connection,
+    case: i64,
+    run: Option<i64>,
+    reply: &Reply,
+    domain: &str,
+    text: &str,
+    now: Millis,
+) -> Result<Saved> {
     let before: Option<i64> = conn
         .query_row("SELECT version FROM drafts WHERE case_id = ?1", [case], |row| row.get(0))
         .optional()?;
@@ -357,7 +433,18 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         Ok(Err(why)) => return failed(why),
         Err(error) => return failed(format!("{error:#}")),
     };
-    let copy = mirror(secrets, &mailbox, case, saved.version, &bytes).await;
+    let Some(copy) = mirror_current(state, secrets, &mailbox, case, saved.version, &bytes).await
+    else {
+        return Ran {
+            exit_code: Some(0),
+            output: format!(
+                "Saved draft {} of the reply to {} ({:?}); nothing is sent. It was replaced or \
+                 sent before its copy went to Drafts, so it has none.",
+                saved.version, reply.to, reply.subject
+            ),
+            ..Ran::default()
+        };
+    };
     let error = copy.as_ref().err().map(|error| format!("{error:#}"));
     let (version, logged) = (saved.version, error.clone());
     let now = state.now();
@@ -384,6 +471,27 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         output,
         ..Ran::default()
     }
+}
+
+/// [`mirror`] in the host's turn at Drafts, while version `version` is still `case`'s draft and
+/// unsent; None, and no login, once it is not. In that turn, and only after a send marked its
+/// draft sent, does the send take the copies out ([`AppState::drafts_turn`]), so a late copy
+/// never lands after a newer one or after the draft went.
+pub async fn mirror_current(
+    state: &AppState,
+    secrets: &Path,
+    mailbox: &Mailbox,
+    case: i64,
+    version: i64,
+    bytes: &[u8],
+) -> Option<Result<String>> {
+    let _turn = state.drafts_turn().await;
+    match state.db.read(move |conn| current(conn, case)).await {
+        Ok(Some(draft)) if draft.version == version && draft.sent_run.is_none() => {}
+        Ok(_) => return None,
+        Err(error) => return Some(Err(error)),
+    }
+    Some(mirror(secrets, mailbox, case, version, bytes).await)
 }
 
 /// Puts `bytes`, version `version` of `case`'s draft, in the mailbox's Drafts folder, and takes
@@ -435,7 +543,13 @@ pub async fn clear_drafts(
     Ok(drafts)
 }
 
-/// Takes the copies of `case`'s draft out of `folder`, every version but `keep`.
+/// Whether the copy of draft `found` leaves Drafts when `keep` goes in: an older one does, a
+/// newer one stays, as one mirrored before this one finished; with no `keep`, every one.
+fn older_copy(found: i64, keep: Option<i64>) -> bool {
+    keep.is_none_or(|keep| found < keep)
+}
+
+/// Takes the copies of `case`'s draft out of `folder`, every version older than `keep`.
 async fn take_out(
     session: &mut imap::Session,
     folder: &str,
@@ -466,7 +580,7 @@ async fn take_out(
         .await??;
         for (uid, header) in headers {
             if let Some(found) = message_id(&header).and_then(|id| version_of(&id, case, domain))
-                && Some(found) != keep
+                && older_copy(found, keep)
             {
                 stale.push(uid.to_string());
             }
@@ -752,6 +866,131 @@ pub(crate) mod tests {
         let foreign = session.uid_search(foreign).await.unwrap();
         assert!(ours(&foreign), "someone else's draft is left alone");
         assert_eq!(left.len(), 2, "the first version's copy is gone");
+    }
+
+    /// The owner's edit is the draft after the bot's, to the same reply, and no run's; a case
+    /// without a draft, or whose draft went out, has none to edit, so an edit never clears
+    /// the mark that keeps a sent draft from going twice.
+    #[tokio::test]
+    async fn the_owner_edits_the_next_version_but_not_a_draft_that_went_out() {
+        let host = host();
+        let repo = host.state.repo();
+        let edited = host
+            .state
+            .db
+            .write(move |tx| {
+                let mail = json!({ "from": "ann@customer.example", "message_id": "1@c",
+                                   "subject": "Invoice" });
+                case_with(tx, &[("support", mail)]);
+                let none = edit(tx, &repo, 1, 1, "Mine.", 2_000)?.unwrap_err();
+                let (reply, _) = reply_of(tx, &repo, 1)?.unwrap();
+                save(tx, 1, 7, &reply, "example.com", "The bot's.", 1_500)?;
+                let (saved, mailbox, bytes) =
+                    edit(tx, &repo, 1, 1, "Mine.\n", 2_000)?.unwrap();
+                let draft = current(tx, 1)?.unwrap();
+                let run: Option<i64> =
+                    tx.query_row("SELECT run_id FROM drafts WHERE case_id = 1", [], |r| r.get(0))?;
+                tx.execute("UPDATE drafts SET sent_run = 9 WHERE case_id = 1", [])?;
+                let sent = edit(tx, &repo, 1, 2, "Later.", 3_000)?.unwrap_err();
+                let left = current(tx, 1)?.unwrap();
+                Ok((none, saved, mailbox, bytes, (draft, run), reply, sent, left))
+            })
+            .await
+            .unwrap();
+        let (none, saved, mailbox, bytes, (draft, run), reply, sent, left) = edited;
+        assert!(none.contains("no draft"), "{none}");
+        assert_eq!((saved.version, draft.version), (2, 2));
+        assert_eq!(saved.message_id, "cs-draft-c1-v2@example.com");
+        assert_eq!((draft.text.as_str(), run), ("Mine.\n", None), "the owner's, no run's");
+        assert_eq!(draft.reply, reply, "to whom the bot's went");
+        assert_eq!(mailbox.address.as_deref(), Some("support@example.com"));
+        let bytes = String::from_utf8(bytes).unwrap();
+        assert!(bytes.contains("Message-ID: <cs-draft-c1-v2@example.com>"), "{bytes}");
+        assert!(bytes.contains("To: ann@customer.example") && bytes.contains("Mine."), "{bytes}");
+        assert!(sent.contains("draft 2 went out already"), "{sent}");
+        assert_eq!((left.version, left.sent_run), (2, Some(9)), "the sent mark stays");
+    }
+
+    /// A send of the draft that is on its way, or whose outcome is unknown and not settled as
+    /// not sent, holds the draft: an edit would take the mark that it went off the version.
+    #[tokio::test]
+    async fn a_draft_whose_send_is_on_its_way_or_unknown_is_not_edited() {
+        let host = host();
+        let repo = host.state.repo();
+        let refused = host
+            .state
+            .db
+            .write(move |tx| {
+                let mail = json!({ "from": "ann@customer.example", "message_id": "1@c",
+                                   "subject": "Invoice" });
+                case_with(tx, &[("support", mail)]);
+                let (reply, _) = reply_of(tx, &repo, 1)?.unwrap();
+                save(tx, 1, 7, &reply, "example.com", "The bot's.", 1_500)?;
+                tx.execute(
+                    "INSERT INTO runs (case_id, bot, action, body, runner, idempotent, status,
+                                       queued_at, kind)
+                     VALUES (1, 'sentinel', 'mail.send', '{\"mail\":{\"draft\":1}}', 'mail',
+                             0, 'running', 0, 'action')",
+                    [],
+                )?;
+                let running = edit(tx, &repo, 1, 1, "Mine.", 2_000)?.unwrap_err();
+                tx.execute("UPDATE runs SET status = 'unknown'", [])?;
+                let unknown = edit(tx, &repo, 1, 1, "Mine.", 2_000)?.unwrap_err();
+                tx.execute("UPDATE runs SET status = 'failed'", [])?;
+                let failed = edit(tx, &repo, 1, 1, "Mine.", 2_000)?.map(|(saved, ..)| saved);
+                Ok((running, unknown, failed))
+            })
+            .await
+            .unwrap();
+        let (running, unknown, failed) = refused;
+        assert!(running.contains("on its way"), "{running}");
+        assert!(unknown.contains("outcome is unknown"), "{unknown}");
+        assert_eq!(failed.map(|saved| saved.version), Ok(2), "a failed send held nothing");
+    }
+
+    /// A copy goes to Drafts only while its version is the case's draft, unsent: a late one, of
+    /// a draft replaced or sent since, never logs in (the test's server, on port 1, would fail).
+    #[tokio::test]
+    async fn only_the_current_unsent_draft_is_copied_to_drafts() {
+        let host = host();
+        let repo = host.state.repo();
+        host.state
+            .db
+            .write(move |tx| {
+                let mail = json!({ "from": "ann@customer.example", "message_id": "1@c",
+                                   "subject": "Invoice" });
+                case_with(tx, &[("support", mail)]);
+                let (reply, _) = reply_of(tx, &repo, 1)?.unwrap();
+                save(tx, 1, 7, &reply, "example.com", "One.", 1_000)?;
+                save(tx, 1, 8, &reply, "example.com", "Two.", 1_100)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let repo = host.state.repo();
+        let Some(Connector::Mail(mailbox)) = repo.connectors.get("support") else {
+            panic!("the test's mailbox");
+        };
+        let (state, secrets) = (&host.state, &host.secrets);
+        let replaced = mirror_current(state, secrets, mailbox, 1, 1, b"x").await;
+        assert!(replaced.is_none(), "draft 1 was replaced by draft 2: {replaced:?}");
+        let current = mirror_current(state, secrets, mailbox, 1, 2, b"x").await;
+        assert!(matches!(current, Some(Err(_))), "draft 2 is copied: {current:?}");
+        host.state
+            .db
+            .write(|tx| Ok(tx.execute("UPDATE drafts SET sent_run = 9", [])?))
+            .await
+            .unwrap();
+        let sent = mirror_current(state, secrets, mailbox, 1, 2, b"x").await;
+        assert!(sent.is_none(), "draft 2 went out: {sent:?}");
+    }
+
+    #[test]
+    fn a_copy_older_than_the_one_kept_leaves_drafts_and_a_newer_one_stays() {
+        assert!(older_copy(1, Some(2)));
+        assert!(!older_copy(2, Some(2)), "the one kept");
+        assert!(!older_copy(3, Some(2)), "a newer one, mirrored before this");
+        assert!(older_copy(3, None), "every copy, once the draft went out");
     }
 
     #[test]

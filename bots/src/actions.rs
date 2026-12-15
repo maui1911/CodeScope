@@ -89,6 +89,11 @@ pub enum Input {
     Line,
 }
 
+/// Checks `value` as free text of several lines, as a draft's; `Err` says why it does not fit.
+pub fn check_text(value: &str) -> std::result::Result<(), String> {
+    Input::Text.check(value, &[])
+}
+
 impl Input {
     /// Checks `value` against the input's type; `Err` says why it does not fit.
     fn check(&self, value: &str, hosts: &[String]) -> std::result::Result<(), String> {

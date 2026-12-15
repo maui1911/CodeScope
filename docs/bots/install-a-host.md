@@ -268,7 +268,8 @@ it hands one at a time in `bots/concierge/bot.json`:
 
 - `mail.draft` and `ticket.note` save the draft where you read it, and run by themselves.
 - `board.file` files a bug in *Todo* on the board, by itself.
-- `mail.send` and `ticket.reply` always ask: you approve the exact message.
+- `mail.send` and `ticket.reply` always ask: you approve the exact message, or change its words
+  in the ask first (CodeScope, *Edit*).
 
 Name your own accounts in `owner.json` (`"email"`, `"freescout"`, `"git"`), so what you write
 counts as yours and the rest as a customer's. Then tell it, in `SOUL.md` and its memory, how
@@ -291,11 +292,7 @@ If nothing comes:
 ## Not yet
 
 - The host does not serve TLS itself; the API stays on loopback behind a proxy or tunnel.
-- Scheduled watches (`schedule`, such as a nightly look) are read but not run yet, so the
-  example has none.
 - The example's Sentinel has no actions; step 8 gives a bot one.
 - Concierge reads what its case holds: the thread or conversation, and an earlier case this
   one follows. It cannot search a customer's older cases yet; the `history` tool has no
   phase.
-- CodeScope shows a proposal's ask but cannot approve it yet: its answer does not send the
-  hash the host asks for. Until it does, an action runs only where its policy is `auto`.

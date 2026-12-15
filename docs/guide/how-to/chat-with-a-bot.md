@@ -15,6 +15,8 @@ resolved, and **Memory**, with the count of the changes to its memory that wait 
 
 *Chat* is your home conversation with the bot: its newest chat case. Write in the box at the
 bottom and press `Enter` or click *Send*; the message goes on that case and wakes the bot.
+`Shift+Enter` starts a new line, and a pasted text keeps its line breaks. The box wraps long lines
+and grows to six rows, then scrolls; `↑` and `↓` move between rows.
 
 *New conversation* starts another one: the next message opens a new chat case. A bot without a
 chat case starts one with your first message.

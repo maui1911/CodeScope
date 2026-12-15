@@ -97,7 +97,7 @@ pub fn outgoing(
 
 /// Why draft `version` of `case`, sent by `sent_run` if at all, may not go now: it went already,
 /// or a send of it has an unknown outcome the owner has not answered *it did not*.
-fn held_back(
+pub(crate) fn held_back(
     conn: &Connection,
     case: i64,
     version: i64,
@@ -198,7 +198,11 @@ pub(crate) async fn send(state: &AppState, secrets: &Path, started: &Started) ->
         Err(error) => format!("The copy in Sent failed: {error:#}."),
     };
     let domain = outgoing.from.rsplit_once('@').map_or("localhost", |(_, domain)| domain);
-    let cleared = match drafts::clear_drafts(secrets, &mailbox, case, domain).await {
+    // After the draft is marked sent: a copy waiting for this turn then finds it sent.
+    let turn = state.drafts_turn().await;
+    let clearing = drafts::clear_drafts(secrets, &mailbox, case, domain).await;
+    drop(turn);
+    let cleared = match clearing {
         Ok(folder) => {
             let now = state.now();
             let recorded =
@@ -264,7 +268,10 @@ pub async fn tidy_round(state: &AppState, secrets: &Path) -> Result<Vec<i64>> {
             continue;
         };
         let domain = address.rsplit_once('@').map_or("localhost", |(_, domain)| domain);
-        match drafts::clear_drafts(secrets, &mailbox, case, domain).await {
+        let turn = state.drafts_turn().await;
+        let clearing = drafts::clear_drafts(secrets, &mailbox, case, domain).await;
+        drop(turn);
+        match clearing {
             Ok(_) => {
                 let now = state.now();
                 state.db.write(move |tx| drafts::tidied(tx, case, version, now)).await?;
