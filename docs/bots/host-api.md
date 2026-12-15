@@ -127,7 +127,7 @@ POST /v1/pair
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook`, `reconcile`, or `intake` for a mailbox), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
 | `GET /v1/schedules` | read | every watch with a schedule, by bot: `cron`, `tz`, `paused`, the `precheck`'s kind, when it comes due next (`next_due`), and the latest occurrence the host settled (`last_due`) with how (`last_outcome`: `woke`, `skipped` when its precheck found nothing wrong, or `missed` when the host was down past its grace) |
-| `GET /v1/usage` | read | the governor's view: `five_hour` and `seven_day` (`percent`, `resets_at`), when they were read (`read_at`), whether that reading is `fresh`, why the last read failed (`unread`), `limit_until` and `signed_out`; each bot's estimated share of both windows (`bots`); and the queued wakes it holds back (`held`: `wake`, `case`, `bot`, `priority`, `why`: `no_reading`, `ceiling`, `plan_limit` or `signed_out`) |
+| `GET /v1/usage` | read | the governor's view: `five_hour` and `seven_day` (`percent`, `resets_at`), when they were read (`read_at`), whether that reading is `fresh`, why the last read failed (`unread`), `limit_until` and `signed_out`; whether `host.json` lets background work run without a reading (`background_without_reading`) and until when a wake's warning holds it (`warned_until`); each bot's estimated share of both windows (`bots`); and the queued wakes it holds back (`held`: `wake`, `case`, `bot`, `priority`, `why`: `no_reading`, `ceiling`, `plan_limit`, `signed_out` or `warned`) |
 | `GET /v1/log?after=` | read | the audit log, paged |
 
 A message's `client_id` is the client's own ID for it: sending the same
@@ -201,6 +201,7 @@ The host sends every change as one message:
 | `attach.started`, `attach.ended` | the owner opened a case in a terminal (`codescope-bots attach`), and the session ended, with `why` |
 | `memory.tidied`, `memory.tidy_skipped` | a nightly tidy-up ended (`outcome`: `done` with its `commits`, `nothing`, or `refused` with `why`), or a bot's memory was too small or unchanged to tidy |
 | `usage.updated` | the governor's view changed: a reading moved a whole percent, a read failed or worked again, a plan limit began or ended, or the subscription signed out or in; it carries the view `GET /v1/usage` starts with |
+| `usage.heard` | a wake heard the plan's word on its windows: `status` (`allowed`, `allowed_warning`, `rejected`) and `until` |
 | `usage.limit`, `usage.signed_out`, `usage.signed_in` | a wake hit a plan limit (`until`), or the subscription signed out (`since`) or got a new token |
 | `wake.on_fallback` | the owner chose to run a wake the plan stopped on the bot's fallback |
 | `resync` | the client's `after` is older than the stream replays; refetch the lists |

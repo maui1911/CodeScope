@@ -434,12 +434,14 @@ async fn schedules(
 async fn usage(device: Device, State(state): State<AppState>) -> Answered<Json<Usage>> {
     allow(&device, Scope::Read)?;
     let now = state.now();
+    let without_reading = state.repo().host.background_without_reading;
     let usage = state
         .db
         .read(move |conn| {
             let governor = crate::governor::load(conn)?;
             let view = crate::governor::view(&governor, now);
             let mut usage: Usage = serde_json::from_value(view)?;
+            usage.background_without_reading = without_reading;
             usage.bots = crate::governor::shares(conn, governor.reading.as_ref())?
                 .into_iter()
                 .map(|(bot, five_hour, seven_day)| UsageShare { bot, five_hour, seven_day })

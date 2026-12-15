@@ -283,6 +283,14 @@ pub enum Said {
         /// Whether the call failed.
         failed: bool,
     },
+    /// What the plan said of its windows (`rate_limit_event`): `allowed`, `allowed_warning` or
+    /// `rejected`, and when the window it speaks of resets.
+    PlanSays {
+        /// The event's `status`.
+        status: String,
+        /// Its `resetsAt`, in milliseconds.
+        resets_at: Option<crate::time::Millis>,
+    },
     /// The CLI retries a failed API request; `category` is its kind of failure.
     Retrying {
         /// `rate_limit`, `authentication_failed`, …
@@ -335,6 +343,16 @@ pub fn parse(line: &str) -> Vec<Said> {
             vec![Said::Started {
                 session: text("session_id"),
                 host,
+            }]
+        }
+        (Some("rate_limit_event"), _) => {
+            let info = &value["rate_limit_info"];
+            let Some(status) = info["status"].as_str() else {
+                return vec![];
+            };
+            vec![Said::PlanSays {
+                status: status.to_string(),
+                resets_at: info["resetsAt"].as_i64().map(|seconds| seconds * 1_000),
             }]
         }
         (Some("system"), Some("api_retry")) => {
@@ -530,6 +548,17 @@ mod tests {
                     name: "Bash".into()
                 }
             ]
+        );
+        let limit = serde_json::json!({ "type": "rate_limit_event",
+                                        "rate_limit_info": { "status": "allowed_warning",
+                                                             "resetsAt": 1_797_170_400,
+                                                             "rateLimitType": "five_hour" } });
+        assert_eq!(
+            parse(&limit.to_string()),
+            [Said::PlanSays {
+                status: "allowed_warning".into(),
+                resets_at: Some(1_797_170_400_000)
+            }]
         );
         let retry = serde_json::json!({ "type": "system", "subtype": "api_retry", "attempt": 1,
                                         "error": "authentication_failed" });

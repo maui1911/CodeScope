@@ -412,7 +412,8 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     let agent = host.launcher.launch(&ready.prepared, &ready.invocation)?;
     let budget = host.minute * ready.bot.config.budgets.wake_minutes;
     let (session, prepared) = (&ready.session, &ready.prepared);
-    let mut ended = watch(host, agent, &ready.door, budget, session, prepared, started.tidy).await;
+    let how = Watching { tidy: started.tidy, on_plan: !ready.on_key };
+    let mut ended = watch(host, agent, &ready.door, budget, session, prepared, how).await;
     if ready.on_key {
         ended.plan = None;
     }
@@ -1091,6 +1092,16 @@ impl Stopping {
     }
 }
 
+/// What kind of wake [`watch`] watches.
+#[derive(Debug, Clone, Copy)]
+struct Watching {
+    /// A memory tidy-up: no host tools, no session kept.
+    tidy: bool,
+    /// On the subscription, so what the plan says of its windows is the plan's (an API key's
+    /// limits are not).
+    on_plan: bool,
+}
+
 async fn watch(
     host: &Host,
     mut agent: Agent,
@@ -1098,8 +1109,9 @@ async fn watch(
     budget: Duration,
     session: &Session,
     prepared: &Prepared,
-    tidy: bool,
+    how: Watching,
 ) -> Ended {
+    let Watching { tidy, on_plan } = how;
     let deadline = tokio::time::sleep(budget);
     let grace = tokio::time::sleep(budget);
     tokio::pin!(deadline, grace);
@@ -1143,6 +1155,10 @@ async fn watch(
                                 why = Some(Why::KeptRetrying);
                             }
                         }
+                        Said::PlanSays { status, resets_at } if on_plan => {
+                            plan_says(host, status, resets_at).await;
+                        }
+                        Said::PlanSays { .. } => {}
                         Said::Result(result) => ending = Some(result),
                     }
                 }
@@ -1205,6 +1221,18 @@ async fn keep_output(host: &Host, wake: &door::Wake, call: String, text: &str, f
         .await;
     if let Err(error) = kept {
         eprintln!("codescope-bots: keeping a read's output of {}: {error:#}", wake_ref(id));
+    }
+}
+
+async fn plan_says(host: &Host, status: String, resets_at: Option<Millis>) {
+    let now = host.state.now();
+    let heard = host
+        .state
+        .db
+        .write(move |tx| crate::governor::heard(tx, &status, resets_at, now))
+        .await;
+    if let Err(error) = heard {
+        eprintln!("codescope-bots: what the plan said: {error:#}");
     }
 }
 

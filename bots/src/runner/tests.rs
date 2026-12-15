@@ -487,11 +487,20 @@ async fn a_wake_that_ends_with_a_message_replies_and_resumes_next_time() {
     );
 }
 
+/// Claude Code's word that the plan refused, with the reset it names, in seconds.
+fn refused_until(resets_at: i64) -> String {
+    json!({ "type": "rate_limit_event",
+            "rate_limit_info": { "status": "rejected", "resetsAt": resets_at,
+                                 "rateLimitType": "five_hour" } })
+    .to_string()
+}
+
 #[tokio::test]
 async fn a_wake_at_a_plan_limit_waits_for_the_governor_and_counts_no_failure() {
     let f = Fixture::new(
         says(&[
             init("{session}", "connected"),
+            refused_until(NOW / 1_000 + 7_200),
             result("success", true, "You've hit your session limit · resets 2pm"),
         ]),
         Duration::from_secs(60),
@@ -506,7 +515,7 @@ async fn a_wake_at_a_plan_limit_waits_for_the_governor_and_counts_no_failure() {
         f.query("SELECT failures FROM wakes WHERE id = ?1", wake, |row| row.get(0)).await;
     assert_eq!(failures, [0]);
     let state = f.host.state.db.read(crate::governor::load).await.unwrap();
-    assert_eq!(state.limit_until, Some(NOW + crate::governor::LIMIT_UNKNOWN));
+    assert_eq!(state.limit_until, Some((NOW / 1_000 + 7_200) * 1_000), "the reset the plan named");
     let asks: Vec<Option<String>> =
         f.query("SELECT purpose FROM asks WHERE id > ?1", 0, |row| row.get(0)).await;
     assert!(!asks.contains(&Some("retry_wake".to_string())), "{asks:?}");
@@ -517,6 +526,7 @@ async fn a_wake_on_the_fallback_runs_through_the_gateway_and_the_key_stays_on_th
     let f = Fixture::new(
         says(&[
             init("{session}", "connected"),
+            refused_until(NOW / 1_000 + 7_200),
             result("success", true, "You've hit your session limit"),
         ]),
         Duration::from_secs(60),
@@ -544,6 +554,7 @@ async fn a_wake_on_the_fallback_runs_through_the_gateway_and_the_key_stays_on_th
     assert!(outcome.starts_with("failed: a plan limit"), "{outcome}");
     let state = f.host.state.db.read(crate::governor::load).await.unwrap();
     assert_eq!(state.limit_until, None, "the key's limits are not the plan's");
+    assert_eq!(state.warned_until, None);
     let dir = f.host.paths.wake_dir(&crate::store::wake_ref(wake));
     assert!(!dir.join(crate::gateway::SOCKET_NAME).exists());
 }

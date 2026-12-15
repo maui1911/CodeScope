@@ -1,7 +1,9 @@
 //! The usage governor (`docs/bots/README.md` §5.6): bots share the owner's Claude plan, so the
 //! host reads the plan's two windows and holds back what may not start now. Background work
 //! starts below 60 % of the 5-hour window and 70 % of the week, normal below 85 % and 90 %, urgent
-//! always. Without a fresh reading background work stops. At a plan limit, or while the
+//! always. Without a fresh reading background work stops, unless `host.json` lets it run
+//! (`background_without_reading`), and then only until a wake hears the plan is near a limit.
+//! At a plan limit, or while the
 //! subscription is signed out, every wake on it waits, and an urgent case gets the host's ask,
 //! which can run it on the bot's fallback. A backend `host.json` puts on an API key
 //! (`"auth": "api_key"`) is not governed by the plan.
@@ -58,6 +60,10 @@ pub struct State {
     /// The ask on the host case that says so.
     #[serde(default)]
     pub signed_out_ask: Option<i64>,
+    /// Until when a wake heard the plan is near a limit (`allowed_warning`): background work that
+    /// runs without a reading waits till then.
+    #[serde(default)]
+    pub warned_until: Option<Millis>,
 }
 
 /// Why a wake may not start now.
@@ -81,6 +87,11 @@ pub enum Hold {
     },
     /// The subscription is signed out.
     SignedOut,
+    /// Background work without a reading, and a wake heard the plan is near a limit.
+    Warned {
+        /// When the plan said that window resets.
+        until: Millis,
+    },
 }
 
 impl Hold {
@@ -91,6 +102,7 @@ impl Hold {
             Hold::Ceiling { .. } => "ceiling",
             Hold::PlanLimit { .. } => "plan_limit",
             Hold::SignedOut => "signed_out",
+            Hold::Warned { .. } => "warned",
         }
     }
 
@@ -114,6 +126,10 @@ impl Hold {
             Hold::SignedOut => format!(
                 "waiting: Claude Code is signed out, and the host's secret {TOKEN} needs a new \
                  token"
+            ),
+            Hold::Warned { until } => format!(
+                "background work waits: a wake heard the plan is near a limit, until {}",
+                clock(*until, now)
             ),
         }
     }
@@ -144,8 +160,21 @@ impl State {
         self.reading.as_ref().filter(|reading| now - reading.at < FRESH)
     }
 
-    /// Why a wake of `priority` on the subscription may not start at `now`.
+    /// Why a wake of `priority` on the subscription may not start at `now`, with background work
+    /// held without a reading.
     pub fn hold(&self, priority: Priority, now: Millis) -> Option<Hold> {
+        self.hold_with(priority, false, now)
+    }
+
+    /// Why a wake of `priority` on the subscription may not start at `now`. `without_reading`:
+    /// whether the owner lets background work run when the host has no reading of the plan, or
+    /// of one of its windows; it then waits only while a wake's warning holds.
+    pub fn hold_with(
+        &self,
+        priority: Priority,
+        without_reading: bool,
+        now: Millis,
+    ) -> Option<Hold> {
         if self.signed_out.is_some() {
             return Some(Hold::SignedOut);
         }
@@ -154,8 +183,14 @@ impl State {
         }
         let (five_hour, week) = ceilings(priority)?;
         let background = priority == Priority::Background;
+        let unread = || match self.warned_until.filter(|until| *until > now) {
+            _ if !background => None,
+            Some(until) if without_reading => Some(Hold::Warned { until }),
+            None if without_reading => None,
+            _ => Some(Hold::NoReading),
+        };
         let Some(reading) = self.fresh(now) else {
-            return background.then_some(Hold::NoReading);
+            return unread();
         };
         let windows = [
             ("5-hour window", reading.five_hour, five_hour),
@@ -163,7 +198,7 @@ impl State {
         ];
         // A window the reading lacks is no reading of it, which holds only background work.
         windows.into_iter().find_map(|(window, read, ceiling)| match read {
-            None => background.then_some(Hold::NoReading),
+            None => unread(),
             Some(read) => (read.percent >= ceiling).then_some(Hold::Ceiling {
                 window,
                 percent: read.percent,
@@ -243,10 +278,45 @@ pub fn stopped(conn: &Connection, why: Stopped, now: Millis) -> Result<()> {
 /// When a plan limit that showed at `now` ends: the used-up window's reset, else the 5-hour
 /// window's, else in an hour, when a wake tries again.
 fn limit_end(state: &State, now: Millis) -> Millis {
+    // A reset the wake heard from the plan itself (`heard`) stands.
+    if let Some(until) = state.limit_until.filter(|until| *until > now) {
+        return until;
+    }
     let reading = state.fresh(now);
     let used_up = reading.and_then(Reading::used_up).and_then(|window| window.resets_at);
     let five_hour = reading.and_then(|r| r.five_hour).and_then(|window| window.resets_at);
     used_up.or(five_hour).filter(|at| *at > now).unwrap_or(now + LIMIT_UNKNOWN)
+}
+
+/// Takes in what a wake heard from the plan (Claude Code's `rate_limit_event`), at `now`:
+/// `allowed_warning` holds background work that runs without a reading until `resets_at`,
+/// `rejected` is a plan limit until then, `allowed` lifts the warning. Without a `resets_at`, an
+/// hour. Only a subscription's wakes hear these; an API key's do not.
+pub fn heard(
+    conn: &Connection,
+    status: &str,
+    resets_at: Option<Millis>,
+    now: Millis,
+) -> Result<()> {
+    let before = load(conn)?;
+    let mut state = before.clone();
+    let until = resets_at.filter(|at| *at > now).unwrap_or(now + LIMIT_UNKNOWN);
+    match status {
+        "allowed" => state.warned_until = None,
+        "allowed_warning" => state.warned_until = Some(until),
+        "rejected" => {
+            state.limit_until = Some(until);
+            state.limit_since = Some(now);
+        }
+        _ => return Ok(()),
+    }
+    if state == before {
+        return Ok(());
+    }
+    save(conn, &state)?;
+    store::log(conn, now, "usage.heard", json!({ "status": status, "until": rfc3339(until) }))?;
+    store::log(conn, now, "usage.updated", view(&state, now))?;
+    Ok(())
 }
 
 /// Wakes on the subscription may start again: a new token is in, or the owner says so.
@@ -348,6 +418,7 @@ pub fn view(state: &State, now: Millis) -> Value {
         "unread": state.unread,
         "limit_until": state.limit_until.map(rfc3339),
         "signed_out": state.signed_out.map(rfc3339),
+        "warned_until": state.warned_until.filter(|until| *until > now).map(rfc3339),
     })
 }
 
@@ -415,7 +486,8 @@ pub fn tend(conn: &Connection, repo: &Repo, token_at: Option<Millis>, now: Milli
         let bot = repo.bots.get(&wake.bot);
         let backend = bot.and_then(|bot| backend_of(bot, wake.on_fallback));
         let governed = backend.is_some_and(|backend| governs(repo, backend));
-        let hold = if governed { state.hold(wake.priority, now) } else { None };
+        let without_reading = repo.host.background_without_reading;
+        let hold = governed.then(|| state.hold_with(wake.priority, without_reading, now)).flatten();
         let key = hold.map(|hold| hold.key());
         if key != wake.hold.as_deref() {
             conn.execute("UPDATE wakes SET plan_hold = ?2 WHERE id = ?1", params![wake.wake, key])?;

@@ -393,6 +393,8 @@ and, once it qualifies, `codex`. A bot may name only backends listed
 here. `claude` takes an `image` too, the bot runtime image its wakes
 run in; without it the host runs the image of its own version
 ([security.md §5](security.md#5-the-sandbox)).
+`background_without_reading` (default `false`) lets background work run
+when the host has no reading of the plan, as on a setup token (§5.6).
 
 ```json
 { "name": "ops", "max_wakes": 2,
@@ -869,7 +871,15 @@ governor keeps them from eating it:
 - Without a reading — the endpoint fails, or will not answer the token
   the host has (§10) — background work stops, normal work runs within
   its `wakes_per_hour`, and urgent work runs. The Control room says *no
-  plan reading*.
+  plan reading*. With `background_without_reading` in `host.json`,
+  background work runs too, within its `wakes_per_hour`, until a wake
+  hears from the plan that it is near a limit.
+- What a wake hears. Claude Code's stream carries the plan's own word
+  on its windows (`rate_limit_event`): `allowed_warning` holds
+  background work that runs without a reading until the window it names
+  resets (an hour when it names none), `allowed` lifts that, and
+  `rejected` is a plan limit until its reset. A fresh reading decides
+  over a warning.
 - A plan limit shows at the end of a wake (*You've hit your session
   limit*) and in the reading; `rate_limit` retries alone are throttling
   ([agent-backends.md §2.5](agent-backends.md#25-reading-the-stream)).
@@ -1315,8 +1325,8 @@ trust.
    headers the status bar sends. A host on a setup token so runs on the
    no-reading rule (§5.6) for good: urgent and normal work run, and
    background work, Herald's briefings and the nightly tidy-up among it,
-   never starts. Open: how such a host learns the plan's state, or
-   whether its owner may let background work run without a reading.
+   never starts, unless `host.json` sets `background_without_reading`
+   (§5.6); then what the wakes hear from the plan is its brake.
 3. **Container or user per bot.** The sandbox design ([security.md
    §5](security.md#5-the-sandbox)) prefers a container per wake. If the
    start-up cost hurts urgent wakes, a warm container per bot is the

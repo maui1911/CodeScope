@@ -164,6 +164,12 @@ pub struct Usage {
     /// Since when the subscription is signed out: every wake on it waits.
     #[serde(default)]
     pub signed_out: Option<String>,
+    /// Whether `host.json` lets background work run without a reading of the plan.
+    #[serde(default)]
+    pub background_without_reading: bool,
+    /// Until when a wake's warning that the plan is near a limit holds such background work.
+    #[serde(default)]
+    pub warned_until: Option<String>,
     /// Each bot's estimated share of the windows, in name order.
     #[serde(default)]
     pub bots: Vec<UsageShare>,
@@ -204,7 +210,7 @@ pub struct HeldWake {
     pub bot: String,
     /// Its priority.
     pub priority: crate::Priority,
-    /// `no_reading`, `ceiling`, `plan_limit` or `signed_out`.
+    /// `no_reading`, `ceiling`, `plan_limit`, `signed_out` or `warned`.
     pub why: String,
 }
 
