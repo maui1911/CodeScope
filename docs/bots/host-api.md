@@ -135,7 +135,7 @@ POST /v1/pair
 | `GET /v1/phones` | read | the phones that are signed in: `id`, `name`, `platform`, `paired_at`, `last_used_at` ([phone.md §3](phone.md#3-pairing-a-phone)) |
 | `POST /v1/phones/code` | approve | `{pin, device}`: a `link` that pairs a phone, once, and when it expires (`expires_at`). `pin` is the asking device's, refused as for an `irreversible` approval; `device` names the phone. 409 `no_phone_page` on a host without `phone` in `host.json` |
 | `POST /v1/phones/{device}/sign-out` | chat | end a phone's session and its stream at once; 404 for a device that is no phone |
-| `GET /v1/log?after=` | read | the audit log, paged |
+| `GET /v1/log?after=&limit=` | read | the audit log, oldest first, paged: `limit` 200 by default and at most 1000, `next` for `after`. With `order=newest` newest first, and `next` is for `before` |
 
 A message's `client_id` is the client's own ID for it: sending the same
 one again changes nothing, so a retry after a dropped connection does

@@ -1582,6 +1582,9 @@ async fn wake(
 #[serde(deny_unknown_fields)]
 struct LogQuery {
     after: Option<i64>,
+    /// `newest`: newest first, and paged with `before`.
+    order: Option<String>,
+    before: Option<i64>,
     limit: Option<usize>,
 }
 
@@ -1591,11 +1594,16 @@ async fn log(
     Params(query): Params<LogQuery>,
 ) -> Answered<Json<LogPage>> {
     allow(&device, Scope::Read)?;
-    let after = query.after.unwrap_or(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 1_000);
-    let page = state
-        .db
-        .read(move |conn| views::log(conn, after, limit))
-        .await?;
+    let (after, before) = (query.after, query.before);
+    let page = match (query.order.as_deref(), after, before) {
+        (None, _, None) => {
+            state.db.read(move |conn| views::log(conn, after.unwrap_or(0), limit)).await?
+        }
+        (Some("newest"), None, _) => {
+            state.db.read(move |conn| views::log_newest(conn, before, limit)).await?
+        }
+        _ => return Err(Failure::bad("Page the log with after, or with order=newest and before.")),
+    };
     Ok(Json(page))
 }

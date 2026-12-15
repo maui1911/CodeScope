@@ -452,14 +452,20 @@ pub fn wake(conn: &Connection, id: i64) -> Result<Option<WakeView>> {
 
 /// The log after `after`, oldest first.
 pub fn log(conn: &Connection, after: i64, limit: usize) -> Result<LogPage> {
-    let entries: Vec<Change> = store::log_after(conn, after, limit)?
-        .into_iter()
-        .map(change)
-        .collect();
+    Ok(log_page(store::log_after(conn, after, limit)?, limit))
+}
+
+/// The log's newest entries, newest first; `next` is then the `before` of the page that follows.
+pub fn log_newest(conn: &Connection, before: Option<i64>, limit: usize) -> Result<LogPage> {
+    Ok(log_page(store::log_newest(conn, before, limit)?, limit))
+}
+
+fn log_page(entries: Vec<LogEntry>, limit: usize) -> LogPage {
+    let entries: Vec<Change> = entries.into_iter().map(change).collect();
     let next = (entries.len() == limit)
         .then(|| entries.last().map(|e| e.seq))
         .flatten();
-    Ok(LogPage { entries, next })
+    LogPage { entries, next }
 }
 
 /// A log entry as the stream sends it.

@@ -3,7 +3,7 @@
 // RELEASE above this. Each release has a cache of its own, filled whole or not at all, so a page
 // is never made of two.
 
-const FILES = ['/', '/app.js', '/read.js', '/style.css', '/logo.svg', '/icon-192.png', '/manifest.webmanifest'];
+const FILES = ['/', '/app.js', '/read.js', '/cockpit.js', '/style.css', '/logo.svg', '/icon-192.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(RELEASE).then((kept) => kept.addAll(FILES)).then(() => self.skipWaiting()));

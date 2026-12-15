@@ -40,6 +40,9 @@ A proposal that changes while you read it, because someone edited it in
 CodeScope, is marked as changed and cannot be approved until you say that
 you read it again.
 
+An edit of a proposal is saved as a new one in its place, which you then
+approve like any other. Saving and approving each take a fingerprint.
+
 What the page showed is covered when you leave it, and comes back once the
 host said that the page is still open. Signing out drops all of it, with
 anything half typed. The address names the screen by its id (`#case/c_41`),
@@ -93,7 +96,7 @@ The address serves a list of routes of its own and nothing else:
 | the page's own files, for anyone who reaches the address | the page; they hold nothing of the host's |
 | the API's routes for bots, memory, files, cases, asks, wakes, connectors, schedules, usage and the log ([host-api.md §3](host-api.md#3-requests)) | the cockpit |
 | `GET /v1/phone` | the host's name, which phone this is, and until when the page is open (`open_until`) |
-| `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id; the page reads it again |
+| `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id, or the plan or a connector (`host`); the page reads it again |
 | `POST /v1/phone/pair`, `/unlock`, `/lock`, `/challenge`, `/push`, `/sign-out` | the phone itself; `/lock` closes the page before its half hour is over |
 
 The stream is a WebSocket. It opens with `{"ready": true}`, so what
@@ -257,8 +260,9 @@ One pull request each, on the one before.
 3. **The page.** *Built.* *Needs you*, cases, a bot's chat, live through
    the stream, installable, and the notice when the host cannot be
    reached.
-4. **The rest of the cockpit.** Drafts, memory, files, pausing, usage,
-   connectors and the log on the page.
+4. **The rest of the cockpit.** *Built.* Editing a draft or another
+   proposal, memory and its files with what waits for you and *undo*,
+   pausing, the plan's usage, connectors and the log on the page.
 5. **Reach.** The order, the wait and the quiet hours of `owner.json`,
    which the host reads and does not act on yet. Tested without a phone.
 6. **Push.** The keys, the subscription, the encryption, and `phone` as a
