@@ -2220,15 +2220,19 @@ goes on the home screen and gets notifications. The design is in
 [docs/bots/phone.md](bots/phone.md).
 
 * **An address of its own**, on loopback behind a TLS proxy, with a fixed
-  list of the API's routes. Memory, files and settings are not on it.
-* **A phone is a paired device** with a session of its own, and approves
-  up to `outward`. Each approval takes a passkey, so the fingerprint or
-  the screen lock, over a challenge tied to the proposal's hash.
-  `irreversible` stays at the desk.
+  list of the API's routes.
+* **The phone does what CodeScope does**, but for pairing a device and
+  the terminal. The owner wants as much as possible there, and the
+  private network and the fingerprint carry that.
+* **A phone is a paired device** with a session of its own. Opening the
+  page takes a passkey, so the fingerprint or the screen lock, and holds
+  for 30 minutes. An approval, `irreversible` too, and a change to memory
+  or files take it again, over a challenge tied to that exact request.
 * **Web push** for notifications, encrypted to the phone. It arrives with
   Tailscale off; opening the page then needs it on.
 * **Public through Tailscale Funnel is a switch that is off.** It is the
   last part, and has a security review of its own before it is merged.
+  While it is on, `irreversible`, memory and files stay at the desk.
 * **Plain HTML, CSS and JavaScript in the host's binary**: no framework,
   no build step. CodeScope itself stays GPUI; this page is the host's,
   for a device CodeScope does not run on.

@@ -16,10 +16,13 @@ Nothing here is built yet; [§8](#8-the-parts) says in what order it comes.
 - **A bot:** its chat and its cases.
 - **Notifications:** an ask that waited too long at the desk
   ([README §5.5](README.md#55-asks-and-needs-you)).
+- **The rest of the cockpit:** editing a draft before it goes, a bot's
+  memory and its files, pausing a bot, connectors, the plan's usage and
+  the log.
 
-It leaves out what is done better at the desk: memory, a bot's files,
-editing a draft, pausing a bot, the log, and pairing. A draft that needs
-other words is sent back with a message on the case.
+The phone does what CodeScope does, with two exceptions: pairing a
+device, and opening a case in a terminal. What guards it is the
+fingerprint (§4), not a list of things it may not do.
 
 The page is plain HTML, CSS and JavaScript in the host's binary, with no
 framework, no build step and nothing loaded from another server.
@@ -50,21 +53,17 @@ service. When the host cannot be reached the page says so, with
 The certificate puts the machine's name and the tailnet's name in a
 public log. Neither should say whose they are.
 
-The address serves the routes the page uses and nothing else:
+The address serves a list of routes of its own and nothing else:
 
 | Route | For |
 |---|---|
 | the page's own files | — |
-| `GET /v1/bots`, `/v1/cases`, `/v1/cases/{case}`, `/v1/asks` | reading |
-| `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id |
-| `POST /v1/cases`, `/v1/cases/{case}/messages` | chat |
-| `POST /v1/asks/{ask}/answer` | an answer, and an approval with a passkey |
-| `POST /v1/phone/pair`, `/passkey`, `/push`, `/sign-out` | the phone itself |
+| the API's routes for bots, memory, files, cases, asks, wakes, connectors, schedules, usage and the log ([host-api.md §3](host-api.md#3-requests)) | the cockpit |
+| `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id; the page reads it again |
+| `POST /v1/phone/pair`, `/unlock`, `/challenge`, `/push`, `/sign-out` | the phone itself |
 
-A route not on this list is 404 there, so a new route of the API reaches
-the phone only when someone adds it here. The stream is the phone's own:
-the API's sends every line of the audit log, held memory among it. The
-phone's names what changed, and the page reads that again.
+A route not on the list is 404 there, so a new route of the API reaches
+the phone only when someone adds it and says which lock of §4 it has.
 
 ## 3. Pairing a phone
 
@@ -86,42 +85,35 @@ reaches no proxy's log.
 - CodeScope lists the phones and signs one out at once. Its stream
   closes, and it gets no more notifications.
 
-## 4. Answering and approving
+## 4. The fingerprint
 
-An answer without a proposal needs the session, unless the answer itself
-does something that cannot be undone. The host's question about a bots
-repo it cannot sync is one: *Take the remote's* drops commits. Such an
-ask says *Answer in CodeScope*, and the host refuses an answer to it from
-a phone. Each kind of question the host asks is marked for the phone or
-not, and a new kind is not until someone marks it.
+The phone makes a passkey while it pairs. It signs only after the
+fingerprint or the screen lock, and the host accepts no signature without
+that check. There are two locks:
 
-An **approval** also needs the phone's fingerprint or screen lock, each
-time:
+- **Opening the page** takes it once. The session is then open for 30
+  minutes, counted by the host from the fingerprint and not from the last
+  tap, so a stolen session cannot keep itself open. Closed, it reads
+  nothing and the stream ends. Open, it reads, chats, answers an ask,
+  resolves a case and pauses a bot.
+- **A heavy change** takes it again, each time: approving a proposal,
+  changing a bot's memory or a file of it, and an answer of which the
+  host says that it throws something away, such as *Take the remote's*
+  for a bots repo that cannot sync.
 
-1. The page shows the whole proposal. A tap on its option asks the host
-   for a challenge, which the host ties to that ask, that option and that
-   proposal's hash. It is good once, for two minutes.
-2. The phone signs it with the passkey it made at pairing, after the
-   fingerprint or the screen lock. The host accepts no signature without
-   that check.
-3. The host checks the signature, then approves by the hash as it does
-   for CodeScope ([security.md R4](security.md#r4--approval-is-of-the-bytes)).
+For a heavy change the host makes a challenge tied to the exact request:
+its path, its body and, for a proposal, the hash of what the page showed.
+It is good once, for two minutes. Then the host does what it does for
+CodeScope ([security.md R4](security.md#r4--approval-is-of-the-bytes)).
+A route or a question of the host's that nobody has marked counts as
+heavy.
+
+`irreversible` is approved the same way. The passkey stands in for the
+PIN CodeScope asks: it needs this phone's session and your finger.
 
 The host takes a passkey only as part of pairing, under the same code. A
 phone that lost its passkey is paired again, so a stolen session cannot
 add one of its own.
-
-**A message or an answer from the phone holds its case back**, as outside
-text does, unless it is an approval with the passkey
-([security.md R6](security.md#r6--memory-is-input)): what the bot learns
-there waits for you in CodeScope, and an `auto` action asks first, unless
-the action says `auto_when_tainted`. Otherwise whoever holds a session
-could have a bot remember a lie, or run an action no one approves. The
-message is still yours to the bot.
-
-So an unlocked phone in someone's hand, or a stolen session, can read and
-chat but send no mail. `irreversible` is not approved from a phone: the
-page shows it with *Approve in CodeScope*.
 
 ## 5. Notifications
 
@@ -147,7 +139,7 @@ came and how large it is, and not what it says.
 **Tailscale Funnel** gives the same address to the whole internet, so the
 phone needs nothing switched on. TLS still ends on your own machine;
 Tailscale's relays pass it on encrypted. It is off by default, and is
-built only after a security review of its own (§8, part 7).
+built only after a security review of its own (§8, part 8).
 
 What changes with `"public": true`:
 
@@ -157,6 +149,8 @@ What changes with `"public": true`:
 - A body is at most 64 KiB, headers have 10 seconds, and connections are
   capped, with places kept for paired phones. An address that keeps
   failing waits longer each time, which never locks out a valid session.
+- `irreversible` approvals, memory and files stay at the desk: a mistake
+  in the host's code then costs less. Part 8's review can widen this.
 - The host case notes it, and the Control room shows *phone page is
   public*.
 
@@ -169,10 +163,13 @@ nobody's login in front of it. That is the price of not needing a VPN.
 |---|---|---|
 | the address, private | nothing | — |
 | the address, public | see that a server answers | tell what it is, pair, read |
-| a stolen session | read cases, chat, have a bot look up what it may read, answer asks without a proposal, until you sign the phone out | approve, answer what stays at the desk, change what a bot remembers, start an `auto` action that is not marked `auto_when_tainted` |
-| the unlocked phone | the same | approve without your fingerprint or screen lock |
-| the phone and its screen lock | approve up to `outward` | approve `irreversible`, change a bot or its memory |
+| a stolen session, closed | nothing | open it without your finger |
+| a stolen session, or the phone itself, within 30 minutes of your fingerprint | read, answer asks without a proposal, and chat: have a bot look up what it may read, remember something, or run an `auto` action | approve, change memory or files themselves, throw something away |
+| the phone and its screen lock | everything you can, until you sign the phone out | pair another device |
 | text in a customer's mail | be shown as text | run as a script: the page builds no HTML from data, and its content policy allows its own script files only |
+
+The screen lock is the weakest of these: whoever knows its code and has
+the phone is you. CodeScope signs a lost phone out at once.
 
 ## 8. The parts
 
@@ -180,26 +177,29 @@ One pull request each, on the one before.
 
 1. **The address.** `phone` in `host.json`, the route list, the cookie
    session, the `Host` and `Origin` checks, the device kind, pairing with
-   a link and codes of its own, the phone's stream, the case a phone
-   message holds back, the host's questions that stay at the desk, listing
-   and signing out phones.
-2. **The page.** A mockup first, for the owner to look at. Then *Needs
+   a link and codes of its own, the phone's stream, listing and signing
+   out phones. It serves nothing to read yet.
+2. **The fingerprint.** The passkey at pairing, the 30 minutes, and the
+   challenge for a heavy change, with a mark on every route and every
+   question of the host's. From here the address serves the cockpit.
+3. **The page.** A mockup first, for the owner to look at. Then *Needs
    you*, a case, a bot's chat, live through the stream, installable, and
    the notice when the host cannot be reached.
-3. **Passkeys.** Made at pairing, asked for on every approval.
-4. **Reach.** The order, the wait and the quiet hours of `owner.json`,
+4. **The rest of the cockpit.** Drafts, memory, files, pausing, usage,
+   connectors and the log on the page.
+5. **Reach.** The order, the wait and the quiet hours of `owner.json`,
    which the host reads and does not act on yet. Tested without a phone.
-5. **Push.** The keys, the subscription, the encryption, and `phone` as a
+6. **Push.** The keys, the subscription, the encryption, and `phone` as a
    channel of the reach.
-6. **CodeScope.** *Pair a phone* with its QR code, the list, signing one
+7. **CodeScope.** *Pair a phone* with its QR code, the list, signing one
    out, and the guide. Then the *Done when* run with a real phone, over
    Tailscale.
-7. **Public.** `"public": true` and Funnel, with the limits of §6, stubs
+8. **Public.** `"public": true` and Funnel, with the limits of §6, stubs
    that attack the address from outside, and a security review before it
    is merged.
 
 **Done when:** an urgent ask unanswered at the desk reaches your phone,
-and an approval there runs exactly as one in CodeScope, up to `outward`.
+and an approval there runs exactly as one in CodeScope.
 
 ## 9. To find out
 
@@ -207,11 +207,11 @@ Each is settled in the part that needs it, not assumed here.
 
 - Whether Funnel marks its requests so that the host can tell them from
   the tailnet's. If it does, the host refuses them while `public` is
-  `false`, so a Funnel switched on by mistake opens nothing. (Part 7.)
+  `false`, so a Funnel switched on by mistake opens nothing. (Part 8.)
 - Whether one port goes from `serve` to Funnel and keeps its address, so
   that a paired phone stays paired. Funnel takes only 443, 8443 and
-  10000, so `url` uses one of those from the start. (Parts 1 and 7.)
+  10000, so `url` uses one of those from the start. (Parts 1 and 8.)
 - Whether Chrome on Android installs a page from an address only the
-  tailnet reaches as an app, or as a shortcut. (Part 2.)
+  tailnet reaches as an app, or as a shortcut. (Part 3.)
 - How soon a push arrives on a phone that has been idle for hours.
-  (Part 6.)
+  (Part 7.)

@@ -1295,15 +1295,15 @@ crates it brings in are in ADR-0040.
 
 ### Phase 3 — Pocket
 
-- The phone page ([phone.md](phone.md), ADR-0042): asks, cases and chat
-  on your phone, served by the host itself, with a passkey on every
-  approval.
+- The phone page ([phone.md](phone.md), ADR-0042): the cockpit on your
+  phone, served by the host itself, opened with your fingerprint, which
+  every approval asks for again.
 - Reach: escalation and quiet hours, with web push to that page.
 
 Done when: an urgent ask unanswered at the desk reaches your phone, and
-an approval there runs exactly as one in CodeScope, up to `outward`.
+an approval there runs exactly as one in CodeScope.
 
-It is built in seven parts, listed in [phone.md §8](phone.md#8-the-parts).
+It is built in eight parts, listed in [phone.md §8](phone.md#8-the-parts).
 The last one, reaching the page without a VPN, is off by default and gets
 a security review of its own.
 
