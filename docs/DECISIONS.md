@@ -2123,3 +2123,48 @@ design is in [docs/bots/](bots/README.md).
   the glossary's *host* the *Git host*.
 * Each phase that adds a screen, a bell or a setting updates the user
   guide in the same pull request.
+
+---
+
+## ADR-0040 — Mail on the bot host: mail-parser, async-imap and lettre
+
+**Date:** 2026-12-13
+**Status:** Accepted
+
+Phase 2 of the bots (ADR-0039) reads a mailbox over IMAP IDLE, appends
+drafts to it, and sends over SMTP ([connectors.md §7](bots/connectors.md#7-mail)).
+Mail is the one channel where a sender is easy to forge, so whether a
+mail is the owner's rests on reading its headers exactly
+([security.md §3](bots/security.md#3-who-can-ask)).
+
+**Decision:**
+
+* **`mail-parser`** reads a message: headers, the thread's ids, the text
+  of a multipart or HTML-only mail. Pure Rust, no unsafe C, and it keeps
+  each header's raw text, which the `Authentication-Results` rule needs.
+  The host pins 0.11: 1.0 needs a newer Rust than the workspace's.
+* **`async-imap` on `tokio-rustls`** for IMAP: `IDLE`, `UID FETCH` and
+  `APPEND` with the `\Drafts` attribute. The host already runs on tokio
+  and has rustls through `reqwest`.
+* **`lettre`** with tokio and rustls for SMTP.
+* The host parses `Authentication-Results` itself: the topmost header in
+  the owner's server's name counts, comments and quoted strings are read
+  as RFC 8601 has them, and a DKIM pass counts only when its `header.d`
+  is the From domain itself.
+* Username and password, or an app password, first. OAuth (`XOAUTH2`)
+  for Gmail and Microsoft 365 is a later part.
+
+**Alternatives:**
+
+* An IMAP client of our own on `tokio-rustls`: fewer crates, more
+  protocol to get right and keep right. Not chosen.
+* `imap` (sync) on a blocking thread per mailbox: a thread per connector
+  next to an async host. Not chosen.
+
+**Consequences:**
+
+* Three crates, and their trees, on the bot host only; CodeScope itself
+  links none of them.
+* Mail threading and identity are tested on raw messages, without a
+  server; the IMAP and SMTP parts are tested against a local server in
+  the lab.
