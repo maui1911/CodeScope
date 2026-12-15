@@ -161,9 +161,10 @@ impl IssueView {
         let field = |key: &str| {
             input.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
         };
+        // Each whole, clipped by nothing: the hash covers all of it, and the host bounds them.
         Some(IssueView {
-            repo: clip(field("repo")?, LABEL_MAX),
-            title: clip(field("title")?, SUBJECT_MAX),
+            repo: field("repo")?.to_string(),
+            title: field("title")?.to_string(),
             text: field("text")?.to_string(),
         })
     }
@@ -269,7 +270,9 @@ impl ProposalView {
         let sends = data.get("mail").is_some() || text(data, "action") == "mail.send";
         let ticket = data.get("ticket").and_then(TicketView::read);
         let posts = data.get("ticket").is_some();
-        let files = text(data, "action") == "board.file";
+        // The host's own board.file runs no command; an action of the owner's that carries the
+        // name on a host without a board does, and its card shows the command.
+        let files = text(data, "action") == "board.file" && argv.is_empty();
         let issue = data.get("input").filter(|_| files).and_then(IssueView::read);
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
@@ -524,6 +527,16 @@ mod tests {
         assert!(read.approvable(), "{read:?}");
         assert!(!read.command_shown(), "it runs no command");
         assert_eq!(read.edit(), Some(Edit::Text(text.into())), "its text is edited, whole");
+        let long = format!("git/acme/{}", "portal-".repeat(20));
+        data["input"]["repo"] = json!(long);
+        let issue = ProposalView::read(&data).unwrap().issue.unwrap();
+        assert_eq!(issue.repo, long, "the repo it goes in, whole");
+        // An action of the owner's own actions.json may carry the name on a host with no board:
+        // it runs a command, and the card shows the command.
+        data["argv"] = json!(["file-issue", "git/acme/portal"]);
+        let command = ProposalView::read(&data).unwrap();
+        assert!(command.issue.is_none() && command.command_shown(), "{command:?}");
+        data["argv"] = json!([]);
         data["input"]["title"] = Value::Null;
         assert!(ProposalView::read(&data).unwrap().unreadable, "an issue without its title");
     }
