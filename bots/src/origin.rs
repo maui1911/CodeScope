@@ -37,10 +37,11 @@ impl Origin {
     }
 }
 
-pub(crate) const IDENTITY_KINDS: [&str; 7] = [
+pub(crate) const IDENTITY_KINDS: [&str; 8] = [
     "codescope",
     "email",
     "freescout",
+    "git",
     "matrix",
     "signal",
     "telegram",
@@ -80,6 +81,8 @@ pub fn resolve(owner: &OwnerConfig, identity: Option<&str>, actor: Option<&Value
                     .get("email")
                     .is_some_and(|ids| ids.contains(id, true))
         }
+        // A login on GitHub or Gitea is the same whatever its case.
+        "git" => owner.ids.get("git").is_some_and(|ids| ids.contains(id, true)),
         kind => owner
             .ids
             .get(kind)

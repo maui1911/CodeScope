@@ -843,7 +843,10 @@ CodeScope needs no ID here: every paired device is yours
 ([host-api.md §2](host-api.md#2-pairing-and-devices)). A ticket
 system's user is yours only when named, by connector and id:
 `"freescout": ["help:user/3"]`
-([connectors.md §8.1](connectors.md#81-freescout)). `default_bot`
+([connectors.md §8.1](connectors.md#81-freescout)). So is an account on
+a Git host the board files on, by the host's name in `connectors.json`
+and the login, case aside: `"git": ["github:ann", "git:ann"]`
+([connectors.md §13](connectors.md#13-the-board)). `default_bot`
 takes a phone message that names no bot and answers no case, until Chief
 does that job (Phase 4).
 

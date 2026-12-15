@@ -43,6 +43,16 @@ struct Served {
     hide_issues: bool,
     /// Whether the issue list answers 500.
     fail_lists: bool,
+    /// Each issue's state as its own page answers it, by number; open when absent.
+    states: BTreeMap<u64, Value>,
+    /// The comments on every issue.
+    comments: Vec<Value>,
+    /// The timeline of every issue, besides the board's own events on Gitea.
+    timeline: Vec<Value>,
+    /// The issues whose page answers 404, as a deleted one does.
+    deleted: Vec<u64>,
+    /// Who merged every pull request, as its own page answers it.
+    merged_by: Option<String>,
 }
 
 impl Fake {
@@ -194,12 +204,66 @@ async fn columns(
 async fn timeline(
     State(fake): State<Fake>,
     Segment((owner, repo, number)): Segment<(String, String, u64)>,
+    query: RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    fake.hear(format!("GET repos/{owner}/{repo}/issues/{number}/timeline"), &headers);
+    let query = query.0.unwrap_or_default();
+    fake.hear(format!("GET repos/{owner}/{repo}/issues/{number}/timeline?{query}"), &headers);
+    if query.contains("page=") && !query.contains("page=1") {
+        return json_of(200, json!([]));
+    }
     let on = fake.with(|s| s.placed.iter().any(|(issue, _)| *issue == 900 + number));
-    let events = if on { json!([{ "type": "project", "project_id": 1 }]) } else { json!([]) };
-    json_of(200, events)
+    let mut events = fake.with(|s| s.timeline.clone());
+    if on {
+        events.insert(0, json!({ "type": "project", "project_id": 1 }));
+    }
+    json_of(200, json!(events))
+}
+
+async fn issue_page(
+    State(fake): State<Fake>,
+    Segment((owner, repo, number)): Segment<(String, String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    fake.hear(format!("GET repos/{owner}/{repo}/issues/{number}"), &headers);
+    if fake.with(|s| s.deleted.contains(&number)) {
+        return json_of(404, json!({ "message": "Not Found" }));
+    }
+    let state = fake.with(|s| s.states.get(&number).cloned());
+    let url = format!("https://git.test/{owner}/{repo}/issues/{number}");
+    json_of(200, state.unwrap_or_else(|| json!({ "state": "open", "html_url": url })))
+}
+
+async fn pull_page(
+    State(fake): State<Fake>,
+    Segment((owner, repo, number)): Segment<(String, String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    fake.hear(format!("GET repos/{owner}/{repo}/pulls/{number}"), &headers);
+    let by = fake.with(|s| s.merged_by.clone());
+    json_of(200, json!({ "number": number, "merged_by": by.map(|l| json!({ "login": l })) }))
+}
+
+async fn comments(
+    State(fake): State<Fake>,
+    Segment((owner, repo, number)): Segment<(String, String, u64)>,
+    query: RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let query = query.0.unwrap_or_default();
+    fake.hear(format!("GET repos/{owner}/{repo}/issues/{number}/comments?{query}"), &headers);
+    let field = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name));
+    let since = field("since=").unwrap_or("");
+    let size: usize = field("per_page=").or(field("limit=")).unwrap().parse().unwrap();
+    let page: usize = field("page=").map_or(1, |p| p.parse().unwrap());
+    let all = fake.with(|s| s.comments.clone());
+    let listed: Vec<Value> = all
+        .into_iter()
+        .filter(|c| c["updated_at"].as_str().unwrap_or_default() >= since)
+        .skip((page - 1) * size)
+        .take(size)
+        .collect();
+    json_of(200, json!(listed))
 }
 
 async fn place(
@@ -233,6 +297,17 @@ impl Host {
             .unwrap()
             .replace(r#""actions": []"#, r#""actions": ["board.file"]"#);
         std::fs::write(&bot, listed).unwrap();
+        let owner = repo_dir.join("owner.json");
+        let mine = std::fs::read_to_string(&owner)
+            .unwrap()
+            .replace(
+                r#""telegram": "123456789","#,
+                r#""telegram": "123456789", "git": ["github:Ann", "git:ann", "git:owner"],"#,
+            );
+        std::fs::write(&owner, mine).unwrap();
+        let watches = r#"[ { "id": "issues", "on": { "connector": "board" }, "case": "attach",
+                             "kind": "support", "prompt": "Tell the customer how it goes." } ]"#;
+        std::fs::write(repo_dir.join("bots/sentinel/watches.json"), watches).unwrap();
         let store = dir.path().join("secrets");
         std::fs::create_dir_all(&store).unwrap();
         for (name, value) in secrets {
@@ -274,6 +349,13 @@ impl Host {
             .route("/gh/repos/{owner}/{repo}", get(repository))
             .route("/gh/repos/{owner}/{repo}/issues", get(issues).post(open))
             .route("/gh/graphql", post(graphql))
+            .route("/gh/repos/{owner}/{repo}/issues/{number}", get(issue_page))
+            .route("/gh/repos/{owner}/{repo}/pulls/{number}", get(pull_page))
+            .route("/gt/api/v1/repos/{owner}/{repo}/pulls/{number}", get(pull_page))
+            .route("/gh/repos/{owner}/{repo}/issues/{number}/comments", get(comments))
+            .route("/gh/repos/{owner}/{repo}/issues/{number}/timeline", get(timeline))
+            .route("/gt/api/v1/repos/{owner}/{repo}/issues/{number}", get(issue_page))
+            .route("/gt/api/v1/repos/{owner}/{repo}/issues/{number}/comments", get(comments))
             .route("/gt/api/v1/user", get(user))
             .route("/gt/api/v1/repos/{owner}/{repo}", get(repository))
             .route("/gt/api/v1/repos/{owner}/{repo}/issues", get(issues).post(open))
@@ -642,6 +724,315 @@ async fn a_real_gitea_takes_the_issue_into_todo_and_a_public_repository_none() {
     let numbers: Vec<i64> =
         listed.as_array().unwrap().iter().filter_map(|i| i["number"].as_i64()).collect();
     assert!(numbers.contains(&number), "{numbers:?} holds #{number}");
+}
+
+/// The events on case 1, oldest first: kind, origin, title.
+async fn on_case(host: &Host) -> Vec<(String, String, String)> {
+    host.state
+        .db
+        .read(|conn| {
+            let mut rows = conn.prepare(
+                "SELECT e.kind, e.origin, e.title FROM case_events c JOIN events e
+                 ON e.id = c.event_id WHERE c.case_id = 1 ORDER BY e.id",
+            )?;
+            let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn follow(host: &Host) {
+    let repo = host.state.repo();
+    let Some(Connector::Board(board)) = repo.connectors.get("board") else { unreachable!() };
+    follow::reconcile(&host.state, &host.secrets, "board", board).await;
+}
+
+fn comment(id: u64, login: &str, body: &str, at: &str) -> Value {
+    json!({ "id": id, "user": { "login": login }, "body": body, "created_at": at,
+            "updated_at": at, "html_url": format!("https://git.test/c/{id}") })
+}
+
+#[tokio::test]
+async fn a_filed_issues_comments_pull_request_and_close_come_back_to_its_case() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = vec![
+            comment(501, "ann", "The rounding, I think.", "2026-12-14T10:00:00Z"),
+            comment(502, "deskbot", "the host's own", "2026-12-14T10:01:00Z"),
+            comment(503, "carol", "Seen it on mine too.", "2026-12-14T10:02:00Z"),
+        ];
+    });
+    follow(&host).await;
+    let wanted = [
+        ("issue.commented", "owner", "ann commented on github/acme/portal#11"),
+        ("issue.commented", "outsider", "carol commented on github/acme/portal#11"),
+    ];
+    let got = on_case(&host).await;
+    let got: Vec<(&str, &str, &str)> =
+        got.iter().map(|(k, o, t)| (k.as_str(), o.as_str(), t.as_str())).collect();
+    assert_eq!(got, wanted);
+    // The next round reads only what changed since the newest comment.
+    follow(&host).await;
+    let since = host.heard("GET repos/acme/portal/issues/11/comments?since=2026-12-14T10:02:00Z");
+    assert_eq!(since, 1);
+    assert_eq!(on_case(&host).await.len(), 2, "nothing twice");
+    host.fake.with(|s| {
+        let pull = json!({ "number": 12, "title": "Round VAT per line",
+                           "html_url": "https://github.com/acme/portal/pull/12",
+                           "user": { "login": "ann" },
+                           "pull_request": { "merged_at": "2026-12-14T11:00:00Z" } });
+        s.timeline = vec![json!({ "event": "cross-referenced", "created_at": "2026-12-14T10:30:00Z",
+                                  "actor": { "login": "ann" },
+                                  "source": { "type": "issue", "issue": pull } })];
+        s.merged_by = Some("ann".into());
+        s.states.insert(11, json!({ "state": "closed", "closed_at": "2026-12-14T11:00:05Z",
+                                    "state_reason": "completed", "closed_by": { "login": "ann" },
+                                    "html_url": "https://git.test/acme/portal/issues/11" }));
+    });
+    follow(&host).await;
+    let got = on_case(&host).await;
+    let titles: Vec<&str> = got[2..].iter().map(|(_, _, t)| t.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Pull request acme/portal#12 names github/acme/portal#11",
+            "Pull request acme/portal#12, which names github/acme/portal#11, was merged",
+            "github/acme/portal#11 was closed (completed)",
+        ]
+    );
+    assert!(got[2..].iter().all(|(_, origin, _)| origin == "owner"), "{got:?}");
+    // A closed issue is followed no further.
+    let page = |host: &Host| {
+        let exact = "GET repos/acme/portal/issues/11";
+        host.fake.with(|s| s.heard.iter().filter(|h| *h == exact).count())
+    };
+    let read = page(&host);
+    assert_eq!(read, 3);
+    follow(&host).await;
+    assert_eq!(page(&host), read);
+    assert_eq!(on_case(&host).await.len(), 5);
+}
+
+/// Against the lab's Gitea, as `a_real_gitea_takes_the_issue_into_todo_…`, with the token of the
+/// owner's account `owner` in the file `CS_GITEA_OWNER_TOKEN` names: the owner comments on the
+/// issue the host filed, opens a pull request that closes it, and closes it.
+#[tokio::test]
+#[ignore]
+async fn a_real_gitea_issues_comment_pull_request_and_close_reach_its_case() {
+    let lab = std::env::var("CS_GITEA_LAB").expect("CS_GITEA_LAB names the lab's Gitea");
+    let read = |name: &str| std::fs::read_to_string(std::env::var(name).unwrap()).unwrap();
+    let (token, owner) = (read("CS_GITEA_TOKEN"), read("CS_GITEA_OWNER_TOKEN"));
+    let board = format!("{lab}/acme/-/projects/1");
+    let connectors = json!({ "board": { "type": "board",
+        "hosts": { "git": { "kind": "gitea", "url": lab, "token": { "secret": "board-gitea" } } },
+        "repos": { "git/acme/portal": { "board": board } } } });
+    let host = Host::with(Fake::default(), &connectors, &[("board-gitea", &token)]).await;
+    host.state
+        .db
+        .write(|tx| {
+            tx.execute("UPDATE cases SET tainted = 0 WHERE id = 1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ran = host.run(host.queued("git/acme/portal").await).await;
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    let number = host.filed().await[0].1;
+    let as_owner = GitHost { kind: GitKind::Gitea, url: Some(lab.clone()),
+                             token: crate::connectors::SecretRef { secret: "x".into() } };
+    let api = Api::new(&as_owner, owner.trim().to_string()).unwrap();
+    let post = |path: String, body: Value| {
+        let url = api.url(&path);
+        let api = &api;
+        async move { api.call(reqwest::Method::POST, &url, Some(&body)).await.unwrap() }
+    };
+    post(format!("repos/acme/portal/issues/{number}/comments"),
+         json!({ "body": "On it." })).await;
+    let branch = format!("fix-{number}-{}", std::process::id());
+    post("repos/acme/portal/contents/fix.txt".into(),
+         json!({ "content": "Zml4Cg==", "message": "Fix", "new_branch": branch })).await;
+    post("repos/acme/portal/pulls".into(),
+         json!({ "title": "Round VAT per line", "head": branch, "base": "main",
+                 "body": format!("Closes #{number}") })).await;
+    let close = api.url(&format!("repos/acme/portal/issues/{number}"));
+    api.call(reqwest::Method::PATCH, &close, Some(&json!({ "state": "closed" }))).await.unwrap();
+    follow(&host).await;
+    let problems = host.state.connectors.of("board").problems;
+    let got = on_case(&host).await;
+    let kinds: Vec<(&str, &str)> = got.iter().map(|(k, o, _)| (k.as_str(), o.as_str())).collect();
+    assert_eq!(
+        kinds,
+        [("issue.commented", "owner"), ("issue.pull_request", "owner"), ("issue.closed", "owner")],
+        "{got:?} {problems:?}"
+    );
+    assert!(!host.state.db.read(|c| Ok(crate::cases::get(c, 1)?.unwrap().tainted)).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_pull_request_naming_two_filed_issues_reaches_each_ones_case() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        let pull = json!({ "number": 30, "title": "Both", "user": { "login": "ann" },
+                           "html_url": "https://github.com/acme/portal/pull/30",
+                           "pull_request": {} });
+        s.timeline = vec![json!({ "event": "cross-referenced", "created_at": "2026-12-14T10:30:00Z",
+                                  "source": { "issue": pull } })];
+    });
+    follow(&host).await;
+    let routed = host
+        .state
+        .db
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?))
+        .await
+        .unwrap();
+    assert_eq!(routed, 2, "one event for each issue the pull request names");
+}
+
+#[tokio::test]
+async fn more_comments_than_a_page_holds_are_all_read() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = (1..=130)
+            .map(|n| {
+                let at = format!("2026-12-14T10:{:02}:{:02}Z", n / 60, n % 60);
+                comment(n, "carol", "more", &at)
+            })
+            .collect();
+    });
+    follow(&host).await;
+    assert_eq!(on_case(&host).await.len(), 130);
+}
+
+#[tokio::test]
+async fn an_issue_deleted_from_a_repository_the_host_reads_is_followed_no_further() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| s.deleted.push(11));
+    follow(&host).await;
+    assert!(host.state.connectors.of("board").problems.is_empty());
+    let gone = host
+        .state
+        .db
+        .read(|c| {
+            let kind = "SELECT COUNT(*) FROM timeline WHERE case_id = 1 AND kind = 'handoff'
+                        AND json_extract(data, '$.gone') = 1";
+            Ok(c.query_row(kind, [], |r| r.get::<_, i64>(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(gone, 1, "the case says the issue is gone");
+    let asked = host.heard("GET repos/acme/portal/issues/11");
+    follow(&host).await;
+    assert_eq!(host.heard("GET repos/acme/portal/issues/11"), asked);
+}
+
+#[tokio::test]
+async fn an_issue_in_a_repository_the_host_no_longer_reads_is_its_health() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.deleted.push(11);
+        s.repos.remove("acme/portal");
+    });
+    follow(&host).await;
+    let problems = host.state.connectors.of("board").problems;
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let tried = host
+        .state
+        .db
+        .read(|c| {
+            let at = c.query_row("SELECT polled_at FROM filed", [], |r| r.get::<_, Option<i64>>(0));
+            Ok(at?)
+        })
+        .await
+        .unwrap();
+    assert!(tried.is_some(), "a failed read goes to the back of the line, so it starves no other");
+    follow(&host).await;
+    assert_eq!(host.heard("GET repos/acme/portal/issues/11"), 2, "still followed");
+}
+
+#[tokio::test]
+async fn an_old_comment_edited_while_more_comments_wait_skips_none() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    let at = |n: u64| format!("2026-12-14T{:02}:{:02}:{:02}Z", 10 + n / 3600, n / 60 % 60, n % 60);
+    host.fake.with(|s| {
+        s.comments = (1..=600).map(|n| comment(n, "carol", "more", &at(n))).collect();
+        s.comments[0]["updated_at"] = json!("2026-12-14T23:00:00Z");
+    });
+    follow(&host).await;
+    follow(&host).await;
+    assert_eq!(on_case(&host).await.len(), 600);
+}
+
+#[tokio::test]
+async fn a_merge_is_whoever_merged_and_a_reference_whoever_made_it() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        let pull = json!({ "number": 12, "title": "Fix", "user": { "login": "ann" },
+                           "html_url": "https://github.com/acme/portal/pull/12",
+                           "pull_request": { "merged_at": "2026-12-14T11:00:00Z" } });
+        s.timeline = vec![json!({ "event": "cross-referenced", "created_at": "2026-12-14T10:30:00Z",
+                                  "actor": { "login": "carol" }, "source": { "issue": pull } })];
+        s.merged_by = Some("carol".into());
+    });
+    follow(&host).await;
+    let origins: Vec<String> = on_case(&host).await.into_iter().map(|(_, o, _)| o).collect();
+    assert_eq!(origins, ["outsider", "outsider"], "ann wrote it; carol named the issue and merged");
+}
+
+#[tokio::test]
+async fn gitea_times_with_an_offset_move_the_comment_cursor_by_the_clock() {
+    let host = Host::new().await;
+    host.run(host.queued("git/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = vec![
+            comment(1, "carol", "first", "2026-12-14T10:30:00Z"),
+            comment(2, "carol", "second", "2026-12-14T11:00:00+01:00"),
+        ];
+    });
+    follow(&host).await;
+    follow(&host).await;
+    let next = "GET repos/acme/portal/issues/11/comments?since=2026-12-14T10:30:00Z";
+    assert_eq!(host.heard(next), 1);
+}
+
+#[tokio::test]
+async fn on_gitea_a_pull_request_and_who_closed_come_from_the_timeline() {
+    let host = Host::new().await;
+    host.run(host.queued("git/acme/portal").await).await;
+    host.fake.with(|s| {
+        let pull = json!({ "number": 4, "title": "Fix VAT",
+                           "html_url": "http://git.test/acme/portal/pulls/4",
+                           "user": { "login": "bob" }, "pull_request": { "merged": false } });
+        s.timeline = vec![
+            json!({ "type": "pull_ref", "ref_action": "closes", "ref_issue": pull,
+                    "created_at": "2026-12-14T10:30:00Z" }),
+            json!({ "type": "close", "user": { "login": "ANN" } }),
+        ];
+        s.states.insert(11, json!({ "state": "closed", "closed_at": "2026-12-14T11:00:05Z" }));
+    });
+    follow(&host).await;
+    let got = on_case(&host).await;
+    let got: Vec<(&str, &str, &str)> =
+        got.iter().map(|(k, o, t)| (k.as_str(), o.as_str(), t.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "issue.pull_request",
+                "outsider",
+                "Pull request acme/portal#4 names git/acme/portal#11"
+            ),
+            ("issue.closed", "owner", "git/acme/portal#11 was closed"),
+        ]
+    );
 }
 
 #[test]

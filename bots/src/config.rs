@@ -667,7 +667,7 @@ fn check_owner(owner: &OwnerConfig) -> Result<()> {
         if kind == "codescope" || !crate::origin::IDENTITY_KINDS.contains(&kind.as_str()) {
             bail!(
                 "owner.json: ids.{kind} is not a channel with identities; \
-                 use email, matrix, signal, telegram or whatsapp"
+                 use email, freescout, git, matrix, signal, telegram or whatsapp"
             );
         }
     }

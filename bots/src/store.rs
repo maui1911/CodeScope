@@ -331,6 +331,11 @@ CREATE TABLE filed (
 );
 CREATE INDEX filed_by_case ON filed (case_id);
 "#,
+    r#"
+ALTER TABLE filed ADD COLUMN polled_at INTEGER;
+ALTER TABLE filed ADD COLUMN comments_since TEXT;
+ALTER TABLE filed ADD COLUMN closed_at INTEGER;
+"#,
 ];
 
 /// The host's open database.

@@ -456,6 +456,10 @@ pub(crate) fn lines(
                 let tone = if stops { Tone::Bad } else { Tone::Quiet };
                 note(format!("{bot} {}", text(data, "text")), tone)
             }
+            "handoff" if data["gone"] == true => {
+                let issue = text(data, "issue");
+                note(format!("{issue} is gone; the host follows it no further"), Tone::Quiet)
+            }
             "handoff" => {
                 let (issue, title) = (text(data, "issue"), clip(text(data, "title"), NOTE_MAX));
                 note(format!("Filed {issue} for the board: \"{title}\""), Tone::Good)
@@ -1211,6 +1215,8 @@ mod tests {
             entry(15, "handoff", json!({ "to": "board", "issue": "github/acme/portal#11",
                 "title": "Invoice PDF shows last year's VAT", "run": "r_4",
                 "url": "https://github.com/acme/portal/issues/11" })),
+            entry(16, "handoff", json!({ "issue": "github/acme/portal#11", "gone": true,
+                "why": "github.com answers 404" })),
         ]);
         assert_eq!(
             read,
@@ -1247,6 +1253,10 @@ mod tests {
                     "Filed github/acme/portal#11 for the board: \"Invoice PDF shows last year's \
                      VAT\"",
                     Tone::Good,
+                ),
+                note(
+                    "github/acme/portal#11 is gone; the host follows it no further",
+                    Tone::Quiet,
                 ),
             ]
         );

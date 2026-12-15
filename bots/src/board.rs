@@ -19,6 +19,8 @@ use crate::runs::{Ran, Runner, Started, run_ref};
 use crate::store::case_ref;
 use crate::time::Millis;
 
+pub mod follow;
+
 /// How long one call to a Git host may take.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The most a Git host's answer may hold.
@@ -132,12 +134,16 @@ enum Failed {
     Refused(String),
     /// The request went out and no answer said what became of it.
     Unknown(String),
+    /// A read answered 404 or 410: what it asked for is not there, or the account cannot see it.
+    Missing(String),
 }
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Failed::Refused(why) | Failed::Unknown(why) => f.write_str(why),
+            Failed::Refused(why) | Failed::Unknown(why) | Failed::Missing(why) => {
+                f.write_str(why)
+            }
         }
     }
 }
@@ -237,6 +243,9 @@ impl Api {
         };
         if status.is_server_error() && method != Method::GET {
             return Err(Failed::Unknown(why));
+        }
+        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) && method == Method::GET {
+            return Err(Failed::Missing(why));
         }
         Err(Failed::Refused(why))
     }
@@ -584,7 +593,9 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         Some(issue) => issue,
         None => match api.open(owner, name, &title, &body).await {
             Ok(issue) => issue,
-            Err(Failed::Refused(why)) => return failed(format!("{why}; nothing was filed")),
+            Err(Failed::Refused(why) | Failed::Missing(why)) => {
+                return failed(format!("{why}; nothing was filed"));
+            }
             // A failed run is not run again, and the bot's next try is a run of its own with
             // another marker: so the run settles here whether its issue is there.
             Err(Failed::Unknown(why)) => match look_again(&api, owner, name, &login, &marker)

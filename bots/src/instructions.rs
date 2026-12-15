@@ -599,6 +599,10 @@ fn shaped_like(kind: &str, id: &str) -> bool {
             "signal" => {
                 number(id) || (id.len() == 36 && all(id, |c| c.is_ascii_hexdigit() || c == '-'))
             }
+            "git" => id.split_once(':').is_some_and(|(host, login)| {
+                all(host, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    && all(login, |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            }),
             "freescout" => id.split_once(':').is_some_and(|(connector, who)| {
                 let digits = |n: &str| all(n, |c| c.is_ascii_digit());
                 let numbered = |kind: &str| who.strip_prefix(kind).is_some_and(digits);

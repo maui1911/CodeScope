@@ -267,6 +267,14 @@ and is outside too. Only a user `owner.json` names is the owner:
 `"ids": { "freescout": ["help:user/3"] }`. A customer's subject reaches
 a case's title only through that customer's own event.
 
+**So is a Git host.** Who comments on an issue the board filed, opens a
+pull request that names it, or closes it is outside, unless
+`owner.json` names that account: `"ids": { "git": ["github:ann"] }`. A
+private repository's collaborators are the owner's people, but their
+words still taint the case they reach, as a FreeScout user's do. The
+host's own account files the issue and is no one: its own comments are
+not read back.
+
 ## 4. The wake's tool policy
 
 The hook ([agent-backends.md §2.3](agent-backends.md#23-the-veto))
