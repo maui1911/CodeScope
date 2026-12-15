@@ -64,6 +64,16 @@ A worktree the dispatch creates first runs the repository's `.codescope/setup.ps
 
 At most three run at once (`dispatchLimit` in `settings.json`; research whose findings are posted no longer counts), and a start waits while its worktree's drive has less than 5 GB free (`dispatchFreeSpaceGb`); `gh` needs the `project` scope ([ADR-0027](docs/DECISIONS.md#adr-0027--a-board-on-the-host-drives-dispatch)), and a Gitea board a `gt auth login` ([ADR-0036](docs/DECISIONS.md#adr-0036--gitea-is-reached-through-gt-not-the-archived-tea)). The [board guide](docs/guide/README.md) explains every column, card line, bell and setting.
 
+### Bots on your own server
+
+A bot is an agent that keeps working while your machine is off. It runs on a bot host, `codescope-bots`, which you start on a Linux machine of your own with `docker compose up`, and CodeScope is where you follow it: the sidebar lists your bots under the projects, and the Control room (`Ctrl+Shift+I`) shows what they ask you, their open cases, and how the host stands ([ADR-0039](docs/DECISIONS.md#adr-0039--bots-run-on-a-bot-host-codescope-is-their-cockpit)).
+
+- **It wakes when something happens** — Uptime Kuma, a mailbox, FreeScout, your board, a webhook or a schedule opens a case; the bot reads what it may read, and reports with the readings as evidence.
+- **It only does what you let it** — a bot reads through commands you listed, in a sandbox without a network of its own. What it wants to change is a proposal with the exact command or message, which you approve, edit or turn down in CodeScope.
+- **You can talk to it** — chat on its page, write on a case, open the case's session in a terminal, and look after what it remembers.
+
+The example bots are Sentinel, which finds out why a server broke, Concierge, which drafts answers to customers, and Herald, which writes your morning briefing. [Install a bot host](docs/bots/install-a-host.md) starts with Sentinel, read-only; then [pair CodeScope with it](docs/guide/how-to/pair-a-bot-host.md). The host is young: it is built from this repository, not from a release, and wakes run Claude Code.
+
 ### Diff viewer
 
 `Ctrl+Shift+D` (or a worktree's *View changes*) shows the focused worktree's changes against `HEAD`, untracked files included: a resizable file list with per-file `+`/`−` counts on the left, the hunks with line-number gutters and intraline highlights on the right.
@@ -90,7 +100,6 @@ CodeScope checks GitHub Releases in the background (15 s after launch, then ever
 - **Pull-request awareness** — the open PR for each worktree's branch and its CI rollup on the worktree row, via the GitHub CLI (`gh`). `Ctrl+Shift+R` opens the PR, `Ctrl+Shift+G` the remote.
 - **Notifications** — when an agent finishes its turn, or a Claude Code session waits on you with a question or a permission prompt, while CodeScope isn't the active window, an OS notification fires; the status-bar bell keeps the history with an unread dot. A bot that asks you something rings the bell the same way. The taskbar / dock badge counts busy agents.
 - **Clickable terminal output** — `Ctrl+click` opens URLs and file paths.
-- **Bots** (Phase 0, `Ctrl+Shift+I`) — pair CodeScope with a `codescope-bots` host in *Settings → Bot hosts*. The sidebar lists its bots under the projects, and the Control room shows what they ask you, with the options as buttons, their open cases, and how the host and its connectors stand ([ADR-0039](docs/DECISIONS.md#adr-0039--bots-run-on-a-bot-host-codescope-is-their-cockpit)).
 - **Multi-pane layout persisted** — groups, tabs, widths, focus — all restored on restart.
 
 ## Install
@@ -201,6 +210,8 @@ In the terminal:
 src/             GPUI application shell — AppShell, sidebar, dialogs, views
 core/            Pure logic — services, models, no UI references
 terminal/        GPUI-native ConPTY/PTY terminal view (codescope-terminal crate)
+bots/            The bot host (codescope-bots): its compose file, image and example bots
+bots-proto/      What the bot host and CodeScope say to each other
 examples/        Standalone diagnostics (PTY smoke test)
 assets/          App icon and icon resources
 installer/       Inno Setup script for the Windows installer (CodeScope.iss)
@@ -212,6 +223,8 @@ docs/
   ARCHITECTURE.md  Crate and runtime architecture
   DESIGN.md      Design tokens
   DECISIONS.md   ADRs
+  bots/          The bot host: design, security, installing one
+  guide/         User guide for boards and bots
   RELEASE-VALIDATION.md  Manual checklist before announcing a tag
   MIGRATION-csharp-to-rust.md  Historical note on the 2026-05-14 cutover
   design/        Design reference and HTML UI mockups
