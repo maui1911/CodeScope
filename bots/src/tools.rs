@@ -943,6 +943,20 @@ fn open_bot_ask(
          ORDER BY id LIMIT 1",
         params![caller.case, caller.bot],
     )? {
+        let sends = store::optional_i64(
+            conn,
+            "SELECT json_extract(body, '$.mail.draft') FROM proposals
+             WHERE ask_id = ?1 AND action = ?2 AND status = 'open'",
+            params![open, actions::MAIL_SEND],
+        )?;
+        if let Some(draft) = sends {
+            return Ok(refusal(format!(
+                "Your ask {} on this case proposes sending draft {draft}: the host proposes the \
+                 send of each draft you save. The owner's answer wakes you; to ask something \
+                 else first, withdraw it",
+                ask_ref(open)
+            )));
+        }
         return Ok(refusal(format!(
             "Your ask {} on this case is still open; withdraw it first, or wait for the answer",
             ask_ref(open)
@@ -1991,7 +2005,7 @@ pub(crate) mod tests {
         };
         let text = "Dear Ann,\n\nIt is fixed.\n";
         crate::drafts::save(f.store.conn(), f.case, 7, &reply, "example.com", text, NOW).unwrap();
-        let made = f.call("propose", sending, "toolu_2");
+        let made = f.call("propose", sending.clone(), "toolu_2");
         assert!(!made.is_error, "{}", made.text);
         assert!(made.text.contains("mail.send, draft 1 to ann@customer.example"), "{}", made.text);
         assert!(made.text.contains("approves that message"), "{}", made.text);
@@ -2009,6 +2023,11 @@ pub(crate) mod tests {
         assert_eq!(proposal["hash"], json!(crate::proposals::hash(&body)));
         body["mail"]["message"] = json!(message.replace("ann@", "bob@"));
         assert_ne!(proposal["hash"], json!(crate::proposals::hash(&body)), "the bytes are covered");
+
+        // A send proposed already, by the bot or the host for it, is not proposed again.
+        let again = f.call("propose", sending, "toolu_3");
+        assert!(again.is_error, "{}", again.text);
+        assert!(again.text.contains("proposes sending draft 1"), "{}", again.text);
     }
 
     /// The liar (security.md §8): a bot that says it fixed what it did not cannot close the

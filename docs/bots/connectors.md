@@ -399,7 +399,17 @@ How a reply is sent:
   approval's hash covers all of it, so the owner approves what is sent
   to the byte. The Message-ID is `cs-reply-c<case>-v<version>@<domain of
   address>`: the same draft always goes as the same message.
-- **The host proposes it** only for a case whose draft has not been
+- **The host proposes it after each draft.** When `mail.draft` saves a
+  draft on a case whose bot lists `mail.send`, the host opens the
+  bot's ask *Send draft N, the reply on this case?* in the same
+  transaction, with the send on option A and *Don't send it* on B, and
+  withdraws the bot's open ask that proposed an older draft's send. A
+  bot waiting on an ask of its own gets none: the draft run says so,
+  and the bot proposes it once that ask is answered. The run's output
+  names the ask, and a bot that proposes the send again is refused.
+  Phase 2's run saw a bot save drafts and tell its owner to approve a
+  send it had not proposed (#670).
+- **A send is proposed** only for a case whose draft has not been
   sent, and has no send whose outcome is unknown that the owner has not
   answered *it did not*, from a mailbox with an `address` and an `smtp`
   server. The bot hears why otherwise.

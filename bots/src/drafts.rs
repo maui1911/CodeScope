@@ -414,7 +414,7 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
                 };
                 let from = mailbox.address.clone().unwrap_or_default();
                 let bytes = message(&from, &reply, &text, &saved.message_id, now)?;
-                return Ok(Ok((reply, mailbox.clone(), saved, bytes)));
+                return Ok(Ok((reply, mailbox.clone(), saved, bytes, None)));
             }
             let (reply, mailbox) = match reply_of(tx, &repo, case)? {
                 Ok(found) => found,
@@ -425,21 +425,24 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
             let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d).to_string();
             let saved = save(tx, case, run, &reply, &domain, &text, now)?;
             let bytes = message(&from, &reply, &text, &saved.message_id, now)?;
-            Ok(Ok((reply, mailbox, saved, bytes)))
+            // In the same transaction: a draft is never saved without its send asked.
+            let send = crate::sending::propose_send(tx, &repo, case, now)?;
+            Ok(Ok((reply, mailbox, saved, bytes, send)))
         })
         .await;
-    let (reply, mailbox, saved, bytes) = match made {
+    let (reply, mailbox, saved, bytes, send) = match made {
         Ok(Ok(made)) => made,
         Ok(Err(why)) => return failed(why),
         Err(error) => return failed(format!("{error:#}")),
     };
+    let send = send.map(|send| format!(" {send}")).unwrap_or_default();
     let Some(copy) = mirror_current(state, secrets, &mailbox, case, saved.version, &bytes).await
     else {
         return Ran {
             exit_code: Some(0),
             output: format!(
                 "Saved draft {} of the reply to {} ({:?}); nothing is sent. It was replaced or \
-                 sent before its copy went to Drafts, so it has none.",
+                 sent before its copy went to Drafts, so it has none.{send}",
                 saved.version, reply.to, reply.subject
             ),
             ..Ran::default()
@@ -460,9 +463,9 @@ async fn draft(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         saved.version, reply.to, reply.subject
     );
     let output = match copy {
-        Ok(folder) => format!("{saved_line} A copy is in {folder}."),
+        Ok(folder) => format!("{saved_line} A copy is in {folder}.{send}"),
         Err(_) => format!(
-            "{saved_line} The copy in Drafts failed: {}",
+            "{saved_line} The copy in Drafts failed: {}{send}",
             error.unwrap_or_default()
         ),
     };
@@ -1040,6 +1043,53 @@ pub(crate) mod tests {
         let to = read.to().and_then(|to| to.first()).and_then(|a| a.address());
         assert_eq!(to, Some("ann@customer.example"));
         assert_eq!(read.body_text(0).unwrap().replace("\r\n", "\n"), text);
+    }
+
+    #[tokio::test]
+    async fn a_saved_draft_comes_with_its_send_asked_and_the_run_says_so() {
+        let host = host();
+        let mut repo = (*host.state.repo()).clone();
+        let mailbox = json!({ "imap": { "host": "127.0.0.1", "port": 1, "tls": false },
+                              "smtp": { "host": "127.0.0.1", "port": 1, "tls": false },
+                              "user": "bot", "password": { "secret": "mail-password" },
+                              "address": "support@example.com",
+                              "authserv_id": "mx.example.com" });
+        let mailbox = serde_json::from_value(mailbox).unwrap();
+        repo.connectors.insert("support".into(), Connector::Mail(mailbox));
+        for action in crate::actions::builtin(&repo.connectors) {
+            repo.actions.insert(action.id.clone(), action);
+        }
+        let sentinel = repo.bots.get_mut("sentinel").unwrap();
+        sentinel.config.actions = vec!["mail.draft".into(), "mail.send".into()];
+        host.state.accept(repo);
+        let mail = json!({ "from": "ann@customer.example", "message_id": "1@c", "subject": "s" });
+        host.state
+            .db
+            .write(move |tx| {
+                case_with(tx, &[("support", mail)]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let hands = MailHands {
+            state: host.state.clone(),
+            secrets: host.secrets.clone(),
+        };
+        let ran = hands
+            .run(Started {
+                id: 1,
+                case: 1,
+                body: json!({ "action": "mail.draft", "input": { "text": "Dear Ann." } }),
+                runner: "mail".into(),
+                kind: "action".into(),
+            })
+            .await;
+        assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+        assert!(
+            ran.output.contains("The host asked your owner to send it, as a_1 with p_1"),
+            "{}",
+            ran.output
+        );
     }
 
     #[tokio::test]

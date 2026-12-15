@@ -1655,6 +1655,100 @@ async fn a_refused_edit_changes_no_draft_and_an_older_drafts_edit_is_refused() {
 }
 
 impl Api {
+    /// A draft of `text` on `case` to Ann, saved as `mail.draft`'s run `run` saves one, and what
+    /// the host then says of its send.
+    async fn drafted(&self, case: i64, run: i64, text: &'static str) -> Option<String> {
+        let (repo, now) = (self.state.repo(), self.state.now());
+        self.state
+            .db
+            .write(move |tx| {
+                let reply = crate::drafts::Reply {
+                    connector: "support".into(),
+                    to: "ann@customer.example".into(),
+                    subject: "Re: Invoice".into(),
+                    in_reply_to: Some("1@c".into()),
+                    references: vec!["1@c".into()],
+                };
+                crate::drafts::save(tx, case, run, &reply, "example.com", text, now)?;
+                crate::sending::propose_send(tx, &repo, case, now)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The asks on `case`, oldest first: name, asker, status, and the draft its open proposal
+    /// sends, if it has one.
+    async fn sends(&self, case: i64) -> Vec<(String, String, String, Option<i64>)> {
+        self.state
+            .db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT a.id, a.asker, a.status, json_extract(p.body, '$.mail.draft')
+                     FROM asks a LEFT JOIN proposals p ON p.ask_id = a.id AND p.status = 'open'
+                     WHERE a.case_id = ?1 ORDER BY a.id",
+                )?;
+                let rows = stmt.query_map([case], |r| {
+                    Ok((store::ask_ref(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap()
+    }
+}
+
+/// Phase 2's run: Concierge saved drafts and told the owner to approve a send it never proposed.
+/// The host proposes the send of each draft itself, as the bot's ask: one at a time, the newest
+/// draft's, and not while the bot waits on an ask of its own.
+#[tokio::test]
+async fn the_host_proposes_sending_each_draft_the_bot_saves() {
+    let api = Api::new();
+    api.serve_mail();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let case = parse_ref("c", &case).unwrap();
+
+    let said = api.drafted(case, 1, "Dear Ann,\n\nIt is fixed.\n").await.unwrap();
+    assert!(said.contains("a_1") && said.contains("p_1"), "{said}");
+    assert!(said.contains("do not propose mail.send"), "{said}");
+    let open = |ask: &str, draft| (ask.to_string(), "sentinel".into(), "open".into(), draft);
+    assert_eq!(api.sends(case).await, vec![open("a_1", Some(1))]);
+    let ask = api.state.db.read(|conn| crate::proposals::of_ask(conn, 1)).await.unwrap();
+    let ask = ask.unwrap();
+    assert_eq!(ask["action"], json!("mail.send"));
+    assert_eq!(ask["mail"]["to"], json!("ann@customer.example"));
+
+    // The next draft takes the place of the first one's send.
+    let said = api.drafted(case, 2, "Dear Ann,\n\nIt is fixed now.\n").await.unwrap();
+    assert!(said.contains("a_2"), "{said}");
+    let withdrawn = ("a_1".to_string(), "sentinel".into(), "withdrawn".into(), None);
+    assert_eq!(api.sends(case).await, vec![withdrawn.clone(), open("a_2", Some(2))]);
+
+    // While the bot waits on a question of its own, the send waits for the bot.
+    api.state
+        .db
+        .write(move |tx| cases::withdraw_ask(tx, 2, "sentinel", 1))
+        .await
+        .unwrap();
+    let question = api.ask(&store::case_ref(case)).await;
+    let said = api.drafted(case, 3, "Dear Ann,\n\nFixed.\n").await.unwrap();
+    assert!(said.contains(&question) && said.contains("not proposed"), "{said}");
+    assert_eq!(api.sends(case).await.len(), 3, "no new ask");
+
+    // A bot that may not send gets no proposal.
+    let mut repo = (*api.state.repo()).clone();
+    repo.bots.get_mut("sentinel").unwrap().config.actions = vec!["mail.draft".into()];
+    api.state.accept(repo);
+    api.state
+        .db
+        .write(move |tx| cases::withdraw_ask(tx, 3, "sentinel", 1))
+        .await
+        .unwrap();
+    assert_eq!(api.drafted(case, 4, "Dear Ann,\n\nDone.\n").await, None);
+    assert_eq!(api.sends(case).await.len(), 3);
+}
+
+impl Api {
     /// How the copy of `version` of `case`'s draft fared, once it did: its error, empty when it
     /// is in Drafts.
     async fn draft_copy(&self, case: i64, version: i64) -> Option<String> {

@@ -69,7 +69,9 @@ ask's options. The card then shows the proposal under the options:
   *IRREVERSIBLE* (red), then the proposal's id, the action, the option it rides on, and where it
   runs: *on web-1*, or *from infra @ 0123456789ab* for a playbook, with the commit the host pinned;
 - the exact command, `$ docker restart api`, or for a reply by mail (`mail.send`) the message
-  itself: *To*, *From*, *Subject*, its whole text, and the Message-ID it goes out with;
+  itself: *To*, *From*, *Subject*, its whole text, and the Message-ID it goes out with. The host
+  asks this for every draft a bot that may send saves, *Send draft 2, the reply on this case?*;
+  a newer draft takes the older one's ask away;
 - for a FreeScout reply or note (`ticket.reply`, `ticket.note`), the *Ticket* it goes on, `#1017`
   and its subject, whether it is a reply FreeScout mails to the customer, with their address and
   any copies (*cc*, *bcc*), or an internal note the customer never sees, and its whole text;
