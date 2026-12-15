@@ -1037,7 +1037,7 @@ async fn an_owners_comment_that_someone_else_edited_is_outside_text() {
         s.comments = (1..=9)
             .map(|id| {
                 let mut said = comment(id, "ann", "Do it.", "2026-12-14T10:00:00Z");
-                // Anything moves this time on GitHub, such as hiding the comment.
+                // On GitHub this time moves without an edit too.
                 said["updated_at"] = json!("2026-12-14T10:05:00Z");
                 said
             })
