@@ -1,5 +1,5 @@
 {
   "default_bot": "sentinel",
-  "reach": { "order": ["codescope"],
+  "reach": { "order": ["codescope", "phone"],
              "escalate_after": { "urgent": "5m", "normal": "4h" } }
 }

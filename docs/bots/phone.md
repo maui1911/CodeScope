@@ -97,7 +97,8 @@ The address serves a list of routes of its own and nothing else:
 | the API's routes for bots, memory, files, cases, asks, wakes, connectors, schedules, usage and the log ([host-api.md §3](host-api.md#3-requests)) | the cockpit |
 | `GET /v1/phone` | the host's name, which phone this is, and until when the page is open (`open_until`) |
 | `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id, or the plan or a connector (`host`); the page reads it again |
-| `POST /v1/phone/pair`, `/unlock`, `/lock`, `/challenge`, `/push`, `/sign-out` | the phone itself; `/lock` closes the page before its half hour is over |
+| `POST /v1/phone/pair`, `/unlock`, `/lock`, `/challenge`, `/sign-out` | the phone itself; `/lock` closes the page before its half hour is over |
+| `GET`, `POST` and `DELETE /v1/phone/push`, `POST /v1/phone/push/test` | this phone's notifications (§5): how they are, on, off, and one to see that they work; only while the page is open |
 
 The stream is a WebSocket. It opens with `{"ready": true}`, so what
 changed before is in what the page reads next, and then sends
@@ -192,6 +193,11 @@ open challenges, and the page asks for another.
 
 ## 5. Notifications
 
+You turn them on under *Host → Notifications*, and *Send a test* shows
+that they arrive. An iPhone has them only for a page on its home screen.
+`reach.order` in `owner.json` has to name `phone`; the page says so when
+it does not.
+
 Web push, in the host. It encrypts each message to the phone's own key
 (RFC 8291), so the push service, Google's for Chrome, sees that a message
 came and how large it is, and not what it says.
@@ -207,7 +213,25 @@ came and how large it is, and not what it says.
 - An ask answered at the desk replaces its notification with a silent one
   that says so: a browser wants every push to show something.
 - The host sends only to the push services it knows by name, so a
-  subscription cannot point it at another address.
+  subscription cannot point it at another address: Chrome's
+  (`fcm.googleapis.com`, `jmt17.google.com`), Firefox's
+  (`updates.push.services.mozilla.com`), Safari's (`web.push.apple.com`)
+  and Edge's (`*.notify.windows.com`). The host needs a way out to the
+  ones your phones use, on port 443.
+- It signs each message with a key of its own, as they ask (RFC 8292),
+  and names the CodeScope project as the one to turn to, not the page's
+  address: that holds your tailnet's name. It does see the host's IP
+  address and the number of the ask.
+- The phone that gave the answer takes its own notification away. The
+  other phones hear of it.
+- Each phone with notifications on hears of every device paired after it,
+  at any hour and whatever the reach says: that is for a pairing that was
+  not yours.
+- A phone that is off gets what came in the last week. One phone's push
+  service taking the message is enough; with none, the host tries again,
+  after 5 minutes at most. `phone.push_failed` in the log and the page
+  say why. A service that forgot a phone gets nothing more, and the page
+  subscribes again by itself the next time you open it.
 
 ## 6. Without Tailscale on the phone
 
@@ -267,8 +291,8 @@ One pull request each, on the one before.
    `owner.json` ([README §5.5](README.md#55-asks-and-needs-you)), and
    what each channel was told. Tested without a phone, and nothing is
    sent until part 6 gives it one.
-6. **Push.** The keys, the subscription, the encryption, and `phone` as a
-   channel of the reach.
+6. **Push.** *Built.* The keys, the subscription, the encryption, and
+   `phone` as a channel of the reach.
 7. **CodeScope.** *Pair a phone* with its QR code, the list, signing one
    out, and the guide. Then the *Done when* run with a real phone, over
    Tailscale.

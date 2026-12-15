@@ -256,7 +256,8 @@ reaches a bot as a message from the owner.
 
 **Devices.** A paired device acts as the owner, within the scopes it was
 paired with: `read`, `chat`, `approve`. Pairing a device tells the owner
-on every channel of their reach; revoking one ends its token at once.
+on every phone that has notifications on; revoking one ends its token at
+once.
 
 **Mail is the weak channel.** A From header is easy to forge, and so is
 an `Authentication-Results` header: a sender can write one into the

@@ -19,6 +19,26 @@ async function file(path) {
   return (await kept.match(path)) ?? fetch(path);
 }
 
+// What the host sends is made in `push.rs`. A browser wants every push to show something, so one
+// that takes another back shows too, without a sound.
+self.addEventListener('push', (event) => {
+  const { tag, title, body, silent } = event.data.json();
+  event.waitUntil(self.registration.showNotification(title, { tag, body, silent, renotify: !silent, icon: '/icon-192.png' }));
+});
+
+// A tap only opens the page: an answer is given there, next to all there is to read.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const { tag } = event.notification;
+  const place = /^a_\d+$/.test(tag) ? `ask/${tag}` : 'host';
+  event.waitUntil((async () => {
+    const [page] = await self.clients.matchAll({ type: 'window' });
+    if (!page) return self.clients.openWindow(`/#${place}`);
+    page.postMessage({ go: place });
+    return page.focus();
+  })());
+});
+
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method === 'GET' && url.origin === self.location.origin && FILES.includes(url.pathname)) {

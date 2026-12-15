@@ -99,8 +99,9 @@ POST /v1/pair
   paired again; a right one starts the count afresh.
 - What a device says about itself (name, platform, app version) is kept
   without control characters and cut at 64 characters.
-- Pairing a device tells the owner on every channel of their reach, and
-  leaves a `device` entry on the host case.
+- Pairing a device tells the owner on every phone that has notifications
+  on ([phone.md §5](phone.md#5-notifications)), and leaves a `device`
+  entry on the host case.
 - `codescope-bots ctl devices` lists devices with their scopes and last
   use; `ctl devices revoke <id>` ends one at once: its requests get 401
   with code `revoked`, and its stream closes with code 4401. CodeScope
@@ -200,6 +201,7 @@ The host sends every change as one message:
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
 | `ask.told` | an ask that waited went to a `channel` of the owner's reach |
+| `phone.push_on`, `phone.push_off`, `phone.push_failed` | a phone turned its notifications on or off, or one did not go, with `why`; the same trouble is logged once |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
 | `memory.reverted`, `memory.rejected` | the owner reverted a memory commit (`reverts`, the new `commit`), or rejected a held change (`pending`); the bot and the device (`via`) |
 | `bot.changed` | soul, skills, watches, status |

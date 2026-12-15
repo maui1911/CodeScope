@@ -82,6 +82,8 @@ const state = {
   usage: null,
   connectors: [],
   log: null,
+  /** How this phone's notifications are, as the host has it. */
+  push: null,
   toast: '',
   problem: '',
   busy: false,
@@ -218,10 +220,83 @@ async function pair(typed) {
   }));
 }
 
+// ─── Notifications ──────────────────────────────────────────────────
+
+const canNotify = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+/** Not `ready`: without a service worker that waits for ever. */
+const pushes = async () => {
+  const registration = await navigator.serviceWorker.getRegistration();
+  if (!registration) throw new Error('no service worker');
+  return registration.pushManager;
+};
+
+/** Subscribes this browser under the host's key, and tells the host where that is. */
+async function subscribe(key) {
+  const pushManager = await pushes();
+  // One from before can be bound to another host's key, or be gone at its service.
+  await (await pushManager.getSubscription())?.unsubscribe();
+  const made = await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decode(key) });
+  const { endpoint, keys } = made.toJSON();
+  await ask('POST', '/v1/phone/push', JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }));
+}
+
+async function unsubscribe() {
+  if (!canNotify) return;
+  await (await (await pushes()).getSubscription())?.unsubscribe();
+}
+
+/** Reads how the notifications are, and mends them: a browser can change its address by itself. */
+async function mend() {
+  let push = await ask('GET', '/v1/phone/push');
+  if (canNotify && push.endpoint && Notification.permission === 'granted') {
+    try {
+      const mine = await (await pushes()).getSubscription();
+      if (push.gone || mine?.endpoint !== push.endpoint) {
+        await subscribe(push.key);
+        push = await ask('GET', '/v1/phone/push');
+      }
+    } catch (error) {
+      if (error instanceof Away || error instanceof Refused) throw error;
+      // The host screen says that they do not work.
+      console.error(error);
+      push.gone = true;
+    }
+  }
+  return push;
+}
+
+let mending = false;
+/** [`mend`] beside the rest, one at a time: the page does not wait for a push service. */
+async function readPush() {
+  if (mending) return;
+  mending = true;
+  const whose = state.me?.device;
+  try {
+    const push = await mend();
+    if (state.at === 'open' && state.me?.device === whose) state.push = push;
+    draw();
+  } catch (error) {
+    // What the next read of the page finds too, and says.
+    if (!(error instanceof Away || error instanceof Refused)) console.error(error);
+  } finally {
+    mending = false;
+  }
+}
+
+/** Takes away the notifications of what is settled. */
+async function tidy() {
+  if (!canNotify) return;
+  const registration = await navigator.serviceWorker.getRegistration();
+  for (const shown of (await registration?.getNotifications()) ?? []) {
+    if (/^a_/.test(shown.tag) && !askById(shown.tag)) shown.close();
+  }
+}
+
 let signedOut = false;
 /** Drops all that the host said and all that was typed: the next pairing starts empty. */
 function forget() {
-  Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null, memory: null, usage: null, connectors: [], log: null });
+  Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null, memory: null, usage: null, connectors: [], log: null, push: null });
   for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'edits']) state[kept].clear();
   if (!pairing()) history.replaceState(null, '', '/');
 }
@@ -332,6 +407,7 @@ async function readView() {
     const [usage, list] = await Promise.all([ask('GET', '/v1/usage'), ask('GET', '/v1/connectors')]);
     state.usage = usage;
     state.connectors = list.connectors;
+    readPush();
   } else if (kind === 'log') {
     const page = await ask('GET', '/v1/log?order=newest&limit=60');
     state.log = logJoined(state.log, page);
@@ -366,6 +442,9 @@ async function readAll(turn) {
   for (const kept of [state.seen, state.edits]) for (const id of kept.keys()) if (!askById(id)) kept.delete(id);
   // Open from here: a view that cannot be read says why, and the rest works.
   state.at = 'open';
+  tidy().catch((error) => console.error(error));
+  // Once for each time the page was opened; the host screen reads it again.
+  if (!state.push && canNotify) readPush();
   await readView();
 }
 
@@ -912,6 +991,44 @@ function logScreen() {
   ];
 }
 
+/** Whether this phone rings, and the button that changes it. */
+function notifications() {
+  const said = (text, cls = 'sub') => el('p', { class: cls }, text);
+  const turnOn = (label) => button('main', label, () => act(async () => {
+    // Asked first: a browser shows its question only right after the tap.
+    if (await Notification.requestPermission() !== 'granted') {
+      toast('The browser does not allow notifications for this page.');
+      return;
+    }
+    await subscribe(state.push.key);
+    toast('Notifications are on.');
+  }));
+  const parts = () => {
+    if (!canNotify) {
+      const ios = /iPhone|iPad/.test(navigator.userAgent);
+      return [said(ios ? 'Add this page to your home screen first; notifications work from there.' : 'This browser has no notifications.')];
+    }
+    if (!state.push) return [said('Reading…')];
+    const { endpoint, gone, problem, in_reach: inReach } = state.push;
+    if (Notification.permission === 'denied') return [said('The browser blocks notifications from this page. Allow them in its settings.')];
+    if (!endpoint) return [said('Off. Turn them on to hear when something waits for you, also with Tailscale off.'), turnOn('Turn on notifications')];
+    return [
+      gone ? said('This phone has to turn them on again.', 'sub bad') : problem ? said(`The last one did not arrive: ${problem}.`, 'sub bad') : said('On. One opens the page; you answer here.'),
+      !inReach && said('Questions do not come here yet: add "phone" to the order of reach in owner.json.', 'sub bad'),
+      el('div', { class: 'acts' },
+        gone ? turnOn('Turn on again') : button('', 'Send a test', () => act(async () => {
+          await ask('POST', '/v1/phone/push/test', '{}');
+          toast('Sent. It should be here in a moment.');
+        })),
+        button('text', 'Turn off', () => act(async () => {
+          await ask('DELETE', '/v1/phone/push');
+          await unsubscribe().catch((error) => console.error(error));
+        }))),
+    ];
+  };
+  return el('section', {}, el('h2', {}, 'Notifications'), parts());
+}
+
 function hostScreen() {
   return [
     header(),
@@ -924,6 +1041,7 @@ function hostScreen() {
             el('span', { class: 'grow' }, el('b', {}, name), el('small', {}, about), problems.map((why) => el('small', { class: 'bad' }, why))));
         }))),
       button('', 'Show the log', () => go('log')),
+      notifications(),
       el('section', {}, el('h2', {}, 'This phone'),
         el('p', { class: 'sub' }, `Paired as ${state.me.name}. The page closes by itself 30 minutes after your fingerprint.`)),
       el('div', { class: 'acts' },
@@ -932,6 +1050,8 @@ function hostScreen() {
           ? button('bad', 'Yes, sign this phone out', () => act(async () => {
             state.shown.delete('sign-out');
             await ask('POST', '/v1/phone/sign-out', '{}');
+            // The host sends nothing more either way.
+            await unsubscribe().catch((error) => console.error(error));
           }))
           : button('text', 'Sign this phone out', () => {
             state.shown.add('sign-out');
@@ -1062,6 +1182,8 @@ if ('serviceWorker' in navigator) {
       load();
     });
   }
+  // A tap on a notification, while the page was there already.
+  navigator.serviceWorker.addEventListener('message', ({ data }) => go(data.go));
   navigator.serviceWorker.register(policy.createScriptURL('/sw.js')).catch((error) => console.error(error));
 }
 

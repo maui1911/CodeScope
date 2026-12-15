@@ -117,7 +117,9 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             log(&state, "phone.off", data).await;
         }
         (Some((address, url)), None) => {
-            tokio::spawn(phone::listen(address, Phones::new(state.clone(), url)));
+            let phones = Phones::new(state.clone(), url)?;
+            tokio::spawn(phone::push::serve(phones.push()));
+            tokio::spawn(phone::listen(address, phones));
         }
         (None, _) => {}
     }

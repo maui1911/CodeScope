@@ -568,6 +568,7 @@ pub fn revoke(conn: &Connection, id: &str, now: Millis) -> Result<bool> {
         params![id, now],
     )? > 0;
     if changed {
+        conn.execute("DELETE FROM pushes WHERE device_id = ?1", [id])?;
         let host_case = cases::host_case(conn, now)?;
         cases::timeline(
             conn,

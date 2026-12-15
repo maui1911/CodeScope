@@ -870,7 +870,7 @@ ask may wait before it moves to the next channel.
 ```json
 { "ids": { "telegram": "123456789", "email": ["me@example.com"] },
   "default_bot": "sentinel",
-  "reach": { "order": ["codescope", "telegram", "signal"],
+  "reach": { "order": ["codescope", "phone", "telegram"],
              "escalate_after": { "urgent": "5m", "normal": "4h" },
              "quiet": { "from": "22:30", "to": "07:00", "except": "urgent",
                         "tz": "Europe/Amsterdam" } } }
@@ -880,7 +880,7 @@ ask may wait before it moves to the next channel.
   whatever the order says; there, `codescope` stands for the time it
   waits at the desk. The first channel gets an ask at once, and one still
   open after its wait goes to the next as well. A channel the host does
-  not serve is passed over and costs no wait. The first it will serve is
+  not serve is passed over and costs no wait. The one it serves today is
   `phone` ([phone.md §5](phone.md#5-notifications)).
 - **The wait** is that of the case's priority at that moment. A priority
   without one stays where it is: above, background work never leaves the
@@ -889,6 +889,8 @@ ask may wait before it moves to the next channel.
   priority through and any more urgent one. `tz` is the clock they go by;
   without it the machine's own, which in a container is UTC.
 - A channel is told of an ask once, and that it is over once it closed.
+- `"preview": true` puts the question in the notification, which a locked
+  screen can show. Without it a notification says only who asks.
 
 CodeScope needs no ID here: every paired device is yours
 ([host-api.md §2](host-api.md#2-pairing-and-devices)). A ticket

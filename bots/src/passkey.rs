@@ -88,7 +88,8 @@ pub fn encode(bytes: &[u8]) -> String {
     BASE64.encode(bytes)
 }
 
-fn decode(text: &str) -> Result<Vec<u8>, Why> {
+/// The bytes of what [`encode`] made.
+pub(crate) fn decode(text: &str) -> Result<Vec<u8>, Why> {
     BASE64.decode(text).map_err(|_| "it is no base64url")
 }
 

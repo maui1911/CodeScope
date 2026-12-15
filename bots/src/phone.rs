@@ -33,7 +33,10 @@ use crate::store::{self, LogEntry, ask_ref, parse_ref};
 use crate::stream::REVOKED;
 use crate::time::{MINUTE, Millis, rfc3339};
 
+use self::push::{Push, Standing, Subscription};
+
 mod page;
+pub mod push;
 
 /// The cookie a phone's session is in. With this prefix a browser takes it only over TLS, for
 /// this name alone, and from no page but ours.
@@ -230,17 +233,24 @@ pub struct Phones {
     /// The challenges not answered yet, by phone, oldest first. A restart forgets them, and the
     /// page asks for another.
     challenges: Arc<Mutex<HashMap<String, Vec<Challenge>>>>,
+    push: Push,
 }
 
 impl Phones {
     /// The page of the host `state` is of, at `url`.
-    pub fn new(state: AppState, url: PhoneUrl) -> Self {
-        Phones {
+    pub fn new(state: AppState, url: PhoneUrl) -> Result<Self> {
+        Ok(Phones {
+            push: Push::new(state.clone())?,
             state,
             url: Arc::new(url),
             streams: Arc::new(Semaphore::new(STREAMS)),
             challenges: Arc::default(),
-        }
+        })
+    }
+
+    /// The channel of the owner's reach that these phones are.
+    pub fn push(&self) -> Push {
+        self.push.clone()
     }
 
     fn challenge(&self, phone: &str, asked_for: For) -> Result<[u8; 32]> {
@@ -367,6 +377,8 @@ pub fn router(phones: Phones) -> Router {
         .route("/v1/phone/unlock", post(unlock))
         .route("/v1/phone/lock", post(lock))
         .route("/v1/phone/sign-out", post(sign_out))
+        .route("/v1/phone/push", get(push_standing).post(push_on).delete(push_off))
+        .route("/v1/phone/push/test", post(push_test))
         .route("/v1/phone/stream", get(stream));
     own.with_state(phones.clone())
         .merge(cockpit.with_state(phones.state.clone()))
@@ -690,6 +702,48 @@ async fn sign_out(
     let now = phones.state.now();
     phones.state.db.write(move |tx| devices::revoke(tx, &device.id, now)).await?;
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie("", 0))]).into_response())
+}
+
+/// How this phone's notifications are, and the key its browser subscribes under.
+async fn push_standing(
+    Open(device): Open,
+    State(phones): State<Phones>,
+) -> Result<Json<Standing>, Failure> {
+    let repo = phones.state.repo();
+    let read = move |tx: &Connection| push::standing(tx, &repo, &device.id);
+    Ok(Json(phones.state.db.write(move |tx| read(tx)).await?))
+}
+
+async fn push_on(
+    Open(device): Open,
+    State(phones): State<Phones>,
+    Body(subscription): Body<Subscription>,
+) -> Result<StatusCode, Failure> {
+    let line = subscription.check(&device.id).map_err(Failure::bad)?;
+    phones.push.keep(line).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn push_off(
+    Open(device): Open,
+    State(phones): State<Phones>,
+) -> Result<StatusCode, Failure> {
+    let now = phones.state.now();
+    phones.state.db.write(move |tx| push::drop_line(tx, &device.id, now)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sends this phone a notification at once, so its owner sees that it works, or why not.
+async fn push_test(
+    Open(device): Open,
+    State(phones): State<Phones>,
+) -> Result<StatusCode, Failure> {
+    phones
+        .push
+        .test(&device.id)
+        .await?
+        .map_err(|why| Failure::new(StatusCode::BAD_GATEWAY, "push_failed", why))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn stream(
