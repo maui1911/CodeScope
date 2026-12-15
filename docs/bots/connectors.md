@@ -295,6 +295,52 @@ Built in. One connector per mailbox (`support@`, `info@`).
 - **Catch:** mail is the one channel where the sender is easy to forge,
   hence the authserv-id rule and no approvals by mail.
 
+In `connectors.json`, a mailbox is named by its key, which starts its
+subjects (`support:thread/<root Message-ID>`):
+
+```json
+{
+  "support": {
+    "type": "mail",
+    "imap": { "host": "imap.example.com" },
+    "user": "support@example.com",
+    "password": { "secret": "support-mail" },
+    "authserv_id": "mx.example.com"
+  }
+}
+```
+
+- `imap` takes `port` (993 by default) and `tls` (true by default). The
+  host speaks TLS from the first byte and checks the server's
+  certificate against the web's roots. `"tls": false` is refused unless
+  the host is `localhost`, `127.0.0.1` or `::1`, for a lab's server.
+- `folder` is `INBOX` unless it names another.
+- The password, or an app password, comes from the secret store. OAuth
+  for Gmail and Microsoft 365 follows in a later part.
+- A mailbox has no hook: a post to `/hooks/support` is a 404.
+
+How the intake reads:
+
+- **The first time** it opens a folder, and whenever the folder's
+  UIDVALIDITY changes, the host starts after the last message there and
+  logs `mail.started`. What the folder held before is history, not news.
+- **Each new message** becomes a `mail.received` event, `uid/<validity>/<uid>`
+  by ID, with the mail's subject as its title and its text as its body.
+  The host moves its cursor past the message in the transaction that
+  stores the event, so a crash on either side delivers the message again
+  and the ID drops the copy. A message gone before it was read, or one
+  that is no mail, moves the cursor on and is logged as `mail.skipped`.
+- **It fetches** at most 1 MiB of a message, from its start, which holds
+  the headers, and 20 messages per command, so a long backlog after
+  downtime never sits in memory at once.
+- **It waits** in IDLE, re-issued every 29 minutes. A server without
+  IDLE is asked every minute.
+- **A failure** (refused login, lost connection, no answer within two
+  minutes) is the connector's `intake` problem. The host connects again
+  after 5 seconds, doubling to 5 minutes.
+- **A change** to the mailbox in `connectors.json` restarts its intake
+  within 10 seconds, and a removed mailbox's intake stops.
+
 ## 8. Tickets
 
 One connector per system. The host treats them alike: an event per new

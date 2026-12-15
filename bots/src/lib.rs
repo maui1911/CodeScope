@@ -31,6 +31,7 @@ pub mod git;
 pub mod governor;
 pub mod hook;
 pub mod hooks;
+pub mod imap;
 pub mod instructions;
 pub mod kuma;
 pub mod mail;

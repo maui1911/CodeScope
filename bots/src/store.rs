@@ -287,6 +287,13 @@ ALTER TABLE wakes ADD COLUMN turns INTEGER;
     r#"
 ALTER TABLE wakes ADD COLUMN purpose TEXT;
 "#,
+    r#"
+CREATE TABLE cursors (
+    connector  TEXT PRIMARY KEY,
+    cursor     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#,
 ];
 
 /// The host's open database.
