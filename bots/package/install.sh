@@ -45,14 +45,34 @@ fi
 
 # --- the runtime image, while the old host still runs ------------------------
 
+# What the host in image $1 says it is, or nothing. A wake runs as the image's
+# own user, who has to run the host and read the settings that hold the hook.
+in_image() {
+    docker run --rm --pull never --network none "$1" sh -c \
+        'cat /etc/claude-code/managed-settings.json >/dev/null && codescope-bots --version' \
+        2>/dev/null || true
+}
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
 image=codescope-bots-runtime:$version
-held=$(docker run --rm --pull never --network none "$image" \
-    /usr/local/bin/codescope-bots --version 2>/dev/null) || held=
-if [[ $held == "$new" ]]; then
+if [[ $(in_image "$image") == "$new" ]]; then
     echo "The runtime image $image is there already."
 else
     echo "Building the runtime image $image; this takes a few minutes."
-    docker build --file image/Dockerfile --tag "$image" .
+    # Modes set here: those of the unpacked files depend on who unpacked them.
+    context=$(mktemp -d)
+    trap 'rm -r -- "$context"' EXIT
+    install -d -m 0755 "$context/image"
+    install -m 0755 codescope-bots "$context/"
+    install -m 0644 image/* "$context/image/"
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        # Another build of this version: restore.sh needs the image it ran with.
+        docker tag "$image" "codescope-bots-runtime:backup-$stamp"
+    fi
+    docker build --file "$context/image/Dockerfile" --tag "$image" "$context"
+    rm -r -- "$context"
+    trap - EXIT
+    [[ $(in_image "$image") == "$new" ]] || fail "the image $image does not run $new"
 fi
 
 # --- the swap ----------------------------------------------------------------
@@ -61,20 +81,15 @@ was_active=false
 if systemctl is-active --quiet codescope-bots; then
     was_active=true
     echo "Stopping the host. Its running wakes go on after the update."
+    # From here to the swap a failure must not leave a host that ran switched off.
+    trap 'systemctl start codescope-bots || true' EXIT
     systemctl stop codescope-bots
 fi
-# From here to the end a failure must not leave a host that ran switched off.
-restart() {
-    if $was_active; then
-        systemctl start codescope-bots || true
-    fi
-}
-trap restart EXIT
 
 install -d -m 0700 "$CONFIG" "$CONFIG/secrets" "$STATE"
 if [[ -f $STATE/host.db && -n $old && $old != "$new" ]]; then
     # A newer host can change the database, and an older one refuses it then.
-    backup=$STATE/backup/$(date -u +%Y%m%dT%H%M%SZ)
+    backup=$STATE/backup/$stamp
     install -d -m 0700 "$STATE/backup" "$backup"
     for file in "$STATE"/host.db "$STATE"/host.db-wal "$STATE"/host.db-shm; do
         if [[ -e $file ]]; then cp --preserve=mode,timestamps -- "$file" "$backup/"; fi
@@ -88,7 +103,7 @@ mv -f -- "$BIN.new" "$BIN"
 install -D -m 0644 codescope-bots.service "$UNIT"
 install -d -m 0755 "$SHARE"
 rm -rf -- "$SHARE/server" "$SHARE/example-repo"
-cp -r server example-repo "$SHARE/"
+cp -r server example-repo restore.sh "$SHARE/"
 chmod -R u=rwX,go=rX "$SHARE"
 systemctl daemon-reload
 
@@ -98,7 +113,7 @@ if $was_active; then
     sleep 3
     if ! systemctl is-active --quiet codescope-bots; then
         journalctl -u codescope-bots --no-pager -o cat -n 15 >&2
-        fail "the new host does not stay up; the lines above say why. To go back: $GUIDE#update-the-host"
+        fail "the new host does not stay up; the lines above say why. To go back: sudo $SHARE/restore.sh"
     fi
 fi
 

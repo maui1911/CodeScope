@@ -301,19 +301,16 @@ stay as they are.
 The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when a release changes
 one, copy it there again.
 
-To go back, put the copy in place. An older host refuses the database of a newer one, so the
-two go together:
+To go back, list the copies and put one in place:
 
 ```sh
-backup=/var/lib/codescope-bots/backup/<time>
-sudo systemctl stop codescope-bots
-sudo install -m 0755 $backup/codescope-bots /usr/local/bin/codescope-bots
-sudo sh -c "rm -f /var/lib/codescope-bots/host.db* && cp -p $backup/host.db* /var/lib/codescope-bots/"
-sudo systemctl start codescope-bots
+sudo /usr/local/share/codescope-bots/restore.sh
+sudo /usr/local/share/codescope-bots/restore.sh <time>
 ```
 
-The host then knows nothing of what happened since the copy: it can read a mail again and ask
-you again about what you settled.
+The database goes back with the host, as an older host refuses a newer one's. The host then
+knows nothing of what happened since the copy: it can read a mail again and ask you again
+about what you settled. What it replaces is kept as a copy too.
 
 ## Not yet
 

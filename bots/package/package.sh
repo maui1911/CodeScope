@@ -26,7 +26,7 @@ dir=$work/$name
 mkdir -p "$dir/image" "$dir/server"
 
 install -m 0755 "$binary" "$dir/codescope-bots"
-install -m 0755 "$root/bots/package/install.sh" "$dir/install.sh"
+install -m 0755 "$root/bots/package/install.sh" "$root/bots/package/restore.sh" "$dir/"
 install -m 0644 "$root/bots/package/codescope-bots.service" "$dir/"
 install -m 0755 "$root/bots/server/bot-read" "$root/bots/server/bot-actor" "$dir/server/"
 install -m 0644 "$root/bots/image/managed-settings.json" "$root/bots/image/ssh_config" "$dir/image/"
