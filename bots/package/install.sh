@@ -98,7 +98,7 @@ if $was_active; then
     sleep 3
     if ! systemctl is-active --quiet codescope-bots; then
         journalctl -u codescope-bots --no-pager -o cat -n 15 >&2
-        fail "the new host does not stay up; the lines above say why"
+        fail "the new host does not stay up; the lines above say why. To go back: $GUIDE#update-the-host"
     fi
 fi
 
