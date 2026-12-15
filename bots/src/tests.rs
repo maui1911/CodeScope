@@ -720,6 +720,40 @@ fn an_expired_ask_wakes_its_bot_with_the_fallback() {
     assert_eq!(host.case(case).status, CaseStatus::Open);
 }
 
+/// The host asks by itself to send a saved draft: the bot never saw that question, and an answer
+/// of only "B" had it ask its owner what B stood for.
+#[test]
+fn an_answer_tells_the_bot_the_question_and_what_the_option_said() {
+    let mut host = Host::new();
+    let routed = host.route(&kuma("e1", "monitor.down", 12), None, 1_000);
+    let case = single(&routed).case.unwrap();
+    let wake = host.start_next(1_001).unwrap();
+    let tx = host.store.begin().unwrap();
+    let no = AskOption { label: "Don't send it".into(), ..option("B") };
+    let ask = cases::open_ask(
+        &tx,
+        &NewAsk {
+            case,
+            asker: Asker::Bot("sentinel"),
+            question: "Send draft 2?",
+            options: vec![option("A"), no],
+            expires_at: None,
+            on_expiry: None,
+        },
+        1_002,
+    )
+    .unwrap();
+    wakes::finish(&tx, wake.wake, &Outcome::Done, 1_003).unwrap();
+    cases::answer_ask(&tx, ask, &Answer::Option("B".into()), "codescope:d_1", 1_004).unwrap();
+    let sql = "SELECT data FROM events WHERE kind = 'ask.closed'";
+    let data: String = tx.query_row(sql, [], |row| row.get(0)).unwrap();
+    tx.commit().unwrap();
+    let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(data["question"], "Send draft 2?");
+    assert_eq!(data["label"], "Don't send it");
+    assert_eq!(data["answer"], json!({ "option": "B" }));
+}
+
 #[test]
 fn resolving_a_case_drops_its_queued_wakes() {
     let mut host = Host::new();
