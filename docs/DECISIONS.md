@@ -2235,10 +2235,16 @@ goes on the home screen and gets notifications. The design is in
 * **Plain HTML, CSS and JavaScript in the host's binary**: no framework,
   no build step. CodeScope itself stays GPUI; this page is the host's,
   for a device CodeScope does not run on.
-* **Crates:** `webauthn-rs` (MPL-2.0) checks passkeys and
-  `web-push-native` (MIT or Apache-2.0) encrypts a push. Neither brings
-  in OpenSSL. `web-push`, the better-known one, needs it to build. The
-  part that adds a crate looks at its whole tree first.
+* **Crates:** `web-push-native` (MIT or Apache-2.0) encrypts a push. It
+  brings in no OpenSSL. `web-push`, the better-known one, needs it to
+  build. The part that adds a crate looks at its whole tree first.
+* **The host checks passkeys itself**, on `ring`, which it already has
+  for TLS (changed 2026-12-15). This decision named `webauthn-rs`
+  (MPL-2.0). Its tree turned out to add 82 crates to the host, most of
+  them a second set of cryptography, and to need a newer Rust than the
+  workspace does. What the page needs of WebAuthn is small: one site, one
+  kind of key (ES256), no attestation, and a signature of which each
+  field is compared. That is `bots/src/passkey.rs`.
 
 **Alternatives:**
 

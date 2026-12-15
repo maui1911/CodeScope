@@ -11,7 +11,7 @@ use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use codescope_bots_proto::api::{
     MemoryHistory, MemoryView, PendingRequest, PendingResults, RevertRequest,
     AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
@@ -196,37 +196,57 @@ impl std::ops::Deref for AppState {
     }
 }
 
-/// Every route of the API.
+/// What a phone may do with a route, on the phone page's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnPhone {
+    /// Nothing: the route is not there.
+    Never,
+    /// Use it while the page is open.
+    Open,
+    /// Use it with a fingerprint for this very request.
+    Fingerprint,
+}
+
+/// Every route of the API, and what a phone may do with it.
+pub(crate) fn routes() -> Vec<(&'static str, MethodRouter<AppState>, OnPhone)> {
+    vec![
+        ("/v1/pair", post(pair), OnPhone::Never),
+        ("/v1/host", get(host), OnPhone::Open),
+        ("/v1/bots", get(bots), OnPhone::Open),
+        ("/v1/bots/{bot}", get(bot), OnPhone::Open),
+        ("/v1/bots/{bot}/pause", post(pause), OnPhone::Open),
+        ("/v1/bots/{bot}/resume", post(resume), OnPhone::Open),
+        ("/v1/bots/{bot}/memory", get(memory_view), OnPhone::Open),
+        ("/v1/bots/{bot}/memory/history", get(memory_history), OnPhone::Open),
+        ("/v1/bots/{bot}/memory/revert", post(memory_revert), OnPhone::Fingerprint),
+        ("/v1/bots/{bot}/memory/accept", post(memory_accept), OnPhone::Fingerprint),
+        ("/v1/bots/{bot}/memory/reject", post(memory_reject), OnPhone::Fingerprint),
+        ("/v1/cases", get(list_cases).post(new_chat), OnPhone::Open),
+        ("/v1/cases/{case}", get(case), OnPhone::Open),
+        ("/v1/cases/{case}/messages", post(message), OnPhone::Open),
+        ("/v1/cases/{case}/resolve", post(resolve), OnPhone::Open),
+        ("/v1/cases/{case}/reopen", post(reopen), OnPhone::Open),
+        ("/v1/asks", get(asks), OnPhone::Open),
+        // The handler asks for a fingerprint itself: whether it takes one is in the ask.
+        ("/v1/asks/{ask}/answer", post(answer), OnPhone::Open),
+        ("/v1/asks/{ask}/revise", post(revise), OnPhone::Fingerprint),
+        ("/v1/wakes/{wake}", get(wake), OnPhone::Open),
+        ("/v1/connectors", get(connectors), OnPhone::Open),
+        ("/v1/phones", get(phones), OnPhone::Never),
+        ("/v1/phones/code", post(phone_code), OnPhone::Never),
+        ("/v1/phones/{device}/sign-out", post(sign_phone_out), OnPhone::Never),
+        ("/v1/usage", get(usage), OnPhone::Open),
+        ("/v1/schedules", get(schedules), OnPhone::Open),
+        ("/v1/log", get(log), OnPhone::Open),
+        ("/v1/stream", get(stream::upgrade), OnPhone::Never),
+    ]
+}
+
+/// The API, for CodeScope.
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/v1/pair", post(pair))
-        .route("/v1/host", get(host))
-        .route("/v1/bots", get(bots))
-        .route("/v1/bots/{bot}", get(bot))
-        .route("/v1/bots/{bot}/pause", post(pause))
-        .route("/v1/bots/{bot}/resume", post(resume))
-        .route("/v1/bots/{bot}/memory", get(memory_view))
-        .route("/v1/bots/{bot}/memory/history", get(memory_history))
-        .route("/v1/bots/{bot}/memory/revert", post(memory_revert))
-        .route("/v1/bots/{bot}/memory/accept", post(memory_accept))
-        .route("/v1/bots/{bot}/memory/reject", post(memory_reject))
-        .route("/v1/cases", get(list_cases).post(new_chat))
-        .route("/v1/cases/{case}", get(case))
-        .route("/v1/cases/{case}/messages", post(message))
-        .route("/v1/cases/{case}/resolve", post(resolve))
-        .route("/v1/cases/{case}/reopen", post(reopen))
-        .route("/v1/asks", get(asks))
-        .route("/v1/asks/{ask}/answer", post(answer))
-        .route("/v1/asks/{ask}/revise", post(revise))
-        .route("/v1/wakes/{wake}", get(wake))
-        .route("/v1/connectors", get(connectors))
-        .route("/v1/phones", get(phones))
-        .route("/v1/phones/code", post(phone_code))
-        .route("/v1/phones/{device}/sign-out", post(sign_phone_out))
-        .route("/v1/usage", get(usage))
-        .route("/v1/schedules", get(schedules))
-        .route("/v1/log", get(log))
-        .route("/v1/stream", get(stream::upgrade))
+    routes()
+        .into_iter()
+        .fold(Router::new(), |router, (path, how, _)| router.route(path, how))
         .method_not_allowed_fallback(|| async {
             Failure::new(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -269,6 +289,15 @@ impl Failure {
 
     fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Failure::new(StatusCode::CONFLICT, code, message)
+    }
+
+    /// What the phone page takes as its sign to ask for a fingerprint and send this again.
+    pub(crate) fn fingerprint() -> Self {
+        Failure::new(
+            StatusCode::FORBIDDEN,
+            "fingerprint",
+            "That takes your fingerprint or screen lock. Nothing was changed.",
+        )
     }
 
     fn signed_out() -> Self {
@@ -359,6 +388,10 @@ impl FromRequestParts<AppState> for Device {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Answered<Self> {
+        // Only the phone page's own gate puts one here, once it knows the phone.
+        if let Some(phone) = parts.extensions.get::<Device>() {
+            return Ok(phone.clone());
+        }
         let token = parts
             .headers
             .get(header::AUTHORIZATION)
@@ -889,7 +922,7 @@ fn pin_refused(pin: devices::Pin, what: &str, so: &str) -> Failure {
 }
 
 fn by(device: &Device) -> String {
-    format!("codescope:{}", device.id)
+    format!("{}:{}", device.kind.as_str(), device.id)
 }
 
 async fn resolve(
@@ -999,6 +1032,7 @@ enum Answering {
     Closed(String),
     UnknownOption,
     NeedsApprove,
+    NeedsFingerprint,
     NotShown,
     Pin(devices::Pin),
     Expired(String),
@@ -1364,6 +1398,7 @@ async fn answer(
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
     let (pin, device_id) = (request.pin, device.id.clone());
+    let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
     let repo = state.repo();
     let answer = match (request.option, request.text) {
         (Some(key), None) => Answer::Option(key),
@@ -1371,6 +1406,7 @@ async fn answer(
         _ => return Err(Failure::bad("Answer with either option or text.")),
     };
     let (via, now) = (by(&device), state.now());
+    let channel = device.kind.as_str();
     let outcome = state
         .db
         .write(move |tx| {
@@ -1392,6 +1428,9 @@ async fn answer(
                 if !options.iter().any(|o| &o.key == key) {
                     return Ok(Answering::UnknownOption);
                 }
+                if on_phone && !fingerprint && cases::throws_away(tx, id, key)? {
+                    return Ok(Answering::NeedsFingerprint);
+                }
                 // A proposal still being checked, or whose check failed, approves nothing, and
                 // choosing its option does not answer the ask either.
                 if let Some((proposal, status)) = proposals::unready(tx, id, key)? {
@@ -1406,7 +1445,11 @@ async fn answer(
                     if hash.as_deref() != Some(proposal.hash.as_str()) {
                         return Ok(Answering::NotShown);
                     }
-                    if proposal.effect == Effect::Irreversible {
+                    if on_phone && !fingerprint {
+                        return Ok(Answering::NeedsFingerprint);
+                    }
+                    // On a phone the passkey stands in for the PIN.
+                    if !on_phone && proposal.effect == Effect::Irreversible {
                         match devices::check_pin(tx, &device_id, pin.as_deref(), now)? {
                             devices::Pin::Right => {}
                             other => return Ok(Answering::Pin(other)),
@@ -1419,7 +1462,7 @@ async fn answer(
                         cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
                         return Ok(Answering::Expired(name));
                     }
-                    proposals::approve(tx, &proposal, "codescope", &via, now)?;
+                    proposals::approve(tx, &proposal, channel, &via, now)?;
                     let body = proposals::body(tx, proposal.id)?;
                     let action = body["action"].as_str().and_then(|id| repo.actions.get(id));
                     let (runner, idempotent) =
@@ -1494,6 +1537,7 @@ async fn answer(
             "That option approves a proposal, and this device was paired without the approve \
              scope.",
         )),
+        Answering::NeedsFingerprint => Err(Failure::fingerprint()),
         Answering::NotShown => Err(Failure::conflict(
             "proposal_changed",
             format!(

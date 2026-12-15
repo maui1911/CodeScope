@@ -42,6 +42,7 @@ pub mod mcp;
 pub mod memory;
 pub mod origin;
 pub mod overview;
+pub mod passkey;
 pub mod paths;
 pub mod phone;
 pub mod policy;

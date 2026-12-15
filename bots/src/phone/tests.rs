@@ -12,10 +12,28 @@ use crate::cases::{self, Asker, NewAsk};
 use crate::config::Repo;
 use crate::config::tests::write_repo;
 use crate::db::Db;
+use crate::passkey::tests::{Finger, client};
 use crate::time::DAY;
 
 const URL: &str = "https://bots.example.ts.net:8443";
 const NAME: &str = "bots.example.ts.net:8443";
+
+fn finger() -> Finger {
+    Finger::new("bots.example.ts.net")
+}
+
+/// What the page sends to pair: the code, and a passkey made over it.
+fn with_passkey(code: &str, finger: &Finger) -> Value {
+    let made = finger.make(client("webauthn.create", &pairing_challenge(code), URL));
+    json!({ "code": code, "device": "Pixel", "platform": "android",
+            "passkey": { "id": made.id, "client_data": made.client_data,
+                         "authenticator_data": made.authenticator_data } })
+}
+
+fn sent(signed: &Signed) -> Value {
+    json!({ "id": signed.id, "client_data": signed.client_data,
+            "authenticator_data": signed.authenticator_data, "signature": signed.signature })
+}
 
 struct Host {
     _dir: tempfile::TempDir,
@@ -96,15 +114,64 @@ impl Host {
     }
 
     async fn pair(&self, code: &str) -> (StatusCode, HeaderMap, Value) {
-        let body = json!({ "code": code, "device": "Pixel", "platform": "android" });
-        self.send(from_page("POST", "/v1/phone/pair"), body).await
+        self.send(from_page("POST", "/v1/phone/pair"), with_passkey(code, &finger())).await
     }
 
     /// A paired phone's session.
     async fn phone(&self) -> String {
-        let (status, headers, body) = self.pair(&self.phone_code(None).await).await;
+        self.phone_of(&finger()).await
+    }
+
+    /// The session of a phone paired with `finger`.
+    async fn phone_of(&self, finger: &Finger) -> String {
+        let body = with_passkey(&self.phone_code(None).await, finger);
+        let (status, headers, body) = self.send(from_page("POST", "/v1/phone/pair"), body).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         session_in(&headers)
+    }
+
+    async fn post(&self, path: &str, session: &str, body: Value) -> (StatusCode, Value) {
+        self.post_with(path, session, body, None).await
+    }
+
+    async fn post_with(
+        &self,
+        path: &str,
+        session: &str,
+        body: Value,
+        signed: Option<&Signed>,
+    ) -> (StatusCode, Value) {
+        let mut request = from_page("POST", path).header("cookie", format!("{COOKIE}={session}"));
+        if let Some(signed) = signed {
+            request = request.header(FINGERPRINT, sent(signed).to_string());
+        }
+        let (status, _, body) = self.send(request, body).await;
+        (status, body)
+    }
+
+    /// Has `finger` sign a challenge for `change`, or for opening the page.
+    async fn sign(&self, session: &str, finger: &Finger, change: Option<Value>) -> Signed {
+        let body = change.map_or(json!({}), |change| json!({ "change": change }));
+        let (status, asked) = self.post("/v1/phone/challenge", session, body).await;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        assert_eq!(asked["passkey"], passkey::encode(&finger.id));
+        let challenge = asked["challenge"].as_str().unwrap();
+        let mut client = client("webauthn.get", b"", URL);
+        client["challenge"] = json!(challenge);
+        finger.sign(client)
+    }
+
+    /// Posts `body` with a fingerprint for it.
+    async fn sealed(
+        &self,
+        path: &str,
+        session: &str,
+        finger: &Finger,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let change = json!({ "method": "POST", "path": path, "body": body.to_string() });
+        let signed = self.sign(session, finger, Some(change)).await;
+        self.post_with(path, session, body, Some(&signed)).await
     }
 }
 
@@ -235,7 +302,10 @@ async fn a_phone_pairs_with_a_phones_code_and_gets_a_session_of_its_own() {
     assert!(!body.to_string().contains(&session), "only the cookie holds it: {body}");
     let (status, me) = host.get("/v1/phone", &session).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(me, json!({ "host": "ops", "device": body["device"], "name": "My phone" }));
+    let until = "1970-01-11T00:30:00Z";
+    let named = json!({ "host": "ops", "device": body["device"], "name": "My phone",
+                        "open_until": until });
+    assert_eq!(me, named);
     let (status, _, again) = host.pair(&code).await;
     assert_eq!((status, code_of(&again)), (StatusCode::FORBIDDEN, "pair_refused"), "once");
     let late = host.phone_code(None).await;
@@ -282,10 +352,10 @@ async fn five_wrong_links_withdraw_the_phones_codes_and_no_others() {
 }
 
 #[tokio::test]
-async fn the_apis_other_routes_are_not_there_for_a_phone() {
+async fn a_route_that_is_not_marked_for_a_phone_is_not_there() {
     let host = Host::new();
     let session = host.phone().await;
-    for path in ["/v1/host", "/v1/cases", "/v1/asks", "/v1/log", "/v1/stream", "/v1/phones", "/"] {
+    for path in ["/v1/stream", "/v1/phones", "/v1/phones/code", "/hooks/kuma", "/v1/new", "/"] {
         let (status, body) = host.get(path, &session).await;
         assert_eq!((status, code_of(&body)), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
@@ -304,7 +374,8 @@ async fn the_apis_other_routes_are_not_there_for_a_phone() {
 async fn a_phone_signs_itself_out_and_pairing_again_ends_the_session_before() {
     let host = Host::new();
     let first = host.phone().await;
-    let (code, body) = (host.phone_code(None).await, json!({ "code": "000-000-000" }));
+    let code = host.phone_code(None).await;
+    let body = with_passkey("000-000-000", &finger());
     let with = |path: &str, session: &str| {
         from_page("POST", path).header("cookie", format!("{COOKIE}={session}"))
     };
@@ -312,7 +383,7 @@ async fn a_phone_signs_itself_out_and_pairing_again_ends_the_session_before() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(host.get("/v1/phone", &first).await.0, StatusCode::OK, "a wrong code ends nothing");
     let (status, headers, _) =
-        host.send(with("/v1/phone/pair", &first), json!({ "code": code })).await;
+        host.send(with("/v1/phone/pair", &first), with_passkey(&code, &finger())).await;
     assert_eq!(status, StatusCode::OK);
     let second = session_in(&headers);
     let (status, body) = host.get("/v1/phone", &first).await;
@@ -484,6 +555,25 @@ async fn the_stream_names_what_changed_and_ends_when_the_phone_is_signed_out() {
             other => panic!("expected a close, got {other:?}"),
         }
     }
+    // Another phone's stream ends when its page closes, and not while it is opened again.
+    let cookie = format!("{COOKIE}={}", host.phone().await);
+    let page = [("host", NAME), ("origin", URL), ("cookie", cookie.as_str())];
+    host.clock.fetch_add(OPEN_FOR - 300, Ordering::SeqCst);
+    let mut socket = connect(at, &page).await.unwrap();
+    assert_eq!(told(&mut socket).await, json!({ "ready": true }));
+    let until = host.state.now() + 800;
+    let rows = host.state.db.read(devices::list).await.unwrap();
+    let id = rows.iter().find(|d| d.revoked_at.is_none()).unwrap().id.clone();
+    let now = host.state.now();
+    host.state.db.write(move |tx| devices::open_phone(tx, &id, until, now)).await.unwrap();
+    host.clock.fetch_add(500, Ordering::SeqCst);
+    let silent = tokio::time::timeout(Duration::from_millis(250), next(&mut socket)).await;
+    assert!(silent.is_err(), "{silent:?}");
+    host.clock.fetch_add(300, Ordering::SeqCst);
+    match next(&mut socket).await {
+        tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), CLOSED),
+        other => panic!("expected a close, got {other:?}"),
+    }
     host.state.stop();
 }
 
@@ -527,6 +617,252 @@ async fn a_link_is_made_only_while_the_page_is_served() {
     assert_eq!(at.origin(), URL);
     host.state.stop();
     tokio::time::timeout(Duration::from_secs(5), taken).await.unwrap().unwrap();
+}
+
+#[test]
+fn each_route_says_what_a_phone_may_do_with_it() {
+    let marked = |mark: OnPhone| {
+        let routes = api::routes().into_iter().filter(move |(.., on_phone)| *on_phone == mark);
+        routes.map(|(path, ..)| path).collect::<Vec<_>>()
+    };
+    // A change here is a change of docs/bots/phone.md §4.
+    assert_eq!(
+        marked(OnPhone::Fingerprint),
+        [
+            "/v1/bots/{bot}/memory/revert",
+            "/v1/bots/{bot}/memory/accept",
+            "/v1/bots/{bot}/memory/reject",
+            "/v1/asks/{ask}/revise",
+        ]
+    );
+    assert_eq!(
+        marked(OnPhone::Never),
+        ["/v1/pair", "/v1/phones", "/v1/phones/code", "/v1/phones/{device}/sign-out", "/v1/stream"]
+    );
+}
+
+#[tokio::test]
+async fn the_page_closes_after_half_an_hour_and_a_fingerprint_opens_it() {
+    let host = Host::new();
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    let (status, cases) = host.get("/v1/cases", &phone).await;
+    assert_eq!(status, StatusCode::OK, "pairing took the fingerprint: {cases}");
+    let closed = async |why: &str| {
+        for path in ["/v1/cases", "/v1/asks", "/v1/host", "/v1/log", "/v1/phone/stream"] {
+            let (status, body) = host.get(path, &phone).await;
+            assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "closed"), "{why}");
+        }
+        let (status, _) =
+            host.post("/v1/cases", &phone, json!({ "bot": "sentinel", "text": "Hi" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    };
+    host.clock.fetch_add(OPEN_FOR - 1, Ordering::SeqCst);
+    assert_eq!(host.get("/v1/cases", &phone).await.0, StatusCode::OK);
+    host.clock.fetch_add(1, Ordering::SeqCst);
+    closed("using it keeps it open no longer").await;
+    let (status, me) = host.get("/v1/phone", &phone).await;
+    assert_eq!((status, &me["open_until"]), (StatusCode::OK, &Value::Null));
+
+    let other = host.phone_of(&Finger::new("bots.example.ts.net")).await;
+    let refused = async |session: &str, signed: &Signed, why: &str| {
+        let (status, body) = host.post("/v1/phone/unlock", session, sent(signed)).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{why}");
+    };
+    let signed = host.sign(&phone, &finger, None).await;
+    refused(&other, &signed, "another phone's").await;
+    host.clock.fetch_add(CHALLENGE_FOR, Ordering::SeqCst);
+    refused(&phone, &signed, "two minutes").await;
+    let cases = json!({ "method": "GET", "path": "/v1/cases" });
+    refused(&phone, &host.sign(&phone, &finger, Some(cases)).await, "for a change").await;
+    let stranger = Finger::new("bots.example.ts.net");
+    refused(&phone, &host.sign(&phone, &stranger, None).await, "another finger").await;
+    closed("none of those opened it").await;
+
+    let signed = host.sign(&phone, &finger, None).await;
+    let (status, body) = host.post("/v1/phone/unlock", &phone, sent(&signed)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(host.get("/v1/cases", &phone).await.0, StatusCode::OK);
+    refused(&phone, &signed, "once").await;
+    let first = host.sign(&phone, &finger, None).await;
+    for _ in 0..CHALLENGES {
+        host.sign(&phone, &finger, None).await;
+    }
+    refused(&phone, &first, "the oldest makes place").await;
+}
+
+#[tokio::test]
+async fn a_passkey_comes_with_the_code_it_is_for_and_a_bad_one_leaves_the_code() {
+    let host = Host::new();
+    let code = host.phone_code(None).await;
+    let finger = finger();
+    let mut blind = Finger::new("bots.example.ts.net");
+    blind.flags = 1;
+    let mut none = with_passkey(&code, &finger);
+    none.as_object_mut().unwrap().remove("passkey");
+    let mut borrowed = with_passkey("7KQ-4HX-29P", &finger);
+    borrowed["code"] = json!(code);
+    for wrong in [
+        none,
+        borrowed,
+        with_passkey(&code, &blind),
+        with_passkey(&code, &Finger::new("evil.example")),
+    ] {
+        let (status, _, body) = host.send(from_page("POST", "/v1/phone/pair"), wrong).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::BAD_REQUEST, "bad_request"), "{body}");
+    }
+    let typed = code.to_lowercase();
+    let body = with_passkey(&typed, &finger);
+    let (status, ..) = host.send(from_page("POST", "/v1/phone/pair"), body).await;
+    assert_eq!(status, StatusCode::OK, "the code was still good");
+}
+
+/// An ask with a proposal of `effect` on its option A, or the host's own for `purpose`.
+async fn ask_with(host: &Host, effect: Option<&'static str>) -> (String, String) {
+    let now = host.state.now();
+    let made = host.state.db.write(move |tx| {
+        let case = cases::host_case(tx, now)?;
+        tx.execute("UPDATE cases SET bot = 'sentinel' WHERE id = ?1", [case])?;
+        if effect.is_none() {
+            tx.execute("UPDATE cases SET bot = 'host' WHERE id = ?1", [case])?;
+        }
+        let option = |key: &str| codescope_bots_proto::AskOption {
+            key: key.into(),
+            label: key.into(),
+            detail: String::new(),
+            recommended: false,
+        };
+        let asker = match effect {
+            Some(_) => Asker::Bot("sentinel"),
+            None => Asker::Host(cases::HostPurpose::SyncStopped),
+        };
+        let ask = NewAsk {
+            case,
+            asker,
+            question: "Do it?",
+            options: vec![option("A"), option("B")],
+            expires_at: None,
+            on_expiry: None,
+        };
+        let ask = cases::open_ask(tx, &ask, now)?;
+        let Some(effect) = effect else {
+            return Ok((ask_ref(ask), String::new()));
+        };
+        let action = crate::proposals::tests::restart(effect);
+        let input = json!({ "host": "web-1", "container": "api" });
+        let resolved = action.resolve(&input).unwrap();
+        let draft = crate::proposals::draft(&action, &resolved, "A", Some("a71f3d2"), now);
+        crate::proposals::insert(tx, ask, &action.id, &draft, now)?;
+        Ok((ask_ref(ask), draft.hash))
+    });
+    made.await.unwrap()
+}
+
+#[tokio::test]
+async fn an_approval_takes_a_fingerprint_for_that_very_answer() {
+    let host = Host::new();
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    for effect in ["change", "irreversible"] {
+        let (ask, hash) = ask_with(&host, Some(effect)).await;
+        let path = format!("/v1/asks/{ask}/answer");
+        let answer = json!({ "option": "A", "hash": hash });
+        let (status, body) = host.post(&path, &phone, answer.clone()).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+        let change = |path: &str, body: &Value| {
+            Some(json!({ "method": "POST", "path": path, "body": body.to_string() }))
+        };
+        let other = json!({ "option": "B" });
+        for (what, body) in [("/v1/asks/a_99/answer", &answer), (path.as_str(), &other)] {
+            let signed = host.sign(&phone, &finger, change(what, body)).await;
+            let (status, body) =
+                host.post_with(&path, &phone, answer.clone(), Some(&signed)).await;
+            assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"));
+        }
+        let opening = host.sign(&phone, &finger, None).await;
+        let (status, _) = host.post_with(&path, &phone, answer.clone(), Some(&opening)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "opening the page approves nothing");
+        let (_, shown) = host.get("/v1/asks", &phone).await;
+        assert!(shown.to_string().contains(&ask), "still open: {shown}");
+
+        let (status, body) = host.sealed(&path, &phone, &finger, answer).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{effect}: {body}");
+        let approved = host.state.db.read(|conn| {
+            let sql = "SELECT channel, via FROM approvals ORDER BY proposal_id DESC LIMIT 1";
+            Ok(conn.query_row(sql, [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?)
+        });
+        let (channel, via) = approved.await.unwrap();
+        assert!(channel == "phone" && via.starts_with("phone:d_"), "{channel} {via}");
+    }
+    // The other option approves nothing, so it needs the open page alone.
+    let (ask, _) = ask_with(&host, Some("change")).await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, body) = host.post(&path, &phone, json!({ "option": "B" })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn an_answer_that_throws_the_hosts_commits_away_takes_a_fingerprint_too() {
+    let host = Host::new();
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    let (ask, _) = ask_with(&host, None).await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, body) = host.post(&path, &phone, json!({ "option": "B" })).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+    let (status, body) = host.sealed(&path, &phone, &finger, json!({ "option": "B" })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let again = async |purpose: Option<&'static str>| {
+        let (ask, _) = ask_with(&host, None).await;
+        let id = parse_ref("a", &ask).unwrap();
+        host.state
+            .db
+            .write(move |tx| {
+                let sql = "UPDATE asks SET purpose = COALESCE(?2, purpose) WHERE id = ?1";
+                tx.execute(sql, rusqlite::params![id, purpose])?;
+                cases::throws_away(tx, id, "A")
+            })
+            .await
+            .unwrap()
+    };
+    assert!(!again(None).await, "A syncs again");
+}
+
+#[tokio::test]
+async fn memory_and_an_edit_take_a_fingerprint_and_chat_does_not() {
+    let host = Host::new();
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    let chat = json!({ "bot": "sentinel", "text": "Hi" });
+    let (status, body) = host.post("/v1/cases", &phone, chat).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (path, body) in [
+        ("/v1/bots/sentinel/memory/accept", json!({ "pending": ["m_1"] })),
+        ("/v1/bots/sentinel/memory/reject", json!({ "pending": ["m_1"] })),
+        ("/v1/bots/sentinel/memory/revert", json!({ "commit": "0".repeat(40) })),
+        ("/v1/asks/a_1/revise", json!({ "text": "Hi" })),
+    ] {
+        let (status, refused) = host.post(path, &phone, body.clone()).await;
+        assert_eq!((status, code_of(&refused)), (StatusCode::FORBIDDEN, "fingerprint"), "{path}");
+        let (_, passed) = host.sealed(path, &phone, &finger, body).await;
+        assert_ne!(code_of(&passed), "fingerprint", "{path}: {passed}");
+    }
+    // A copy of the passkey shows by its count.
+    let mut counting = Finger::new("bots.example.ts.net");
+    counting.count = 3;
+    let phone = host.phone_of(&counting).await;
+    let signed = host.sign(&phone, &counting, None).await;
+    let (status, _) = host.post("/v1/phone/unlock", &phone, sent(&signed)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    counting.count = 4;
+    let signed = host.sign(&phone, &counting, None).await;
+    let (status, _) = host.post("/v1/phone/unlock", &phone, sent(&signed)).await;
+    assert_eq!(status, StatusCode::OK);
+    let refused = host.state.db.read(|conn| store::log_after(conn, 0, 500)).await.unwrap();
+    let refused = refused.iter().find(|e| e.kind == "phone.refused").unwrap();
+    assert!(refused.data["why"].as_str().unwrap().contains("copy"), "{refused:?}");
 }
 
 #[test]

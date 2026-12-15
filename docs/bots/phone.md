@@ -70,14 +70,15 @@ The address serves a list of routes of its own and nothing else:
 |---|---|
 | the page's own files | — |
 | the API's routes for bots, memory, files, cases, asks, wakes, connectors, schedules, usage and the log ([host-api.md §3](host-api.md#3-requests)) | the cockpit |
-| `GET /v1/phone` | the host's name and which phone this is |
+| `GET /v1/phone` | the host's name, which phone this is, and until when the page is open (`open_until`) |
 | `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id; the page reads it again |
 | `POST /v1/phone/pair`, `/unlock`, `/challenge`, `/push`, `/sign-out` | the phone itself |
 
 The stream is a WebSocket. It opens with `{"ready": true}`, so what
 changed before is in what the page reads next, and then sends
 `{"cases": ["c_4"], "asks": ["a_2"], "bots": ["sentinel"]}` with what it
-has. It closes with 4401 when the host signs the phone out. A phone that
+has. It closes with 4401 when the host signs the phone out, and with
+4403 when the page closes (§4). A phone that
 sends nothing for two minutes, not even the answer to a ping that a
 browser gives by itself, is gone, and its connection is dropped by then.
 
@@ -137,7 +138,30 @@ PIN CodeScope asks: it needs this phone's session and your finger.
 
 The host takes a passkey only as part of pairing, under the same code. A
 phone that lost its passkey is paired again, so a stolen session cannot
-add one of its own.
+add one of its own. Pairing takes the fingerprint, so it also opens the
+page.
+
+What the page sends, with every value in base64url:
+
+- **Pairing.** The passkey is made over the challenge `codescope-bots
+  pair 7KQ4HX29P`, with the code in capitals and no dashes. `POST
+  /v1/phone/pair` takes `{code, device, platform, passkey}`, where
+  `passkey` is `{id, client_data, authenticator_data}`. The page asks for
+  ES256 and no attestation. One that does not do is a 400, and the code
+  stays good.
+- **Opening.** `POST /v1/phone/challenge` with `{}` gives `{challenge,
+  passkey}`, the second being the ID of the passkey to use. `POST
+  /v1/phone/unlock` takes `{id, client_data, authenticator_data,
+  signature}` and gives `open_until`.
+- **A heavy change.** `/challenge` with `{"change": {method, path,
+  body}}`, where `body` is the exact text the page is about to send. The
+  request itself then carries the signature, as the same JSON, in the
+  header `codescope-fingerprint`.
+
+Closed, a route answers 403 `closed`. A heavy change without a good
+signature answers 403 `fingerprint` and changes nothing. The host logs
+why a signature was refused, as `phone.refused`. A restart forgets the
+open challenges, and the page asks for another.
 
 ## 5. Notifications
 
@@ -202,11 +226,11 @@ One pull request each, on the one before.
 1. **The address.** *Built.* `phone` in `host.json`, the route list, the cookie
    session, the `Host` and `Origin` checks, the device kind, pairing with
    a link and codes of its own, the phone's stream, listing and signing
-   out phones. It serves nothing to read yet: the stream names what
-   changed, and part 2 puts it behind the fingerprint.
-2. **The fingerprint.** The passkey at pairing, the 30 minutes, and the
-   challenge for a heavy change, with a mark on every route and every
-   question of the host's. From here the address serves the cockpit.
+   out phones.
+2. **The fingerprint.** *Built.* The passkey at pairing, the 30 minutes,
+   and the challenge for a heavy change, with a mark on every route and
+   every question of the host's. The address serves the cockpit's routes,
+   and no page yet.
 3. **The page.** A mockup first, for the owner to look at. Then *Needs
    you*, a case, a bot's chat, live through the stream, installable, and
    the notice when the host cannot be reached.

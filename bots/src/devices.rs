@@ -9,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::cases;
+use crate::passkey::Passkey;
 use crate::store;
 use crate::time::{MINUTE, Millis, rfc3339};
 
@@ -346,6 +347,67 @@ pub struct Device {
     pub revoked: bool,
     /// When it last made a request, to the minute.
     pub last_used_at: Option<Millis>,
+    /// What it is.
+    pub kind: Kind,
+    /// For a phone: whether this very request came with a fingerprint.
+    pub fingerprint: bool,
+}
+
+/// A phone's lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lock {
+    /// The passkey it was paired with; `None` for one paired before phones had one.
+    pub passkey: Option<Passkey>,
+    /// Until when its last fingerprint keeps the page open.
+    pub open_until: Option<Millis>,
+}
+
+impl Lock {
+    /// Whether the page is open at `now`.
+    pub fn is_open(&self, now: Millis) -> bool {
+        self.open_until.is_some_and(|until| now < until)
+    }
+}
+
+/// The lock of phone `id`; `None` when the host signed it out, or never knew it.
+pub fn lock(conn: &Connection, id: &str) -> Result<Option<Lock>> {
+    Ok(conn
+        .query_row(
+            "SELECT passkey_id, passkey_key, passkey_count, open_until FROM devices
+             WHERE id = ?1 AND kind = 'phone' AND revoked_at IS NULL",
+            [id],
+            |row| {
+                let key = row.get::<_, Option<String>>(0)?.zip(row.get::<_, Option<Vec<u8>>>(1)?);
+                let count = row.get(2)?;
+                Ok(Lock {
+                    passkey: key.map(|(id, key)| Passkey { id, key, count }),
+                    open_until: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Gives a phone the passkey it made while it paired.
+pub fn keep_passkey(conn: &Connection, id: &str, passkey: &Passkey) -> Result<()> {
+    conn.execute(
+        "UPDATE devices SET passkey_id = ?2, passkey_key = ?3, passkey_count = ?4 WHERE id = ?1",
+        params![id, passkey.id, passkey.key, passkey.count],
+    )?;
+    Ok(())
+}
+
+/// Keeps how often a phone's passkey signed.
+pub fn count_passkey(conn: &Connection, id: &str, count: u32) -> Result<()> {
+    conn.execute("UPDATE devices SET passkey_count = ?2 WHERE id = ?1", params![id, count])?;
+    Ok(())
+}
+
+/// Opens the page on phone `id` until `until`.
+pub fn open_phone(conn: &Connection, id: &str, until: Millis, now: Millis) -> Result<()> {
+    conn.execute("UPDATE devices SET open_until = ?2 WHERE id = ?1", params![id, until])?;
+    store::log(conn, now, "phone.opened", json!({ "device": id, "until": rfc3339(until) }))?;
+    Ok(())
 }
 
 /// The CodeScope a bearer token belongs to, revoked or not. A phone's session is none.
@@ -387,6 +449,8 @@ fn find(conn: &Connection, kind: Kind, token: &str) -> Result<Option<Device>> {
         scopes: decode_scopes(&scopes)?,
         revoked: revoked_at.is_some(),
         last_used_at,
+        kind,
+        fingerprint: false,
     }))
 }
 

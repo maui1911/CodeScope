@@ -379,6 +379,13 @@ ALTER TABLE filed DROP COLUMN closed_at;
 ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'codescope';
 ALTER TABLE pairing_codes ADD COLUMN kind TEXT NOT NULL DEFAULT 'codescope';
 "#,
+    // A phone's passkey, and until when its last fingerprint keeps the page open.
+    r#"
+ALTER TABLE devices ADD COLUMN passkey_id TEXT;
+ALTER TABLE devices ADD COLUMN passkey_key BLOB;
+ALTER TABLE devices ADD COLUMN passkey_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE devices ADD COLUMN open_until INTEGER;
+"#,
 ];
 
 /// The host's open database.
