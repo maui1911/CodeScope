@@ -40,6 +40,9 @@ install-updater = false
 source-tarball = false
 allow-dirty = ["ci"]
 pr-run-mode = "skip"
+# Build `-p codescope` instead of `--workspace`: the bot host (codescope-bots) is in the
+# workspace too, is not released here, and is never built for macOS.
+precise-builds = true
 # Archive format for unix targets. Default is `.tar.xz`, but
 # `self_update` 0.41 has no xz/lzma feature — it only supports
 # `compression-flate2` (gzip), `compression-zip-bzip2`, and

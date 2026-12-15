@@ -797,9 +797,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_server_that_cannot_be_reached_sends_nothing() {
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Bound and not listening: it refuses, and no test next to this one gets the port.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = closed.local_addr().unwrap().port();
-        drop(closed);
         let host = host(port);
         drafted(&host, "support", 1).await;
         let ran = sending(&host).await;
