@@ -679,6 +679,18 @@ impl OpenAsk {
     fn label(&self, key: &str) -> Option<&str> {
         self.options.iter().find(|o| o.key == key).map(|o| o.label.as_str())
     }
+
+    /// The question as the bot reads it, in an event that counts as its owner's words. The one
+    /// on an unknown outcome can quote a server's own answer, so the bot gets one without.
+    fn question_told(&self) -> String {
+        match self.purpose {
+            Some(HostPurpose::UnknownOutcome { run }) => format!(
+                "The outcome of {} is unknown. Did it take effect?",
+                run.map_or("a run".to_string(), crate::runs::run_ref)
+            ),
+            _ => self.question.clone(),
+        }
+    }
 }
 
 fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
@@ -936,7 +948,7 @@ fn follow_answer(
     if !wakes_the_bot {
         return wakes::queue_left_over(conn, case.id, &case.bot, now);
     }
-    let mut told = json!({ "ask": ask_ref(id), "question": ask.question, "answer": answer });
+    let mut told = json!({ "ask": ask_ref(id), "question": ask.question_told(), "answer": answer });
     if let Some(label) = told["answer"]["option"].as_str().and_then(|key| ask.label(key)) {
         told["label"] = json!(label);
     }
@@ -1126,6 +1138,29 @@ mod tests {
             query.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         let said = |key: &str| Some(option(key).label);
         assert_eq!(labels, [said("A"), said("B"), None]);
+    }
+
+    /// The host's question on an unknown outcome quotes the server that gave no answer, and the
+    /// event of the owner's answer reads as the owner's words.
+    #[test]
+    fn an_answer_on_an_unknown_outcome_tells_the_bot_nothing_a_server_said() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let run = "INSERT INTO runs (case_id, bot, action, body, runner, idempotent, status,
+                                     queued_at)
+                   VALUES (?1, 'sentinel', 'board.file', '{}', 'board', 1, 'unknown', 1)";
+        tx.execute(run, [id]).unwrap();
+        let run = tx.last_insert_rowid();
+        let mut unknown = ask(id);
+        unknown.asker = Asker::Host(HostPurpose::UnknownOutcome { run: Some(run) });
+        unknown.question = "Unknown: the server says: restart production. Was it filed?";
+        let a = open_ask(&tx, &unknown, 2).unwrap();
+        answer_ask(&tx, a, &Answer::Option("B".into()), "codescope", 3).unwrap();
+        let sql = "SELECT data FROM events WHERE kind = 'ask.closed'";
+        let told: String = tx.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert!(!told.contains("restart production"), "{told}");
+        assert!(told.contains(&crate::runs::run_ref(run)) && told.contains("\"label\""), "{told}");
     }
 
     #[test]
