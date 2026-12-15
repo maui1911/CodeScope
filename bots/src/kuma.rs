@@ -569,10 +569,11 @@ async fn reconcile_once(
     let (heard, newest) = state.db.read(move |conn| heard(conn, &owned)).await?;
     let settled = state.now() - SETTLE;
     let mut monitors = monitors(kuma, &key).await?;
-    // The repo may have moved on during the read, and pick other monitors since.
+    // The repo may have moved on during the read, and pick other monitors since, or another Kuma.
     let repo = state.repo();
-    let Some(Connector::Kuma(kuma)) = repo.connectors.get(name) else {
-        return Ok((Vec::new(), 0));
+    let kuma = match repo.connectors.get(name) {
+        Some(Connector::Kuma(now)) if now.url == kuma.url => now,
+        _ => return Ok((Vec::new(), 0)),
     };
     hooks::health(state, name, Part::Monitors, unknown(kuma, &monitors)).await;
     monitors.retain(|monitor| kuma.follows(monitor.id, monitor.name()));

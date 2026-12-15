@@ -2,6 +2,7 @@
 //! italics. Everything else stays as it was written. So does a link, stars and all, as the
 //! address it leads to has to show: a bot also repeats text that strangers wrote.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// How a stretch of text is set.
@@ -147,87 +148,168 @@ fn indent(line: &str) -> usize {
 
 /// Reads the marks within a block's text. A mark without its other half stays in the text.
 pub fn inline(source: &str) -> Inline {
+    let pieces = pieces(source);
     let mut out = Inline::default();
-    read(source, Set::default(), &mut out);
+    let all = 0..pieces.len();
+    Reader { source, code: code_ends(&pieces), pieces }.read(all, Set::default(), &mut out);
     out
 }
 
-fn read(source: &str, set: Set, out: &mut Inline) {
+/// What a stretch of a block's text is, by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Text, an address among it.
+    Plain,
+    /// A backslash that has the mark after it meant as itself.
+    Escape,
+    /// A run of so many backticks. After a backslash one opens no code, and may still end it.
+    Ticks { long: usize, escaped: bool },
+    /// A run of so many stars.
+    Stars(usize),
+}
+
+/// Cuts `source` into its marks and the text between them. An address is one piece: nothing in
+/// it is a mark.
+fn pieces(source: &str) -> Vec<(Range<usize>, Kind)> {
+    let mut pieces: Vec<(Range<usize>, Kind)> = Vec::new();
     let mut at = 0;
-    let mut plain = 0;
-    // Once a mark finds no other half, neither does a later one: looking again for each would
-    // take a long text full of stars quadratic time.
-    let (mut strong, mut emphasis) = (!set.strong, !set.emphasis);
-    let mut ticks_without_end: Vec<usize> = Vec::new();
     while let Some(c) = source[at..].chars().next() {
         let rest = &source[at..];
-        if let Some(address) = address(rest) {
-            at += address;
-            continue;
-        }
-        // What the mark holds, how it is set, and where it ends.
-        let found = match c {
-            '\\' if is_escape(rest) => {
-                Some((&rest[1..2], set, at + 2))
-            }
+        let escaped = matches!(pieces.last(), Some((_, Kind::Escape)));
+        let (long, kind) = match c {
+            '\\' if !escaped && rest[1..].starts_with(['*', '`', '\\']) => (1, Kind::Escape),
             '`' => {
-                let ticks = run(rest, '`');
-                let end = match ticks_without_end.contains(&ticks) {
-                    true => None,
-                    false => code_end(rest, ticks),
-                };
-                if end.is_none() {
-                    ticks_without_end.push(ticks);
-                    at += ticks;
-                    continue;
-                }
-                end.map(|end| {
-                    let code = &rest[ticks..end];
-                    let inner = code.strip_prefix(' ').and_then(|code| code.strip_suffix(' '));
-                    let code = inner.filter(|inner| !inner.trim().is_empty()).unwrap_or(code);
-                    (code, Set { code: true, ..set }, at + end + ticks)
-                })
+                let long = run(rest, '`');
+                (long, Kind::Ticks { long, escaped })
             }
-            '*' => {
-                let stars = run(rest, '*');
-                let before = source[..at].chars().next_back();
-                let opens = rest[stars..].chars().next().is_some_and(|c| !c.is_whitespace());
-                let free = !before.is_some_and(char::is_alphanumeric);
-                let (wide, wanted) = match stars {
-                    1 => (1, emphasis && free),
-                    2 => (2, strong),
-                    _ => (0, false),
-                };
-                let end = (opens && wanted).then(|| stars_end(rest, wide)).flatten();
-                if end.is_none() {
-                    if opens && wanted {
-                        *(if wide == 2 { &mut strong } else { &mut emphasis }) = false;
-                    }
-                    at += stars;
-                    continue;
-                }
-                end.map(|end| {
-                    let inner = match wide {
-                        2 => Set { strong: true, ..set },
-                        _ => Set { emphasis: true, ..set },
-                    };
-                    (&rest[wide..end], inner, at + end + wide)
-                })
+            '*' if !escaped => {
+                let long = run(rest, '*');
+                (long, Kind::Stars(long))
             }
-            _ => None,
+            _ => (address(rest).unwrap_or(c.len_utf8()), Kind::Plain),
         };
-        let Some((text, inner, next)) = found else {
-            at += c.len_utf8();
-            continue;
-        };
-        push(out, &source[plain..at], set);
-        match c {
-            '*' => read(text, inner, out),
-            _ => push(out, text, inner),
+        match pieces.last_mut() {
+            Some((range, Kind::Plain)) if kind == Kind::Plain => range.end += long,
+            _ => pieces.push((at..at + long, kind)),
         }
-        (at, plain) = (next, next);
+        at += long;
     }
-    push(out, &source[plain..], set);
+    pieces
+}
+
+/// For each run of backticks, the next one as long, which ends the code it opens.
+fn code_ends(pieces: &[(Range<usize>, Kind)]) -> Vec<Option<usize>> {
+    let mut next = HashMap::new();
+    let mut ends = vec![None; pieces.len()];
+    for (index, (_, kind)) in pieces.iter().enumerate().rev() {
+        if let Kind::Ticks { long, escaped } = kind {
+            let end = next.insert(*long, index);
+            ends[index] = end.filter(|_| !escaped);
+        }
+    }
+    ends
+}
+
+/// How long the address is that `text` starts with, if it does: a link's, or one by itself,
+/// without the marks and the stops that end the text around it.
+fn address(text: &str) -> Option<usize> {
+    if text.starts_with("](") {
+        let mut open = 0;
+        let end = text.char_indices().find(|(_, c)| {
+            open += i32::from(*c == '(') - i32::from(*c == ')');
+            c.is_whitespace() || (*c == ')' && open == 0)
+        });
+        return Some(end.map_or(text.len(), |(at, _)| at));
+    }
+    if !["https://", "http://"].iter().any(|scheme| text.starts_with(scheme)) {
+        return None;
+    }
+    let whole = &text[..text.find(char::is_whitespace).unwrap_or(text.len())];
+    Some(whole.trim_end_matches(['*', '`', ')', '.', ',', ';', ':', '!', '?']).len())
+}
+
+/// How many of `mark` the text starts with.
+fn run(text: &str, mark: char) -> usize {
+    text.chars().take_while(|c| *c == mark).count()
+}
+
+struct Reader<'a> {
+    source: &'a str,
+    pieces: Vec<(Range<usize>, Kind)>,
+    /// Where the code ends that each piece opens.
+    code: Vec<Option<usize>>,
+}
+
+impl Reader<'_> {
+    /// Adds the pieces of `within`, set as `set` and as their marks say.
+    fn read(&self, within: Range<usize>, set: Set, out: &mut Inline) {
+        let end = within.end;
+        let mut at = within.start;
+        // Once a mark finds no other half, neither does a later one: looking again for each
+        // would take a long text full of stars quadratic time.
+        let (mut strong, mut emphasis) = (!set.strong, !set.emphasis);
+        while at < end {
+            let (range, kind) = &self.pieces[at];
+            if let Some(close) = self.code[at].filter(|to| *to < end) {
+                let code = &self.source[range.end..self.pieces[close].0.start];
+                let inner = code.strip_prefix(' ').and_then(|code| code.strip_suffix(' '));
+                let code = inner.filter(|inner| !inner.trim().is_empty()).unwrap_or(code);
+                push(out, code, Set { code: true, ..set });
+                at = close + 1;
+                continue;
+            }
+            match *kind {
+                Kind::Escape => {}
+                Kind::Stars(long @ (1 | 2)) if self.opens(at) => {
+                    let (wanted, inner) = match long {
+                        1 => (&mut emphasis, Set { emphasis: true, ..set }),
+                        _ => (&mut strong, Set { strong: true, ..set }),
+                    };
+                    let close = if *wanted { self.close(at + 1..end, long) } else { None };
+                    match close {
+                        Some(close) => {
+                            self.read(at + 1..close, inner, out);
+                            at = close;
+                        }
+                        None => {
+                            *wanted = false;
+                            push(out, &self.source[range.clone()], set);
+                        }
+                    }
+                }
+                _ => push(out, &self.source[range.clone()], set),
+            }
+            at += 1;
+        }
+    }
+
+    /// Whether the stars at `at` can open: something follows them, and one star starts a word.
+    fn opens(&self, at: usize) -> bool {
+        let (range, kind) = &self.pieces[at];
+        let before = self.source[..range.start].chars().next_back();
+        let after = self.source[range.end..].chars().next();
+        after.is_some_and(|c| !c.is_whitespace())
+            && (*kind == Kind::Stars(2) || !before.is_some_and(char::is_alphanumeric))
+    }
+
+    /// Where what `long` stars open ends: the next run as long that follows a character and,
+    /// for one star, ends a word. Stars in code end nothing.
+    fn close(&self, within: Range<usize>, long: usize) -> Option<usize> {
+        let mut at = within.start;
+        while at < within.end {
+            let (range, kind) = &self.pieces[at];
+            let before = self.source[..range.start].chars().next_back();
+            let after = self.source[range.end..].chars().next();
+            if *kind == Kind::Stars(long)
+                && before.is_some_and(|c| !c.is_whitespace())
+                && (long == 2 || !after.is_some_and(char::is_alphanumeric))
+            {
+                return Some(at);
+            }
+            at = self.code[at].filter(|to| *to < within.end).unwrap_or(at) + 1;
+        }
+        None
+    }
 }
 
 fn push(out: &mut Inline, text: &str, set: Set) {
@@ -241,77 +323,6 @@ fn push(out: &mut Inline, text: &str, set: Set) {
         Some((range, last)) if *last == set && range.end == start => range.end = end,
         _ => out.spans.push((start..end, set)),
     }
-}
-
-/// Whether `text` starts with a mark that is meant as itself.
-fn is_escape(text: &str) -> bool {
-    text.strip_prefix('\\').is_some_and(|rest| rest.starts_with(['*', '`', '\\']))
-}
-
-/// How long the address is that `text` starts with, if it does: a link's, or one by itself,
-/// without the marks and the stops that end the text around it.
-fn address(text: &str) -> Option<usize> {
-    let link = text.starts_with("](");
-    if !link && !["https://", "http://"].iter().any(|scheme| text.starts_with(scheme)) {
-        return None;
-    }
-    let ends = |c: char| c.is_whitespace() || (link && c == ')');
-    let whole = &text[..text.find(ends).unwrap_or(text.len())];
-    match link {
-        true => Some(whole.len()),
-        false => Some(whole.trim_end_matches(['*', '`', ')', '.', ',', ';', ':', '!', '?']).len()),
-    }
-}
-
-/// How many of `mark` the text starts with.
-fn run(text: &str, mark: char) -> usize {
-    text.chars().take_while(|c| *c == mark).count()
-}
-
-/// Where the code that `text` opens with `ticks` backticks ends: the next run as long.
-fn code_end(text: &str, ticks: usize) -> Option<usize> {
-    let mut at = ticks;
-    while let Some(next) = text[at..].find('`') {
-        at += next;
-        let long = run(&text[at..], '`');
-        if long == ticks {
-            return Some(at);
-        }
-        at += long;
-    }
-    None
-}
-
-/// Where what `text` opens with `wide` stars ends: the next run as long that follows a
-/// character and, for one star, ends a word. Stars in code or an address end nothing, nor does
-/// one meant as itself.
-fn stars_end(text: &str, wide: usize) -> Option<usize> {
-    let mut at = wide;
-    while let Some(next) = text[at..].find(['*', '`', '\\', ']', 'h']) {
-        at += next;
-        if let Some(address) = address(&text[at..]) {
-            at += address;
-            continue;
-        }
-        if !text[at..].starts_with(['*', '`']) {
-            at += if is_escape(&text[at..]) { 2 } else { 1 };
-            continue;
-        }
-        if text[at..].starts_with('`') {
-            let ticks = run(&text[at..], '`');
-            at += code_end(&text[at..], ticks).map_or(ticks, |end| end + ticks);
-            continue;
-        }
-        let stars = run(&text[at..], '*');
-        let follows = text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace());
-        let after = text[at + stars..].chars().next();
-        let ends = wide == 2 || !after.is_some_and(char::is_alphanumeric);
-        if stars == wide && follows && ends {
-            return Some(at);
-        }
-        at += stars;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -350,6 +361,8 @@ mod tests {
             ("**één** – één", "<b:één> – één"),
             (r"*one \* two*", "<i:one * two>"),
             (r"**a\** b**", "<b:a** b>"),
+            (r"in `C:\logs\`, *not* \`here\`", "in <c:C:\\logs\\>, <i:not> `here`"),
+            (r"a \\ b", "a \\ b"),
             ("**https://example.com**, so", "<b:https://example.com>, so"),
             ("**[a](https://example.com/)**", "<b:[a](https://example.com/)>"),
             ("**see https://example.com/a**b/ now**", "<b:see https://example.com/a**b/ now>"),
@@ -373,6 +386,8 @@ mod tests {
             "[here](https://example.com/a)",
             "[logs](https://example.com/**private**/index)",
             "[logs](/a/`b`/*c*/d)",
+            "[logs](https://example.com/a(b)/**private**/index) **",
+            "a ` typo [logs](/a/`b`/c)",
             "https://example.com/*a*/`b`/c and on",
             "",
         ] {
@@ -416,13 +431,27 @@ mod tests {
     }
 
     #[test]
+    fn every_short_row_of_marks_keeps_its_letters_and_its_spans_within_them() {
+        let parts = ["*", "**", "`", "\\", " ", "é", "](", ")", "https://", "\n- "];
+        let count = parts.len();
+        for number in 0..count.pow(5) {
+            let row: String = (0..5).map(|at| parts[number / count.pow(at) % count]).collect();
+            let read = inline(&row);
+            shown(&read);
+            assert_eq!(read.text.matches('é').count(), row.matches('é').count(), "{row:?}");
+            assert_eq!(read.text.matches("://").count(), row.matches("://").count(), "{row:?}");
+            blocks(&row);
+        }
+    }
+
+    #[test]
     fn a_long_text_of_marks_reads_at_once() {
         let marks = [
-            "](", "https://", "\\", "*h", "*", "**a ", " *a", "`",
+            "\\``x", "](", "https://", "\\", "*h", "*", "**a ", " *a", "`",
             "``a`", "**`", "*a**b", "\\*", "**a** ",
         ];
         for mark in marks {
-            let long = mark.repeat(60_000 / mark.len());
+            let long = format!("*a{}*", mark.repeat(60_000 / mark.len()));
             let started = std::time::Instant::now();
             blocks(&long);
             let took = started.elapsed();
