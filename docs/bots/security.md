@@ -281,7 +281,8 @@ a case's title only through that customer's own event.
 pull request that names it, or closes it is outside, unless
 `owner.json` names that account: `"ids": { "git": ["github:ann"] }`. A
 private repository's collaborators are the owner's people, but their
-words still taint the case they reach, as a FreeScout user's do. The
+words still taint the case they reach, as a FreeScout user's do. So do
+the issue titles a bot reads with `issues`. The
 host's own account files the issue and is no one: its own comments are
 not read back.
 

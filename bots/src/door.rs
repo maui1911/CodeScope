@@ -165,6 +165,13 @@ impl Wake {
         let asking = name == "ask";
         let commits = matches!(name.as_str(), "remember" | "forget");
         let repo = state.repo();
+        // Read before the transaction, which waits for no network.
+        let issues = match (&pass, name.as_str()) {
+            (Some(_), "issues") => {
+                Some(crate::board::issues::read(state, &bot, &arguments).await)
+            }
+            _ => None,
+        };
         let ran = state
             .db
             .write(move |tx| {
@@ -181,6 +188,9 @@ impl Wake {
                     tools::record(tx, caller, &name, &arguments, None, &refused, now)?;
                     return Ok(refused);
                 };
+                if let Some(read) = issues {
+                    return tools::issues(tx, caller, &arguments, call.as_deref(), read, now);
+                }
                 tools::run(tx, &repo, caller, &name, &arguments, call.as_deref(), now)
             })
             .await;

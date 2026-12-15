@@ -174,7 +174,7 @@ struct Read {
 
 /// Every page of `path`, a list, up to [`PAGES`]; `path` has a query already. True with them
 /// when the last page read was full, so that more may be left.
-async fn pages(api: &Api, path: &str) -> Result<(Vec<Value>, bool)> {
+pub(super) async fn pages(api: &Api, path: &str) -> Result<(Vec<Value>, bool)> {
     let size = if api.kind == GitKind::GitHub { 100 } else { 50 };
     let field = if api.kind == GitKind::GitHub { "per_page" } else { "limit" };
     let (mut all, mut full) = (Vec::new(), false);

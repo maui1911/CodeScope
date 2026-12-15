@@ -803,6 +803,15 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     `board:<host>/<owner>/<repo>#<n>`, and its timeline notes the
     handoff. The issue is kept in the `filed` table, which also keeps
     how far the host read it and when it closed.
+- **`issues`, a host tool, reads what is open.** Its input is `repo`, one
+  of `repos`, and only a bot that lists `board.file` gets an answer:
+  the number and title of the repository's open issues, the newest 200,
+  in the same wake. The bot judges whether a bug is on the board
+  already, as two reports of one bug seldom get the same title; Phase
+  2's run filed one twice (#670). A title is text others wrote, often a
+  customer's words that came in through another case, so the listing
+  says so, quotes each, and taints the case that reads it. A repository
+  without an open issue taints nothing.
 - No action moves an item into *Research* or *Ready*. Those are trigger
   columns, and the board dispatches only on the owner's own move
   (`counts_as_own`, [ADR-0027](../DECISIONS.md)); a move by the host's
