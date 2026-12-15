@@ -401,15 +401,21 @@ pub enum Pin {
     Wrong(i64),
     /// [`WRONG_PINS`] wrong in a row: the device approves nothing irreversible any more.
     Locked,
+    /// The host signed the device out since its request came in.
+    SignedOut,
 }
 
 /// Checks `given` against the PIN device `id` was paired with, and counts a wrong one.
 pub fn check_pin(conn: &Connection, id: &str, given: Option<&str>, now: Millis) -> Result<Pin> {
-    let (stored, wrong): (Option<String>, i64) = conn.query_row(
-        "SELECT pin_hash, wrong_pins FROM devices WHERE id = ?1",
+    let (stored, wrong, out): (Option<String>, i64, bool) = conn.query_row(
+        "SELECT pin_hash, wrong_pins, revoked_at IS NOT NULL FROM devices WHERE id = ?1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
+    // A request is let in before its body is read, which can take as long as its sender likes.
+    if out {
+        return Ok(Pin::SignedOut);
+    }
     let Some(stored) = stored else {
         return Ok(Pin::NotSet);
     };
@@ -567,6 +573,9 @@ mod tests {
         assert_eq!(check_pin(&tx, &device, Some(wrong), 2).unwrap(), Pin::Wrong(4));
         assert_eq!(check_pin(&tx, &device, None, 2).unwrap(), Pin::Wrong(3));
         assert_eq!(check_pin(&tx, &device, Some(&pin), 2).unwrap(), Pin::Right);
+        tx.execute("UPDATE devices SET revoked_at = 2 WHERE id = ?1", [&device]).unwrap();
+        assert_eq!(check_pin(&tx, &device, Some(&pin), 2).unwrap(), Pin::SignedOut);
+        tx.execute("UPDATE devices SET revoked_at = NULL WHERE id = ?1", [&device]).unwrap();
         for left in [4, 3, 2, 1] {
             assert_eq!(check_pin(&tx, &device, Some(wrong), 2).unwrap(), Pin::Wrong(left));
         }

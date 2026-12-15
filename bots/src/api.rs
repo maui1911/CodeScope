@@ -271,6 +271,14 @@ impl Failure {
         Failure::new(StatusCode::CONFLICT, code, message)
     }
 
+    fn signed_out() -> Self {
+        Failure::new(
+            StatusCode::UNAUTHORIZED,
+            "revoked",
+            "The host signed this device out. Pair it again.",
+        )
+    }
+
     fn unauthorized() -> Self {
         Failure::new(
             StatusCode::UNAUTHORIZED,
@@ -364,11 +372,7 @@ impl FromRequestParts<AppState> for Device {
             .await?
             .ok_or_else(Failure::unauthorized)?;
         if device.revoked {
-            return Err(Failure::new(
-                StatusCode::UNAUTHORIZED,
-                "revoked",
-                "The host signed this device out. Pair it again.",
-            ));
+            return Err(Failure::signed_out());
         }
         let now = state.now();
         if device.last_used_at.is_none_or(|at| now - at >= MINUTE) {
@@ -856,6 +860,7 @@ async fn message(
 /// Why a PIN did not do. `what` happens only with one, and `so` says what did not now.
 fn pin_refused(pin: devices::Pin, what: &str, so: &str) -> Failure {
     let (code, why) = match pin {
+        devices::Pin::SignedOut => return Failure::signed_out(),
         devices::Pin::NotSet => (
             "pin",
             format!(

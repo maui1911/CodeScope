@@ -78,8 +78,8 @@ The stream is a WebSocket. It opens with `{"ready": true}`, so what
 changed before is in what the page reads next, and then sends
 `{"cases": ["c_4"], "asks": ["a_2"], "bots": ["sentinel"]}` with what it
 has. It closes with 4401 when the host signs the phone out. A phone that
-sends nothing for over a minute, not even the answer to a ping that a
-browser gives by itself, is gone, and its connection is dropped.
+sends nothing for two minutes, not even the answer to a ping that a
+browser gives by itself, is gone, and its connection is dropped by then.
 
 A route not on the list is 404 there, so a new route of the API reaches
 the phone only when someone adds it and says which lock of §4 it has.
