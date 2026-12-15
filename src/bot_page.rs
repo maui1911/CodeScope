@@ -290,10 +290,16 @@ fn capital(text: &str) -> String {
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-fn option_line(options: Option<&Vec<AskOption>>, key: &str) -> String {
-    let label = options.and_then(|options| options.iter().find(|o| o.key == key));
+/// The answer `key` of entry `data`, with the label the host wrote beside it, or the ask's own
+/// for an entry of an older host.
+fn option_line(data: &Value, options: Option<&Vec<AskOption>>, key: &str) -> String {
+    let asked = options.and_then(|options| options.iter().find(|o| o.key == key));
+    let label = match text(data, "label") {
+        "" => asked.map(|option| option.label.clone()),
+        label => Some(clip(label, LABEL_MAX)),
+    };
     match label {
-        Some(option) => format!("{key} · {}", option.label),
+        Some(label) => format!("{key} · {label}"),
         None => key.to_string(),
     }
 }
@@ -386,7 +392,7 @@ pub(crate) fn lines(
                 let asked = options.get(text(data, "ask"));
                 let who = capital(&by_whom(text(data, "via"), device, bot_name));
                 if let Some(option) = data.pointer("/answer/option").and_then(Value::as_str) {
-                    let mut said = format!("{who} answered {}", option_line(asked, option));
+                    let mut said = format!("{who} answered {}", option_line(data, asked, option));
                     if let Some(approved) = data.pointer("/answer/approved").and_then(Value::as_str)
                     {
                         said.push_str(&format!(", which approves {approved}"));
@@ -396,7 +402,7 @@ pub(crate) fn lines(
                     note(format!("{who} answered: {said}"), Tone::Good)
                 } else if let Some(option) = data.pointer("/expired/option").and_then(Value::as_str)
                 {
-                    let fallback = option_line(asked, option);
+                    let fallback = option_line(data, asked, option);
                     note(format!("No answer in time, so {fallback} counts"), Tone::Quiet)
                 } else if data.get("withdrawn_by").is_some() {
                     let by = by_whom(text(data, "withdrawn_by"), device, bot_name);
@@ -1339,6 +1345,21 @@ mod tests {
         assert_eq!(read[2], note("You on another device answered: Wait an hour", Tone::Good));
         assert_eq!(read[3], note("No answer in time, so B · Leave it counts", Tone::Quiet));
         assert_eq!(read[4], note("The ask was withdrawn by Sentinel", Tone::Quiet));
+    }
+
+    #[test]
+    fn an_answer_says_what_its_option_said_when_its_ask_is_on_an_earlier_page() {
+        let via = "codescope:d_1";
+        let read = read(&[
+            entry(1, "answer", json!({ "ask": "a_7", "answer": { "option": "A" }, "via": via,
+                "label": "Raise to 1 GB" })),
+            entry(2, "answer", json!({ "ask": "a_8", "expired": { "option": "B" },
+                "label": "Leave it" })),
+            entry(3, "answer", json!({ "ask": "a_9", "answer": { "option": "A" }, "via": via })),
+        ]);
+        assert_eq!(read[0], note("You answered A · Raise to 1 GB", Tone::Good));
+        assert_eq!(read[1], note("No answer in time, so B · Leave it counts", Tone::Quiet));
+        assert_eq!(read[2], note("You answered A", Tone::Good), "from an older host");
     }
 
     #[test]

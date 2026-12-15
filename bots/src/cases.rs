@@ -672,6 +672,13 @@ struct OpenAsk {
     on_expiry: Option<String>,
 }
 
+impl OpenAsk {
+    /// What option `key` says, for the timeline: the ask can be many pages before its answer.
+    fn label(&self, key: &str) -> Option<&str> {
+        self.options.iter().find(|o| o.key == key).map(|o| o.label.as_str())
+    }
+}
+
 fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
     let row = conn
         .query_row(
@@ -751,13 +758,11 @@ pub fn answer_ask_noting(
         fields.extend(note);
     }
     close_ask(conn, id, AskStatus::Answered, Some(&answer_json), now)?;
-    timeline(
-        conn,
-        ask.case,
-        "answer",
-        json!({ "ask": ask_ref(id), "answer": answer_json, "via": via }),
-        now,
-    )?;
+    let mut entry = json!({ "ask": ask_ref(id), "answer": answer_json, "via": via });
+    if let Answer::Option(key) = answer {
+        entry["label"] = json!(ask.label(key));
+    }
+    timeline(conn, ask.case, "answer", entry, now)?;
     store::log(
         conn,
         now,
@@ -793,7 +798,8 @@ pub fn expire_asks(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
             conn,
             ask.case,
             "answer",
-            json!({ "ask": ask_ref(id), "expired": answer_json }),
+            json!({ "ask": ask_ref(id), "expired": answer_json,
+                    "label": ask.on_expiry.as_deref().and_then(|key| ask.label(key)) }),
             now,
         )?;
         store::log(
@@ -1089,6 +1095,29 @@ mod tests {
             .unwrap();
         assert_eq!(status, "expired");
         assert_eq!(answer, r#"{"option":"B"}"#);
+    }
+
+    #[test]
+    fn an_answer_on_the_timeline_says_what_its_option_said() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        let id = new_case(&tx);
+        let first = open_ask(&tx, &ask(id), 2).unwrap();
+        answer_ask(&tx, first, &Answer::Option("A".into()), "codescope", 3).unwrap();
+        let mut expiring = ask(id);
+        expiring.expires_at = Some(100);
+        expiring.on_expiry = Some("B");
+        open_ask(&tx, &expiring, 4).unwrap();
+        expire_asks(&tx, 100).unwrap();
+        let typed = open_ask(&tx, &ask(id), 101).unwrap();
+        answer_ask(&tx, typed, &Answer::Text("wait".into()), "codescope", 102).unwrap();
+        let mut query = tx
+            .prepare("SELECT json_extract(data, '$.label') FROM timeline WHERE kind = 'answer'")
+            .unwrap();
+        let labels: Vec<Option<String>> =
+            query.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let said = |key: &str| Some(option(key).label);
+        assert_eq!(labels, [said("A"), said("B"), None]);
     }
 
     #[test]

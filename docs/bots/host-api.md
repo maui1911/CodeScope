@@ -262,7 +262,7 @@ A timeline entry is one of:
 | `message` | text from the bot or the owner, with the channel it came through. A client shows a bot's text without fetching anything it names: no images, no link previews |
 | `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured. A read a bot cited: `read` (its template in `reads.json`), `command`, `ran_at`, `output` (the host's secrets as `[secret]`, cut to 16 000 characters), `clipped`, `failed` (the read itself failed) and `wake` |
 | `ask` | question, options, advice, `expires_at` and `on_expiry`, the proposal if any, and who asked: the bot or the host |
-| `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what |
+| `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what; `label` is what the chosen option said, as the ask can be on an earlier page |
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
 | `revision` | the owner's edit of a proposal: the `ask`, the proposal it replaced (`from`) and the new one (`to`), the `input` as edited, and through which device |
