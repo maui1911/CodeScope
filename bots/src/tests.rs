@@ -516,7 +516,7 @@ fn a_wake_is_told_the_last_messages_earlier_wakes_on_its_case_had() {
     host.route(&say, Some("codescope"), 2_000);
     let second = host.start_next(2_001).unwrap();
     let facts = told(&host, &second);
-    let had: Vec<_> = facts.before.iter().map(|(wake, e)| (*wake, e.origin.as_str())).collect();
+    let had: Vec<_> = facts.before.iter().map(|b| (b.wake, b.event.origin.as_str())).collect();
     assert_eq!(had, [(first.wake, "outsider")], "its own event is no earlier one");
     host.finish(second.wake, Outcome::Done, 2_002);
 
@@ -531,11 +531,53 @@ fn a_wake_is_told_the_last_messages_earlier_wakes_on_its_case_had() {
     let last = host.start_next(30_001).unwrap();
     assert_eq!(last.case, case);
     let facts = told(&host, &last);
-    let from: Vec<&str> = facts.before.iter().map(|(_, event)| event.origin.as_str()).collect();
+    let from: Vec<&str> = facts.before.iter().map(|b| b.event.origin.as_str()).collect();
     assert_eq!(from, ["owner", "outsider", "outsider", "outsider", "outsider"]);
-    let (had, message) = &facts.before[0];
-    assert_eq!(*had, second.wake);
-    assert!(message.body.ends_with("\n(cut at 4096 bytes)"), "{}", message.body.len());
+    assert_eq!(facts.before[0].wake, second.wake);
+    let body = &facts.before[0].event.body;
+    assert!(body.ends_with("\n(cut at 4096 bytes)"), "{}", body.len());
+}
+
+#[test]
+fn a_message_whose_wake_did_not_finish_is_not_called_answered() {
+    let mut host = Host::new();
+    let say = |host: &mut Host, id: &str, subject: &str, now| {
+        let message = owner_message(id, Some("sentinel"), subject, id);
+        single(&host.route(&message, Some("codescope"), now)).case.unwrap()
+    };
+    let case = say(&mut host, "m1", "codescope:chat/1", 1_000);
+    let subject = codescope_subject(case);
+    let done = host.start_next(1_001).unwrap();
+    host.finish(done.wake, Outcome::Done, 1_002);
+    say(&mut host, "m2", &subject, 2_000);
+    let overran = host.start_next(2_001).unwrap();
+    host.finish(overran.wake, Outcome::Overran, 2_002);
+    say(&mut host, "m3", &subject, 3_000);
+    for at in [3_001, 3_003] {
+        let failed = host.start_next(at).unwrap();
+        host.finish(failed.wake, Outcome::Failed("no agent".into()), at + 1);
+    }
+    say(&mut host, "m4", &subject, 4_000);
+    let last = host.start_next(4_001).unwrap();
+    let before = |host: &Host, wake: &Started| -> Vec<(String, bool)> {
+        crate::instructions::facts(host.store.conn(), wake.wake, case, &wake.events)
+            .unwrap()
+            .before
+            .into_iter()
+            .map(|before| (before.event.body, before.finished))
+            .collect()
+    };
+    let said = |id: &str, finished| (id.to_string(), finished);
+    assert_eq!(before(&host, &last), [said("m1", true), said("m2", false), said("m3", false)]);
+    host.finish(last.wake, Outcome::Done, 4_002);
+
+    // The failed wake, woken again by the owner, hears what came after it too.
+    let tx = host.store.begin().unwrap();
+    wakes::retry_failed(&tx, overran.wake + 1, 5_000).unwrap();
+    tx.commit().unwrap();
+    let again = host.start_next(5_001).unwrap();
+    assert_eq!(again.wake, overran.wake + 1);
+    assert_eq!(before(&host, &again), [said("m1", true), said("m2", false), said("m4", true)]);
 }
 
 #[test]

@@ -630,8 +630,9 @@ The host composes the bot's instructions, in this order:
 6. **What was said before**: the last four messages of the owner and the
    last four from outside that this bot's earlier wakes on the case
    carried, each with its wake, fenced and headed like an event and cut
-   at 4 KiB. The heading says they were answered. The file replaces the
-   last wake's, so without them the bot finds no trace of what its owner
+   at 4 KiB. The heading says that a wake that finished has answered its
+   messages, and names a wake that did not. The file replaces the last
+   wake's, so without them the bot finds no trace of what its owner
    told it one wake ago.
 7. **What the watch asks**: the `prompt` of each watch whose events
    woke it, once, verbatim, as the owner wrote it in `watches.json` at
