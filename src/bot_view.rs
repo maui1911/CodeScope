@@ -595,14 +595,15 @@ impl AppShell {
                     Who::Bot(bot) => (live.bot_name(bot).to_string(), false),
                 };
                 // A row sizes a bubble to its text on one line, so one that wraps gets a width
-                // of its own; else its lines spill under its border.
+                // of its own; else its lines spill under its border. That width is a basis the
+                // row shrinks, as the text's height is taken before a cap on it (#658).
                 let wraps = text.chars().count() > 60 || text.contains('\n');
                 let bubble = div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .when(wraps, |s| s.w(relative(0.75)))
-                    .max_w(px(640.0))
+                    .min_w(px(0.0))
+                    .when(wraps, |s| s.flex_basis(px(640.0)))
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
@@ -620,12 +621,13 @@ impl AppShell {
                             .child(when_line(&entry.at, now)),
                     )
                     .child(div().text_size(px(13.5)).child(SharedString::from(text.clone())));
-                div()
-                    .flex()
-                    .flex_row()
-                    .when(mine, |s| s.justify_end())
-                    .child(bubble)
-                    .into_any_element()
+                let room = div().flex_shrink_0().w(relative(0.25));
+                let row = div().flex().flex_row().items_start();
+                let row = match mine {
+                    true => row.justify_end().child(room).child(bubble),
+                    false => row.child(bubble).child(room),
+                };
+                row.into_any_element()
             }
             Line::Event { source, title, body, outside } => div()
                 .flex()
