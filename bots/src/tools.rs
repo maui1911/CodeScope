@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::actions::{self, Action, Policy, Resolved};
-use crate::board::issues::Listing;
+use crate::board::follow;
+use crate::board::issues::{Found, Listing};
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::evidence;
@@ -28,7 +29,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 11] = [
     "reply",
     "case_update",
     "ask",
@@ -39,6 +40,7 @@ pub const NAMES: [&str; 10] = [
     "forget",
     "overview",
     "issues",
+    "follow_issue",
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -53,6 +55,8 @@ const SHORTEST_EXPIRY_MINUTES: u32 = 10;
 const LONGEST_EXPIRY_MINUTES: u32 = 7 * 24 * 60;
 const ASKS_PER_WAKE: i64 = 3;
 const EXPIRIES_PER_CASE: i64 = 3;
+/// With how many open issues, the ones it filed among them, a case follows no other.
+const ISSUES_PER_CASE: i64 = 10;
 const LOGGED: usize = 1_000;
 const UNKEPT_REASON: &str = "Refused, and nothing was changed; the reason quoted the call's own \
     text, which the host does not keep.";
@@ -287,7 +291,8 @@ pub fn catalog() -> Value {
                 and the plan's two windows. Changes nothing.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
-        crate::board::issues::tool()
+        crate::board::issues::tool(),
+        crate::board::issues::follow_tool()
     ])
 }
 
@@ -341,6 +346,49 @@ pub fn issues(
             cases::taint(conn, caller.case, now)?;
         }
         Ok(ToolResult::done(listing.text))
+    })
+}
+
+/// Has the caller's case follow the issue the door found for `follow_issue`, and records the
+/// call. `now` is from before the door read it.
+pub fn follow_issue(
+    conn: &Connection,
+    caller: Caller,
+    arguments: &Value,
+    call: Option<&str>,
+    found: std::result::Result<Found, String>,
+    now: Millis,
+) -> Result<ToolResult> {
+    once(conn, caller, "follow_issue", arguments, call, now, || {
+        let Found { connector, repo, number, url } = checked!(found.map_err(refusal));
+        let case = checked!(held_case(conn, caller, false)?);
+        let named = format!("{repo}#{number}");
+        let subject = crate::board::subject(&connector, &repo, number);
+        let held = cases::followers(conn, &subject)?.iter().any(|(_, id)| *id == case.id);
+        let closed = follow::closed_at(conn, &subject)?;
+        // A round that read the close since the door read the issue told the cases that followed
+        // it then, and tells no one twice.
+        if closed.is_some_and(|at| at >= now) {
+            let why = format!("{named} was closed just now, so there is nothing to follow");
+            return Ok(refusal(why));
+        }
+        if held && closed.is_none() {
+            follow::start(conn, &connector, &repo, number, now)?;
+            return Ok(ToolResult::done(format!("This case follows {named} already.")));
+        }
+        if follow::open_on(conn, case.id)? >= ISSUES_PER_CASE {
+            return Ok(refusal(format!(
+                "This case has {ISSUES_PER_CASE} open issues already, so it follows no other"
+            )));
+        }
+        follow::start(conn, &connector, &repo, number, now)?;
+        cases::hold_subject(conn, case.id, &subject, now)?;
+        let entry = json!({ "issue": named, "url": url });
+        cases::timeline(conn, case.id, "follow", entry, now)?;
+        Ok(ToolResult::done(format!(
+            "This case follows {named} now. Keep it open: what happens on the issue, its close \
+             too, comes to this case."
+        )))
     })
 }
 

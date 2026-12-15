@@ -69,6 +69,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
 | A terminal | *You opened this case in a terminal*, and *The terminal closed: …* with why. |
 | An issue for the board | *Filed github/acme/portal#11 for the board: "…"* (green), when the bot filed an issue with `board.file`. Its run's card has the issue's link, and says whether it went on the board in *Todo*. Moving it on is yours, on the board; see [The board](watch-your-bots.md#the-board). |
+| An issue that was there already | *Follows github/acme/portal#11, which is on the board already*, when the bot found the case's bug on the board and filed nothing. The case hears of the issue as the one that filed it does. |
 | An issue gone | *github/acme/portal#11 is gone; the host follows it no further* (grey), when the issue was deleted or moved out of a repository the host still reads. What happens to it no longer comes back to the case. |
 | The plan holding a wake back | One line when it starts to: *Sentinel waiting for the plan to reset at 14:20 UTC* (red), or *Concierge background work waits for the plan's week to be below 70 %; it is at 72 %*. A wake the plan stopped reads *Sentinel's wake stopped at a plan limit: … · it waits for the plan*; see [The plan](watch-your-bots.md#the-plan). |
 

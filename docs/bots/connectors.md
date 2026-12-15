@@ -811,7 +811,7 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     the owner can add it by hand.
   - **On the case.** The case holds the issue's subject,
     `board:<host>/<owner>/<repo>#<n>`, and its timeline notes the
-    handoff. The issue is kept in the `filed` table, which also keeps
+    handoff. The issue is kept in the `filed` table, and in `followed`
     how far the host read it and when it closed.
 - **`issues`, a host tool, reads what is open.** Its input is `repo`,
   one of `repos`, and only a bot that lists `board.file` gets an answer:
@@ -823,14 +823,25 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
   came in through another case, so the listing says so, quotes each, and
   taints the case that reads it. A repository without an open issue
   taints nothing.
+- **`follow_issue`, a host tool, has a case follow an issue** it did not
+  file. Its inputs are `repo` and `number`, for the same bots and
+  repositories as `issues`. A bot that finds its case's bug on the board
+  files nothing, and without this its case would not hear of the fix
+  (#674). The host reads the issue first: it has to be open, and no pull
+  request. Who filed it does not matter, so one the owner wrote by hand
+  can be followed. The case then holds the issue's subject, beside the
+  case that filed it, and its timeline notes it. A case with ten open
+  issues, the ones it filed among them, follows no other; filing is not
+  held to that. The answer holds none of
+  the issue's text, so it taints nothing.
 - No action moves an item into *Research* or *Ready*. Those are trigger
   columns, and the board dispatches only on the owner's own move
   (`counts_as_own`, [ADR-0027](../DECISIONS.md)); a move by the host's
   account would be held as someone else's anyway. The case links to the
   issue on the board, and the move is the owner's.
 - **Events.** Every five minutes, with the other reconciles, the host
-  reads each issue it filed and follows, 50 a round, those read longest
-  ago first, until the issue is closed:
+  reads each issue it filed or a case follows, 50 a round, those read
+  longest ago first, until the issue is closed:
   - `issue.commented`: a comment, its text up to 4000 characters. The
     host reads only comments changed since the newest it read, and
     leaves out its own account's.
@@ -839,26 +850,31 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
     pull request, as the account that named the issue;
     `issue.pull_request_merged` when it is merged, as the account that
     merged it (from the pull request's own page; outside when that
-    page does not say).
+    page does not say). Neither holds the pull request's title: anyone
+    who can write in the repository can change it, and under the owner's
+    name it would read as the owner's words.
   - `issue.closed`, with GitHub's reason (*completed*, *not planned*).
     The host follows the issue no further: a reopened issue is not
-    read.
+    read, until a case follows it again.
 
   A round reads up to five pages of comments and of the timeline.
   Comments left over wait for the next round: the cursor then stops at
-  the last comment read, not at the newest edit. Timeline events past
+  the last comment read, not at the newest edit, and a close waits with
+  them. Timeline events past
   five pages are not read. An
   issue whose page answers 404 or 410 while its repository still
   answers was deleted or moved: the host follows it no further and says
-  so on the case. When the repository does not answer either, the token
+  so on each case that held it. When the repository does not answer either, the token
   may have lost it, so that is the connector's health and the host keeps
   trying.
 
   Each has the subject `board:<host>/<owner>/<repo>#<n>`, which the
-  case that filed the issue holds. The actor is the account,
+  case that filed the issue holds, and each that follows it. An event
+  goes to every open case of a bot that holds it, where another subject
+  is one open case's per bot. The actor is the account,
   `{"git": "<host>:<login>"}`, the owner only when `owner.json` names it
-  (`"git": ["github:ann"]`, case aside). The owner's events go to the
-  bot whose case holds the subject. Anyone else's reach a bot through a
+  (`"git": ["github:ann"]`, case aside). The owner's events go to
+  every bot with an open case that holds the subject. Anyone else's reach a bot through a
   watch on the connector, such as
   `{ "on": { "connector": "board" }, "case": "attach" }`, which joins
   the case while it is open; without one they land on the host's case.

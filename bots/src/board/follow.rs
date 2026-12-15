@@ -1,11 +1,11 @@
-//! The board's events: the host follows each issue `board.file` filed until it is closed, and
-//! every five minutes reads its new comments, the pull requests that name it, and its close.
-//! Each becomes an event on the issue's subject, which the case that filed it holds. See
-//! `docs/bots/connectors.md` §13.
+//! The board's events: the host follows each issue `board.file` filed, and each one a bot had its
+//! case follow, until it is closed, and every five minutes reads its new comments, the pull
+//! requests that name it, and its close. Each becomes an event on the issue's subject, which
+//! every case that filed or follows it holds. See `docs/bots/connectors.md` §13.
 
 use anyhow::{Result, anyhow, bail};
 use codescope_bots_proto::Event;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{Api, Failed, repo_parts};
@@ -36,9 +36,10 @@ const PAGES: u32 = 5;
 #[derive(Debug, Clone)]
 struct Followed {
     id: i64,
-    case: i64,
     repo: String,
     number: u64,
+    /// When a case last came to follow it, as the round read it.
+    followed_at: Millis,
     /// Comments updated from this time on are read, RFC 3339.
     since: String,
 }
@@ -87,9 +88,10 @@ async fn reconcile_once(
         match read(api, &at, &issue).await {
             Ok(read) => {
                 let (repo, now, issue) = (state.repo(), state.now(), issue.clone());
+                let connector = name.to_string();
                 let shown = state
                     .db
-                    .write(move |tx| keep(tx, &repo, &issue, read, now))
+                    .write(move |tx| keep(tx, &repo, &connector, &issue, read, now))
                     .await?;
                 reported.extend(shown);
             }
@@ -114,26 +116,71 @@ async fn account(board: &Board, secrets: &std::path::Path, name: &str) -> Accoun
     Ok((api, login))
 }
 
+/// Has the host read issue `number` of `repo`, which is open now, until it is closed. One it
+/// reads already goes on from where it was, less a round under way, which may have read an
+/// earlier close; one that was closed is read from now on, as it was opened again since.
+pub fn start(
+    conn: &Connection,
+    connector: &str,
+    repo: &str,
+    number: u64,
+    now: Millis,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO followed (subject, connector, repo, number, followed_at, comments_since)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (subject) DO UPDATE SET followed_at = excluded.followed_at,
+             comments_since = CASE WHEN closed_at IS NULL THEN comments_since
+                                   ELSE excluded.comments_since END,
+             closed_at = NULL",
+        params![
+            super::subject(connector, repo, number),
+            connector,
+            repo,
+            number as i64,
+            now,
+            rfc3339(now)
+        ],
+    )?;
+    Ok(())
+}
+
+/// When the host read that the issue with `subject` was closed; `None` while it reads it, and
+/// for one it never followed.
+pub fn closed_at(conn: &Connection, subject: &str) -> Result<Option<Millis>> {
+    let sql = "SELECT closed_at FROM followed WHERE subject = ?1";
+    let closed = conn.query_row(sql, [subject], |row| row.get::<_, Option<Millis>>(0));
+    Ok(closed.optional()?.flatten())
+}
+
+/// How many issues that are open, as far as the host read, case `case` holds.
+pub fn open_on(conn: &Connection, case: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM case_subjects s JOIN followed f ON f.subject = s.subject
+         WHERE s.case_id = ?1 AND s.until IS NULL AND f.closed_at IS NULL",
+        [case],
+        |row| row.get(0),
+    )?)
+}
+
 fn tried(conn: &Connection, id: i64, now: Millis) -> Result<()> {
-    conn.execute("UPDATE filed SET polled_at = ?2 WHERE id = ?1", params![id, now])?;
+    conn.execute("UPDATE followed SET polled_at = ?2 WHERE id = ?1", params![id, now])?;
     Ok(())
 }
 
 fn followed(conn: &Connection, connector: &str) -> Result<Vec<Followed>> {
     let mut query = conn.prepare(
-        "SELECT id, repo, number, filed_at, comments_since, case_id FROM filed
+        "SELECT id, repo, number, followed_at, comments_since FROM followed
          WHERE connector = ?1 AND closed_at IS NULL
          ORDER BY COALESCE(polled_at, 0), id LIMIT ?2",
     )?;
     let rows = query.query_map(params![connector, FOLLOWED_A_ROUND as i64], |row| {
-        let filed_at: Millis = row.get(3)?;
-        let since: Option<String> = row.get(4)?;
         Ok(Followed {
             id: row.get(0)?,
-            case: row.get(5)?,
             repo: row.get(1)?,
             number: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
-            since: since.unwrap_or_else(|| rfc3339(filed_at)),
+            followed_at: row.get(3)?,
+            since: row.get(4)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -250,7 +297,6 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
         } else {
             None
         };
-        let title = pull["title"].as_str().unwrap_or_default();
         let data = json!({ "issue": named, "pull": pull_named, "url": url, "merged": merged });
         let event = |id: String, kind: &str, said: String, by: Option<&str>| Event {
             id,
@@ -261,7 +307,9 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             to: None,
             occurred_at: at_time.clone(),
             title: line(&said),
-            body: line(title),
+            // Not its title: anyone who can write there can change it, and under the name of
+            // the owner who merged it, an outsider's words would read as the owner's.
+            body: String::new(),
             data: data.clone(),
         };
         let said = format!("Pull request {pull_named} names {named}");
@@ -273,7 +321,9 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             events.push(event(id, MERGED, said, merged_by.as_deref()));
         }
     }
-    let closed = now["state"].as_str() == Some("closed");
+    // A close waits until every comment before it is read, as it ends the reading. A cursor that
+    // did not move would read the same pages again, so it waits for nothing.
+    let closed = now["state"].as_str() == Some("closed") && !(more && cursor > since);
     if closed {
         let closed_at = now["closed_at"].as_str().unwrap_or_default().to_string();
         let by = match api.kind {
@@ -358,14 +408,23 @@ fn line(text: &str) -> String {
     crate::reads::clip(one.trim(), 200).to_string()
 }
 
-/// Routes what a round read, and keeps how far it read and whether the issue closed.
+/// Routes what a round read, and keeps how far it read and whether the issue closed. Nothing of
+/// it counts when a case came to follow the issue since the round began: the issue was open
+/// then, so a close the round read may be an earlier one. The next round reads it anew.
 fn keep(
     conn: &Connection,
     repo: &crate::config::Repo,
+    connector: &str,
     issue: &Followed,
     read: Read,
     now: Millis,
 ) -> Result<Vec<String>> {
+    let followed_at: Option<Millis> = conn
+        .query_row("SELECT followed_at FROM followed WHERE id = ?1", [issue.id], |row| row.get(0))
+        .optional()?;
+    if followed_at.is_some_and(|at| at != issue.followed_at) {
+        return Ok(Vec::new());
+    }
     let mut shown = Vec::new();
     for event in &read.events {
         let routed = router::route(conn, repo, event, Some(IDENTITY), now)?;
@@ -374,18 +433,47 @@ fn keep(
         }
     }
     let changed = conn.execute(
-        "UPDATE filed SET polled_at = ?2, comments_since = ?3,
-                          closed_at = CASE WHEN ?4 THEN ?2 ELSE closed_at END
+        "UPDATE followed SET polled_at = ?2, comments_since = ?3,
+                             closed_at = CASE WHEN ?4 THEN ?2 ELSE closed_at END
          WHERE id = ?1",
         params![issue.id, now, read.since, read.closed],
     )?;
     if changed != 1 {
-        return Err(anyhow!("filed issue {} is gone", issue.id));
+        return Err(anyhow!("followed issue {} is gone", issue.id));
     }
     if let Some(why) = read.gone {
         let named = format!("{}#{}", issue.repo, issue.number);
         let data = json!({ "issue": named, "gone": true, "why": crate::reads::clip(&why, 300) });
-        crate::cases::timeline(conn, issue.case, "handoff", data, now)?;
+        let subject = format!("{connector}:{named}");
+        for case in crate::cases::that_held(conn, &subject)? {
+            crate::cases::timeline(conn, case, "handoff", data.clone(), now)?;
+        }
     }
     Ok(shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    /// The owner opens an issue again while a round that read its close is under way, and a case
+    /// follows it: that close is not the one the case waits for.
+    #[test]
+    fn a_round_that_read_a_close_before_a_case_followed_the_issue_counts_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::config::tests::write_repo(dir.path());
+        let repo = crate::config::Repo::load(dir.path()).unwrap();
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        start(conn, "board", "github/acme/portal", 11, 5).unwrap();
+        let round = followed(conn, "board").unwrap().remove(0);
+        start(conn, "board", "github/acme/portal", 11, 9).unwrap();
+        let read = || Read { events: Vec::new(), since: rfc3339(7), closed: true, gone: None };
+        keep(conn, &repo, "board", &round, read(), 10).unwrap();
+        let next = followed(conn, "board").unwrap().remove(0);
+        assert_eq!(next.since, rfc3339(5), "what was read before is read again");
+        keep(conn, &repo, "board", &next, read(), 20).unwrap();
+        assert!(followed(conn, "board").unwrap().is_empty());
+    }
 }

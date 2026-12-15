@@ -190,6 +190,11 @@ a watch on the board, so it can tell the customer when the fix is in. Concierge'
 issue closes; comments and pull requests only land on the case (`"wake": false`), for its next wake
 to read, and cost nothing until then.
 
+When a second customer reports the same bug, Concierge finds the issue on the board, files nothing,
+and has that case follow the issue: the case shows *Follows github/acme/portal#11, which is on the
+board already*. It then hears of the issue as the first case does, so both customers get word of
+the fix. An issue you wrote yourself can be followed too, when it was open when the bot found it.
+
 The host files at most once per run: when it stopped while filing, it finds the issue it filed
 before it files one, and leaves it where it is on the board. When it cannot tell whether an issue
 went in, it asks you, and names the comment the issue's text ends with.

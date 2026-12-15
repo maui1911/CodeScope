@@ -781,9 +781,11 @@ fn record(conn: &Connection, filed: &Filed, now: Millis) -> Result<()> {
             now
         ],
     )?;
-    let subject = format!("{}:{}#{}", filed.connector, filed.repo, filed.number);
+    let number = u64::try_from(filed.number)?;
+    let subject = subject(&filed.connector, &filed.repo, number);
     crate::cases::hold_subject(conn, filed.case, &subject, now)?;
     if inserted == 1 {
+        follow::start(conn, &filed.connector, &filed.repo, number, now)?;
         let entry = json!({ "to": "board", "issue": format!("{}#{}", filed.repo, filed.number),
                             "url": filed.url, "title": filed.title, "run": run_ref(filed.run) });
         crate::cases::timeline(conn, filed.case, "handoff", entry, now)?;

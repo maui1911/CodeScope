@@ -352,6 +352,28 @@ CREATE TABLE draft_runs (
 INSERT INTO draft_runs (run_id, case_id, version, message_id, reply)
     SELECT run_id, case_id, version, message_id, reply FROM drafts WHERE run_id IS NOT NULL;
 "#,
+    // The issues the host reads until they are closed, whoever filed them.
+    r#"
+CREATE TABLE followed (
+    id             INTEGER PRIMARY KEY,
+    subject        TEXT NOT NULL UNIQUE,
+    connector      TEXT NOT NULL,
+    repo           TEXT NOT NULL,
+    number         INTEGER NOT NULL,
+    followed_at    INTEGER NOT NULL,
+    comments_since TEXT NOT NULL,
+    polled_at      INTEGER,
+    closed_at      INTEGER
+);
+INSERT INTO followed (subject, connector, repo, number, followed_at, comments_since, polled_at,
+                      closed_at)
+    SELECT connector || ':' || repo || '#' || number, connector, repo, number, filed_at,
+           COALESCE(comments_since, strftime('%Y-%m-%dT%H:%M:%SZ', filed_at / 1000, 'unixepoch')),
+           polled_at, closed_at FROM filed ORDER BY id;
+ALTER TABLE filed DROP COLUMN polled_at;
+ALTER TABLE filed DROP COLUMN comments_since;
+ALTER TABLE filed DROP COLUMN closed_at;
+"#,
 ];
 
 /// The host's open database.
@@ -569,6 +591,50 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn the_issues_the_host_filed_before_are_followed_from_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.db");
+        let before = MIGRATIONS.iter().position(|sql| sql.contains("CREATE TABLE followed"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..before.unwrap()] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", before.unwrap() as i64).unwrap();
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
+            conn.execute_batch(
+                "INSERT INTO filed (case_id, run_id, connector, repo, number, issue_id, url, title,
+                                    filed_at, polled_at, comments_since, closed_at)
+                 VALUES (1, 1, 'board', 'github/acme/portal', 11, 'a', 'u', 't', 5, 7, 's', NULL),
+                        (1, 2, 'board', 'github/acme/portal', 12, 'b', 'u', 't', 6000, 8, NULL, 9)",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let mut query = store
+            .conn()
+            .prepare(
+                "SELECT subject, followed_at, polled_at, comments_since, closed_at FROM followed
+                 ORDER BY id",
+            )
+            .unwrap();
+        type Row = (String, i64, i64, String, Option<i64>);
+        let rows: Vec<Row> = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let subject = |number: u64| format!("board:github/acme/portal#{number}");
+        assert_eq!(
+            rows,
+            [
+                (subject(11), 5, 7, "s".into(), None),
+                (subject(12), 6_000, 8, "1970-01-01T00:00:06Z".into(), Some(9)),
+            ]
+        );
     }
 
     #[test]

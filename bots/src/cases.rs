@@ -169,6 +169,33 @@ pub fn find_open(conn: &Connection, bot: &str, subject: &str) -> Result<Option<i
     )
 }
 
+/// Whether `subject` is an issue on the board, which any number of cases follow at once; every
+/// other subject is one open case's per bot.
+fn is_shared(conn: &Connection, subject: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM followed WHERE subject = ?1)";
+    Ok(conn.query_row(sql, [subject], |row| row.get(0))?)
+}
+
+/// The open cases that hold `subject`, with their bots, oldest first, when it is an issue on the
+/// board; none for another subject.
+pub fn followers(conn: &Connection, subject: &str) -> Result<Vec<(String, i64)>> {
+    let mut query = conn.prepare(
+        "SELECT DISTINCT c.bot, c.id FROM cases c JOIN case_subjects s ON s.case_id = c.id
+         JOIN followed f ON f.subject = s.subject
+         WHERE s.subject = ?1 AND s.until IS NULL AND c.status != 'resolved' ORDER BY c.id",
+    )?;
+    let rows = query.query_map([subject], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every case that holds or once held `subject`, oldest first.
+pub fn that_held(conn: &Connection, subject: &str) -> Result<Vec<i64>> {
+    let sql = "SELECT DISTINCT case_id FROM case_subjects WHERE subject = ?1 ORDER BY case_id";
+    let mut query = conn.prepare(sql)?;
+    let rows = query.query_map([subject], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The bot or host whose case holds `subject`: the open case's, else the last resolved one's.
 pub fn holder(conn: &Connection, subject: &str) -> Result<Option<String>> {
     Ok(conn
@@ -198,7 +225,8 @@ pub fn last_resolved(conn: &Connection, bot: &str, subject: &str) -> Result<Opti
 }
 
 /// Reopens a resolved case and queues a wake for the events that waited; it holds its subjects
-/// again, less those another open case of its bot took since, but always its own CodeScope one.
+/// again, less those another open case of its bot took since, but always its own CodeScope one
+/// and the issues it follows, which another case may follow too.
 pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
     let Some(case) = get(conn, id)? else {
         bail!("no case {}", case_ref(id))
@@ -222,7 +250,7 @@ pub fn reopen(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> {
                 params![subject, id, now],
             )?;
             hold_subject(conn, id, subject, now)?;
-        } else if find_open(conn, &case.bot, subject)?.is_none() {
+        } else if is_shared(conn, subject)? || find_open(conn, &case.bot, subject)?.is_none() {
             hold_subject(conn, id, subject, now)?;
         }
     }

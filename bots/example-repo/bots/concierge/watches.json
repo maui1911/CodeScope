@@ -13,8 +13,8 @@
     "prompt": "A colleague replied on the ticket, wrote a note, or changed its status. It asks you nothing; take it into account." },
   { "id": "fix-in", "on": { "connector": "board", "kind": "issue.closed" },
     "case": "attach",
-    "prompt": "The issue you filed for this case was closed. If it was fixed, draft the customer a short word that it is." },
+    "prompt": "The issue this case filed or follows was closed. If it was fixed, draft the customer a short word that it is." },
   { "id": "board", "on": { "connector": "board" },
     "case": "attach", "wake": false,
-    "prompt": "Someone commented on the issue you filed, or a pull request names it. It asks you nothing; take it into account." }
+    "prompt": "Someone commented on the issue this case filed or follows, or a pull request names it. It asks you nothing; take it into account." }
 ]
