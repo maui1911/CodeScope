@@ -756,7 +756,7 @@ mod tests {
             "the owner approves the exact command]\n- docker.restart: Restart one container.\n"
         ));
         let none = compose(&wake("", ""), &facts(vec![]));
-        assert!(!none.contains("your actions"));
+        assert!(!none.contains("your actions, from actions.json"));
         assert!(none.contains("You have no read commands"));
         assert!(!none.contains("your skills, in /bot/skills"));
     }
@@ -978,5 +978,14 @@ mod tests {
     fn the_house_rules_have_a_version() {
         assert_eq!(house_rules_version().len(), 12);
         assert_eq!(nonce().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn the_house_rules_name_every_tool_a_wake_has() {
+        // A wake's MCP tools are deferred: a bot finds one by its name. Phase 2's run saw a
+        // Concierge that never proposed mail.send, with no word of `propose` in its rules.
+        for name in crate::tools::NAMES {
+            assert!(HOUSE_RULES.contains(&format!("`{name}`")), "{name} is not in the rules");
+        }
     }
 }
