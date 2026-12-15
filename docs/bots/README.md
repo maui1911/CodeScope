@@ -1347,11 +1347,11 @@ a security review of its own.
 
 ## 10. Open questions
 
-1. **Unattended use of a subscription — settled.** The owner reads
-   unattended wakes for their own business as ordinary use of their plan
-   ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)),
-   so the host runs in subscription mode. `api_key` mode stays available
-   per backend.
+1. **Unattended use of a subscription — for each owner to decide.**
+   Anthropic's terms do not name unattended wakes
+   ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)).
+   Subscription mode is the default, `api_key` mode is there per backend,
+   and the install guide tells an owner to check the terms first.
 2. **The plan-usage endpoint with a long-lived token — answered: no.**
    ADR-0032 reads the windows with the CLI's own OAuth token. The token
    `claude setup-token` prints is refused there: the Phase 1 *Done when*

@@ -13,7 +13,13 @@ and change nothing.
 
 - A Linux machine with systemd, Docker and `git`, on the same private network as Uptime Kuma
   and the servers, x64 or arm64, with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
-- A Claude subscription, and a token for it from `claude setup-token`.
+- A Claude subscription and a token for it from `claude setup-token`, or an API key.
+
+  **Check Anthropic's terms first.** Bots run unattended, and the terms for a subscription
+  speak of *ordinary, individual usage* and do not name that. Read
+  [their page on authentication and acceptable use](https://code.claude.com/docs/en/legal-and-compliance)
+  and decide whether it covers yours. If you are not sure, use an API key:
+  [agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription).
 - Uptime Kuma 2 or later.
 - The servers Sentinel may read, reachable over SSH from the host. The example names them
   `web-*`.
@@ -21,7 +27,8 @@ and change nothing.
 
 ## 1. Install the host
 
-Take the newest *Bot host* release from
+There is no release yet: build the package from a checkout, as at the end of this step, and
+run its `install.sh`. Once there is one, take the newest *Bot host* release from
 [the releases page](https://github.com/maui1911/CodeScope/releases?q=bots-v), `x86_64` or
 `aarch64` as `uname -m` says, and install it:
 
