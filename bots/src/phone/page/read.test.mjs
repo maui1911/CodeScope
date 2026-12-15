@@ -46,7 +46,8 @@ test('a proposal the page cannot show whole is not approved on it', () => {
 
 test('a mail, a ticket and an issue are shown with their whole text', () => {
   const long = 'Dear Ann,\n\n'.repeat(900);
-  const mail = proposal({ ...command, argv: [], action: 'mail.send', mail: { from: 'me@example.com', to: 'ann@customer.example', subject: 'Re: Invoice', text: long } });
+  const mail = proposal({ ...command, argv: [], action: 'mail.send', mail: { from: 'me@example.com', to: 'ann@customer.example', subject: 'Re: Invoice', message_id: 'cs-1@example.com', text: long } });
+  assert.ok(mail.rows.some(([key, value]) => key === 'Message-ID' && value === 'cs-1@example.com'));
   assert.equal(mail.body, long);
   assert.equal(mail.refusal, '');
   const ticket = { connector: 'desk', conversation: 9, number: 1017, subject: 'PDF', to: 'ann@customer.example', cc: ['b@customer.example'], bcc: [], kind: 'reply', text: 'Hi' };

@@ -130,7 +130,8 @@ async function askOnce(method, path, body, headers) {
       method,
       body,
       headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
-      signal: AbortSignal.timeout(15000),
+      // The first question of every read: without Tailscale it would hang, not fail.
+      signal: AbortSignal.timeout(path === '/v1/phone' ? 6000 : 15000),
     });
     const date = Date.parse(answer.headers.get('date') ?? '');
     if (date) state.skew = date - Date.now();
@@ -209,6 +210,14 @@ async function pair(typed) {
   }));
 }
 
+let signedOut = false;
+/** Drops all that the host said and all that was typed: the next pairing starts empty. */
+function forget() {
+  Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null });
+  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen']) state[kept].clear();
+  if (!pairing()) history.replaceState(null, '', '/');
+}
+
 /** What went wrong, in words; moves the page when that is what it means. */
 function explain(error) {
   if (error instanceof Away) {
@@ -220,6 +229,9 @@ function explain(error) {
     return '';
   }
   if (error.code === 'unauthorized' || error.code === 'revoked') {
+    // Once: a code that is being typed is a draft too.
+    if (!signedOut) forget();
+    signedOut = true;
     state.at = 'unpaired';
     return error.code === 'revoked' ? error.message : '';
   }
@@ -303,28 +315,51 @@ async function readView() {
   }
 }
 
-async function readAll() {
-  const me = await ask('GET', '/v1/phone');
+async function readAll(turn) {
+  let me;
+  try {
+    me = await ask('GET', '/v1/phone');
+  } catch (error) {
+    // Nobody said that the page is open, so it is not.
+    state.at = 'away';
+    throw error;
+  }
   state.me = me;
+  signedOut = false;
   if (!me.open_until) {
     state.at = 'closed';
     return;
   }
   state.openUntil = Date.parse(me.open_until);
+  if (state.at === 'open') {
+    checked = turn;
+    uncover();
+  }
   const [bots, asks] = await Promise.all([ask('GET', '/v1/bots'), readPages('/v1/asks?limit=500', 'asks')]);
   state.bots = bots.bots;
   // Their case says how urgent they are, and that can change.
   if (asks.length) keep(await readPages('/v1/cases?status=needs_you&limit=200', 'cases'));
   state.asks = inOrder(asks, priorityOf);
+  for (const id of state.seen.keys()) if (!askById(id)) state.seen.delete(id);
   // Open from here: a view that cannot be read says why, and the rest works.
   state.at = 'open';
   await readView();
 }
 
+/** Counts each time the page went out of sight or came back, and which of them a read answered. */
+let turns = 0;
+let checked = 0;
+const uncover = () => checked === turns && app.classList.remove('covered');
+
 let reading = null;
 let again = false;
 /** Reads what is on show again; calls while it reads end in one more read. */
 function refresh() {
+  // Its half hour is over by the host's clock, whatever the host answers next.
+  if (state.at === 'open' && now() >= state.openUntil) {
+    state.at = 'closed';
+    draw();
+  }
   if (reading) {
     again = true;
     return reading;
@@ -332,12 +367,14 @@ function refresh() {
   reading = (async () => {
     do {
       again = false;
+      const turn = turns;
       try {
-        await readAll();
+        await readAll(turn);
         state.problem = '';
       } catch (error) {
         state.problem = explain(error);
       }
+      checked = turn;
       draw();
       // Changes that keep coming are read together, a few times a second.
       if (again) await new Promise((done) => setTimeout(done, 300));
@@ -549,7 +586,7 @@ function askScreen(id) {
     el('main', {},
       el('h1', { class: 'asks' }, one.question),
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
-      changed && el('p', { class: 'refusal' }, 'This proposal changed while you read it. Read it again.'),
+      changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view),
       changed && button('', 'I read the change', () => {
         state.seen.set(id, view.hash);
@@ -728,7 +765,7 @@ const cover = (title, text, ...more) => [el('div', { class: 'full' }, logo(92), 
 
 function covers() {
   if (state.at === 'start') return [el('div', { class: 'full' }, logo(92))];
-  if (state.at === 'away') return cover('Can’t reach the host', 'Turn on Tailscale and try again.', button('main', 'Try again', () => act(async () => {})));
+  if (state.at === 'away') return cover('Can’t reach the host', state.problem || 'Turn on Tailscale and try again.', button('main', 'Try again', () => act(async () => {})));
   if (state.at === 'closed' && !pairing()) {
     return cover('CodeScope', `Open ${state.me?.host ?? 'the host'} with your fingerprint or screen lock. It stays open for 30 minutes.`, button('main', 'Open', unlock, true));
   }
@@ -791,6 +828,7 @@ function draw() {
     state.bottom = false;
   }
   drawn = place;
+  uncover();
 }
 
 addEventListener('pointerdown', () => {
@@ -806,11 +844,13 @@ for (const lifted of ['pointerup', 'pointercancel']) {
   });
 }
 addEventListener('hashchange', () => {
-  state.seen.clear();
   draw();
   refresh();
 });
 document.addEventListener('visibilitychange', () => {
+  // Out of sight the page may be closed or signed out, so it shows nothing until the host was asked.
+  turns += 1;
+  app.classList.add('covered');
   if (document.hidden) follow();
   else refresh();
 });

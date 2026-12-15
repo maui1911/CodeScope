@@ -40,6 +40,11 @@ A proposal that changes while you read it, because someone edited it in
 CodeScope, is marked as changed and cannot be approved until you say that
 you read it again.
 
+What the page showed is covered when you leave it, and comes back once the
+host said that the page is still open. Signing out drops all of it, with
+anything half typed. The address names the screen by its id (`#case/c_41`),
+so *back* and a reload work; an id says nothing of what is in a case.
+
 To look at it without a host or a phone, `cargo test -p codescope-bots
 --lib a_host_for_a_browser -- --ignored --nocapture` serves one with
 something to show, on `http://localhost:7443`, and prints a pairing link.

@@ -120,4 +120,6 @@ textarea, input { flex: 1; resize: none; background: var(--up2); border: 0; bord
 .pair input { text-align: center; font: 600 20px/1.4 var(--mono); letter-spacing: .04em; width: 100%; }
 .empty { color: var(--mute); padding: 40px 0; text-align: center; }
 /* At the top: below are the buttons of the next question. */
+/* Over everything, while the page asks whether it is still open. */
+#app.covered::after { content: ""; position: absolute; inset: 0; z-index: 3; background: var(--bg) url("/logo.svg") center / 92px no-repeat; }
 .toast { position: absolute; left: 16px; right: 16px; top: calc(60px + env(safe-area-inset-top)); background: #fff; color: #000; border-radius: 16px; padding: 13px 16px; font-weight: 550; z-index: 2; }

@@ -49,7 +49,8 @@ export function proposal(data) {
     const mail = data.mail ?? {};
     body = text(mail.text);
     readable &&= text(mail.to) !== '' && typeof mail.text === 'string';
-    rows.push(['From', text(mail.from)], ['To', text(mail.to)], ['Subject', text(mail.subject)]);
+    rows.push(['From', text(mail.from)], ['To', text(mail.to)], ['Subject', text(mail.subject)],
+      ['Message-ID', text(mail.message_id)]);
   } else if (data.ticket !== undefined) {
     const ticket = data.ticket ?? {};
     const list = (value) => (Array.isArray(value) ? value.join(', ') : '');
