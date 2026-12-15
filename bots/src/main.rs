@@ -4,17 +4,19 @@ use anyhow::{Context, Result, bail};
 use codescope_bots::paths::HostPaths;
 use codescope_bots::{attach, ctl, hook, mcp, serve, wire};
 #[cfg(unix)]
-use codescope_bots::{egress, sandbox};
+use codescope_bots::{egress, sandbox, slots};
 
 const USAGE: &str = "usage: codescope-bots serve | paths | --version
        codescope-bots ctl pair [--device NAME] [--scopes read,chat,approve]
        codescope-bots ctl devices [revoke <id>]
+       codescope-bots ctl secret NAME [--random | --ssh-key]
        codescope-bots hook pre-tool-use [--socket PATH]
        codescope-bots mcp [--socket PATH]
        codescope-bots sandbox -- PROGRAM [ARG…]
        codescope-bots relay [--socket PATH]
        codescope-bots connect HOST PORT [--socket PATH]
-       codescope-bots attach BOT [CASE]";
+       codescope-bots attach BOT [CASE]
+       codescope-bots sandboxes | sandboxed | terminal SOCKET";
 
 /// `attach`: joins an attached session on `bot`'s `case` and exits with its code.
 fn join(bot: &str, case: Option<&str>) -> Result<()> {
@@ -58,6 +60,9 @@ fn main() -> Result<()> {
         ["ctl", "devices", "revoke", id] => {
             println!("{}", ctl::revoke(&HostPaths::detect()?, id)?)
         }
+        ["ctl", "secret", name, how @ ..] => {
+            println!("{}", ctl::secret(&HostPaths::detect()?, name, how)?)
+        }
         ["hook", "pre-tool-use"] => {
             println!("{}", hook::run(Path::new(wire::SOCKET), hook::DEADLINE))
         }
@@ -89,6 +94,16 @@ fn main() -> Result<()> {
         ["connect", host, port, "--socket", socket] => {
             sandbox::connect(host, port.parse()?, Path::new(socket))?
         }
+        #[cfg(unix)]
+        ["sandboxes"] => {
+            let paths = HostPaths::detect()?;
+            paths.ensure_dirs()?;
+            slots::make_folders(&paths.slots_dir())?
+        }
+        #[cfg(unix)]
+        ["sandboxed"] => slots::inside::serve(Path::new(slots::HOST))?,
+        #[cfg(unix)]
+        ["terminal", socket] => std::process::exit(slots::terminal::join(Path::new(socket))?),
         ["attach", bot] => join(bot, None)?,
         ["attach", bot, case] => join(bot, Some(case))?,
         ["--version"] => println!("{}", codescope_bots::VERSION),

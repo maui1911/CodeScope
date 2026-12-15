@@ -58,8 +58,8 @@ with. Outside text is only ever in the instructions file.
 As built, Phase 0 has one backend and no trait yet. `claude.rs` builds
 Claude Code's command line and environment and reads its stream;
 `runner.rs` prepares the wake's folders, opens its door, and starts the
-agent through a `Launcher`, the part that knows the sandbox: `docker.rs`
-runs it in a container per wake
+agent through a `Launcher`, the part that knows the sandbox: `slots.rs`
+hands it to a container that stands ready
 ([security.md §5](security.md#5-the-sandbox)). The trait above takes its
 shape when a second backend needs it.
 

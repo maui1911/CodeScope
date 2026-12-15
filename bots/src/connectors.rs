@@ -15,7 +15,12 @@ use crate::{claude, paths, webhook};
 pub const RESERVED: [&str; 2] = [crate::config::HOST, "codescope"];
 
 /// The secrets the host keeps for itself, which no connector may name.
-pub const HOST_SECRETS: [&str; 3] = [claude::TOKEN_SECRET, paths::DEPLOY_KEY, paths::READER_KEY];
+pub const HOST_SECRETS: [&str; 4] = [
+    claude::TOKEN_SECRET,
+    paths::DEPLOY_KEY,
+    paths::REPO_TOKEN,
+    paths::READER_KEY,
+];
 
 /// The header a signature comes in when `connectors.json` names none; GitHub, Gitea and
 /// Forgejo all send it.
@@ -708,7 +713,7 @@ fn is_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn is_secret_name(name: &str) -> bool {
+pub(crate) fn is_secret_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
@@ -923,7 +928,7 @@ pub(crate) mod tests {
             let error = refusal(&hook("repo", secret));
             assert!(error.contains("no file name in the secret store"), "{secret}: {error}");
         }
-        for secret in ["claude-oauth-token", "bots-repo-key", "bot-reader-key"] {
+        for secret in ["claude-oauth-token", "bots-repo-key", "bots-repo-token", "bot-reader-key"] {
             let error = refusal(&hook("repo", secret));
             assert!(error.contains("the host's own secret"), "{secret}: {error}");
         }

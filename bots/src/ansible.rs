@@ -212,9 +212,9 @@ fn pin(
     let key = secrets.join(format!("repo-{}-key", source.name));
     let ssh = if key.is_file() {
         let path = key.to_string_lossy().replace('\'', r"'\''");
-        format!("ssh -i '{path}' -o IdentitiesOnly=yes {}", crate::sync::SSH_OPTIONS)
+        format!("ssh -i '{path}' -o IdentitiesOnly=yes {}", crate::remote::SSH_OPTIONS)
     } else {
-        format!("ssh {}", crate::sync::SSH_OPTIONS)
+        format!("ssh {}", crate::remote::SSH_OPTIONS)
     };
     let head = git
         .fetch(&source.url, &source.branch, &[("GIT_SSH_COMMAND", ssh.as_str())])

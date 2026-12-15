@@ -242,6 +242,25 @@ pub fn interactive(invocation: Invocation) -> Invocation {
     Invocation { args, ..invocation }
 }
 
+/// The CLI's own state, `.claude.json` in its folder, with the first run's questions answered: an
+/// interactive session asks them, and signs in where no wake gets through.
+pub fn past_first_run(state: Option<&str>) -> String {
+    let state = state.and_then(|text| serde_json::from_str(text).ok());
+    let mut state: serde_json::Map<String, Value> = state.unwrap_or_default();
+    state.insert("hasCompletedOnboarding".into(), true.into());
+    state.insert("lastOnboardingVersion".into(), VERSION.into());
+    let projects = state.entry("projects").or_insert_with(|| serde_json::json!({}));
+    if !projects.is_object() {
+        *projects = serde_json::json!({});
+    }
+    let work = &mut projects["/work"];
+    if !work.is_object() {
+        *work = serde_json::json!({});
+    }
+    work["hasTrustDialogAccepted"] = true.into();
+    Value::Object(state).to_string()
+}
+
 /// The MCP configuration of every wake: the host's tools, over the wake's own socket.
 pub fn mcp_config() -> String {
     let config = serde_json::json!({
@@ -413,6 +432,19 @@ pub fn parse(line: &str) -> Vec<Said> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attached_session_is_past_the_first_run_whatever_the_agent_left() {
+        for left in [None, Some("no json"), Some("[1]"), Some(r#"{"projects":{"/work":3}}"#)] {
+            let state: Value = serde_json::from_str(&past_first_run(left)).unwrap();
+            assert_eq!(state["hasCompletedOnboarding"], true, "{left:?}");
+            assert_eq!(state["projects"]["/work"]["hasTrustDialogAccepted"], true, "{left:?}");
+        }
+        let left = r#"{"userID":"u","projects":{"/work":{"cost":1}}}"#;
+        let state: Value = serde_json::from_str(&past_first_run(Some(left))).unwrap();
+        assert_eq!(state["userID"], "u");
+        assert_eq!(state["projects"]["/work"]["cost"], 1);
+    }
 
     #[test]
     fn a_wake_passes_every_flag_again_and_no_outside_word() {

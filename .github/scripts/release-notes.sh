@@ -104,7 +104,7 @@ strip_block() {
 
 # The releases API returns newest first, and this release already exists by the
 # time we run, so the first non-draft entry that isn't us is the predecessor.
-# The bot host releases here too, as `bots-v…` (bots-release.yml); those are not.
+# The bot host releases here too, as `bots-v…` tags; those are not.
 # No --paginate: with --jq, gh applies the filter per page, so a paginated
 # `first` would emit one line per page. The newest page is all we need.
 prev_tag="$(gh api "repos/$REPO/releases?per_page=100" \

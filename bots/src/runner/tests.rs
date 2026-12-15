@@ -1069,32 +1069,6 @@ fn a_link_in_the_agent_folder_counts_as_there_and_is_never_written_through() {
 }
 
 #[tokio::test]
-async fn the_agent_process_is_read_by_line_and_stopped_by_signal() {
-    let mut command = tokio::process::Command::new("sh");
-    command.args([
-        "-c",
-        concat!(
-            "echo one; echo two; echo oops >&2; trap 'echo stopped; exit 3' INT; ",
-            "while :; do sleep 0.05; done"
-        ),
-    ]);
-    let mut agent = Agent::spawn(command, signal).unwrap();
-    assert_eq!(agent.lines.recv().await.unwrap(), "one");
-    assert_eq!(agent.lines.recv().await.unwrap(), "two");
-    (agent.stop)(Stop::Interrupt);
-    assert_eq!(agent.lines.recv().await.unwrap(), "stopped");
-    assert_eq!(agent.lines.recv().await, None);
-    let exit = agent.exit.await.unwrap();
-    assert_eq!(
-        exit,
-        Exit {
-            code: Some(3),
-            stderr: "oops".into()
-        }
-    );
-}
-
-#[tokio::test]
 async fn the_runner_starts_what_the_scheduler_lets_run() {
     let f = Fixture::new(
         says(&[result("success", false, "NO_REPLY")]),
@@ -1160,4 +1134,18 @@ async fn a_stopped_runner_lets_go_of_its_wakes_and_leaves_them_for_the_next_star
         .unwrap();
     assert_eq!(f.wake_row(wake).await.0, "running");
     assert!(f.fake.ended.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_transcript_is_not_looked_for_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, outside) = (dir.path().join("agent"), dir.path().join("outside"));
+    std::fs::create_dir_all(agent.join("projects")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("s.jsonl"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, agent.join("link")).unwrap();
+    assert!(!holds_transcript(&agent, "s"));
+    std::fs::write(agent.join("projects/s.jsonl"), "").unwrap();
+    assert!(holds_transcript(&agent, "s"));
 }

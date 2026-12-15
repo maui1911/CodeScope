@@ -179,7 +179,7 @@ The host sends every change as one message:
 | `wake.host_tool` | a host tool ran or was refused: the tool, the call, whether it took effect, and why not |
 | `wake.egress_refused` | a wake's sandbox asked for a connection its bot may not make: the wake, the host name, the port and why (not in reach, or a name for this machine or its link); the first 20 of a wake |
 | `wake.egress_refused_more` | a wake's egress closed after refusing more than 20 connections: the wake and how many more |
-| `host.wakes_off` | the host runs no wake, and says why: not on Linux, an image it cannot use, or a docker it cannot reach; the wakes stay queued, and the host checks again every minute |
+| `host.wakes_off` | the host runs no wake, and says why: not on Linux, no sandbox that is up, or one of another build; the wakes stay queued, and the host checks again every minute |
 | `host.wakes_on` | the host runs wakes again after a `host.wakes_off` |
 | `repo.synced` | a round of the bots repo's sync moved `HEAD` or pushed: `from` and `head`, how many of the remote's commits `arrived`, how many of the host's it `rebased`, the host's commits it `dropped` when told to take the remote's, and the commit it `pushed` |
 | `repo.sync_stopped` | syncing stopped at a commit the host cannot put on top of the remote's: the `commit`, its first line (`title`), `why`, and the `ask` on the host case that holds the sync until it is answered |

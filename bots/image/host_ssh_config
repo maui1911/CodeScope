@@ -1,0 +1,4 @@
+# The host's own `ssh`, such as git's to the bots repo: the container keeps no home folder, so the
+# server keys it trusts are the ones next to its configuration.
+Host *
+    GlobalKnownHostsFile /etc/codescope-bots/known_hosts

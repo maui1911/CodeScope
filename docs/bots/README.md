@@ -306,24 +306,25 @@ of what it did (the lab's F-36, closed by layout instead of by checks).
   no `axum`.
 - The `bots` crate builds on every platform, so `cargo clippy
   --workspace` and the tests keep running on Windows; what needs Linux
-  (containers, systemd credentials) sits behind
-  `cfg(target_os = "linux")`. It ships for Linux x64 and arm64 only, as
-  a package with an installer ([install-a-host.md](install-a-host.md)),
-  under tags of its own (`bots-v0.1.0`) that are never marked *latest*
-  (§10, question 7).
+  (the sandboxes and their sockets) sits behind `cfg(unix)`. It runs
+  from two container images, built on the owner's machine with Docker
+  Compose ([install-a-host.md](install-a-host.md)).
 
 One binary, several entry points:
 
 | Command | Who runs it | What it does |
 |---|---|---|
-| `codescope-bots serve` | systemd, or a container that sees the host's folders at their own paths ([security.md §5](security.md#5-the-sandbox)) | the host |
+| `codescope-bots serve` | the host's container | the host |
 | `codescope-bots mcp` | the agent CLI, as its MCP server | the bot's host tools, proxied to `serve` over the wake's own socket |
 | `codescope-bots hook <event>` | the agent CLI, as a hook | the host's veto on every tool call |
-| `codescope-bots sandbox -- <agent>` | a wake's container | starts the relay to the wake's egress socket, then becomes the agent CLI |
+| `codescope-bots sandboxes` | a container that ends before the others start | makes the folders the sandboxes mount |
+| `codescope-bots sandboxed` | a sandbox's container, as its root process | takes one job from the host, runs it as the agent's user, and ends ([security.md §5](security.md#5-the-sandbox)) |
+| `codescope-bots terminal <socket>` | `attach` | joins your terminal to the session's |
+| `codescope-bots sandbox -- <agent>` | `sandboxed` | starts the relay to the wake's egress socket, then becomes the agent CLI |
 | `codescope-bots relay` | `sandbox`, in a wake's container | listens on `127.0.0.1:8080` and carries each connection to the wake's egress socket |
 | `codescope-bots connect <host> <port>` | `ssh`, as its `ProxyCommand` | a tunnel through the wake's egress socket |
 | `codescope-bots attach <bot> [case]` | you, over `ssh -t` | open the case's agent session interactively, in the wake's sandbox and under its hook (§5.8) |
-| `codescope-bots ctl …` | you | bots, cases, connectors, pairing codes, from a shell |
+| `codescope-bots ctl …` | you | pairing codes, devices and secrets, from a shell |
 
 **Where the host keeps things.** The host resolves every directory in
 one `paths` module, the way `codescope_core::paths` does for the
@@ -363,10 +364,11 @@ bots/                         the bots repo
 
 Secrets are never in the repo. `connectors.json` names them
 (`"password": {"secret": "mailbox-support"}`) and the host reads them
-from its secret store: a root-only file or systemd credentials, chosen
-at install. A secret's name is a file name there, in lowercase letters,
+from its secret store, a folder only root reads; `ctl secret` puts them
+there. A secret's name is a file name there, in lowercase letters,
 digits, `.`, `_` and `-`, and no connector may name one of the host's
-own (`claude-oauth-token`, `bots-repo-key`, `bot-reader-key`), so a
+own (`claude-oauth-token`, `bots-repo-key`, `bots-repo-token`,
+`bot-reader-key`), so a
 commit cannot have the host send its Claude token to an address of the
 commit's choosing.
 
@@ -392,9 +394,7 @@ once (`max_wakes`, default 2), how long the audit log keeps (`audit_days`,
 default 365), and the backends a bot can choose: `claude` (Claude Code
 on the owner's subscription), `claude-api` (the same CLI on an API key)
 and, once it qualifies, `codex`. A bot may name only backends listed
-here. `claude` takes an `image` too, the bot runtime image its wakes
-run in; without it the host runs the image of its own version
-([security.md §5](security.md#5-the-sandbox)).
+here.
 `background_without_reading` (default `false`) lets background work run
 when the host has no reading of the plan, as on a setup token (§5.6).
 
@@ -477,12 +477,16 @@ the clone's own config names for it (`origin` by default), so
   made on the commit the clone's `HEAD` is at, through a scratch index,
   so a file changed in the working tree never reaches one. Git finds no
   repository but the clone itself and reads only the clone's own config.
-  The commits are pushed at once, with a deploy key that can write to
-  this repository only: `bots-repo-key` in the host's secret store.
-  Without that file git reaches the remote as the clone's config says.
-  Either way `ssh` never asks for anything and gives up on a remote
-  that stops answering, and a fetch or push still running after a
-  minute fails the round. If the remote moved on, the host rebases its
+  The commits are pushed at once, with what the host's secret store
+  holds for this repository only: a token, `bots-repo-token`, for a
+  remote over HTTPS, or a deploy key, `bots-repo-key`, for one over SSH.
+  The token goes to the remote's own server alone, never over plain
+  `http` and never after a redirect. Without either, git reaches the
+  remote as the clone's config says. Git and `ssh` never ask for
+  anything and give up on a remote that stops answering, and a fetch or
+  push still running after a minute fails the round. A host without a
+  clone makes one from `CODESCOPE_BOTS_REPO` when it starts. If the
+  remote moved on, the host rebases its
   commits onto it. A memory commit appends lines to a file the owner
   may also have appended to meanwhile; that conflict, lines added at
   the same place on both sides, the host settles by keeping both sides'
@@ -1005,16 +1009,19 @@ Orca's mechanics, with the lab's suspicion:
   updated last. `attach` refuses a resolved case, a case of another
   bot, and a case a wake runs on. The wake is prepared as any other:
   its instructions, MCP server, hook, egress and SSH files, and the
-  case's session resumed. Its container starts detached with a
-  terminal, and `attach` joins it with `docker attach`. The claude
+  case's session resumed. It takes a free sandbox, and `attach` says so
+  when there is none. `attach` then runs `codescope-bots terminal`,
+  which carries your terminal to the one in the sandbox. The claude
   inside runs without `-p`, its turn limit or a wake line. The session
   ends when you leave the agent, or when `attach` goes away (the
   `ssh` drops). It also ends after thirty minutes in which the agent
   wrote nothing to its transcript, or after four hours. Each end
-  removes the container and gives what came in on the case meanwhile
+  empties the sandbox and gives what came in on the case meanwhile
   a wake. A host restart ends the session; the host never runs it as
-  a wake. The user who runs `attach` needs `docker`, as `serve`
-  does. CodeScope's *Open in terminal* on an open case runs
+  a wake. On the machine, `attach` goes through the script
+  `bots/codescope-bots`, which runs it in the host's container and ends
+  it there when the connection drops; whoever runs it needs `docker`.
+  CodeScope's *Open in terminal* on an open case runs
   `ssh <target> -t codescope-bots attach <bot> c_<n>`. The target is
   `ssh` in that host's entry of `bot_hosts.json` when set by hand,
   else the host name of its URL.
@@ -1045,7 +1052,7 @@ wake's state.
 
 | What happens | What the host does |
 |---|---|
-| host killed mid-wake | on start, it first stops any wake container that outlived it; the wake is *interrupted*, queues again and resumes the same session, unless its case was resolved meanwhile. A restart does not count as a failure. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
+| host killed mid-wake | its sandboxes end with it, and the case's files come home when they are back; the wake is *interrupted*, queues again and resumes the same session, unless its case was resolved meanwhile. A restart does not count as a failure. Host-tool calls that took effect (a reply sent, an ask opened) are recorded and not run twice, and the resumed wake is told what already happened |
 | agent process crashes | the wake fails with its stderr as evidence; one retry with the same events, then the host asks: *wake it again* runs it once more with those events, *leave it* lets only what came in since get a wake. A wake on a case resolved under it is not retried |
 | usage limit | the wake waits for the reset and counts as no failure; an urgent case gets the host's ask (§5.5, §5.6). On a backend on an API key, it fails like a crash |
 | backend signed out | every wake on the subscription waits; one ask on the *host* case: put a new token in; urgent cases get the host's ask |
@@ -1182,7 +1189,8 @@ Phase 0 is built as a stack of pull requests, each on the one before:
    4. the runner: the instructions that load the bot's memory, Claude
       Code's command line and stream, and the watchdog (#623);
    5. the container per wake: the launcher, the egress proxy and its
-      relay, and the runtime image (#624).
+      relay, and the runtime image (#624); since ADR-0043 the sandboxes
+      stand ready.
 4. The bots repo's sync ([§4.4](#44-the-bots-repo-on-the-host), #625):
    fetching and fast-forwarding, pushing the host's commits, rebasing
    them when the remote moved on, keeping both sides' lines when a
@@ -1361,10 +1369,8 @@ a security review of its own.
    background work, Herald's briefings and the nightly tidy-up among it,
    never starts, unless `host.json` sets `background_without_reading`
    (§5.6); then what the wakes hear from the plan is its brake.
-3. **Container or user per bot.** The sandbox design ([security.md
-   §5](security.md#5-the-sandbox)) prefers a container per wake. If the
-   start-up cost hurts urgent wakes, a warm container per bot is the
-   next step.
+3. **Container or user per bot — settled.** A container per wake, from
+   a few that stand ready ([ADR-0043](../DECISIONS.md)).
 4. **Which ticket system — settled:** FreeScout
    ([connectors.md §8.1](connectors.md#81-freescout)). Issues live on
    both GitHub and Gitea, so the board handoff serves both.
@@ -1375,12 +1381,12 @@ a security review of its own.
    `allow` runs a tool that `dontAsk` would deny, so only the host tools
    stay in `--allowedTools`
    ([agent-backends.md §2.3](agent-backends.md#23-the-veto)).
-7. **Host releases next to desktop releases — settled.** A `bots-v…`
-   tag runs a workflow of its own (`bots-release.yml`), which publishes
-   with `--latest=false` and then checks that `releases/latest`, which
-   the desktop's update check follows ([ADR-0034](../DECISIONS.md)), is
-   still one of CodeScope's. The runtime image is not published: it
-   holds Claude Code, so the installer builds it on the server.
+7. **Host releases next to desktop releases.** Open again since the
+   host runs from images ([ADR-0043](../DECISIONS.md)). The host's image
+   holds nothing of others' and can be published; the sandbox's holds
+   Claude Code, so it has to be built on the owner's machine. Whatever
+   the form, a release of the host is never marked *latest*, which the
+   desktop's update check follows ([ADR-0034](../DECISIONS.md)).
 8. **Codex's thread API.** Whether `thread/start` takes the bot's
    instructions and MCP servers per thread, or only `turn/start` does,
    is not on the documentation page; the schema that `codex app-server

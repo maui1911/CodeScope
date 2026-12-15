@@ -1,7 +1,7 @@
 //! `codescope-bots serve`: the host. See `docs/bots/README.md` §4 and `host-api.md` §1.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +12,10 @@ use tokio::net::TcpListener;
 use crate::api::{self, AppState};
 use crate::cases;
 use crate::db::Db;
-use crate::devices;
-use crate::docker::Docker;
 use crate::git::Git;
 use crate::hooks::{self, Hooks};
 use crate::paths::HostPaths;
+use crate::remote;
 use crate::runner::{self, Launcher};
 use crate::store;
 use crate::sync::{self, Places};
@@ -36,20 +35,21 @@ const VERIFY_TICK: Duration = Duration::from_secs(5);
 /// wakes for the next start to resume.
 pub async fn serve(paths: &HostPaths) -> Result<()> {
     paths.ensure_dirs().context("creating the host's folders")?;
-    let _lock = lock_instance(&paths.run_dir)?;
+    let _lock = lock_instance(&paths.state_dir)?;
     let db = Db::open(&paths.database_file())?;
     let repo_dir = paths.repo_dir();
+    clone_once(paths)?;
     let accepted = db.read(sync::accepted).await?;
     let git = Git::new(&repo_dir);
     let places = Places {
-        key: paths.deploy_key_file(),
+        access: paths.repo_access(),
         secrets: paths.secrets_dir(),
     };
     let secrets = places.secrets()?;
     let (repo, refused) = sync::load_at_start(&git, accepted.as_deref(), &secrets)
         .with_context(|| {
             format!(
-                "reading the bots repo at {}; clone it there first",
+                "reading the bots repo at {}; set CODESCOPE_BOTS_REPO to have the host clone it",
                 repo_dir.display()
             )
         })?;
@@ -59,7 +59,8 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     if let Some((head, why)) = &refused {
         eprintln!("codescope-bots: {name} serves {commit}, as {head} is refused: {why}");
     }
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, paths.port));
+    let within = listen_within()?;
+    let address = SocketAddr::from((within.unwrap_or(Ipv4Addr::LOCALHOST.into()), paths.port));
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("listening on {address}"))?;
@@ -78,7 +79,8 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             wakes::recover(tx, now)
         })
         .await?;
-    let hooks_address = hooks::address(&repo.host)?;
+    let hooks_address = hooks::address(&repo.host)?
+        .map(|at| SocketAddr::new(within.unwrap_or(at.ip()), at.port()));
     let state = AppState::new(db, repo, Arc::new(time::now));
     state.set_secrets_dir(paths.secrets_dir());
     let hooks = Hooks {
@@ -116,7 +118,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let secrets_dir = paths.secrets_dir();
     let read_secrets = Arc::new(move || {
         let places = Places {
-            key: PathBuf::new(),
+            access: Default::default(),
             secrets: secrets_dir.clone(),
         };
         places.secrets().unwrap_or_default()
@@ -205,10 +207,36 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     Ok(())
 }
 
+/// The address inside its own container the host listens on, for the API and the hooks alike, as
+/// `CODESCOPE_BOTS_LISTEN` says: a container's loopback is nobody else's, so which of the
+/// machine's addresses lead there is up to what the container publishes.
+fn listen_within() -> Result<Option<IpAddr>> {
+    match std::env::var("CODESCOPE_BOTS_LISTEN") {
+        Ok(text) if !text.is_empty() => match text.parse() {
+            Ok(address) => Ok(Some(address)),
+            Err(_) => bail!("CODESCOPE_BOTS_LISTEN takes an IP address, not {text:?}"),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Clones the bots repo `CODESCOPE_BOTS_REPO` names, on `CODESCOPE_BOTS_BRANCH` when that is
+/// set, for a host that has no clone yet. A clone that is there stays as it is.
+fn clone_once(paths: &HostPaths) -> Result<()> {
+    let dir = paths.repo_dir();
+    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    let Some(url) = set("CODESCOPE_BOTS_REPO").filter(|_| !dir.exists()) else {
+        return Ok(());
+    };
+    eprintln!("codescope-bots: cloning the bots repo from {url}");
+    remote::clone_to(&url, set("CODESCOPE_BOTS_BRANCH").as_deref(), &paths.repo_access(), &dir)
+        .with_context(|| format!("cloning the bots repo from {url}"))
+}
+
 /// Takes the lock that only one `serve` per set of folders can hold; it lasts while the file is
 /// open.
-pub fn lock_instance(run_dir: &Path) -> Result<File> {
-    let path = run_dir.join("serve.lock");
+pub fn lock_instance(state_dir: &Path) -> Result<File> {
+    let path = state_dir.join("serve.lock");
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -249,20 +277,20 @@ async fn run_wakes(
     state: AppState,
     mut stopping: tokio::sync::watch::Receiver<bool>,
 ) {
-    if !cfg!(target_os = "linux") {
-        return wakes_off(&state, "wakes run on Linux only".into()).await;
-    }
-    let id = state.db.write(|tx| devices::host_id(tx)).await;
-    let docker = id.and_then(|id| Docker::for_host(&id, &state.repo().host));
-    let launcher: Arc<dyn Launcher> = match docker {
-        Ok(docker) => Arc::new(docker),
+    #[cfg(unix)]
+    let sandboxes =
+        crate::slots::Slots::start(&paths.slots_dir(), &paths.run_dir, stopping.clone());
+    #[cfg(not(unix))]
+    let sandboxes: Result<runner::NoSandbox> = Err(anyhow::anyhow!("wakes run on Linux only"));
+    let launcher: Arc<dyn Launcher> = match sandboxes {
+        Ok(sandboxes) => Arc::new(sandboxes),
         Err(error) => return wakes_off(&state, format!("{error:#}")).await,
     };
     let mut off: Option<String> = None;
     loop {
         let sandbox = launcher.clone();
         let ready = tokio::task::spawn_blocking(move || {
-            sandbox.check().and_then(|()| sandbox.stop_leftovers())
+            sandbox.check()
         })
         .await;
         let why = match ready {
@@ -271,7 +299,7 @@ async fn run_wakes(
             Err(error) => format!("checking the sandbox: {error}"),
         };
         if off.as_ref() != Some(&why) {
-            wakes_off(&state, format!("{why}; the host tries again every minute")).await;
+            wakes_off(&state, format!("{why} The host looks again every minute")).await;
             off = Some(why);
         }
         tokio::select! {
@@ -286,10 +314,9 @@ async fn run_wakes(
     let host = runner::Host {
         state,
         paths,
-        launcher: launcher.clone(),
+        launcher,
         minute: MINUTE,
     };
-    // Its sessions end, removing their containers, before the leftovers are stopped below.
     #[cfg(unix)]
     let attached = tokio::spawn(crate::attach::listen(
         host.clone(),
@@ -302,10 +329,6 @@ async fn run_wakes(
     .await;
     #[cfg(unix)]
     let _ = attached.await;
-    let stopped = tokio::task::spawn_blocking(move || launcher.stop_leftovers()).await;
-    if let Ok(Err(error)) = stopped {
-        eprintln!("codescope-bots: stopping the wakes' containers: {error:#}");
-    }
 }
 
 async fn wakes_off(state: &AppState, why: String) {

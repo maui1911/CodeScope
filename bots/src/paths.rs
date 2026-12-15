@@ -9,6 +9,9 @@ pub const DEFAULT_PORT: u16 = 7341;
 /// The secret store's file of the bots repo's deploy key.
 pub const DEPLOY_KEY: &str = "bots-repo-key";
 
+/// The secret store's file of the token for a bots repo over HTTPS.
+pub const REPO_TOKEN: &str = "bots-repo-token";
+
 /// The secret store's file of the servers' `bot-reader` key.
 pub const READER_KEY: &str = "bot-reader-key";
 
@@ -28,7 +31,7 @@ pub struct HostPaths {
     pub config_dir: PathBuf,
     /// `/var/lib/codescope-bots`, or its dev sibling: the database and the bots repo clone.
     pub state_dir: PathBuf,
-    /// `/run/codescope-bots`, or its dev sibling: the per-wake sockets.
+    /// `/run/codescope-bots`, or its dev sibling: the sockets of the host's own commands.
     pub run_dir: PathBuf,
     /// The API's port; a dev slot moves it.
     pub port: u16,
@@ -139,6 +142,15 @@ impl HostPaths {
         self.secrets_dir().join(DEPLOY_KEY)
     }
 
+    /// How the host signs in at the bots repo's remote: the deploy key over SSH, or a token over
+    /// HTTPS.
+    pub fn repo_access(&self) -> crate::remote::Access {
+        crate::remote::Access {
+            key: self.deploy_key_file(),
+            token: self.secrets_dir().join(REPO_TOKEN),
+        }
+    }
+
     /// The private key of the servers' `bot-reader` account, a secret like the others.
     pub fn reader_key_file(&self) -> PathBuf {
         self.secrets_dir().join(READER_KEY)
@@ -173,7 +185,13 @@ impl HostPaths {
     /// The folder of one wake: its sockets, its instructions, its MCP configuration, its SSH
     /// files and its exported bot folder. It goes when the wake ends.
     pub fn wake_dir(&self, wake: &str) -> PathBuf {
-        self.run_dir.join("wakes").join(wake)
+        self.state_dir.join("wakes").join(wake)
+    }
+
+    /// The folders the sandboxes mount, on one filesystem with the cases' own, so a wake's files
+    /// move there and back.
+    pub fn slots_dir(&self) -> PathBuf {
+        self.state_dir.join("slots")
     }
 
     /// The scratch folder of one case, `/work` in its wakes; it lasts as long as the case.

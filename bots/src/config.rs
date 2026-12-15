@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::{self, Action};
 use crate::connectors::{self, Connector};
-use crate::docker;
 use crate::git::Git;
 use crate::hooks;
 use crate::reads::{self, ReadTemplate};
@@ -501,7 +500,6 @@ impl Repo {
         if let Some(tidy) = &host.tidy {
             check_schedule("host.json: tidy", tidy)?;
         }
-        docker::image_for(&host)?;
         hooks::address(&host)?;
         check_repos(&host)?;
         let owner: OwnerConfig = read_json(root, "owner.json")?;
@@ -784,16 +782,6 @@ pub(crate) mod tests {
             r#"[ { "id": "docker-ps", "argv": ["ssh", "{host}", "docker", "ps"] } ]"#,
         )
         .unwrap();
-    }
-
-    #[test]
-    fn a_wake_image_that_is_no_image_name_is_refused_with_host_json() {
-        let dir = tempfile::tempdir().unwrap();
-        write_repo(dir.path());
-        let host = r#"{ "name": "ops", "backends": { "claude": { "image": 5 } } }"#;
-        fs::write(dir.path().join("host.json"), host).unwrap();
-        let error = Repo::load(dir.path()).unwrap_err();
-        assert!(format!("{error:#}").contains("backends.claude.image"), "{error:#}");
     }
 
     #[test]

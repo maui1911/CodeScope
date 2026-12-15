@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+#
+# `codescope-bots` on the machine of a composed bot host: runs the command in the host's
+# container. CodeScope's *Open in terminal* calls it over ssh, so put it on the PATH:
+#
+#   sudo install -m 0755 bots/codescope-bots /usr/local/bin/
+#
+# Whoever runs it needs to be allowed to use Docker.
+
+set -uo pipefail
+
+host=$(docker ps --quiet \
+    --filter label=com.docker.compose.project=codescope-bots \
+    --filter label=com.docker.compose.service=host | head -n 1)
+if [[ -z $host ]]; then
+    echo "codescope-bots: the bot host does not run; start it with docker compose up" >&2
+    exit 1
+fi
+
+flags=(--interactive)
+if [[ -t 0 && -t 1 ]]; then flags+=(--tty); fi
+
+if [[ ${1:-} != attach ]]; then
+    exec docker exec "${flags[@]}" "$host" codescope-bots "$@"
+fi
+
+# A command in a container outlives the terminal it was started from, and an attached session
+# would keep its case until thirty quiet minutes had passed. So it is ended from here, also when
+# the connection drops.
+id=$$-$RANDOM
+trap : HUP TERM
+docker exec "${flags[@]}" "$host" sh -c \
+    'echo $$ > "/run/codescope-bots/attach-$0" && exec codescope-bots "$@"' "$id" "$@"
+code=$?
+docker exec "$host" sh -c \
+    'at=/run/codescope-bots/attach-$0; kill -HUP "$(cat "$at")"; rm -f "$at"' "$id" \
+    </dev/null >/dev/null 2>&1
+exit "$code"

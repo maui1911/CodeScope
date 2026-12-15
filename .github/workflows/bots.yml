@@ -1,0 +1,71 @@
+# The bot host: its tests on Linux, where its sockets and sandboxes are, and the whole of
+# bots/compose.yaml started as an owner does, on x64 and arm64. Publishes nothing.
+
+name: Bots
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bots.yml'
+      - 'bots/**'
+      - 'bots-proto/**'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: bots
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b  # stable, pinned 2026-05-23
+        with:
+          toolchain: stable
+
+      - name: Test
+        run: cargo test --locked -p codescope-bots -p codescope-bots-proto
+
+      - name: Build the images
+        run: docker compose build
+
+      # The example repo straight into the volume, in place of a clone from a git server.
+      - name: Start the host and its sandboxes
+        run: |
+          docker compose run --rm host codescope-bots ctl secret kuma-hook --random > /dev/null
+          tar -C example-repo -c . | docker compose run --rm --no-TTY host sh -ec '
+            mkdir /var/lib/codescope-bots/repo && cd /var/lib/codescope-bots/repo
+            tar -x --no-same-owner && git init -q -b main && git add .
+            git -c user.name=ci -c user.email=ci@example.com commit -qm "The example"'
+          docker compose up --detach
+          sleep 30
+          docker compose ps --all
+          docker compose logs --no-log-prefix host | tee host.log
+          grep -q "serves on" host.log
+          if grep -q "no wake runs" host.log; then exit 1; fi
+          test "$(docker compose ps --status running --format '{{.Service}}' | wc -l)" = 4
+          ./codescope-bots ctl pair | grep -q "Pairing code"
+          curl --silent --output /dev/null --write-out '%{http_code}\n' \
+            http://127.0.0.1:7341/v1/host | grep -q 401
+
+      - name: The agent's user can reach nothing
+        run: |
+          in_sandbox() { docker compose exec --user 10001 sandbox-1 "$@"; }
+          test "$(in_sandbox sh -c 'tail -n +3 /proc/net/dev | wc -l')" = 1
+          for path in /job /var/run/docker.sock /var/lib/codescope-bots; do
+            if in_sandbox ls "$path"; then echo "::error::the agent reads $path"; exit 1; fi
+          done
+          for path in /bot/x /wake/x /usr/x; do
+            if in_sandbox touch "$path"; then echo "::error::the agent writes $path"; exit 1; fi
+          done

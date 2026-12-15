@@ -3,7 +3,7 @@
 //! each new commit. See `docs/bots/README.md` §4.4.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -16,6 +16,7 @@ use crate::api::AppState;
 use crate::cases::{self, Asker, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::git::{Author, COMMITTER_EMAIL, Change, CommitInfo, Git, Merged};
+use crate::remote::{self, Access, Env};
 use crate::router;
 use crate::runner::read_secrets;
 use crate::store::{self, ask_ref};
@@ -31,8 +32,6 @@ const POLICY_FILES: [&str; 5] = [
     "connectors.json",
     "host.json",
 ];
-pub(crate) const SSH_OPTIONS: &str =
-    "-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 const STOP_ASK: &str = "sync_ask";
 const STOPPED_AT: &str = "sync_stopped_at";
 const ACCEPTED: &str = "repo_accepted";
@@ -60,51 +59,52 @@ pub fn is_memory(path: &str) -> bool {
 }
 
 /// The branch of a remote the clone follows, and the way to reach it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Upstream {
     /// The remote's name in the clone's config.
     pub remote: String,
     /// The branch on the remote.
     pub branch: String,
-    ssh: String,
+    env: Env,
+}
+
+/// Without what git signs in with.
+impl std::fmt::Debug for Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Upstream({}/{})", self.remote, self.branch)
+    }
 }
 
 impl Upstream {
     /// What the branch `HEAD` is on follows, as the clone's own config says: its remote, or
-    /// `origin`, and its branch there, or the same name. Git reaches it with the SSH key at `key`
-    /// when that file is there, else with `core.sshCommand` or `ssh`; either way `ssh` never asks
-    /// and gives up on a silent remote. `Err` says why there is nothing to follow.
-    pub fn of(git: &Git, key: &Path) -> Result<std::result::Result<Self, String>> {
+    /// `origin`, and its branch there, or the same name. Git signs in there with `access`, or
+    /// over SSH without a key with `core.sshCommand` or `ssh`; it never asks and gives up on a
+    /// silent remote. `Err` says why there is nothing to follow.
+    pub fn of(git: &Git, access: &Access) -> Result<std::result::Result<Self, String>> {
         let Some(branch) = git.branch()? else {
             return Ok(Err("the clone's HEAD is on no branch".into()));
         };
         let remote = git
             .config(&format!("branch.{branch}.remote"))?
             .unwrap_or_else(|| "origin".into());
-        if git.config(&format!("remote.{remote}.url"))?.is_none() {
+        let Some(url) = git.config(&format!("remote.{remote}.url"))? else {
             return Ok(Err(format!("the clone has no remote {remote:?} to follow")));
-        }
+        };
         let merge = git.config(&format!("branch.{branch}.merge"))?;
         let theirs = merge
             .as_deref()
             .and_then(|merge| merge.strip_prefix("refs/heads/"))
             .map_or(branch.clone(), str::to_string);
-        let ssh = if key.is_file() {
-            let path = key.to_string_lossy().replace('\'', r"'\''");
-            format!("ssh -i '{path}' -o IdentitiesOnly=yes {SSH_OPTIONS}")
-        } else {
-            let own = git.config("core.sshCommand")?;
-            format!("{} {SSH_OPTIONS}", own.as_deref().unwrap_or("ssh"))
-        };
-        Ok(Ok(Upstream {
+        let own = git.config("core.sshCommand")?;
+        Ok(access.env(&url, own.as_deref())?.map(|env| Upstream {
             remote,
             branch: theirs,
-            ssh,
+            env,
         }))
     }
 
-    fn env(&self) -> [(&str, &str); 1] {
-        [("GIT_SSH_COMMAND", self.ssh.as_str())]
+    fn env(&self) -> Vec<(&str, &str)> {
+        remote::borrowed(&self.env)
     }
 
     fn tracking(&self) -> String {
@@ -734,8 +734,8 @@ pub fn load_at_start(
 /// The folders the sync reads from.
 #[derive(Debug, Clone)]
 pub struct Places {
-    /// The SSH key git reaches the remote with, when the file is there.
-    pub key: PathBuf,
+    /// How git signs in at the remote.
+    pub access: Access,
     /// The host's secrets, left out of the diffs and reasons it shows.
     pub secrets: PathBuf,
 }
@@ -796,7 +796,7 @@ impl Syncing {
         let now = state.now();
         let (git, places) = (git.clone(), places.clone());
         let exchanged = tokio::task::spawn_blocking(move || {
-            let upstream = match Upstream::of(&git, &places.key)? {
+            let upstream = match Upstream::of(&git, &places.access)? {
                 Ok(upstream) => upstream,
                 Err(why) => return Ok(Err(why)),
             };
@@ -889,6 +889,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::remote::SSH_OPTIONS;
     use crate::config::tests::write_repo;
     use crate::db::Db;
     use crate::git::tests::{OWNER, commit_all, owner_commit, raw_commit};
@@ -925,7 +926,7 @@ mod tests {
         }
 
         fn upstream(&self) -> Upstream {
-            Upstream::of(&self.host, Path::new("no-key")).unwrap().unwrap()
+            Upstream::of(&self.host, &Access::default()).unwrap().unwrap()
         }
 
         fn owner_pushes(&self, files: &[(&str, Option<&str>)]) -> String {
@@ -988,17 +989,18 @@ mod tests {
         let key = dir();
         let file = key.path().join("it's-a-key");
         std::fs::write(&file, "key").unwrap();
-        let keyed = Upstream::of(&sides.host, &file).unwrap().unwrap();
-        let [(name, ssh)] = keyed.env();
+        let access = Access { key: file, token: key.path().join("no-token") };
+        let keyed = Upstream::of(&sides.host, &access).unwrap().unwrap();
+        let [(name, ssh)] = keyed.env()[..] else { panic!("{keyed:?}") };
         assert_eq!(name, "GIT_SSH_COMMAND");
         assert!(ssh.contains(&format!("-o IdentitiesOnly=yes {SSH_OPTIONS}")), "{ssh}");
         assert!(ssh.contains(r"it'\''s-a-key'"), "{ssh}");
         sides.host.run(&["remote", "remove", "origin"], None, &[]).unwrap();
-        let none = Upstream::of(&sides.host, &file).unwrap().unwrap_err();
+        let none = Upstream::of(&sides.host, &access).unwrap().unwrap_err();
         assert!(none.contains("no remote \"origin\""), "{none}");
         let head = sides.host.head().unwrap();
         sides.host.run(&["checkout", "-q", "--detach", &head], None, &[]).unwrap();
-        let detached = Upstream::of(&sides.host, &file).unwrap().unwrap_err();
+        let detached = Upstream::of(&sides.host, &access).unwrap().unwrap_err();
         assert!(detached.contains("no branch"), "{detached}");
     }
 
@@ -1534,7 +1536,7 @@ mod tests {
         let repo = Repo::at(&sides.host, &head).unwrap();
         let state = AppState::new(db, repo, Arc::new(|| 1_000));
         let places = Places {
-            key: dir.path().join("no-key"),
+            access: Access::default(),
             secrets: dir.path().join("secrets"),
         };
         (dir, state, places)
