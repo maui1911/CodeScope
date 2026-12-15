@@ -33,7 +33,12 @@ content policy has the browser refuse HTML built from a string. It
 approves only a proposal it can show whole, as CodeScope does, and the
 hash it sends is that of the proposal on screen. A small service worker
 keeps the page's own files on the phone, and nothing of what the host
-answers, so the page opens and says so when the host is out of reach.
+answers, so the page opens and says so when the host is out of reach. It
+keeps one release of them at a time, whole.
+
+A proposal that changes while you read it, because someone edited it in
+CodeScope, is marked as changed and cannot be approved until you say that
+you read it again.
 
 To look at it without a host or a phone, `cargo test -p codescope-bots
 --lib a_host_for_a_browser -- --ignored --nocapture` serves one with

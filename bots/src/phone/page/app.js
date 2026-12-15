@@ -72,6 +72,8 @@ const state = {
   /** How often the draft in each box was sent: a box is drawn anew, empty, when that changes. */
   sent: new Map(),
   shown: new Set(),
+  /** The hash of the proposal someone reads, by its ask. */
+  seen: new Map(),
   toast: '',
   problem: '',
   busy: false,
@@ -234,6 +236,9 @@ async function act(work) {
   if (state.busy) return;
   state.busy = true;
   app.setAttribute('aria-busy', 'true');
+  // What is sent is what is in the box: typing on waits until it went.
+  const box = document.getElementById('write');
+  if (box) box.readOnly = true;
   try {
     await work();
   } catch (error) {
@@ -242,6 +247,7 @@ async function act(work) {
   } finally {
     state.busy = false;
     app.removeAttribute('aria-busy');
+    if (box) box.readOnly = false;
   }
   await refresh();
 }
@@ -251,6 +257,18 @@ async function act(work) {
 const keep = (list) => {
   for (const one of list) state.known.set(one.id, one);
 };
+
+/** Every item of a paged list. */
+async function readPages(path, name) {
+  const all = [];
+  let next;
+  do {
+    const page = await ask('GET', next ? `${path}&before=${encodeURIComponent(next)}` : path);
+    all.push(...page[name]);
+    next = page[name].length ? page.next : undefined;
+  } while (next);
+  return all;
+}
 
 async function readDetail(id) {
   const read = await ask('GET', `/v1/cases/${id}?limit=${LATEST}`);
@@ -293,17 +311,14 @@ async function readAll() {
     return;
   }
   state.openUntil = Date.parse(me.open_until);
-  const [bots, asks] = await Promise.all([ask('GET', '/v1/bots'), ask('GET', '/v1/asks?limit=200')]);
+  const [bots, asks] = await Promise.all([ask('GET', '/v1/bots'), readPages('/v1/asks?limit=500', 'asks')]);
   state.bots = bots.bots;
-  const missing = [...new Set(asks.asks.map((one) => one.case))];
   // Their case says how urgent they are, and that can change.
-  if (missing.length) {
-    const page = await ask('GET', '/v1/cases?status=needs_you&limit=200');
-    keep(page.cases);
-  }
-  state.asks = inOrder(asks.asks, priorityOf);
-  await readView();
+  if (asks.length) keep(await readPages('/v1/cases?status=needs_you&limit=200', 'cases'));
+  state.asks = inOrder(asks, priorityOf);
+  // Open from here: a view that cannot be read says why, and the rest works.
   state.at = 'open';
+  await readView();
 }
 
 let reading = null;
@@ -323,9 +338,11 @@ function refresh() {
       } catch (error) {
         state.problem = explain(error);
       }
+      draw();
+      // Changes that keep coming are read together, a few times a second.
+      if (again) await new Promise((done) => setTimeout(done, 300));
     } while (again);
     reading = null;
-    draw();
     follow();
   })();
   return reading;
@@ -445,6 +462,7 @@ const writeBox = (key, label, onsend, kind = 'form') => {
     },
   });
   box.value = draft?.text ?? '';
+  box.readOnly = state.busy;
   requestAnimationFrame(() => box.value && grow(box));
   return el(kind, kind === 'form' ? { onsubmit: (event) => { event.preventDefault(); onsend(); } } : {},
     box, el('button', { class: 'send', 'aria-label': 'Send', type: 'submit' }, icon('send', 20)));
@@ -513,10 +531,13 @@ function askScreen(id) {
   }
   const view = proposal(one.proposal);
   const key = `ask/${id}`;
+  if (view?.hash && !state.seen.has(id)) state.seen.set(id, view.hash);
+  // It became another one under the reader's eyes: nobody approves that with the same tap.
+  const changed = Boolean(view?.hash) && state.seen.get(id) !== view.hash;
   const own = state.shown.has(`own/${id}`);
   const choose = (option) => {
     const approves = view?.option === option.key;
-    const blocked = approves && view.refusal !== '';
+    const blocked = approves && (view.refusal !== '' || changed);
     const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail)],
       () => answer(one, { option: option.key, ...(approves ? { hash: view.hash } : {}) }, approves), approves);
     node.disabled = blocked;
@@ -528,7 +549,12 @@ function askScreen(id) {
     el('main', {},
       el('h1', { class: 'asks' }, one.question),
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
+      changed && el('p', { class: 'refusal' }, 'This proposal changed while you read it. Read it again.'),
       view && proposalCard(view),
+      changed && button('', 'I read the change', () => {
+        state.seen.set(id, view.hash);
+        draw();
+      }),
       el('div', { class: 'two' },
         button('', 'Open the case', () => go(`case/${one.case}`)),
         button('', own ? 'Pick a choice' : 'Say it yourself', () => {
@@ -538,7 +564,7 @@ function askScreen(id) {
           document.getElementById('write')?.focus();
         }))),
     // A change of the proposal draws new buttons, so a tap is always on what is on show.
-    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${view?.refusal}/${state.sent.get(key)}` },
+    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${changed}/${view?.refusal}/${state.sent.get(key)}` },
       own || !one.options.length
         ? writeBox(key, `Answer ${botName(one.asker)}`, () => {
           const said = state.drafts.get(key)?.text.trim();
@@ -741,7 +767,8 @@ function draw() {
   // Between a finger's down and up nothing moves, or the tap would miss its button.
   owed = pressed;
   if (pressed) return;
-  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}`;
+  const reads = askById(hash().replace(/^ask\//, ''))?.proposal?.hash ?? '';
+  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}`;
   const before = app.querySelector('main');
   const same = place === drawn;
   const top = same && before ? before.scrollTop : 0;
@@ -779,6 +806,7 @@ for (const lifted of ['pointerup', 'pointercancel']) {
   });
 }
 addEventListener('hashchange', () => {
+  state.seen.clear();
   draw();
   refresh();
 });
@@ -798,6 +826,16 @@ setInterval(() => {
 if ('serviceWorker' in navigator) {
   const own = { createScriptURL: (url) => (url === '/sw.js' ? url : '') };
   const policy = window.trustedTypes?.createPolicy('worker', own) ?? own;
+  // A new release of the page takes over whole; a page that shows the old one loads again, once
+  // nothing typed would be lost.
+  if (navigator.serviceWorker.controller) {
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      const load = () => (state.busy || [...state.drafts.values()].some((draft) => draft.text ?? draft)
+        ? setTimeout(load, 3000)
+        : location.reload());
+      load();
+    });
+  }
   navigator.serviceWorker.register(policy.createScriptURL('/sw.js')).catch((error) => console.error(error));
 }
 

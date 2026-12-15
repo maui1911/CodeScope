@@ -3,7 +3,9 @@
 
 use axum::Router;
 use axum::http::{HeaderName, header};
+use axum::body::Bytes;
 use axum::routing::get;
+use sha2::{Digest, Sha256};
 
 /// What the page may do in the browser: load its own files and talk to its own address. It can
 /// build no HTML from text either (`require-trusted-types-for`), so what a customer wrote stays
@@ -28,10 +30,38 @@ pub(super) const FILES: [(&str, &str, &[u8]); 9] = [
     ("/icon-512.png", "image/png", include_bytes!("page/icon-512.png")),
 ];
 
+/// `sw.js` with the release it keeps: a digest of every file, so a page is never made of two.
+fn worker() -> String {
+    let mut digest = Sha256::new();
+    for (path, _, bytes) in FILES {
+        digest.update(path);
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    let release = &crate::passkey::encode(&digest.finalize())[..16];
+    format!("const RELEASE = '{release}';\n{}", include_str!("page/sw.js"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_service_worker_names_its_release_and_keeps_only_files_the_host_has() {
+    let worker = worker();
+    let (release, rest) = worker.split_once('\n').unwrap();
+    assert!(release.starts_with("const RELEASE = '") && release.len() > 30, "{release}");
+    let list = rest.split_once("const FILES = [").unwrap().1.split_once(']').unwrap().0;
+    for path in list.split(", ").map(|path| path.trim_matches('\'')) {
+        assert!(FILES.iter().any(|(known, ..)| *known == path), "{path}");
+    }
+}
+
 pub(super) fn router() -> Router {
-    FILES.into_iter().fold(Router::new(), |router, (path, kind, bytes)| {
+    let files = FILES.into_iter().map(|(path, kind, bytes)| match path {
+        "/sw.js" => (path, kind, Bytes::from(worker())),
+        _ => (path, kind, Bytes::from_static(bytes)),
+    });
+    files.fold(Router::new(), |router, (path, kind, bytes)| {
         let headers: [(HeaderName, &str); 2] =
             [(header::CONTENT_TYPE, kind), (header::CONTENT_SECURITY_POLICY, POLICY)];
-        router.route(path, get(move || async move { (headers, bytes) }))
+        router.route(path, get(move || async move { (headers, bytes.clone()) }))
     })
 }

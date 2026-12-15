@@ -1,36 +1,27 @@
 // Keeps the page's own files on the phone, so it opens and says so when the host is out of reach.
-// It keeps nothing of what the host answers: every other request goes past it.
+// It keeps nothing of what the host answers: every other request goes past it. The host puts the
+// RELEASE above this. Each release has a cache of its own, filled whole or not at all, so a page
+// is never made of two.
 
 const FILES = ['/', '/app.js', '/read.js', '/style.css', '/logo.svg', '/icon-192.png', '/manifest.webmanifest'];
-const KEPT = 'page';
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(KEPT).then((kept) => kept.addAll(FILES)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(RELEASE).then((kept) => kept.addAll(FILES)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  const old = (names) => Promise.all(names.filter((name) => name !== RELEASE).map((name) => caches.delete(name)));
+  event.waitUntil(caches.keys().then(old).then(() => self.clients.claim()));
 });
 
-async function freshest(path) {
-  const kept = await caches.open(KEPT);
-  try {
-    const answer = await fetch(path, { signal: AbortSignal.timeout(4000) });
-    if (answer.ok) {
-      await kept.put(path, answer.clone());
-      return answer;
-    }
-    return (await kept.match(path)) ?? answer;
-  } catch (error) {
-    const old = await kept.match(path);
-    if (old) return old;
-    throw error;
-  }
+async function file(path) {
+  const kept = await caches.open(RELEASE);
+  return (await kept.match(path)) ?? fetch(path);
 }
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method === 'GET' && url.origin === self.location.origin && FILES.includes(url.pathname)) {
-    event.respondWith(freshest(url.pathname));
+    event.respondWith(file(url.pathname));
   }
 });
