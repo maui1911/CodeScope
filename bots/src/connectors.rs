@@ -126,6 +126,9 @@ pub struct Mailbox {
     pub imap: Imap,
     /// The user the host logs in as.
     pub user: String,
+    /// The address a reply goes out from; a draft needs it.
+    #[serde(default)]
+    pub address: Option<String>,
     /// That user's password, or an app password.
     pub password: SecretRef,
     /// The authserv-id the owner's receiving server writes into `Authentication-Results`; only
@@ -428,6 +431,11 @@ fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
     }
     if mailbox.user.is_empty() || mailbox.user.chars().any(char::is_control) {
         bail!("{at}: user is empty or holds a control character");
+    }
+    if let Some(address) = &mailbox.address
+        && address.parse::<lettre::Address>().is_err()
+    {
+        bail!("{at}: address {address:?} is no mail address such as \"support@example.com\"");
     }
     if !plain(&mailbox.authserv_id) || mailbox.authserv_id.contains([';', '(', ')', '"']) {
         bail!(

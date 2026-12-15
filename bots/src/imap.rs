@@ -48,7 +48,7 @@ const TITLE_MAX: usize = 200;
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> Io for T {}
 
-type Session = async_imap::Session<Box<dyn Io>>;
+pub(crate) type Session = async_imap::Session<Box<dyn Io>>;
 
 /// Where a mailbox's intake stands, from its cursor: the folder's UIDVALIDITY and the last UID
 /// it stored. A cursor for another folder, or one the host cannot read, is none.
@@ -109,6 +109,8 @@ pub fn event(name: &str, mail: &Mail, validity: u32, uid: u32, now: Millis) -> E
         data: json!({
             "message_id": mail.message_id,
             "from": mail.from,
+            "reply_to": mail.reply_to,
+            "references": mail.references,
             "subject": mail.subject,
             "cut": mail.cut,
             "uid": uid,
@@ -235,15 +237,7 @@ async fn run(
 /// the server has it, a poll every minute where it does not. Returns only on a failure, or when
 /// the server ends the connection.
 async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox) -> Result<()> {
-    let password = hooks::secret(secrets, &mailbox.password.secret).map_err(anyhow::Error::msg)?;
-    let stream = connect(&mailbox.imap).await?;
-    let mut client = async_imap::Client::new(stream);
-    within(client.read_response())
-        .await??
-        .context("the server sent no greeting")?;
-    let mut session: Session = within(client.login(&mailbox.user, &password))
-        .await?
-        .map_err(|(error, _)| anyhow!("logging in as {:?}: {error}", mailbox.user))?;
+    let mut session = login(secrets, mailbox).await?;
     let idles = within(session.capabilities()).await??.has_str("IDLE");
     let folder = within(session.select(&mailbox.folder))
         .await?
@@ -296,6 +290,19 @@ fn changed(mut next: impl FnMut() -> Option<UnsolicitedResponse>, exists: &mut u
         }
     }
     changed
+}
+
+/// A session with `mailbox`'s server, logged in with its password from the secret store.
+pub(crate) async fn login(secrets: &Path, mailbox: &Mailbox) -> Result<Session> {
+    let password = hooks::secret(secrets, &mailbox.password.secret).map_err(anyhow::Error::msg)?;
+    let stream = connect(&mailbox.imap).await?;
+    let mut client = async_imap::Client::new(stream);
+    within(client.read_response())
+        .await??
+        .context("the server sent no greeting")?;
+    within(client.login(&mailbox.user, &password))
+        .await?
+        .map_err(|(error, _)| anyhow!("logging in as {:?}: {error}", mailbox.user))
 }
 
 async fn known(state: &AppState, name: &str, folder: &str) -> Result<Option<(u32, u32)>> {
@@ -409,7 +416,7 @@ async fn connect(imap: &Imap) -> Result<Box<dyn Io>> {
     Ok(Box::new(tls))
 }
 
-async fn within<T>(future: impl Future<Output = T>) -> Result<T> {
+pub(crate) async fn within<T>(future: impl Future<Output = T>) -> Result<T> {
     timeout(ANSWER_WITHIN, future)
         .await
         .map_err(|_| anyhow!("the server did not answer within {ANSWER_WITHIN:?}"))
@@ -460,6 +467,7 @@ mod tests {
                 tls: false,
             },
             user: "bot".into(),
+            address: Some("support@example.com".into()),
             password: crate::connectors::SecretRef {
                 secret: "mail-password".into(),
             },

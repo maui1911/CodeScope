@@ -134,6 +134,10 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             redact: Arc::new(move |text| crate::runs::redact(text, &secrets_for_checks())),
             timeout: crate::ansible::TIMEOUT,
         },
+        mail: crate::drafts::MailHands {
+            state: state.clone(),
+            secrets: paths.secrets_dir(),
+        },
     });
     let usage_url = match (&paths.dev_slot, std::env::var("CODESCOPE_BOTS_USAGE_URL")) {
         (Some(_), Ok(url)) => url,
