@@ -73,7 +73,7 @@ const state = {
   /** How often the draft in each box was sent: a box is drawn anew, empty, when that changes. */
   sent: new Map(),
   shown: new Set(),
-  /** The hash of the proposal someone reads, by its ask. */
+  /** The proposal someone reads, by its ask: its id and its hash. */
   seen: new Map(),
   /** The edit of a proposal, by its ask, from *Edit it* until it is saved or dropped. */
   edits: new Map(),
@@ -333,7 +333,8 @@ async function readView() {
     state.usage = usage;
     state.connectors = list.connectors;
   } else if (kind === 'log') {
-    state.log = logJoined(state.log, await ask('GET', '/v1/log?order=newest&limit=60'));
+    const page = await ask('GET', '/v1/log?order=newest&limit=60');
+    state.log = logJoined(state.log, page);
   }
 }
 
@@ -583,6 +584,10 @@ function proposalCard(view) {
     view.refusal && el('p', { class: 'refusal' }, view.refusal));
 }
 
+const markOf = ({ id, hash: hashed }) => ({ id, hash: hashed });
+/** Whether `view` is another proposal than the one marked. One being checked has no hash yet. */
+const isOther = (mark, view) => mark.id !== view.id || (mark.hash !== '' && mark.hash !== view.hash);
+
 function askScreen(id) {
   const one = askById(id);
   if (!one) {
@@ -590,9 +595,10 @@ function askScreen(id) {
   }
   const view = proposal(one.proposal);
   const key = `ask/${id}`;
-  if (view?.hash && !state.seen.has(id)) state.seen.set(id, view.hash);
+  if (view && !state.seen.has(id)) state.seen.set(id, markOf(view));
   // It became another one under the reader's eyes: nobody approves that with the same tap.
-  const changed = Boolean(view?.hash) && state.seen.get(id) !== view.hash;
+  const changed = Boolean(view) && isOther(state.seen.get(id), view);
+  if (view && !changed) state.seen.set(id, markOf(view));
   const edit = state.edits.get(id);
   if (edit) return editScreen(one, view, edit);
   const own = state.shown.has(`own/${id}`);
@@ -613,7 +619,7 @@ function askScreen(id) {
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view),
       changed && button('', 'I read the change', () => {
-        state.seen.set(id, view.hash);
+        state.seen.set(id, markOf(view));
         draw();
       }),
       !changed && editOf(one.proposal ?? {}, view) && button('', 'Edit it', () => {
@@ -643,7 +649,7 @@ function askScreen(id) {
 function editScreen(one, view, edit) {
   const key = `edit/${one.id}`;
   const gone = !view || !editOf(one.proposal, view);
-  const other = !gone && view.hash !== edit.hash;
+  const other = !gone && isOther(edit, view);
   const drop = () => {
     state.edits.delete(one.id);
     draw();
@@ -669,9 +675,11 @@ function editScreen(one, view, edit) {
     act(async () => {
       const { proposal: made } = await call('POST', `/v1/asks/${one.id}/revise`, body);
       state.edits.delete(one.id);
-      // Who wrote it need not be told that it changed.
-      state.seen.set(one.id, made.hash);
+      // On show at once, so the edit is not saved twice; who wrote it need not hear it changed.
+      state.asks = state.asks.map((asked) => (asked.id === one.id ? { ...asked, proposal: made } : asked));
+      state.seen.set(one.id, markOf(made));
       toast('Saved. Approve it when it reads right.');
+      draw();
     });
   };
   const blocked = gone ? 'This proposal can no longer be edited.' : other ? 'This proposal changed while you edited it.' : '';
@@ -679,11 +687,11 @@ function editScreen(one, view, edit) {
   keep.disabled = blocked !== '';
   return [
     header(botName(one.asker), 'needs'),
-    el('main', { 'data-key': `${key}/${edit.hash}/${blocked}` },
+    el('main', { 'data-key': `${key}/${edit.id}/${blocked}` },
       el('h1', { class: 'asks' }, `Edit ${view?.action ?? 'it'}`),
       blocked ? el('p', { class: 'refusal' }, blocked) : el('p', { class: 'sub' }, 'Your version takes the place of this one. Nothing runs until you approve it.'),
       el('div', { class: 'fields' }, edit.fields.map(box))),
-    el('footer', { 'data-key': `${key}/${edit.hash}/${blocked}/save` },
+    el('footer', { 'data-key': `${key}/${edit.id}/${blocked}/save` },
       el('div', { class: 'two' }, button('', other ? 'Show the new one' : 'Drop the edit', drop), keep)),
   ];
 }
@@ -839,8 +847,9 @@ function memory(id) {
   });
   const both = (ids, all = '') => el('div', { class: 'two' },
     button('', `Reject${all}`, () => settle(false, ids), true), button('', `Accept${all}`, () => settle(true, ids), true));
-  // The host takes fifty at a time.
-  const ids = kept.pending.slice(0, 50).map((one) => one.id);
+  // The host takes fifty at a time, so no more are on show.
+  const pending = kept.pending.slice(0, 50);
+  const more = kept.pending.length - pending.length;
   const undo = (commit) => act(async () => {
     const { commit: done } = await call('POST', `${at}/revert`, { commit });
     toast(done ? 'Undone.' : 'That was undone already.');
@@ -848,11 +857,12 @@ function memory(id) {
   return [
     kept.pending.length > 0 && el('section', {}, el('h2', {}, 'Waiting for you'),
       el('p', { class: 'sub' }, 'A case with text from outside taught these. None counts until you accept it.'),
-      kept.pending.map((one) => {
+      pending.map((one) => {
         const { what, from } = waits(one, now());
         return el('div', { class: 'card' }, el('p', {}, what), el('p', { class: 'note' }, from), both([one.id]));
       }),
-      ids.length > 1 && both(ids, ids.length < kept.pending.length ? ' these 50' : ' all')),
+      pending.length > 1 && both(pending.map((one) => one.id), more ? ' these 50' : ' all'),
+      more > 0 && el('p', { class: 'sub' }, `${more} more ${more === 1 ? 'waits' : 'wait'} after these.`)),
     kept.files.map((file) => el('section', {}, el('h2', {}, fileTitle(file)),
       file.facts.length ? el('ul', { class: 'facts' }, file.facts.map((fact) => el('li', {}, fact.text, el('small', {}, factSource(fact))))) : el('p', { class: 'sub' }, 'Nothing yet.'))),
     kept.commits.length > 0 && el('section', {}, el('h2', {}, 'How it came to be'),
@@ -976,8 +986,8 @@ function draw() {
   if (pressed) return;
   const read = askById(hash().replace(/^ask\//, ''))?.proposal;
   // A check that came in is read from the top too.
-  const reads = read ? `${read.hash}/${read.status}` : '';
   const edits = state.edits.has(hash().slice(4));
+  const reads = read && !edits ? `${read.id}/${read.hash}/${read.status}` : '';
   const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}/${edits}`;
   const before = app.querySelector('main');
   const same = place === drawn;
@@ -1046,7 +1056,7 @@ if ('serviceWorker' in navigator) {
   // nothing typed would be lost.
   if (navigator.serviceWorker.controller) {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      const load = () => (state.busy || [...state.drafts.values()].some((draft) => draft.text ?? draft)
+      const load = () => (state.busy || state.edits.size || [...state.drafts.values()].some((draft) => draft.text ?? draft)
         ? setTimeout(load, 3000)
         : location.reload());
       load();

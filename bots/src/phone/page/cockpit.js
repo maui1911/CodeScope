@@ -23,10 +23,11 @@ const kindOf = (value) => ({ string: 'text', number: 'number', boolean: 'yes or 
 export function editOf(data, view) {
   if (!view?.readable || !['open', 'checking', 'check_failed'].includes(data.status)) return null;
   const input = data.input ?? {};
+  const which = { id: view.id, hash: view.hash };
   const whole = (name, said) => [{ key: 'text', name, kind: 'text', long: true, text: said }];
-  if (data.mail) return { hash: view.hash, draft: true, fields: whole('The mail', text(data.mail.text)) };
+  if (data.mail) return { ...which, draft: true, fields: whole('The mail', text(data.mail.text)) };
   if (data.ticket || (data.action === 'board.file' && view.body)) {
-    return text(input.text) ? { hash: view.hash, input, fields: whole('The text', input.text) } : null;
+    return text(input.text) ? { ...which, input, fields: whole('The text', input.text) } : null;
   }
   const fields = Object.entries(input).map(([key, value]) => {
     const kind = kindOf(value);
@@ -34,7 +35,7 @@ export function editOf(data, view) {
     return { key, name: key, kind, long: said.includes('\n'), text: said };
   });
   // A number this page cannot hold exactly would change by being read.
-  return fields.length && exact(input) ? { hash: view.hash, input, fields } : null;
+  return fields.length && exact(input) ? { ...which, input, fields } : null;
 }
 
 const exact = (value) => {
@@ -200,5 +201,7 @@ export function logJoined(kept, page) {
   // More arrived at once than a page holds: what is below would have a gap above it.
   if (!kept.entries.length || kept.entries[0].seq < last) return page;
   const below = kept.entries.filter((entry) => entry.seq < last);
-  return below.length ? { entries: [...page.entries, ...below], next: kept.next } : page;
+  // The page may end where the log does, which only the read below it found out.
+  const same = kept.entries.at(-1).seq === last;
+  return below.length || same ? { entries: [...page.entries, ...below], next: kept.next } : page;
 }

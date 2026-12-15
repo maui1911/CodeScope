@@ -94,4 +94,5 @@ test('the log shows every kind with all it says, and joins its pages without a g
   assert.deepEqual([seqs(both), both.next], [[12, 11, 10, 9, 8, 7, 6, 5, 4, 3], 3]);
   assert.deepEqual(seqs(logJoined(page(10, 3, 3), page(30, 26, 26))), [30, 29, 28, 27, 26]);
   assert.deepEqual(seqs(logJoined(undefined, page(2, 1))), [2, 1]);
+  assert.equal(logJoined(page(5, 1), page(5, 1, 1)).next, undefined);
 });
