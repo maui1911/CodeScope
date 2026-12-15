@@ -844,7 +844,13 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
   longest ago first, until the issue is closed:
   - `issue.commented`: a comment, its text up to 4000 characters. The
     host reads only comments changed since the newest it read, and
-    leaves out its own account's.
+    leaves out its own account's. Anyone with write access can edit
+    another's comment, so an edited one counts as its author's only
+    when GitHub names nobody else among its editors. Otherwise it is
+    outside text, the owner's too. Gitea tells that a comment changed
+    and not who changed it, so there every edited comment is outside
+    text (#676). The host reads a comment once: an edit after that
+    reaches no case.
   - `issue.pull_request`: a pull request that names the issue (GitHub's
     `cross-referenced` timeline event, Gitea's `pull_ref`), once per
     pull request, as the account that named the issue;

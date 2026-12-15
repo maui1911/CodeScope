@@ -185,7 +185,9 @@ cannot put it on the board, the card says why; the issue is there, and you can a
 What happens to the issue comes back to the case that filed it, read every five minutes until
 the issue is closed: each comment, a pull request that names it and its merge, and the close. Your
 own comments count as yours when the bots repo's `owner.json` names your account, such as
-`"git": ["github:ann"]`; anyone else's count as outside text. A bot that should hear the others has
+`"git": ["github:ann"]`; anyone else's count as outside text. So does a comment of yours that
+someone else edited, and on Gitea, which doesn't say who edited, one you corrected yourself before
+the host read it: write a new comment there instead. A bot that should hear the others has
 a watch on the board, so it can tell the customer when the fix is in. Concierge's wakes it when the
 issue closes; comments and pull requests only land on the case (`"wake": false`), for its next wake
 to read, and cost nothing until then.
