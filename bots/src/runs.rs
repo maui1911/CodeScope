@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Result;
-use codescope_bots_proto::{AskOption, CaseStatus};
+use codescope_bots_proto::{AskOption, CaseKind, CaseStatus, Priority};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -396,7 +396,12 @@ pub(crate) fn wake_with(
     let subject = router::codescope_subject(case);
     let event =
         router::record_host_event(conn, external_id, kind, &subject, Origin::Machine, data, now)?;
-    wakes::enqueue(conn, case, bot, event, None, found.priority, false, now)?;
+    // In a chat the owner waits for what comes next, as for an answer.
+    let priority = match found.kind {
+        CaseKind::Chat => Priority::Urgent,
+        _ => found.priority,
+    };
+    wakes::enqueue(conn, case, bot, event, None, priority, false, now)?;
     Ok(())
 }
 

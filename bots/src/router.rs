@@ -191,6 +191,8 @@ fn deliver(
         None => Priority::Urgent,
         Some(watch) => watch.priority.unwrap_or(repo.bots[bot].config.priority),
     };
+    // The owner's message is answered first, which says nothing of how pressing its case is.
+    let pressing = if target.watch.is_some() { priority } else { Priority::Normal };
     let (mode, kind, window) = match target.watch {
         None => (CaseMode::Open, CaseKind::Chat, DAY),
         Some(watch) => (watch.case, watch.kind, watch.reopen_window()),
@@ -232,7 +234,7 @@ fn deliver(
                         bot,
                         kind,
                         title: &title,
-                        priority,
+                        priority: pressing,
                         subject: &event.subject,
                         follows: last.map(|(case, _)| case),
                     },
@@ -245,7 +247,7 @@ fn deliver(
     if origin == Origin::Outsider {
         cases::taint(conn, case, now)?;
     }
-    cases::raise_priority(conn, case, priority, now)?;
+    cases::raise_priority(conn, case, pressing, now)?;
     cases::timeline(
         conn,
         case,

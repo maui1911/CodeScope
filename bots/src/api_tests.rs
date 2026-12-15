@@ -316,6 +316,7 @@ async fn a_conversation_opens_a_chat_case_that_wakes_the_bot() {
     assert_eq!(detail["kind"], "chat");
     assert_eq!(detail["bot"], "sentinel");
     assert_eq!(detail["title"], "Is the api all right?");
+    assert_eq!(detail["priority"], "normal", "a question is answered first, and is no alarm");
     assert_eq!(detail["tainted"], false);
     let event = detail["timeline"]
         .as_array()

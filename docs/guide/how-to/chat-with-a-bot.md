@@ -30,6 +30,8 @@ cases are read, *Send* waits: the page doesn't yet know whether a conversation e
 *Cases* lists every case of the bot: those that need you first, then the open ones, then the
 resolved ones, each group by its last change. A case shows its title, *NEEDS YOU*, *URGENT* or
 *RESOLVED*, its id, its kind, and how long ago it changed. The tab opens on the first case.
+*URGENT* comes from what brought the case, such as a monitor that went down. Your own message is
+answered first, and doesn't make a case urgent.
 
 Click a case to read it. Its head shows the title, the priority and what it is about, the bot's
 summary, and *Resolve myself* or *Reopen*. The host's own case can't be resolved. Write in the box
@@ -58,7 +60,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | Entry | Shows |
 | --- | --- |
 | Your message | A bubble on the right, *You*, or *You · <device>* when you wrote it from another device or channel. |
-| The bot's message | A bubble on the left with the bot's name. |
+| The bot's message | A bubble on the left with the bot's name. Its Markdown shows as headings, lists, code, bold and italics; a link shows with its whole address. |
 | An event | A card with its source, such as *kuma · monitor.down*, its title and its text. *OUTSIDE TEXT* marks text someone outside wrote, such as a customer's mail. A schedule that came due reads *host · schedule*, *The schedule weekday-briefing came due*, and what its precheck found. |
 | Evidence | A card for a read command the bot cited: *EVIDENCE*, the read's name, the command it ran and the first 40 lines of what it returned, as the host recorded it, not as the bot retells it. *FAILED* marks a read that failed. The bot's message after it says what it concluded. |
 | An ask | A card with the question and its options. While it is open, its buttons answer it as in the [Control room](watch-your-bots.md#answer-an-ask), and a line says which option counts when no answer comes in time. An ask with a proposal shows it, with *Edit*, as in [Approve a proposal](watch-your-bots.md#approve-a-proposal). |
