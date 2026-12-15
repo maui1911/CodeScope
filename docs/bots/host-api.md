@@ -360,6 +360,7 @@ the database file (0600).
 | `actions` | intent, then result; idempotency key | intent insert, result update once |
 | `outbox` | messages and idempotent actions owed to connectors, until acknowledged | insert, mark sent |
 | `drafts` | each case's mail draft: whom it answers, its text, its version, how its copy in the mailbox's Drafts folder fared, when it was sent, by which run, and when its copies left Drafts | upsert per version, then the copy's outcome, then the send, then the tidy |
+| `draft_runs` | what each `mail.draft` run saved: the case, the version, whom it answers, and what the host said of its send, so a run started again after a restart changes nothing |
 | `filed` | each issue `board.file` filed: the case and run, the repository and number, its link and title, and whether it went on the board, into which column, or why not; when the host last read it, the newest comment it read, and when it closed | insert per issue, then its place on the board, then each round that reads it |
 | `cursors` | each pull connector's last acknowledged position; a push connector keeps no cursor, as its reconcile compares the service with the events the host stored | update |
 | `schedules` | next due time, last run, missed-run state per watch | update |
