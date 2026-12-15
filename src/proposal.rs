@@ -1,6 +1,7 @@
 //! A proposal on an ask, as CodeScope shows it (`docs/bots/host-api.md` §5): the action with
-//! its exact command, where it runs, the check the host ran first, and where it stands. The
-//! host sends it as JSON on the ask; this reads it once, clipped, so drawing it is plain.
+//! its exact command, or the whole message a `mail.send` sends, where it runs, the check the
+//! host ran first, and where it stands. The host sends it as JSON on the ask; this reads it once,
+//! clipped but for a message's text, so drawing it is plain.
 
 use serde_json::{Map, Value};
 
@@ -13,6 +14,8 @@ const CHECK_LINES: usize = 60;
 const CHECK_MAX: usize = 6_000;
 /// The characters of a commit an ask shows.
 const COMMIT_SHOWN: usize = 12;
+const ADDRESS_MAX: usize = 320;
+const SUBJECT_MAX: usize = 998;
 
 /// Where a proposal stands, as the host says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +51,31 @@ impl Effect {
     }
 }
 
+/// The message a `mail.send` proposal sends, as its ask shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MailView {
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    /// The reply's text, whole: choosing the option approves exactly it.
+    pub text: String,
+    pub message_id: String,
+}
+
+impl MailView {
+    fn read(data: &Value) -> Option<MailView> {
+        let to = data.get("to").and_then(Value::as_str).filter(|to| !to.is_empty())?;
+        let body = data.get("text").and_then(Value::as_str)?;
+        Some(MailView {
+            from: clip(text(data, "from"), ADDRESS_MAX),
+            to: clip(to, ADDRESS_MAX),
+            subject: clip(text(data, "subject"), SUBJECT_MAX),
+            text: body.to_string(),
+            message_id: clip(text(data, "message_id"), ADDRESS_MAX),
+        })
+    }
+}
+
 /// A proposal, read for drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProposalView {
@@ -72,6 +100,10 @@ pub(crate) struct ProposalView {
     pub check_cut: bool,
     /// Its input, which *Edit* changes.
     pub input: Map<String, Value>,
+    /// The message it sends, for a `mail.send`.
+    pub mail: Option<MailView>,
+    /// It sends a message CodeScope cannot read, so CodeScope does not approve it.
+    pub unreadable: bool,
 }
 
 fn text<'a>(data: &'a Value, key: &str) -> &'a str {
@@ -114,6 +146,8 @@ impl ProposalView {
             let shown = output.lines().take(CHECK_LINES).collect::<Vec<_>>().join("\n");
             clip(&shown, CHECK_MAX)
         });
+        let mail = data.get("mail").and_then(MailView::read);
+        let sends = data.get("mail").is_some() || text(data, "action") == "mail.send";
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
                 || output.lines().count() > CHECK_LINES
@@ -132,17 +166,20 @@ impl ProposalView {
             check,
             check_cut,
             input: data.get("input").and_then(Value::as_object).cloned().unwrap_or_default(),
+            unreadable: sends && mail.is_none(),
+            mail,
         })
     }
 
     /// Whether choosing its option now approves it.
     pub fn approvable(&self) -> bool {
-        self.standing == Standing::Open && !self.hash.is_empty()
+        self.standing == Standing::Open && !self.hash.is_empty() && !self.unreadable
     }
 
-    /// Whether the owner can still edit it.
+    /// Whether the owner can still edit it: it has an input, which the edit is of.
     pub fn editable(&self) -> bool {
         matches!(self.standing, Standing::Open | Standing::Checking | Standing::CheckFailed)
+            && !self.input.is_empty()
     }
 }
 
@@ -271,6 +308,33 @@ mod tests {
         assert_eq!(checked.check.as_deref().unwrap().lines().count(), CHECK_LINES);
         assert!(checked.check_cut);
         assert_eq!(checked.effect, Effect::Irreversible);
+    }
+
+    #[test]
+    fn a_send_shows_its_whole_message_and_one_it_cannot_read_is_not_approved() {
+        let text = format!("Dear Ann,\n\n{}\n", "A corrected invoice follows. ".repeat(400));
+        let mut data = json!({
+            "option": "A", "action": "mail.send", "effect": "outward", "input": {}, "argv": [],
+            "mail": { "connector": "support", "from": "support@example.com",
+                      "to": "ann@customer.example", "subject": "Re: Invoice 2026-118",
+                      "draft": 2, "message_id": "cs-reply-c1-v2@example.com", "text": text,
+                      "message": "From: support@example.com\r\n…" },
+            "id": "p_5", "hash": "sha256:ef", "status": "open" });
+        let read = ProposalView::read(&data).unwrap();
+        let mail = read.mail.as_ref().unwrap();
+        assert_eq!(mail.to, "ann@customer.example");
+        assert_eq!(mail.from, "support@example.com");
+        assert_eq!(mail.subject, "Re: Invoice 2026-118");
+        assert_eq!(mail.text, text, "the text is whole, however long");
+        assert_eq!(mail.message_id, "cs-reply-c1-v2@example.com");
+        assert!(read.approvable(), "{read:?}");
+        assert!(!read.editable(), "it has no input to edit");
+
+        data["mail"] = json!({ "to": "ann@customer.example" });
+        let unreadable = ProposalView::read(&data).unwrap();
+        assert!(unreadable.unreadable && !unreadable.approvable());
+        data.as_object_mut().unwrap().remove("mail");
+        assert!(!ProposalView::read(&data).unwrap().approvable(), "a send without its message");
     }
 
     #[test]

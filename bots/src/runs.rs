@@ -183,6 +183,10 @@ fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
     if let Some(repo) = body["repo"]["name"].as_str() {
         entry["repo"] = json!(repo);
     }
+    if let Some(mail) = body.get("mail") {
+        entry["to"] = mail["to"].clone();
+        entry["message_id"] = mail["message_id"].clone();
+    }
     if kind == "check" {
         entry["check"] = json!(true);
     }
@@ -417,7 +421,8 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
     if cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved) {
         return Ok(());
     }
-    if cases::open_host_ask(conn, case, HostPurpose::UnknownOutcome)?.is_some() {
+    let purpose = HostPurpose::UnknownOutcome { run: Some(id) };
+    if cases::open_host_ask(conn, case, purpose)?.is_some() {
         return Ok(());
     }
     let body: String = conn.query_row("SELECT body FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
@@ -427,12 +432,28 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         .map(|words| words.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let place = body["host"].as_str().map(|h| format!(" on {h}")).unwrap_or_default();
-    let question = format!(
-        "The host stopped while it ran {}{place}: {}. Whether it took effect is unknown, and the \
-         host does not run it again by itself. Did it?",
-        run_ref(id),
-        clip(&argv.join(" "), 300)
-    );
+    let question = match body.get("mail") {
+        Some(mail) => {
+            let why: Option<String> =
+                conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            format!(
+                "Whether the mail server took {}, the reply to {} (draft {}), is unknown: {}. Look \
+                 for Message-ID <{}> in the server's log, or in Sent if the server files what it \
+                 sends there. The host does not send it again by itself. Did it go out?",
+                run_ref(id),
+                mail["to"].as_str().unwrap_or_default(),
+                mail["draft"],
+                clip(why.as_deref().unwrap_or("it did not finish"), 300),
+                mail["message_id"].as_str().unwrap_or_default()
+            )
+        }
+        None => format!(
+            "The host stopped while it ran {}{place}: {}. Whether it took effect is unknown, and \
+             the host does not run it again by itself. Did it?",
+            run_ref(id),
+            clip(&argv.join(" "), 300)
+        ),
+    };
     let option = |key: &str, label: &str, detail: &str| AskOption {
         key: key.into(),
         label: label.into(),
@@ -443,7 +464,7 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         conn,
         &NewAsk {
             case,
-            asker: Asker::Host(HostPurpose::UnknownOutcome),
+            asker: Asker::Host(purpose),
             question: &question,
             options: vec![
                 option("A", "It did", "the bot carries on from there"),

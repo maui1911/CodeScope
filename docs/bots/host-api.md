@@ -261,7 +261,7 @@ A timeline entry is one of:
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message |
 | `revision` | the owner's edit of a proposal: the `ask`, the proposal it replaced (`from`) and the new one (`to`), the `input` as edited, and through which device |
-| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, so it did not run) or `unknown` (the host stopped between intent and result). Each names the `action`, its `argv` and `host`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
+| `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, or the draft a `mail.send` was to send changed or went already, so it did not run) or `unknown` (the host stopped between intent and result, or a sent message's answer was lost). Each names the `action`, its `argv` and `host`, and a `mail.send` the address it goes `to` and its `message_id`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error` |
 | `verify` | one entry per step of a verify `v_N` of run `r_N`: `waiting` with the `monitor`, how many `readings` and `first_at`/`last_at`; each reading with `reading` and `of`, its `status` (`up`, `down`, `pending`, `maintenance`, `missing` or `unreadable`, with `why`); then the verdict `held`, `failed` or `unverified` with all `readings`. A case with no monitor of the probe's connector gets one entry, `unverified` with `why`. The verdict reaches the bot as an event `verify.held`, `verify.failed` or `verify.unverified`, unless `held` closed the case its bot asked to close |
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which bot or which board issue |
@@ -300,12 +300,15 @@ An ask with a proposal:
 
 `hash` covers everything in the proposal but `id`, `status` and itself:
 `sha256:` and the hex digest of those fields as compact JSON, keys
-sorted. `host` is there for an `ssh-exec` action. An `ansible` action's
-proposal has `repo` (`name`, `url`, `branch`), `check_first`, the commit
-its check run pinned under `commits`, and `check`: the check's
-`output`, secrets out and cut at 16 000 characters, `clipped`, and
-`digest`, `sha256:` of all of it, which the check just before the run
-must match. `status` is `checking` while that check run goes (`hash` is
+sorted. `host` is there for an `ssh-exec` action. A `mail.send`
+proposal has `mail`: the `connector`, `from`, `to`, `subject`, the
+`draft` version, `message_id`, `text`, and `message`, the whole message
+as it goes out ([connectors.md §7](connectors.md#7-mail)). An `ansible`
+action's proposal has `repo` (`name`, `url`, `branch`), `check_first`,
+the commit its check run pinned under `commits`, and `check`: the
+check's `output`, secrets out and cut at 16 000 characters, `clipped`,
+and `digest`, `sha256:` of all of it, which the check just before the
+run must match. `status` is `checking` while that check run goes (`hash` is
 empty, and choosing the option answers 409 `proposal_checking`),
 `check_failed` when it failed (409 `proposal_check_failed`; the bot
 hears why), `open`, `approved`, `expired`, or `closed` when the ask
@@ -339,12 +342,12 @@ the database file (0600).
 | `wakes` | queued, running, finished, failed, dropped; starts, failures, session, cost, outcome | state transitions |
 | `case_events` | which event is on which case for which bot, at what priority, through which of its watches, and which wake carried it; none yet while it waits | insert; the wake set once |
 | `host_calls` | every host-tool call, refused ones too, and its result, keyed by wake and `tool_use_id`; a refused call keeps neither its arguments nor a reason that quotes them unchecked | insert, in the transaction of the call's change |
-| `asks` | open, answered, expired, withdrawn; the answer | state transitions |
+| `asks` | open, answered, expired, withdrawn; the answer; for the host's ask about a run whose outcome is unknown, that run | state transitions |
 | `renderings` | every time a channel showed an ask: channel, message, proposal hash, whether all of it fit | insert |
 | `approvals` | which hash was approved, on which channel, through which device or message, when | insert |
 | `actions` | intent, then result; idempotency key | intent insert, result update once |
 | `outbox` | messages and idempotent actions owed to connectors, until acknowledged | insert, mark sent |
-| `drafts` | each case's mail draft: whom it answers, its text, its version, and how its copy in the mailbox's Drafts folder fared | upsert per version, then the copy's outcome |
+| `drafts` | each case's mail draft: whom it answers, its text, its version, how its copy in the mailbox's Drafts folder fared, when it was sent, by which run, and when its copies left Drafts | upsert per version, then the copy's outcome, then the send, then the tidy |
 | `cursors` | each pull connector's last acknowledged position; a push connector keeps no cursor, as its reconcile compares the service with the events the host stored | update |
 | `schedules` | next due time, last run, missed-run state per watch | update |
 | `bot_state` | paused or running, since when | update |

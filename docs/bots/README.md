@@ -1235,8 +1235,8 @@ crates it brings in are in ADR-0040.
 3. Drafts: `mail.draft`, the proposal as the draft and a copy appended
    to Drafts that the host replaces when the proposal changes.
 4. Sending: `mail.send` over SMTP, its Message-ID derived from the
-   idempotency key, a copy to Sent, and an unknown outcome the owner
-   settles.
+   case and the draft's version, a copy to Sent, and an unknown outcome
+   the owner settles.
 5. FreeScout ([connectors.md §8.1](connectors.md#81-freescout)): the
    signed webhook, reconcile, reading a conversation, and
    `ticket.note` and `ticket.reply`, tested on replayed payloads and a

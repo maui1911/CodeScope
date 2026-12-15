@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
-use crate::proposal::{Effect, ProposalView, Standing};
+use crate::proposal::{Effect, MailView, ProposalView, Standing};
 use crate::dialogs::settings::SettingsSection;
 use crate::theme;
 
@@ -590,9 +590,13 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
         .and_then(|until| secs_until(until, now))
         .filter(|secs| *secs > 0.0)
         .map(span);
+    let what = if proposal.mail.is_some() { "message" } else { "command" };
     let standing = match (&proposal.standing, left) {
+        (Standing::Open, _) if proposal.unreadable => Some(
+            "CodeScope can't read the message this sends, so it can't approve it.".to_string(),
+        ),
         (Standing::Open, Some(left)) => Some(format!(
-            "Choosing {} approves exactly this command, for another {left}{}.",
+            "Choosing {} approves exactly this {what}, for another {left}{}.",
             proposal.option,
             if proposal.effect == Effect::Irreversible { ", with your PIN" } else { "" }
         )),
@@ -623,13 +627,16 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
                 .child(chip(word, effect_color))
                 .child(SharedString::from(heading)),
         )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .font(theme::font_mono())
-                .text_color(theme::ink(theme))
-                .child(SharedString::from(format!("$ {}", proposal.command))),
-        )
+        .when(proposal.mail.is_none() && !proposal.unreadable, |s| {
+            s.child(
+                div()
+                    .text_size(px(12.0))
+                    .font(theme::font_mono())
+                    .text_color(theme::ink(theme))
+                    .child(SharedString::from(format!("$ {}", proposal.command))),
+            )
+        })
+        .when_some(proposal.mail.as_ref(), |s, mail| s.child(mail_block(mail, theme)))
         .when_some(proposal.check.clone(), |s, check| {
             s.child(quiet_line("What its check says it would change:", theme::ink_dim(theme)))
                 .child(
@@ -646,6 +653,43 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
             s.child(quiet_line("The rest of the check is cut.", theme::ink_dim(theme)))
         })
         .children(standing.map(|text| quiet_line(text, theme::ink_dim(theme))))
+}
+
+/// The message a send proposal sends: who it goes to and from, its subject, its whole text, and
+/// the Message-ID to look for once it went.
+fn mail_block(mail: &MailView, theme: &Arc<Theme>) -> gpui::Div {
+    let header = |label: &str, value: &str| {
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .child(div().w(px(56.0)).text_color(theme::text_faint()).child(label.to_string()))
+            .child(div().text_color(theme::ink(theme)).child(SharedString::from(value.to_string())))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(header("To", &mail.to))
+        .child(header("From", &mail.from))
+        .child(header("Subject", &mail.subject))
+        .child(
+            div()
+                .p(px(8.0))
+                .rounded(px(4.0))
+                .bg(theme::canvas(theme))
+                .text_size(px(12.5))
+                .text_color(theme::ink(theme))
+                .child(SharedString::from(mail.text.clone())),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font(theme::font_mono())
+                .text_color(theme::text_faint())
+                .child(SharedString::from(format!("Message-ID <{}>", mail.message_id))),
+        )
 }
 
 fn case_card(

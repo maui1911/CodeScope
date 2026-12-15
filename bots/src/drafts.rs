@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+use async_imap::types::NameAttribute;
 use futures_util::StreamExt;
 use lettre::message::header::ContentType;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -77,7 +78,7 @@ pub fn reply_of(
         let Some(to) = to.filter(|to| !to.eq_ignore_ascii_case(address)) else {
             continue;
         };
-        if to.parse::<lettre::Address>().is_err() {
+        if !deliverable(&to) || to.parse::<lettre::Address>().is_err() {
             continue;
         }
         let in_reply_to = text("message_id");
@@ -178,7 +179,7 @@ pub fn save(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (case_id) DO UPDATE SET connector = ?2, version = ?3, message_id = ?4,
              reply = ?5, text = ?6, updated_at = ?7, mirrored_at = NULL, mirror_error = NULL,
-             run_id = ?8",
+             run_id = ?8, sent_at = NULL, sent_run = NULL, tidied_at = NULL",
         params![
             case,
             reply.connector,
@@ -191,6 +192,32 @@ pub fn save(
         ],
     )?;
     Ok(Saved { version, message_id })
+}
+
+/// The case's draft as it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    pub version: i64,
+    pub reply: Reply,
+    pub text: String,
+    /// The run that sent this version, or whose send the owner said took effect.
+    pub sent_run: Option<i64>,
+}
+
+/// `case`'s draft, if it has one.
+pub fn current(conn: &Connection, case: i64) -> Result<Option<Current>> {
+    let row: Option<(i64, String, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT version, reply, text, sent_run FROM drafts WHERE case_id = ?1",
+            [case],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((version, reply, text, sent_run)) = row else {
+        return Ok(None);
+    };
+    let reply: Reply = serde_json::from_str(&reply)?;
+    Ok(Some(Current { version, reply, text, sent_run }))
 }
 
 /// The draft run `run` saved on `case`, while it is still the case's draft.
@@ -207,6 +234,45 @@ fn saved_by(conn: &Connection, case: i64, run: i64) -> Result<Option<(Reply, Sav
     };
     let reply: Reply = serde_json::from_str(&reply)?;
     Ok(Some((reply, Saved { version, message_id })))
+}
+
+/// Records that run `run` sent `version` of `case`'s draft, or that the owner said it did.
+pub fn sent(conn: &Connection, case: i64, version: i64, run: i64, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE drafts SET sent_at = ?3, sent_run = ?4 WHERE case_id = ?1 AND version = ?2",
+        params![case, version, now, run],
+    )?;
+    Ok(())
+}
+
+/// Records that the copies of `case`'s sent draft, `version`, are out of the mailbox's Drafts.
+pub fn tidied(conn: &Connection, case: i64, version: i64, now: Millis) -> Result<()> {
+    conn.execute(
+        "UPDATE drafts SET tidied_at = ?3 WHERE case_id = ?1 AND version = ?2",
+        params![case, version, now],
+    )?;
+    Ok(())
+}
+
+/// Whether the host sends to `address`: a dot-atom local part and a host name of at least two
+/// labels, so no quoted local part, no address literal and nothing that reads as two addresses.
+pub fn deliverable(address: &str) -> bool {
+    let Some((local, host)) = address.split_once('@') else {
+        return false;
+    };
+    let atext = |c: char| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    let label = |label: &str| {
+        !label.is_empty()
+            && label.chars().count() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    };
+    address.chars().count() <= 254
+        && local.chars().count() <= 64
+        && local.split('.').all(|atom| !atom.is_empty() && atom.chars().all(atext))
+        && host.split('.').count() >= 2
+        && host.split('.').all(label)
 }
 
 /// Records how the copy of `version` of `case`'s draft fared, unless a newer version replaced
@@ -239,6 +305,9 @@ impl Runner for MailHands {
         Box::pin(async move {
             match started.body["action"].as_str() {
                 Some(crate::actions::MAIL_DRAFT) => draft(&state, &secrets, &started).await,
+                Some(crate::actions::MAIL_SEND) => {
+                    crate::sending::send(&state, &secrets, &started).await
+                }
                 other => Ran {
                     error: Some(format!("the mail runner has no action {other:?}")),
                     ..Ran::default()
@@ -327,18 +396,60 @@ pub async fn mirror(
     bytes: &[u8],
 ) -> Result<String> {
     let mut session = imap::login(secrets, mailbox).await?;
-    let folder = drafts_folder(&mut session).await?;
+    let folder = special_folder(&mut session, NameAttribute::Drafts, "\\Drafts").await?;
     within(session.append(&folder, Some("(\\Draft \\Seen)"), None, bytes))
         .await?
         .with_context(|| format!("appending to {folder:?}"))?;
-    within(session.select(&folder)).await??;
+    let domain = message_id(bytes).and_then(|id| id.rsplit_once('@').map(|(_, d)| d.to_string()));
+    if let Some(domain) = domain {
+        take_out(&mut session, &folder, case, &domain, Some(version)).await?;
+    }
+    let _ = within(session.logout()).await;
+    Ok(folder)
+}
+
+/// Puts `bytes`, a message the host sent, in the mailbox's Sent folder, flagged `\Seen`; returns
+/// the folder's name.
+pub async fn file_in_sent(secrets: &Path, mailbox: &Mailbox, bytes: &[u8]) -> Result<String> {
+    let mut session = imap::login(secrets, mailbox).await?;
+    let sent = special_folder(&mut session, NameAttribute::Sent, "\\Sent").await?;
+    within(session.append(&sent, Some("(\\Seen)"), None, bytes))
+        .await?
+        .with_context(|| format!("appending to {sent:?}"))?;
+    let _ = within(session.logout()).await;
+    Ok(sent)
+}
+
+/// Takes every copy of `case`'s draft, made with Message-IDs at `domain`, out of the mailbox's
+/// Drafts, where a mail client would offer to send it again; returns the folder's name.
+pub async fn clear_drafts(
+    secrets: &Path,
+    mailbox: &Mailbox,
+    case: i64,
+    domain: &str,
+) -> Result<String> {
+    let mut session = imap::login(secrets, mailbox).await?;
+    let drafts = special_folder(&mut session, NameAttribute::Drafts, "\\Drafts").await?;
+    take_out(&mut session, &drafts, case, domain, None).await?;
+    let _ = within(session.logout()).await;
+    Ok(drafts)
+}
+
+/// Takes the copies of `case`'s draft out of `folder`, every version but `keep`.
+async fn take_out(
+    session: &mut imap::Session,
+    folder: &str,
+    case: i64,
+    domain: &str,
+    keep: Option<i64>,
+) -> Result<()> {
+    within(session.select(folder)).await??;
     // HEADER matches a part of the field, so a match is only a candidate: each one's whole
-    // Message-ID must be one this host made for an earlier version of this case's draft.
+    // Message-ID must be one this host made for this case's draft.
     let search = format!("HEADER Message-ID \"cs-draft-c{case}-v\"");
     let candidates = within(session.uid_search(search)).await??;
-    let domain = message_id(bytes).and_then(|id| id.rsplit_once('@').map(|(_, d)| d.to_string()));
     let mut stale = Vec::new();
-    if let (Some(domain), false) = (domain, candidates.is_empty()) {
+    if !candidates.is_empty() {
         let set: Vec<String> = candidates.iter().map(u32::to_string).collect();
         let query = "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
         let headers = within(async {
@@ -354,8 +465,8 @@ pub async fn mirror(
         })
         .await??;
         for (uid, header) in headers {
-            if let Some(earlier) = message_id(&header).and_then(|id| version_of(&id, case, &domain))
-                && earlier != version
+            if let Some(found) = message_id(&header).and_then(|id| version_of(&id, case, domain))
+                && Some(found) != keep
             {
                 stale.push(uid.to_string());
             }
@@ -379,8 +490,7 @@ pub async fn mirror(
             .await??;
         }
     }
-    let _ = within(session.logout()).await;
-    Ok(folder)
+    Ok(())
 }
 
 /// The Message-ID of the message or header block `bytes`.
@@ -410,17 +520,18 @@ where
     Ok(())
 }
 
-/// The folder the server marks `\Drafts` (RFC 6154).
-async fn drafts_folder(session: &mut imap::Session) -> Result<String> {
+/// The folder the server marks with `attribute` (RFC 6154), which reads `shown`.
+async fn special_folder(
+    session: &mut imap::Session,
+    attribute: NameAttribute<'static>,
+    shown: &str,
+) -> Result<String> {
     let names: Vec<String> = within(async {
         let mut names = Vec::new();
         let mut listed = session.list(Some(""), Some("*")).await?;
         while let Some(name) = listed.next().await {
             let name = name?;
-            let drafts = name
-                .attributes()
-                .contains(&async_imap::types::NameAttribute::Drafts);
-            if drafts {
+            if name.attributes().contains(&attribute) {
                 names.push(name.name().to_string());
             }
         }
@@ -430,37 +541,36 @@ async fn drafts_folder(session: &mut imap::Session) -> Result<String> {
     names
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("the mailbox has no folder marked \\Drafts"))
+        .ok_or_else(|| anyhow!("the mailbox has no folder marked {shown}"))
 }
 
 /// What a case's draft is now, for a view: its reply, text, version and how its copy fared.
 pub fn of(conn: &Connection, case: i64) -> Result<Option<Value>> {
     let row = conn
         .query_row(
-            "SELECT version, reply, text, updated_at, mirrored_at, mirror_error FROM drafts
-             WHERE case_id = ?1",
+            "SELECT version, reply, text, updated_at, mirrored_at, mirror_error, sent_at, sent_run
+             FROM drafts WHERE case_id = ?1",
             [case],
             |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    (row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                    (row.get::<_, i64>(3)?, row.get::<_, Option<i64>>(4)?),
                     row.get::<_, Option<String>>(5)?,
+                    (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<i64>>(7)?),
                 ))
             },
         )
         .optional()?;
-    Ok(row.map(|(version, reply, text, updated, mirrored, error)| {
+    Ok(row.map(|((version, reply, text), (updated, mirrored), error, (sent, by))| {
         let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
         json!({ "version": version, "reply": reply, "text": text, "updated_at": updated,
-                "mirrored_at": mirrored, "mirror_error": error })
+                "mirrored_at": mirrored, "mirror_error": error, "sent_at": sent,
+                "sent_by": by.map(crate::runs::run_ref) })
     }))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use tempfile::TempDir;
@@ -503,10 +613,10 @@ mod tests {
     }
 
     /// Case 1, with each of `mails` as a `mail.received` event on it, oldest first.
-    fn case_with(conn: &Connection, mails: &[(&str, Value)]) {
+    pub(crate) fn case_with(conn: &Connection, mails: &[(&str, Value)]) {
         conn.execute(
             "INSERT INTO cases (id, bot, kind, title, status, priority, opened_at, updated_at)
-             VALUES (1, 'sentinel', 'event', 'a mail', 'open', 'normal', 0, 0)",
+             VALUES (1, 'sentinel', 'support', 'a mail', 'open', 'normal', 0, 0)",
             [],
         )
         .unwrap();

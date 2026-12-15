@@ -21,6 +21,8 @@ const VALUE_MAX: usize = 256;
 pub const TEXT_MAX: usize = 32 * 1024;
 /// The mail connector's own action: a reply saved as the case's draft.
 pub const MAIL_DRAFT: &str = "mail.draft";
+/// The mail connector's own action: the case's draft sent, once the owner approved its message.
+pub const MAIL_SEND: &str = "mail.send";
 const VERIFY_READINGS_MAX: u32 = 20;
 
 /// How far an action reaches, from least to most.
@@ -170,6 +172,8 @@ pub enum Runner {
 pub enum MailOp {
     /// Saves a reply to the thread as the case's draft, with a copy in the Drafts folder.
     Draft,
+    /// Sends the case's draft over SMTP, with a copy in the Sent folder.
+    Send,
 }
 
 impl Runner {
@@ -506,13 +510,13 @@ pub fn load(
     Ok(actions)
 }
 
-/// The actions the host's own connectors bring: `mail.draft` when `connectors.json` has a
-/// mailbox.
+/// The actions the host's own connectors bring: `mail.draft` and `mail.send` when
+/// `connectors.json` has a mailbox.
 pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
     if !connectors.values().any(|c| matches!(c, Connector::Mail(_))) {
         return Vec::new();
     }
-    vec![Action {
+    let draft = Action {
         id: MAIL_DRAFT.to_string(),
         description: "Saves text as the reply to the case's mail thread: the case's draft, \
                       replacing the one before, with a copy in the mailbox's Drafts folder. \
@@ -527,7 +531,24 @@ pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
         verify: None,
         idempotent: true,
         auto_when_tainted: true,
-    }]
+    };
+    let send = Action {
+        id: MAIL_SEND.to_string(),
+        description: "Sends the case's draft, the reply its last mail.draft saved, to the address \
+                      it shows, once the owner approved the whole message. A copy goes to the \
+                      mailbox's Sent folder."
+            .to_string(),
+        runner: Runner::Mail { op: MailOp::Send },
+        input: BTreeMap::new(),
+        hosts: Vec::new(),
+        effect: Effect::Outward,
+        default: Policy::Ask,
+        rules: Vec::new(),
+        verify: None,
+        idempotent: false,
+        auto_when_tainted: false,
+    };
+    vec![draft, send]
 }
 
 fn is_action_id(id: &str) -> bool {

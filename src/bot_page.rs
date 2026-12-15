@@ -487,11 +487,18 @@ fn run_line(data: &Value) -> Line {
     let run = text(data, "run");
     let action = clip(text(data, "action"), LABEL_MAX);
     let checks = data.get("check").and_then(Value::as_bool) == Some(true);
-    let place = match (text(data, "repo"), text(data, "host")) {
-        ("", "") => String::new(),
-        ("", host) => format!(" on {}", clip(host, LABEL_MAX)),
-        (repo, _) => format!(" from {}", clip(repo, LABEL_MAX)),
+    let place = match (text(data, "repo"), text(data, "host"), text(data, "to")) {
+        ("", "", "") => String::new(),
+        ("", "", to) => format!(" to {}", clip(to, LABEL_MAX)),
+        ("", host, _) => format!(" on {}", clip(host, LABEL_MAX)),
+        (repo, ..) => format!(" from {}", clip(repo, LABEL_MAX)),
     };
+    let error = text(data, "error");
+    let said = (!error.is_empty()).then(|| {
+        let mut chars = error.chars();
+        let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        clip(&format!("{first}{}", chars.as_str()), NOTE_MAX)
+    });
     let what = if checks {
         format!("{run} checks {action}{place}")
     } else {
@@ -507,27 +514,29 @@ fn run_line(data: &Value) -> Line {
         }
         "running" => return note(format!("{what}: running"), Tone::Quiet),
         "done" => ("DONE", Tone::Good, None),
-        "failed" => {
-            let error = text(data, "error");
-            ("FAILED", Tone::Bad, (!error.is_empty()).then(|| clip(error, NOTE_MAX)))
-        }
+        "failed" => ("FAILED", Tone::Bad, said),
         "stale" => (
             "STALE",
             Tone::Quiet,
-            Some(
-                "The bots repo or the repository moved on since it was approved, so it did not \
-                 run."
-                    .to_string(),
-            ),
+            Some(said.map_or_else(
+                || {
+                    "The bots repo or the repository moved on since it was approved, so it did \
+                     not run."
+                        .to_string()
+                },
+                |said| format!("{said}. It did not run."),
+            )),
         ),
         "unknown" => (
             "UNKNOWN",
             Tone::Bad,
-            Some(
-                "The host stopped while it ran, or it ran out of time: whether it changed \
-                 anything is unknown. Look before it runs again; the host asks you."
-                    .to_string(),
-            ),
+            Some(format!(
+                "{}: whether it changed anything is unknown. Look before it runs again; the host \
+                 asks you.",
+                said.unwrap_or_else(|| {
+                    "The host stopped while it ran, or it ran out of time".to_string()
+                })
+            )),
         ),
         other => return note(format!("{what}: {other}"), Tone::Quiet),
     };
@@ -1281,6 +1290,40 @@ mod tests {
         assert_eq!(title, "r_5 checks ansible.site from infra");
         assert_eq!((*chip, *tone), ("UNKNOWN", Tone::Bad));
         assert!(why.as_deref().unwrap().contains("unknown"), "{why:?}");
+    }
+
+    #[test]
+    fn a_send_reads_as_whom_it_goes_to_and_why_it_did_not_or_may_not_have_gone() {
+        let send = |status: &str, error: Option<&str>| {
+            let mut data = json!({ "run": "r_7", "action": "mail.send", "argv": [],
+                "to": "ann@customer.example", "message_id": "cs-reply-c1-v1@example.com",
+                "status": status, "output": "" });
+            if let Some(error) = error {
+                data["error"] = json!(error);
+            }
+            entry(1, "action", data)
+        };
+        let read = self::read(&[
+            send("stale", Some("draft 1 was replaced by draft 2 after it was proposed; nothing \
+                                was sent")),
+            send("unknown", Some("127.0.0.1:465: network error, after the message went out")),
+            send("stale", None),
+        ]);
+        let Line::Run { title, command, chip, why, .. } = &read[0] else { panic!("{:?}", read[0]) };
+        assert_eq!(title, "r_7 · mail.send to ann@customer.example");
+        assert_eq!(command, "", "a send has no command");
+        assert_eq!(*chip, "STALE");
+        assert_eq!(
+            why.as_deref(),
+            Some("Draft 1 was replaced by draft 2 after it was proposed; nothing was sent. It did \
+                  not run.")
+        );
+        let Line::Run { why, .. } = &read[1] else { panic!() };
+        let why = why.as_deref().unwrap();
+        assert!(why.starts_with("127.0.0.1:465: network error, after the message went out: \
+                                 whether it changed anything is unknown"), "{why}");
+        let Line::Run { why, .. } = &read[2] else { panic!() };
+        assert!(why.as_deref().unwrap().contains("moved on"), "no error, the general reason");
     }
 
     #[test]

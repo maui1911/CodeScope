@@ -892,12 +892,17 @@ async fn revise(
             if decision.policy == crate::actions::Policy::Never {
                 return Ok(Revising::Refused(format!("{}, so it never runs", decision.why)));
             }
+            let mail = match crate::tools::mail_of(tx, &repo, action, case.id, now)? {
+                Ok(mail) => mail,
+                Err(why) => return Ok(Revising::Refused(why)),
+            };
             let proposed = crate::tools::Proposed {
                 option,
                 action,
                 resolved,
                 bots_commit: repo.commit.as_deref(),
                 source: crate::tools::source_of(&repo, action).map(|(n, s, _)| (n, s)),
+                mail,
             };
             let put = crate::tools::put_proposal(tx, id, case.id, &case.bot, None, &proposed, now)?;
             proposals::revise(tx, old, put.proposal, &via, now)?;
