@@ -487,6 +487,48 @@ async fn the_stream_names_what_changed_and_ends_when_the_phone_is_signed_out() {
     host.state.stop();
 }
 
+#[tokio::test]
+async fn a_link_is_made_only_while_the_page_is_served() {
+    let mut host = Host::new();
+    let repo = (*host.state.repo()).clone();
+    let db = Db::open(&host._dir.path().join("host.db")).unwrap();
+    host.state = AppState::new(db, repo, Arc::new(|| 10 * DAY));
+    let phones = Phones::new(host.state.clone(), PhoneUrl::parse(URL).unwrap());
+    let (desk, pin) = host.desk().await;
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let taken = tokio::spawn(listen(busy.local_addr().unwrap(), phones.clone()));
+    let off = |entries: Vec<LogEntry>| entries.iter().any(|e| e.kind == "phone.off");
+    for _ in 0..200 {
+        let log = host.state.db.read(|conn| store::log_after(conn, 0, 100)).await.unwrap();
+        if off(log) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let body = json!({ "pin": pin });
+    let (status, no) = host.api("POST", "/v1/phones/code", Some(&desk), body.clone()).await;
+    assert_eq!((status, code_of(&no)), (StatusCode::CONFLICT, "no_phone_page"));
+    let (_, about) = host.api("GET", "/v1/host", Some(&desk), Value::Null).await;
+    assert!(!about["features"].as_array().unwrap().contains(&json!("phones")), "{about}");
+    assert_eq!(host.state.db.read(served).await.unwrap(), None);
+
+    tokio::spawn(listen("127.0.0.1:0".parse().unwrap(), phones));
+    let mut made = Value::Null;
+    for _ in 0..200 {
+        let (status, body) = host.api("POST", "/v1/phones/code", Some(&desk), body.clone()).await;
+        if status == StatusCode::OK {
+            made = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(made["link"].as_str().is_some_and(|link| link.starts_with(URL)), "{made}");
+    let at = host.state.db.read(served).await.unwrap().unwrap();
+    assert_eq!(at.origin(), URL);
+    host.state.stop();
+    tokio::time::timeout(Duration::from_secs(5), taken).await.unwrap().unwrap();
+}
+
 #[test]
 fn a_checked_proposal_touches_the_ask_it_is_on_and_odd_names_touch_nothing() {
     let store = store::Store::in_memory().unwrap();

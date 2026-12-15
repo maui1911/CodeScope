@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use codescope_bots_proto::api::PairRequest;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -43,7 +43,7 @@ pub const MAX_BODY: usize = 64 * 1024;
 const STREAMS: usize = 32;
 const BATCH: usize = 500;
 const PING: Duration = Duration::from_secs(30);
-/// A browser answers every ping, so one this quiet is gone.
+/// A browser answers every ping, so one that sent nothing for this long is gone.
 const SILENT: Duration = Duration::from_secs(75);
 
 const LIMITS: Limits = Limits {
@@ -146,6 +146,28 @@ pub fn address(host: &HostConfig) -> Result<Option<(SocketAddr, PhoneUrl)>> {
     Ok(Some((address, PhoneUrl::parse(&phone.url)?)))
 }
 
+/// Writes down where the running host serves the phone page, for `ctl`, which has no other way
+/// to know: the bots repo can name another address by now, which takes a restart.
+pub fn keep_served(conn: &Connection, url: Option<&PhoneUrl>) -> Result<()> {
+    match url {
+        Some(url) => conn.execute(
+            "INSERT INTO host_meta (key, value) VALUES ('phone_url', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = ?1",
+            [url.origin()],
+        )?,
+        None => conn.execute("DELETE FROM host_meta WHERE key = 'phone_url'", [])?,
+    };
+    Ok(())
+}
+
+/// Where the host serves the phone page, as [`keep_served`] wrote it.
+pub fn served(conn: &Connection) -> Result<Option<PhoneUrl>> {
+    let url: Option<String> = conn
+        .query_row("SELECT value FROM host_meta WHERE key = 'phone_url'", [], |row| row.get(0))
+        .optional()?;
+    url.map(|url| PhoneUrl::parse(&url)).transpose()
+}
+
 /// What the address needs: the host's state and the one name it answers to.
 #[derive(Clone)]
 pub struct Phones {
@@ -240,6 +262,12 @@ pub async fn listen(address: SocketAddr, phones: Phones) {
     let Some(bound) = listener::bind(address, &state, off).await else {
         return;
     };
+    // Only now is a link to it worth making.
+    let served = phones.url.clone();
+    if let Err(error) = state.db.write(move |tx| keep_served(tx, Some(&served))).await {
+        eprintln!("codescope-bots: keeping where the phone page is: {error:#}");
+    }
+    state.set_phone((*phones.url).clone());
     let url = phones.url.origin().to_string();
     eprintln!("codescope-bots: the phone page is served on http://{address}, as {url}");
     listener::note(&state, "phone.on", json!({ "address": address, "url": url })).await;
@@ -449,12 +477,14 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
     let (mut cursor, revoked) = state
         .db
         .read(move |conn| {
+            // The cursor first: a sign-out after it is in the log the loop reads.
+            let last = store::last_seq(conn)?;
             let revoked = store::optional_i64(
                 conn,
                 "SELECT 1 FROM devices WHERE id = ?1 AND revoked_at IS NOT NULL",
                 [&id],
             )?;
-            Ok((store::last_seq(conn)?, revoked.is_some()))
+            Ok((last, revoked.is_some()))
         })
         .await?;
     if revoked {

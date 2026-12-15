@@ -76,6 +76,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             if let Some((head, why)) = &noted {
                 sync::refuse(tx, head, &commit, why, now)?;
             }
+            phone::keep_served(tx, None)?;
             crate::runs::recover(tx, now)?;
             wakes::recover(tx, now)
         })
@@ -116,7 +117,6 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             log(&state, "phone.off", data).await;
         }
         (Some((address, url)), None) => {
-            state.set_phone(url.clone());
             tokio::spawn(phone::listen(address, Phones::new(state.clone(), url)));
         }
         (None, _) => {}

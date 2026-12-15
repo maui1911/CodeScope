@@ -7,13 +7,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::connectors::is_secret_name;
-use crate::config::HostConfig;
 use crate::devices::{self, CODE_LIFETIME, Kind};
-use crate::git::Git;
 use crate::paths::HostPaths;
 use crate::phone;
 use crate::store::Store;
-use crate::sync;
 use crate::time::{self, MINUTE, rfc3339};
 
 fn open(paths: &HostPaths) -> Result<Store> {
@@ -85,16 +82,11 @@ pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
 
 fn pair_phone(paths: &HostPaths, device: Option<&str>) -> Result<String> {
     let mut store = open(paths)?;
-    let git = Git::new(paths.repo_dir());
-    // What the host serves, which is not `HEAD` while it refuses that.
-    let commit = match sync::accepted(store.conn())? {
-        Some(commit) => commit,
-        None => git.head()?,
-    };
-    let text = git.read(&commit, "host.json")?.context("the bots repo has no host.json")?;
-    let host: HostConfig = serde_json::from_str(&text).context("reading host.json")?;
-    let Some((_, url)) = phone::address(&host)? else {
-        bail!("host.json has no phone, so this host serves no phone page; see docs/bots/phone.md");
+    let Some(url) = phone::served(store.conn())? else {
+        bail!(
+            "this host serves no phone page: give host.json its phone and restart the host; its \
+             log says why when the page cannot be served"
+        );
     };
     let tx = store.begin()?;
     let code = devices::create_phone_code(&tx, device, time::now())?;
@@ -310,16 +302,10 @@ mod tests {
     fn pair_prints_a_phones_link_when_the_host_serves_the_page() {
         let dir = tempfile::tempdir().unwrap();
         let paths = HostPaths::resolve(None, &Roots::under(dir.path()));
-        let repo = paths.repo_dir();
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("host.json"), r#"{ "name": "ops" }"#).unwrap();
-        crate::git::tests::commit_all(&repo);
         let off = pair(&paths, &["--phone"]).unwrap_err().to_string();
-        assert!(off.contains("host.json has no phone"), "{off}");
-        let on = r#"{ "name": "ops", "phone": { "listen": "127.0.0.1:7343",
-                      "url": "https://bots.example.com" } }"#;
-        std::fs::write(repo.join("host.json"), on).unwrap();
-        crate::git::tests::commit_all(&repo);
+        assert!(off.contains("serves no phone page"), "{off}");
+        let url = phone::PhoneUrl::parse("https://bots.example.com").unwrap();
+        phone::keep_served(open(&paths).unwrap().conn(), Some(&url)).unwrap();
         for both in [&["--phone", "--pin"][..], &["--phone", "--scopes", "read"]] {
             let error = pair(&paths, both).unwrap_err().to_string();
             assert!(error.contains("--phone takes --device only"), "{error}");
@@ -337,7 +323,9 @@ mod tests {
         let now = time::now();
         assert!(devices::redeem(store.conn(), &request, "ops", now).unwrap().is_none());
         assert!(devices::redeem_phone(store.conn(), &request, "ops", now).unwrap().is_some());
+        phone::keep_served(store.conn(), None).unwrap();
         drop(store);
+        assert!(pair(&paths, &["--phone"]).is_err());
         assert!(list(&paths).unwrap().contains("My phone (phone)"));
     }
 
