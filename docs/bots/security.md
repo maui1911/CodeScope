@@ -471,7 +471,7 @@ key, with `restrict` (no forwarding, no pty, no agent) and a forced
 command:
 
 ```
-restrict,command="/usr/local/bin/bot-read" ssh-ed25519 AAAA… bot-reader
+restrict,command="sudo -n /usr/local/bin/bot-read" ssh-ed25519 AAAA… bot-reader
 ```
 
 `bot-read` splits `SSH_ORIGINAL_COMMAND` with the same rules as the hook
@@ -479,7 +479,11 @@ and runs it, with `execve` and no shell, only if it matches the remote
 half of a template in its own copy of `reads.json` (`docker ps`, `docker
 logs --tail`, `docker stats --no-stream`, `systemctl status`,
 `journalctl -u … -n …`, `journalctl -k -n … --grep …`, `df`, `free`, `ss
--tlnp`, certificate and package queries). A `bot-actor` account does the
+-tlnp`, certificate and package queries). A server's copy may allow less than the
+repo's, such as the logs of the containers it names and no others. The
+account is in no group: reading docker and the journal takes root, so
+`sudoers` lets it run `bot-read` as root, without an argument, and
+nothing else. A `bot-actor` account does the
 same for `ssh-exec` actions: it takes an action's ID and its JSON input
 on stdin and builds the argv from its own copy of the action's template.
 Both are set up by a configuration-management role alongside the rest of

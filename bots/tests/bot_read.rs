@@ -86,6 +86,21 @@ fn a_command_runs_only_when_it_fits_a_remote_half_word_for_word() {
 }
 
 #[test]
+fn a_server_may_name_the_containers_whose_logs_it_gives() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let reads = dir.path().join("reads.json");
+    let own = r#"[{ "id": "logs-web", "argv": ["ssh", "{host}", "echo", "logs", "{lines}", "web"] }]"#;
+    std::fs::write(&reads, own).unwrap();
+    assert_eq!(run(&reads, Some("echo logs 5 web")).1, "logs 5 web\n");
+    for other in ["echo logs 5 db", "echo logs 5 web-1", "echo logs 5"] {
+        assert_eq!(run(&reads, Some(other)).0, 126, "{other}");
+    }
+}
+
+#[test]
 fn the_example_repos_ssh_reads_fit_bot_read() {
     let Some(python) = python() else {
         return;

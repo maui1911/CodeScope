@@ -159,22 +159,26 @@ Copy three files into a folder on the server, and run the commands below from it
 
 ```sh
 sudo useradd --system --create-home --shell /bin/sh bot-reader
-sudo usermod -aG docker,systemd-journal bot-reader
 sudo install -m 0755 bot-read /usr/local/bin/bot-read
 sudo install -d /etc/bot-read && sudo install -m 0644 reads.json /etc/bot-read/reads.json
 sudo install -d -m 0700 -o bot-reader -g bot-reader ~bot-reader/.ssh
-echo 'restrict,command="/usr/local/bin/bot-read" '"$(cat bot-reader-key.pub)" |
+echo 'restrict,command="sudo -n /usr/local/bin/bot-read" '"$(cat bot-reader-key.pub)" |
   sudo tee ~bot-reader/.ssh/authorized_keys
 sudo chown bot-reader: ~bot-reader/.ssh/authorized_keys
+sudo tee /etc/sudoers.d/bot-reader <<'END'
+Defaults:bot-reader env_keep += "SSH_ORIGINAL_COMMAND"
+bot-reader ALL=(root) NOPASSWD: /usr/local/bin/bot-read ""
+END
+sudo chmod 0440 /etc/sudoers.d/bot-reader && sudo visudo -c
 ```
 
-`bot-read` needs Python 3. Its `reads.json` is a copy of the bots repo's; a server's copy
-may hold fewer templates than the repo's, never more.
+`bot-read` needs Python 3. Put `from="<the host's address>",` in front of `restrict` to take the
+key from the host's machine only.
 
-The `docker` group lets `docker ps` and `docker logs` run, and it is as strong as root:
-anyone who runs `docker` freely owns the server. What keeps `bot-reader` to reads is
-`bot-read` as the forced command, with `restrict` (no shell, no forwarding, no pty). Don't
-give the account a password or another key.
+`docker` and the journal take root or a group as strong as root, so the account gets neither:
+it may run `bot-read` as root, without an argument, and nothing else. `restrict` keeps the key
+from a shell, forwarding and a terminal. Don't give the account a password, another key or the
+`docker` group.
 
 Check it from the host, with the key and the host keys the wakes use:
 
@@ -186,6 +190,21 @@ read_as bot-reader@web-1 id
 
 The first lists the containers, stopped ones too; the second says `bot-read: refused: 'id' fits no read
 command`.
+
+### What a bot may read here
+
+A server's `reads.json` is a copy of the bots repo's, and may allow less than the repo's, never
+more. Take out the lines a server should not answer. Logs are where secrets and customers' data
+turn up, so name the containers whose logs a bot may read, in place of the line with
+`{container}`:
+
+```json
+{ "id": "logs-web", "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}", "web"] },
+{ "id": "logs-api", "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}", "api"] },
+```
+
+The same goes for `{unit}` in `journal`. The repo's own `reads.json` keeps its slots; a read the
+server does not allow comes back to the bot as refused.
 
 ## 6. Point Uptime Kuma at the host
 
@@ -233,9 +252,10 @@ echo 'restrict,command="/usr/local/bin/bot-actor" '"$(cat bot-actor-key.pub)" |
 sudo chown bot-actor: ~bot-actor/.ssh/authorized_keys
 ```
 
-Give the account what its actions need and no more: `docker` for `docker restart`, a
-`sudoers` line for one `systemctl restart` unit. A server's `actions.json` may hold fewer
-actions than the repo's, never more.
+When an action needs root, as `docker restart` and `systemctl restart` do, let the account run
+`bot-actor` as root and nothing else: the two `sudoers` lines of step 5 with `bot-actor` in both
+names, and `command="sudo -n /usr/local/bin/bot-actor"`. Don't give it the `docker` group. A
+server's `actions.json` may hold fewer actions than the repo's, never more.
 
 Then declare the action in the bots repo's `actions.json` ([README
 §5.4](README.md#54-actions-the-hosts-hands)) and list it in the bot's `bot.json`. With

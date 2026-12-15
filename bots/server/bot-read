@@ -10,7 +10,10 @@ independent locks on the same door.
 
 In ~bot-reader/.ssh/authorized_keys:
 
-    restrict,command="/usr/local/bin/bot-read" ssh-ed25519 AAAA... bot-reader
+    restrict,command="sudo -n /usr/local/bin/bot-read" ssh-ed25519 AAAA... bot-reader
+
+Reading docker and the journal takes root, so sudoers lets the account run this file as root,
+without an argument, and nothing else: docs/bots/install-a-host.md, step 5.
 
 The templates are read from /etc/bot-read/reads.json, or from the path given
 as the one argument (the forced command's, never the client's).
