@@ -174,6 +174,17 @@ fn put(
     Ok(id)
 }
 
+fn conversation_of(ticket: &Value) -> String {
+    match ticket["number"].as_u64() {
+        Some(number) => format!("#{number}"),
+        None => format!(
+            "{} {}",
+            ticket["connector"].as_str().unwrap_or_default(),
+            ticket["conversation"]
+        ),
+    }
+}
+
 fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
     let mut entry = json!({ "run": run_ref(id), "action": body["action"], "argv": body["argv"],
                             "status": status });
@@ -186,6 +197,12 @@ fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
     if let Some(mail) = body.get("mail") {
         entry["to"] = mail["to"].clone();
         entry["message_id"] = mail["message_id"].clone();
+    }
+    if let Some(ticket) = body.get("ticket") {
+        entry["conversation"] = json!(conversation_of(ticket));
+        if let Some(to) = ticket["to"].as_str() {
+            entry["to"] = json!(to);
+        }
     }
     if kind == "check" {
         entry["check"] = json!(true);
@@ -432,8 +449,27 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         .map(|words| words.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let place = body["host"].as_str().map(|h| format!(" on {h}")).unwrap_or_default();
-    let question = match body.get("mail") {
-        Some(mail) => {
+    let question = match (body.get("mail"), body.get("ticket")) {
+        (None, Some(ticket)) => {
+            let why: Option<String> =
+                conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let why = clip(why.as_deref().unwrap_or("it did not finish"), 300);
+            let (what, asked) = match ticket["kind"].as_str() {
+                Some("note") => ("the note".to_string(), "Was it posted?"),
+                _ => {
+                    let to = ticket["to"].as_str().unwrap_or("the customer");
+                    (format!("the reply to {to}"), "Did it go out?")
+                }
+            };
+            format!(
+                "Whether FreeScout took {}, {what} on conversation {}, is unknown: {why}. Look \
+                 for it on that conversation in FreeScout. The host does not post it again by \
+                 itself. {asked}",
+                run_ref(id),
+                conversation_of(ticket),
+            )
+        }
+        (Some(mail), _) => {
             let why: Option<String> =
                 conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
             format!(
@@ -447,7 +483,7 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
                 mail["message_id"].as_str().unwrap_or_default()
             )
         }
-        None => format!(
+        (None, None) => format!(
             "The host stopped while it ran {}{place}: {}. Whether it took effect is unknown, and \
              the host does not run it again by itself. Did it?",
             run_ref(id),

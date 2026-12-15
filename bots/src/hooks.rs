@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Body;
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -24,14 +24,17 @@ use crate::api::{AppState, Failure, Segment};
 use crate::config::{HostConfig, Repo};
 use crate::connectors::{Auth, Connector, Part};
 use crate::router::{self, Routed};
-use crate::{kuma, store};
+use crate::reads::clip;
+use crate::{freescout, kuma, store};
 use crate::time::{DAY, Millis};
 use crate::webhook::{self, Draft, Once};
 
-/// The largest body a hook takes, in bytes.
+/// The largest body a hook takes, in bytes; a FreeScout's takes as much as its API answers with.
 pub const MAX_BODY: usize = 1024 * 1024;
 
 const RETRY: Duration = Duration::from_secs(60);
+
+const EVENT_SHOWN: usize = 100;
 
 /// What the hooks need: the host's state and its secret store.
 #[derive(Clone)]
@@ -46,7 +49,6 @@ pub struct Hooks {
 pub fn router(hooks: Hooks) -> Router {
     Router::new()
         .route("/hooks/{name}", post(receive))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(hooks)
 }
 
@@ -168,12 +170,23 @@ async fn receive(
     State(hooks): State<Hooks>,
     Segment(name): Segment,
     headers: HeaderMap,
-    body: Bytes,
+    sent: Body,
 ) -> Result<Response, Failure> {
     let repo = hooks.state.repo();
     // A mailbox has no hook: it is read, and a post in its name is no mail.
     let Some(connector) = repo.connectors.get(&name).filter(|c| c.has_hook()) else {
         return Err(Failure::not_found("hook of that name"));
+    };
+    let most = match connector {
+        Connector::FreeScout(_) => freescout::ANSWER_MAX,
+        _ => MAX_BODY,
+    };
+    let Ok(body) = axum::body::to_bytes(sent, most).await else {
+        return Err(Failure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "The body is larger than this hook takes.",
+        ));
     };
     let keys = match keys(&hooks.secrets, connector.auth()) {
         Ok(keys) => keys,
@@ -205,6 +218,28 @@ async fn receive(
             kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
         }
         Connector::Mail(_) => return Err(Failure::not_found("hook of that name")),
+        Connector::FreeScout(service) => {
+            let event = headers.get(freescout::EVENT_HEADER).and_then(|v| v.to_str().ok());
+            match freescout::read(&name, service.user, event, &body, now) {
+                Ok(freescout::Heard::Event(draft)) => {
+                    let routed = hooks
+                        .state
+                        .db
+                        .write(move |tx| freescout::store(tx, &repo, *draft, now))
+                        .await?;
+                    let stored = !matches!(routed, Routed::Duplicate);
+                    return Ok(axum::Json(json!({ "stored": stored })).into_response());
+                }
+                Ok(freescout::Heard::Ignored(why)) => {
+                    let event = event.map(|event| clip(event, EVENT_SHOWN));
+                    let data = json!({ "connector": name, "event": event, "why": why });
+                    note(&hooks.state, "hook.ignored", data).await;
+                    let ignored = json!({ "stored": false, "followed": false });
+                    return Ok((StatusCode::ACCEPTED, axum::Json(ignored)).into_response());
+                }
+                Err(why) => Err(why),
+            }
+        }
     };
     let draft = draft.map_err(|why| {
         Failure::new(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", why)
@@ -240,6 +275,7 @@ pub fn store(conn: &Connection, repo: &Repo, draft: Draft, now: Millis) -> Resul
 struct Keys {
     token: Option<String>,
     signature: Option<(String, String)>,
+    freescout: Option<String>,
 }
 
 impl Keys {
@@ -258,19 +294,31 @@ impl Keys {
                 .and_then(|value| unhex(value.trim().trim_start_matches("sha256=")))
                 .is_some_and(|sent| signs(key, body, &sent))
         });
-        token && signed
+        let freescout = self.freescout.as_ref().is_none_or(|key| {
+            headers
+                .get(freescout::SIGNATURE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|sent| freescout::signs(key, body, sent))
+        });
+        token && signed && freescout
     }
 }
 
 /// At once and then every five minutes, until `stopping`: checks each connector's secrets and
-/// reconciles each Kuma.
+/// reconciles each Kuma and FreeScout.
 pub async fn watch(hooks: Hooks, mut stopping: tokio::sync::watch::Receiver<bool>) {
     loop {
         check(&hooks).await;
         let repo = hooks.state.repo();
         for (name, connector) in &repo.connectors {
-            if let Connector::Kuma(kuma) = connector {
-                kuma::reconcile(&hooks.state, &hooks.secrets, name, kuma).await;
+            match connector {
+                Connector::Kuma(kuma) => {
+                    kuma::reconcile(&hooks.state, &hooks.secrets, name, kuma).await;
+                }
+                Connector::FreeScout(freescout) => {
+                    freescout::reconcile(&hooks.state, &hooks.secrets, name, freescout).await;
+                }
+                _ => {}
             }
         }
         tokio::select! {
@@ -296,7 +344,8 @@ fn keys(dir: &Path, auth: Auth<'_>) -> Result<Keys, String> {
         .signature
         .map(|s| Ok::<_, String>((s.header.clone(), secret(dir, &s.secret)?)))
         .transpose()?;
-    Ok(Keys { token, signature })
+    let freescout = auth.freescout.map(|s| secret(dir, &s.secret)).transpose()?;
+    Ok(Keys { token, signature, freescout })
 }
 
 /// The secret `name` from the store at `dir`, trimmed; why it cannot be had otherwise.
@@ -353,6 +402,43 @@ async fn health(state: &AppState, name: &str, problem: Option<String>) {
     note(state, kind, data).await;
 }
 
+/// Records how a reconcile of connector `name` went: what it `reported` and how much it `held`
+/// for its next round, or why it failed, as its health; logged when that is news.
+pub(crate) async fn reconciled(
+    state: &AppState,
+    name: &str,
+    outcome: Result<(Vec<String>, usize)>,
+) {
+    let now = state.now();
+    let (kind, data) = match outcome {
+        Ok((reported, held)) => {
+            state.connectors.reconciled(name, now);
+            if state.connectors.heal(name, Part::Reconcile) {
+                let data = json!({ "connector": name, "part": Part::Reconcile.as_str() });
+                note(state, "connector.ok", data).await;
+            }
+            if reported.is_empty() && held == 0 {
+                return;
+            }
+            let mut data = json!({ "connector": name, "reported": reported });
+            if held > 0 {
+                data["held"] = json!(held);
+            }
+            ("connector.reconciled", data)
+        }
+        Err(error) => {
+            let why = format!("{error:#}");
+            if !state.connectors.fail(name, Part::Reconcile, &why) {
+                return;
+            }
+            eprintln!("codescope-bots: connector {name}: {why}");
+            let data = json!({ "connector": name, "part": Part::Reconcile.as_str(), "why": why });
+            ("connector.failing", data)
+        }
+    };
+    note(state, kind, data).await;
+}
+
 /// Writes `kind` with `data` to the host's log, and says on stderr when that fails.
 pub(crate) async fn note(state: &AppState, kind: &'static str, data: serde_json::Value) {
     let now = state.now();
@@ -392,7 +478,10 @@ mod tests {
       "lost": { "type": "webhook", "token": { "secret": "not-there" },
                 "map": { "kind": "k", "subject": "s" } },
       "support": { "type": "mail", "imap": { "host": "imap.example.com" }, "user": "u",
-                   "password": { "secret": "backup-hook" }, "authserv_id": "mx.example.com" }
+                   "password": { "secret": "backup-hook" }, "authserv_id": "mx.example.com" },
+      "freescout": { "type": "freescout", "url": "https://help.example.com", "user": 7,
+                     "api_key": { "secret": "backup-hook" },
+                     "webhook_secret": { "secret": "deploy-hmac" } }
     }"#;
 
     struct Host {
@@ -478,6 +567,82 @@ mod tests {
     }
 
     const BACKUP: &str = r#"{ "event": "backup.failed", "job": "nightly" }"#;
+
+    fn freescout_signature(key: &str, body: &str) -> String {
+        use base64::Engine;
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    #[tokio::test]
+    async fn a_freescout_hook_needs_its_signature_and_a_retried_delivery_is_stored_once() {
+        let host = Host::new();
+        let body = crate::freescout::tests::conversation().to_string();
+        let reply = ("x-freescout-event", "convo.customer.reply.created");
+        assert_eq!(host.post("/hooks/freescout", &[reply], &body).await.0, 401);
+        let forged = freescout_signature("other-key", &body);
+        let headers = [reply, ("x-freescout-signature", forged.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &body).await.0, 401);
+        let hex = signature("key-2", &body);
+        let headers = [reply, ("x-freescout-signature", hex.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &body).await.0, 401, "not hex");
+
+        let signed = freescout_signature("key-2", &body);
+        let headers = [reply, ("x-freescout-signature", signed.as_str())];
+        let first = host.post("/hooks/freescout", &headers, &body).await;
+        assert_eq!(first, (200, json!({ "stored": true })));
+        let retried = host.post("/hooks/freescout", &headers, &body).await;
+        assert_eq!(retried, (200, json!({ "stored": false })));
+        let stored = ("thread/902".into(), "ticket.customer_reply".into(),
+                      "freescout:conversation/481".into());
+        assert_eq!(host.events().await, [stored]);
+        let origin = host.hooks.state.db.read(|conn| {
+            Ok(conn.query_row("SELECT origin FROM events", [], |row| row.get::<_, String>(0))?)
+        });
+        assert_eq!(origin.await.unwrap(), "outsider", "a customer wrote it");
+
+        let assigned = [("x-freescout-event", "convo.assigned"), headers[1]];
+        let ignored = host.post("/hooks/freescout", &assigned, &body).await;
+        assert_eq!(ignored, (202, json!({ "stored": false, "followed": false })));
+        let logged = host.logged("hook.ignored").await;
+        let why = "the host does not follow this event";
+        assert_eq!(logged, [json!({ "connector": "freescout", "event": "convo.assigned",
+                                    "why": why })]);
+
+        let note = [("x-freescout-event", "convo.note.created"), headers[1]];
+        let (status, refused) = host.post("/hooks/freescout", &note, &body).await;
+        assert_eq!(status, 422, "{refused}");
+        assert!(refused.to_string().contains("holds no note thread"), "{refused}");
+        assert_eq!(host.events().await.len(), 1);
+
+        let conversation = crate::freescout::tests::conversation();
+        let echo = crate::freescout::tests::with_thread(conversation, 903, "note", "Checked.");
+        let echo = echo.to_string();
+        let signed = freescout_signature("key-2", &echo);
+        let own = [("x-freescout-event", "convo.note.created"),
+                   ("x-freescout-signature", signed.as_str())];
+        let ignored = host.post("/hooks/freescout", &own, &echo).await;
+        assert_eq!(ignored, (202, json!({ "stored": false, "followed": false })));
+        assert_eq!(host.events().await.len(), 1, "the host's own note came back");
+    }
+
+    #[tokio::test]
+    async fn a_freescout_hook_takes_a_conversation_larger_than_other_hooks_take() {
+        let host = Host::new();
+        let mut long = crate::freescout::tests::conversation();
+        long["_embedded"]["threads"][0]["body"] = json!("word ".repeat(MAX_BODY / 4));
+        let body = long.to_string();
+        assert!(body.len() > MAX_BODY);
+        let signed = freescout_signature("key-2", &body);
+        let headers = [("x-freescout-event", "convo.customer.reply.created"),
+                       ("x-freescout-signature", signed.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &body).await.0, 200);
+        let huge = "x".repeat(crate::freescout::ANSWER_MAX + 1);
+        let signed = freescout_signature("key-2", &huge);
+        let headers = [headers[0], ("x-freescout-signature", signed.as_str())];
+        assert_eq!(host.post("/hooks/freescout", &headers, &huge).await.0, 413);
+    }
 
     #[tokio::test]
     async fn a_hook_with_its_token_stores_its_event_and_one_without_is_refused() {

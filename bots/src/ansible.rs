@@ -312,6 +312,8 @@ pub struct Hands {
     pub ansible: Ansible,
     /// `mail`, the mail connector's own actions.
     pub mail: crate::drafts::MailHands,
+    /// `freescout`, the FreeScout connector's own actions.
+    pub freescout: crate::tickets::TicketHands,
 }
 
 impl Runner for Hands {
@@ -319,6 +321,7 @@ impl Runner for Hands {
         match started.runner.as_str() {
             "ansible" => self.ansible.run(started),
             "mail" => self.mail.run(started),
+            "freescout" => self.freescout.run(started),
             _ => self.ssh.run(started),
         }
     }

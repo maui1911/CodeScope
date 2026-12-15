@@ -260,6 +260,13 @@ does not count: it vouches for the envelope sender, not for the From
 address. Every other mail is from an outsider, even one from the owner's
 address.
 
+**A ticket system is outside.** Everyone who writes on a FreeScout
+conversation is outside: its customer, and each FreeScout user, whose
+login can be anyone on the support team. A status change names no one
+and is outside too. Only a user `owner.json` names is the owner:
+`"ids": { "freescout": ["help:user/3"] }`. A customer's subject reaches
+a case's title only through that customer's own event.
+
 ## 4. The wake's tool policy
 
 The hook ([agent-backends.md §2.3](agent-backends.md#23-the-veto))
@@ -539,7 +546,10 @@ ships the stubs that attack what it builds. Each stub is a test named after it
   body can be sent again: a hook without a mapped `id` takes it as new
   a day later, when its hash no longer counts. Map an `id` for a signed
   hook, and put a proxy with TLS in front, posting to the API's port
-  through it, where the network is not yours alone.
+  through it, where the network is not yours alone. A FreeScout hook
+  needs no mapping: each event's ID comes from what it reports, so the
+  same body is stored once however late it comes again, and a status
+  older than the last one heard is not stored.
 - **Kuma quotes what it checked.** A keyword monitor's beat carries up
   to 50 characters of the page it read, a JSON-query monitor the value
   it found, and an HTTP check that fails the status text the server

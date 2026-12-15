@@ -1,7 +1,7 @@
 //! A proposal on an ask, as CodeScope shows it (`docs/bots/host-api.md` §5): the action with
-//! its exact command, or the whole message a `mail.send` sends, where it runs, the check the
-//! host ran first, and where it stands. The host sends it as JSON on the ask; this reads it once,
-//! clipped but for a message's text, so drawing it is plain.
+//! its exact command, or the whole message a `mail.send` sends or text a ticket gets, where it
+//! runs, the check the host ran first, and where it stands. The host sends it as JSON on the
+//! ask; this reads it once, clipped but for a message's text, so drawing it is plain.
 
 use serde_json::{Map, Value};
 
@@ -76,6 +76,97 @@ impl MailView {
     }
 }
 
+/// What a `ticket.note` or `ticket.reply` proposal posts, as its ask shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TicketView {
+    /// The conversation: `#1017 · its subject`.
+    pub on: String,
+    /// The customer a reply goes to.
+    pub to: Option<String>,
+    /// The addresses a reply goes to as copies.
+    pub cc: Vec<String>,
+    /// The addresses a reply goes to as blind copies.
+    pub bcc: Vec<String>,
+    /// A reply, which FreeScout mails; otherwise an internal note.
+    pub reply: bool,
+    /// The text, whole: choosing the option approves exactly it.
+    pub text: String,
+}
+
+impl TicketView {
+    fn read(data: &Value) -> Option<TicketView> {
+        let body = data.get("text").and_then(Value::as_str).filter(|text| !text.is_empty())?;
+        let named = match data.get("number").and_then(Value::as_u64) {
+            Some(number) => format!("#{number}"),
+            None => {
+                let conversation = data.get("conversation").and_then(Value::as_u64)?;
+                format!("{} {conversation}", text(data, "connector"))
+            }
+        };
+        let on = match text(data, "subject") {
+            "" => named,
+            subject => format!("{named} · {subject}"),
+        };
+        let reply = match text(data, "kind") {
+            "reply" => true,
+            "note" => false,
+            _ => return None,
+        };
+        let to = data.get("to").and_then(Value::as_str).filter(|to| !to.is_empty());
+        let addresses = |key: &str| -> Vec<String> {
+            let listed = data.get(key).and_then(Value::as_array).map(Vec::as_slice);
+            let listed = listed.unwrap_or_default().iter().filter_map(Value::as_str);
+            listed.take(ADDRESSES_SHOWN).map(|to| clip(to, ADDRESS_MAX)).collect()
+        };
+        Some(TicketView {
+            on: clip(&on, SUBJECT_MAX),
+            to: to.map(|to| clip(to, ADDRESS_MAX)),
+            cc: addresses("cc"),
+            bcc: addresses("bcc"),
+            reply,
+            text: body.to_string(),
+        })
+    }
+
+    /// Where it goes, as its ask says it: a reply's addresses, or that a note stays inside.
+    pub fn goes(&self) -> String {
+        if !self.reply {
+            return "An internal note: the customer never sees it.".to_string();
+        }
+        let to = self.to.as_deref().unwrap_or("the customer");
+        let copies = |label: &str, to: &[String]| {
+            (!to.is_empty()).then(|| format!("{label} {}", to.join(", ")))
+        };
+        let copies: Vec<String> =
+            [copies("cc", &self.cc), copies("bcc", &self.bcc)].into_iter().flatten().collect();
+        match copies.as_slice() {
+            [] => format!("A reply: FreeScout mails it to {to}."),
+            copies => format!("A reply: FreeScout mails it to {to}, {}.", copies.join(" and ")),
+        }
+    }
+}
+
+const ADDRESSES_SHOWN: usize = 20;
+
+const PROPOSAL_KEYS: [&str; 16] = [
+    "id",
+    "hash",
+    "status",
+    "option",
+    "action",
+    "effect",
+    "input",
+    "argv",
+    "commits",
+    "valid_until",
+    "host",
+    "repo",
+    "check",
+    "check_first",
+    "mail",
+    "ticket",
+];
+
 /// A proposal, read for drawing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProposalView {
@@ -102,7 +193,10 @@ pub(crate) struct ProposalView {
     pub input: Map<String, Value>,
     /// The message it sends, for a `mail.send`.
     pub mail: Option<MailView>,
-    /// It sends a message CodeScope cannot read, so CodeScope does not approve it.
+    /// What it posts on a FreeScout conversation, for a `ticket.note` or `ticket.reply`.
+    pub ticket: Option<TicketView>,
+    /// It sends a message or posts a text CodeScope cannot read, holds what CodeScope does not
+    /// know, or shows nothing of what it does, so CodeScope does not approve it.
     pub unreadable: bool,
 }
 
@@ -148,6 +242,8 @@ impl ProposalView {
         });
         let mail = data.get("mail").and_then(MailView::read);
         let sends = data.get("mail").is_some() || text(data, "action") == "mail.send";
+        let ticket = data.get("ticket").and_then(TicketView::read);
+        let posts = data.get("ticket").is_some();
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
                 || output.lines().count() > CHECK_LINES
@@ -166,8 +262,14 @@ impl ProposalView {
             check,
             check_cut,
             input: data.get("input").and_then(Value::as_object).cloned().unwrap_or_default(),
-            unreadable: sends && mail.is_none(),
+            unreadable: (sends && mail.is_none())
+                || (posts && ticket.is_none())
+                || (argv.is_empty() && mail.is_none() && ticket.is_none())
+                || data.as_object().is_some_and(|keys| {
+                    keys.keys().any(|key| !PROPOSAL_KEYS.contains(&key.as_str()))
+                }),
             mail,
+            ticket,
         })
     }
 
@@ -176,10 +278,19 @@ impl ProposalView {
         self.standing == Standing::Open && !self.hash.is_empty() && !self.unreadable
     }
 
-    /// Whether the owner can still edit it: it has an input, which the edit is of.
+    /// Whether its ask shows the command: it neither sends a message nor posts a text.
+    pub fn command_shown(&self) -> bool {
+        self.mail.is_none() && self.ticket.is_none() && !self.unreadable
+    }
+
+    /// Whether the owner can still edit it: it has an input, which the edit is of, and no value
+    /// with a line break, which the edit's one-line fields cannot hold.
     pub fn editable(&self) -> bool {
+        let one_line =
+            |value: &Value| value.as_str().is_none_or(|text| !text.contains(['\n', '\r']));
         matches!(self.standing, Standing::Open | Standing::Checking | Standing::CheckFailed)
             && !self.input.is_empty()
+            && self.input.values().all(one_line)
     }
 }
 
@@ -335,6 +446,66 @@ mod tests {
         assert!(unreadable.unreadable && !unreadable.approvable());
         data.as_object_mut().unwrap().remove("mail");
         assert!(!ProposalView::read(&data).unwrap().approvable(), "a send without its message");
+    }
+
+    #[test]
+    fn a_ticket_post_shows_its_conversation_and_whole_text_and_one_unread_is_not_approved() {
+        let text = format!("Dear Ann,\n\n{}", "The corrected invoice is attached. ".repeat(300));
+        let mut data = json!({
+            "option": "A", "action": "ticket.reply", "effect": "outward",
+            "input": { "text": text }, "argv": [],
+            "ticket": { "connector": "freescout", "conversation": 481, "number": 1017,
+                        "subject": "Invoice 2026-118 shows last month's hours",
+                        "to": "ann@customer.example", "kind": "reply", "text": text },
+            "id": "p_6", "hash": "sha256:01", "status": "open" });
+        let read = ProposalView::read(&data).unwrap();
+        let ticket = read.ticket.as_ref().unwrap();
+        assert_eq!(ticket.on, "#1017 · Invoice 2026-118 shows last month's hours");
+        assert_eq!(ticket.to.as_deref(), Some("ann@customer.example"));
+        assert!(ticket.reply);
+        assert_eq!(ticket.text, text, "the text is whole, however long");
+        assert!(read.approvable(), "{read:?}");
+        assert!(!read.editable(), "its text has line breaks, which a field cannot hold");
+        assert_eq!(ticket.goes(), "A reply: FreeScout mails it to ann@customer.example.");
+        data["ticket"]["cc"] = json!(["carol@customer.example", "dan@customer.example"]);
+        data["ticket"]["bcc"] = json!(["files@example.com"]);
+        let copied = ProposalView::read(&data).unwrap().ticket.unwrap();
+        let goes = "A reply: FreeScout mails it to ann@customer.example, cc \
+                    carol@customer.example, dan@customer.example and bcc files@example.com.";
+        assert_eq!(copied.goes(), goes);
+        data["ticket"]["kind"] = json!("forward");
+        assert!(ProposalView::read(&data).unwrap().unreadable, "a kind it does not know");
+        data["input"] = json!({ "text": "One line." });
+        data["ticket"]["kind"] = json!("reply");
+        assert!(ProposalView::read(&data).unwrap().editable(), "one line is a field");
+
+        data["ticket"]["kind"] = json!("note");
+        data["ticket"]["to"] = Value::Null;
+        data["ticket"]["number"] = Value::Null;
+        data["ticket"]["subject"] = Value::Null;
+        let note = ProposalView::read(&data).unwrap();
+        let ticket = note.ticket.unwrap();
+        assert_eq!(ticket.goes(), "An internal note: the customer never sees it.");
+        assert_eq!((ticket.on.as_str(), ticket.to, ticket.reply), ("freescout 481", None, false));
+
+        data["ticket"] = json!({ "kind": "reply", "conversation": 481 });
+        let unreadable = ProposalView::read(&data).unwrap();
+        assert!(unreadable.unreadable && !unreadable.approvable(), "a post without its text");
+    }
+
+    #[test]
+    fn a_proposal_that_shows_nothing_of_what_it_does_or_holds_more_is_not_approved() {
+        let mut data = json!({
+            "option": "A", "action": "sms.send", "effect": "outward",
+            "input": { "to": "+31600000000" }, "argv": [],
+            "id": "p_7", "hash": "sha256:02", "status": "open" });
+        let bare = ProposalView::read(&data).unwrap();
+        assert!(bare.unreadable && !bare.approvable(), "no command, no block it knows");
+        data["argv"] = json!(["notify", "owner"]);
+        assert!(ProposalView::read(&data).unwrap().approvable(), "{data}");
+        data["sms"] = json!({ "to": "+31600000000", "text": "Down." });
+        let more = ProposalView::read(&data).unwrap();
+        assert!(more.unreadable && !more.approvable(), "a block CodeScope does not know");
     }
 
     #[test]

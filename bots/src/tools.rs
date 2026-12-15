@@ -517,8 +517,8 @@ fn case_update(
         let run = crate::runs::run_ref(run);
         cases::resolve(conn, case.id, &format!("{}, on {run}", caller.bot), now)?;
         return Ok(ToolResult::done(format!(
-            "{updated}Resolved: {run} sent the reply, and no mail came in after it. You can end \
-             the wake."
+            "{updated}Resolved: {run} sent the reply, and the customer has not written since. You \
+             can end the wake."
         )));
     }
     let ask = match cases::open_host_ask(conn, case.id, HostPurpose::ConfirmResolved)? {
@@ -624,6 +624,8 @@ pub(crate) struct Proposed<'a> {
     pub source: Option<(&'a str, &'a crate::config::RepoSource)>,
     /// For `mail.send`: the message it sends, which the approval covers with the rest.
     pub mail: Option<Value>,
+    /// For `ticket.note` and `ticket.reply`: the conversation it posts on and the text.
+    pub ticket: Option<Value>,
 }
 
 /// What `action` sends on `case`, for `mail.send`: the case's draft as the whole message. `Err`
@@ -640,6 +642,25 @@ pub(crate) fn mail_of(
     };
     Ok(match crate::sending::outgoing(conn, repo, case, now)? {
         Ok(outgoing) => Ok(Some(serde_json::to_value(outgoing)?)),
+        Err(why) => Err(format!("{}: {why}", action.id)),
+    })
+}
+
+/// Where `action` posts `resolved` on `case`, for FreeScout's own actions: the case's
+/// conversation and the text. `Err` says why it cannot run there.
+pub(crate) fn ticket_of(
+    conn: &Connection,
+    repo: &Repo,
+    action: &Action,
+    resolved: &Resolved,
+    case: i64,
+) -> Result<std::result::Result<Option<Value>, String>> {
+    let crate::actions::Runner::FreeScout { op } = action.runner else {
+        return Ok(Ok(None));
+    };
+    let text = resolved.input.get("text").map(String::as_str).unwrap_or_default();
+    Ok(match crate::tickets::posting(conn, repo, case, op, text)? {
+        Ok(posting) => Ok(Some(serde_json::to_value(posting)?)),
         Err(why) => Err(format!("{}: {why}", action.id)),
     })
 }
@@ -674,6 +695,10 @@ pub(crate) fn put_proposal(
     );
     if let Some(mail) = &proposed.mail {
         draft.body["mail"] = mail.clone();
+        draft.hash = proposals::hash(&draft.body);
+    }
+    if let Some(ticket) = &proposed.ticket {
+        draft.body["ticket"] = ticket.clone();
         draft.hash = proposals::hash(&draft.body);
     }
     let Some((name, source)) = proposed.source else {
@@ -740,6 +765,8 @@ fn propose(
         return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
     }
     let mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
+    let ticket =
+        checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
     let ask = AskArgs {
         question: args.question,
         options: args.options,
@@ -753,6 +780,7 @@ fn propose(
         bots_commit: repo.commit.as_deref(),
         source: source_of(repo, action).map(|(name, source, _)| (name, source)),
         mail,
+        ticket,
     };
     open_bot_ask(conn, caller, ask, Some(proposed), now)
 }
@@ -794,8 +822,13 @@ fn act(
         }
         Policy::Never => return Ok(refusal(format!("{}, so it never runs", decision.why))),
     }
+    let ticket =
+        checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
     let mut body = serde_json::to_value(&resolved)?;
     body["commits"] = json!({ "bots": repo.commit });
+    if let Some(ticket) = ticket {
+        body["ticket"] = ticket;
+    }
     if let Some((name, source, _)) = source_of(repo, action) {
         // Allowed without an ask, so without a check: it runs at the commit it finds.
         crate::ansible::add_source(&mut body, name, source, false);
@@ -972,8 +1005,8 @@ fn open_bot_ask(
                 crate::runs::run_ref(check)
             )));
         }
-        let (what, approves) = match &proposed.mail {
-            Some(mail) => (
+        let (what, approves) = match (&proposed.mail, &proposed.ticket) {
+            (Some(mail), _) => (
                 format!(
                     "{}, draft {} to {}",
                     proposed.action.id,
@@ -982,7 +1015,19 @@ fn open_bot_ask(
                 ),
                 "that message",
             ),
-            None => (proposed.resolved.argv.join(" "), "that command"),
+            (None, Some(ticket)) => {
+                let to = ticket["to"].as_str().map(|to| format!(" to {to}")).unwrap_or_default();
+                let on = match ticket["number"].as_u64() {
+                    Some(number) => format!("#{number}"),
+                    None => format!("conversation {}", ticket["conversation"]),
+                };
+                let posted = match ticket["kind"].as_str() {
+                    Some("reply") => "that reply's text",
+                    _ => "that note's text",
+                };
+                (format!("{}{to} on {on}", proposed.action.id), posted)
+            }
+            (None, None) => (proposed.resolved.argv.join(" "), "that command"),
         };
         return Ok(ToolResult::done(format!(
             "Asked the owner as {}, with {} on option {}: {what}. Choosing it approves {approves} \
@@ -1465,8 +1510,8 @@ pub(crate) mod tests {
         assert_eq!(
             done,
             ToolResult::done(
-                "Resolved: r_7 sent the reply, and no mail came in after it. You can end the \
-                 wake."
+                "Resolved: r_7 sent the reply, and the customer has not written since. You \
+                 can end the wake."
             )
         );
         assert_eq!(f.case().status, CaseStatus::Resolved);

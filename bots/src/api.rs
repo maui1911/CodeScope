@@ -28,7 +28,7 @@ use tokio::sync::{Notify, watch};
 use crate::actions::Effect;
 use crate::cases::{self, Answer};
 use crate::config::Repo;
-use crate::connectors::{Connector, Health, Part};
+use crate::connectors::{Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device};
 use crate::git::Git;
@@ -450,7 +450,7 @@ async fn connectors(
         .iter()
         .map(|(name, connector)| {
             let status = state.connectors.of(name);
-            let reconciles = matches!(connector, Connector::Kuma(_));
+            let reconciles = connector.reconciles();
             let problems: BTreeMap<String, String> = status
                 .problems
                 .iter()
@@ -896,6 +896,10 @@ async fn revise(
                 Ok(mail) => mail,
                 Err(why) => return Ok(Revising::Refused(why)),
             };
+            let ticket = match crate::tools::ticket_of(tx, &repo, action, &resolved, case.id)? {
+                Ok(ticket) => ticket,
+                Err(why) => return Ok(Revising::Refused(why)),
+            };
             let proposed = crate::tools::Proposed {
                 option,
                 action,
@@ -903,6 +907,7 @@ async fn revise(
                 bots_commit: repo.commit.as_deref(),
                 source: crate::tools::source_of(&repo, action).map(|(n, s, _)| (n, s)),
                 mail,
+                ticket,
             };
             let put = crate::tools::put_proposal(tx, id, case.id, &case.bot, None, &proposed, now)?;
             proposals::revise(tx, old, put.proposal, &via, now)?;
