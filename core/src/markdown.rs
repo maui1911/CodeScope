@@ -1,6 +1,6 @@
 //! The Markdown a bot writes in its messages, read for drawing: headings, lists, code, bold and
-//! italics. Everything else stays as it was written. So does a link, as the address it leads to
-//! has to show: a bot also repeats text that strangers wrote.
+//! italics. Everything else stays as it was written. So does a link, stars and all, as the
+//! address it leads to has to show: a bot also repeats text that strangers wrote.
 
 use std::ops::Range;
 
@@ -161,9 +161,13 @@ fn read(source: &str, set: Set, out: &mut Inline) {
     let mut ticks_without_end: Vec<usize> = Vec::new();
     while let Some(c) = source[at..].chars().next() {
         let rest = &source[at..];
+        if let Some(address) = address(rest) {
+            at += address;
+            continue;
+        }
         // What the mark holds, how it is set, and where it ends.
         let found = match c {
-            '\\' if rest[1..].starts_with(['*', '`', '\\']) => {
+            '\\' if is_escape(rest) => {
                 Some((&rest[1..2], set, at + 2))
             }
             '`' => {
@@ -239,6 +243,26 @@ fn push(out: &mut Inline, text: &str, set: Set) {
     }
 }
 
+/// Whether `text` starts with a mark that is meant as itself.
+fn is_escape(text: &str) -> bool {
+    text.strip_prefix('\\').is_some_and(|rest| rest.starts_with(['*', '`', '\\']))
+}
+
+/// How long the address is that `text` starts with, if it does: a link's, or one by itself,
+/// without the marks and the stops that end the text around it.
+fn address(text: &str) -> Option<usize> {
+    let link = text.starts_with("](");
+    if !link && !["https://", "http://"].iter().any(|scheme| text.starts_with(scheme)) {
+        return None;
+    }
+    let ends = |c: char| c.is_whitespace() || (link && c == ')');
+    let whole = &text[..text.find(ends).unwrap_or(text.len())];
+    match link {
+        true => Some(whole.len()),
+        false => Some(whole.trim_end_matches(['*', '`', ')', '.', ',', ';', ':', '!', '?']).len()),
+    }
+}
+
 /// How many of `mark` the text starts with.
 fn run(text: &str, mark: char) -> usize {
     text.chars().take_while(|c| *c == mark).count()
@@ -259,11 +283,20 @@ fn code_end(text: &str, ticks: usize) -> Option<usize> {
 }
 
 /// Where what `text` opens with `wide` stars ends: the next run as long that follows a
-/// character and, for one star, ends a word. Stars in code end nothing.
+/// character and, for one star, ends a word. Stars in code or an address end nothing, nor does
+/// one meant as itself.
 fn stars_end(text: &str, wide: usize) -> Option<usize> {
     let mut at = wide;
-    while let Some(next) = text[at..].find(['*', '`']) {
+    while let Some(next) = text[at..].find(['*', '`', '\\', ']', 'h']) {
         at += next;
+        if let Some(address) = address(&text[at..]) {
+            at += address;
+            continue;
+        }
+        if !text[at..].starts_with(['*', '`']) {
+            at += if is_escape(&text[at..]) { 2 } else { 1 };
+            continue;
+        }
         if text[at..].starts_with('`') {
             let ticks = run(&text[at..], '`');
             at += code_end(&text[at..], ticks).map_or(ticks, |end| end + ticks);
@@ -315,6 +348,11 @@ mod tests {
             ("`**x**`", "<c:**x**>"),
             (r"\*not\* it", "*not* it"),
             ("**één** – één", "<b:één> – één"),
+            (r"*one \* two*", "<i:one * two>"),
+            (r"**a\** b**", "<b:a** b>"),
+            ("**https://example.com**, so", "<b:https://example.com>, so"),
+            ("**[a](https://example.com/)**", "<b:[a](https://example.com/)>"),
+            ("**see https://example.com/a**b/ now**", "<b:see https://example.com/a**b/ now>"),
         ] {
             assert_eq!(shown(&inline(source)), expected, "{source}");
         }
@@ -333,6 +371,9 @@ mod tests {
             "bot_reader_key",
             r"C:\temp\new",
             "[here](https://example.com/a)",
+            "[logs](https://example.com/**private**/index)",
+            "[logs](/a/`b`/*c*/d)",
+            "https://example.com/*a*/`b`/c and on",
             "",
         ] {
             assert_eq!(shown(&inline(source)), source);
@@ -376,7 +417,11 @@ mod tests {
 
     #[test]
     fn a_long_text_of_marks_reads_at_once() {
-        for mark in ["*", "**a ", " *a", "`", "``a`", "**`", "*a**b", "\\*", "**a** "] {
+        let marks = [
+            "](", "https://", "\\", "*h", "*", "**a ", " *a", "`",
+            "``a`", "**`", "*a**b", "\\*", "**a** ",
+        ];
+        for mark in marks {
             let long = mark.repeat(60_000 / mark.len());
             let started = std::time::Instant::now();
             blocks(&long);

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::AppState;
 use crate::config::Repo;
-use crate::connectors::{Kuma, Part, Picked};
+use crate::connectors::{Connector, Kuma, Part, Picked};
 use crate::hooks;
 use crate::reads::clip;
 use crate::router::{self, Routed};
@@ -569,9 +569,13 @@ async fn reconcile_once(
     let (heard, newest) = state.db.read(move |conn| heard(conn, &owned)).await?;
     let settled = state.now() - SETTLE;
     let mut monitors = monitors(kuma, &key).await?;
+    // The repo may have moved on during the read, and pick other monitors since.
+    let repo = state.repo();
+    let Some(Connector::Kuma(kuma)) = repo.connectors.get(name) else {
+        return Ok((Vec::new(), 0));
+    };
     hooks::health(state, name, Part::Monitors, unknown(kuma, &monitors)).await;
     monitors.retain(|monitor| kuma.follows(monitor.id, monitor.name()));
-    let repo = state.repo();
     let owned = name.to_string();
     let now = state.now();
     state

@@ -202,7 +202,8 @@ reads Uptime Kuma 2 or later.
   hook's is answered 202 and logged as `hook.ignored`. A pick that Kuma
   has no active monitor for, as one renamed or paused, is a problem of
   the connector's part `monitors`, which the Control room shows. A case
-  open on a monitor you then leave out stays open until you resolve it.
+  open on a monitor you then leave out stays open until you resolve it;
+  a check of an action that ran for it still finishes.
 - **In:** Kuma's *Webhook* notification, request body *Preset -
   application/json*, posting to `/hooks/kuma`. Kuma notifies on
   important beats only — DOWN after UP, UP after DOWN, a first beat

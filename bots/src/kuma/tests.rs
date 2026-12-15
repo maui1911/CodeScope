@@ -356,9 +356,15 @@ async fn a_monitor_the_connector_does_not_pick_is_never_news() {
     assert!(why.contains("no active monitor \"wbe-1 https\","), "{why}");
     let failing = host.rows("SELECT data FROM log WHERE type = 'connector.failing'").await;
     assert_eq!(failing.len(), 1, "said once: {failing:?}");
-    picks("[13]");
-    host.reconcile().await;
-    assert!(host.hooks.state.connectors.of("kuma").problems.is_empty());
+    picks("[13, 12]");
+    assert!(host.hooks.state.connectors.of("kuma").problems.is_empty(), "of another choice");
+
+    host.kuma.answer(200, &METRICS.replace("\"5432\"} 0", "\"5432\"} 1"));
+    let before = host.kuma();
+    picks("[12]");
+    reconcile(&host.hooks.state, &host.hooks.secrets, "kuma", &before).await;
+    let last = host.rows("SELECT kind FROM events WHERE subject = 'kuma:monitor/13'").await;
+    assert_eq!(last, ["monitor.down"], "a round begun before the choice keeps to it");
 }
 
 #[tokio::test]

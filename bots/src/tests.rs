@@ -508,8 +508,13 @@ fn a_message_from_the_owner_leaves_the_priority_of_the_case_it_joins() {
     let case = single(&opened).case.unwrap();
     assert_eq!(host.case(case).priority, Priority::Normal);
     let say = owner_message("m1", Some("concierge"), &codescope_subject(case), "Any news?");
-    host.route(&say, Some("codescope"), 1_001);
-    assert_eq!(host.case(case).priority, Priority::Normal);
+    for kept in [Priority::Normal, Priority::Background] {
+        let set = "UPDATE cases SET priority = ?1 WHERE id = ?2";
+        host.store.conn().execute(set, rusqlite::params![kept.as_str(), case]).unwrap();
+        let say = Event { id: format!("m-{}", kept.as_str()), ..say.clone() };
+        host.route(&say, Some("codescope"), 1_001);
+        assert_eq!(host.case(case).priority, kept);
+    }
     assert_eq!(host.start_next(1_002).unwrap().priority, Priority::Urgent);
 }
 

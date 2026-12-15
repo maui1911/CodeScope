@@ -455,9 +455,14 @@ impl Health {
         all.entry(connector.to_string()).or_default().reconciled_at = Some(at);
     }
 
-    /// Forgets what no longer holds for `connectors`: a connector gone, and the reconcile of
-    /// one that no longer reconciles.
-    pub fn keep(&self, connectors: &BTreeMap<String, Connector>) {
+    /// Forgets what no longer holds for `connectors`, which follow `before`: a connector gone,
+    /// the reconcile of one that no longer reconciles, and what was wrong with the monitors a
+    /// Kuma picked before its settings changed.
+    pub fn keep(
+        &self,
+        before: &BTreeMap<String, Connector>,
+        connectors: &BTreeMap<String, Connector>,
+    ) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|name, status| match connectors.get(name) {
             None => false,
@@ -468,7 +473,7 @@ impl Health {
                     status.problems.remove(&Part::Reconcile);
                     status.reconciled_at = None;
                 }
-                if !matches!(connector, Connector::Kuma(kuma) if kuma.monitors.is_some()) {
+                if before.get(name) != Some(connector) {
                     status.problems.remove(&Part::Monitors);
                 }
                 if !matches!(connector, Connector::Mail(_)) {
@@ -1067,7 +1072,7 @@ pub(crate) mod tests {
         assert_eq!(health.of("other"), Status::default());
         health.fail("gone", Part::Hook, "no secret");
         let now = load_text(r#"{ "kuma": { "type": "repo-push", "token": { "secret": "t" } } }"#);
-        health.keep(&now.unwrap());
+        health.keep(&BTreeMap::new(), &now.unwrap());
         assert_eq!(health.of("gone"), Status::default(), "a connector gone is forgotten");
         assert_eq!(health.of("kuma"), Status::default(), "a repo-push does not reconcile");
 
@@ -1079,7 +1084,7 @@ pub(crate) mod tests {
                  "hooked": { "type": "mail", "imap": { "host": "imap.example.com" }, "user": "u",
                              "password": { "secret": "p" }, "authserv_id": "mx.example.com" } }"#,
         );
-        health.keep(&now.unwrap());
+        health.keep(&BTreeMap::new(), &now.unwrap());
         assert_eq!(health.of("inbox"), Status::default(), "a hook has no intake");
         assert_eq!(health.of("hooked"), Status::default(), "a mailbox has no hook");
     }
