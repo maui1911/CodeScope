@@ -355,7 +355,8 @@ async fn five_wrong_links_withdraw_the_phones_codes_and_no_others() {
 async fn a_route_that_is_not_marked_for_a_phone_is_not_there() {
     let host = Host::new();
     let session = host.phone().await;
-    for path in ["/v1/host", "/v1/stream", "/v1/phones", "/v1/phones/code", "/v1/new", "/"] {
+    let api = ["/v1/host", "/v1/stream", "/v1/phones", "/v1/phones/code", "/v1/new"];
+    for path in api.into_iter().chain(["/read.test.mjs"]) {
         let (status, body) = host.get(path, &session).await;
         assert_eq!((status, code_of(&body)), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
@@ -574,6 +575,17 @@ async fn the_stream_names_what_changed_and_ends_when_the_phone_is_signed_out() {
         tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), CLOSED),
         other => panic!("expected a close, got {other:?}"),
     }
+    // Closing it on the phone itself ends it at once.
+    let session = host.phone().await;
+    let cookie = format!("{COOKIE}={session}");
+    let page = [("host", NAME), ("origin", URL), ("cookie", cookie.as_str())];
+    let mut socket = connect(at, &page).await.unwrap();
+    assert_eq!(told(&mut socket).await, json!({ "ready": true }));
+    host.post("/v1/phone/lock", &session, json!({})).await;
+    match next(&mut socket).await {
+        tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), CLOSED),
+        other => panic!("expected a close, got {other:?}"),
+    }
     // Nor does it tell anything after the machine slept past the half hour.
     let cookie = format!("{COOKIE}={}", host.phone().await);
     let page = [("host", NAME), ("origin", URL), ("cookie", cookie.as_str())];
@@ -628,6 +640,87 @@ async fn a_link_is_made_only_while_the_page_is_served() {
     assert_eq!(at.origin(), URL);
     host.state.stop();
     tokio::time::timeout(Duration::from_secs(5), taken).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_pages_files_are_there_for_anyone_and_bring_their_own_policy() {
+    let host = Host::new();
+    for (path, kind, _) in page::FILES {
+        let (status, headers, _) = host.send(from_page("GET", path), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(headers["content-type"], kind, "{path}");
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        assert!(policy.contains("script-src 'self'") && !policy.contains("unsafe"), "{policy}");
+        assert_eq!(headers.get_all("content-security-policy").iter().count(), 1);
+    }
+    let (_, headers, _) = host.send(from_page("GET", "/v1/phone"), Value::Null).await;
+    assert_eq!(headers["content-security-policy"], "default-src 'none'; frame-ancestors 'none'");
+    // What the page loads, and what its worker keeps, is served.
+    let text = |path| {
+        let found = page::FILES.iter().find(|(served, ..)| *served == path).unwrap();
+        std::str::from_utf8(found.2).unwrap()
+    };
+    let worker = text("/sw.js").lines().find(|line| line.starts_with("const FILES")).unwrap();
+    let html = text("/");
+    let named = worker.split('\'').chain(html.split('"')).filter(|part| part.starts_with('/'));
+    for path in named {
+        assert!(page::FILES.iter().any(|(served, ..)| *served == path), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_page_can_be_closed_before_its_half_hour_is_over() {
+    let host = Host::new();
+    let phone = host.phone().await;
+    for _ in 0..2 {
+        let (status, _) = host.post("/v1/phone/lock", &phone, json!({})).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, body) = host.get("/v1/cases", &phone).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "closed"));
+    let log = host.state.db.read(|conn| store::log_after(conn, 0, 500)).await.unwrap();
+    assert_eq!(log.iter().filter(|e| e.kind == "phone.closed").count(), 1);
+}
+
+/// A host with something to show, on `http://localhost:7443` for ten minutes, for a browser with
+/// a fingerprint reader or a virtual one:
+/// `cargo test -p codescope-bots --lib a_host_for_a_browser -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "serves a page to look at"]
+async fn a_host_for_a_browser() {
+    let mut host = Host::new();
+    let url = PhoneUrl::parse("http://localhost:7443").unwrap();
+    host.phones = Phones::new(host.state.clone(), url.clone());
+    let real = || crate::time::now();
+    host.clock.store(real(), Ordering::SeqCst);
+    let (desk, _) = host.desk().await;
+    let chat = json!({ "bot": "sentinel", "text": "How much memory does web-1 have left?" });
+    let (_, made) = host.api("POST", "/v1/cases", Some(&desk), chat).await;
+    let case = parse_ref("c", made["case"].as_str().unwrap()).unwrap();
+    let now = host.state.now();
+    let seed = host.state.db.write(move |tx| {
+        let said = json!({ "from": "sentinel", "channel": "codescope",
+                           "text": "web-1 has 3.1 GB free of 8 GB." });
+        cases::timeline(tx, case, "message", said, now)?;
+        let read = json!({ "read": "docker-ps", "command": "ssh web-1 docker ps",
+                           "output": "api   Restarting (137)   web-1", "clipped": false });
+        cases::timeline(tx, case, "evidence", read, now)?;
+        Ok(())
+    });
+    seed.await.unwrap();
+    ask_with(&host, Some("change")).await;
+    ask_with(&host, Some("irreversible")).await;
+    ask_with(&host, None).await;
+    let code = host.phone_code(Some("Browser")).await;
+    println!("{}", url.pairing_link(&code));
+    let serving = listen(([127, 0, 0, 1], 7443).into(), host.phones.clone());
+    let ticking = async {
+        for _ in 0..1200 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            host.clock.store(real(), Ordering::SeqCst);
+        }
+    };
+    tokio::select! { () = serving => {}, () = ticking => {} }
 }
 
 #[test]

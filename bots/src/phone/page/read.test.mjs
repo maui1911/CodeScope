@@ -1,0 +1,98 @@
+// node --test bots/src/phone/page/
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+// The page serves it as a module; node takes a .js file without a package.json for one only
+// when it is told so.
+const source = readFileSync(new URL('./read.js', import.meta.url));
+const read = await import(`data:text/javascript;base64,${source.toString('base64')}`);
+const { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, proposal } = read;
+
+const name = (id) => ({ sentinel: 'Sentinel' })[id] ?? id;
+const one = (kind, data) => lines([{ id: 1, at: '2026-12-15T10:00:00Z', kind, data }], 'd_1', name)[0];
+
+const command = {
+  id: 'p_1', hash: 'sha256:aa', status: 'open', option: 'A', action: 'docker.restart', effect: 'change',
+  input: { host: 'web-1' }, argv: ['docker', 'restart', 'my api'], host: 'web-1', valid_until: '2026-12-15T11:00:00Z',
+  commits: { bots: 'a71f3d2' },
+};
+
+test('a command is shown as it runs, and can be approved', () => {
+  const shown = proposal(command);
+  assert.equal(shown.command, "docker restart 'my api'");
+  assert.equal(shown.refusal, '');
+  assert.deepEqual(shown.rows, [['On', 'web-1']]);
+  assert.equal(shown.effect, 'Changes something');
+  assert.equal(commandLine(["it's", '']), "'it'\\''s' ''");
+});
+
+test('a proposal the page cannot show whole is not approved on it', () => {
+  const refused = (change) => proposal({ ...command, ...change }).refusal;
+  for (const change of [
+    { surprise: true }, { argv: [] }, { argv: undefined }, { mail: { to: '', text: 'Hi' } }, { mail: null },
+    { mail: { to: 'ann@customer.example' } }, { action: 'mail.send' }, { ticket: { kind: 'call', text: 'Hi' } },
+    { ticket: { kind: 'note', text: '' } }, { ticket: null }, { action: 'board.file', argv: [], input: { repo: 'a/b', title: 'T' } },
+  ]) {
+    assert.match(refused(change), /CodeScope/, JSON.stringify(change));
+  }
+  assert.match(refused({ status: 'checking', hash: '' }), /still checking/);
+  assert.match(refused({ status: 'check_failed' }), /check failed/);
+  assert.match(refused({ status: 'expired' }), /expired/);
+  assert.match(refused({ hash: '' }), /open/);
+  assert.equal(proposal(undefined), null);
+  assert.equal(proposal({ ...command, effect: 'new word' }).effect, 'Can’t be undone');
+});
+
+test('a mail, a ticket and an issue are shown with their whole text', () => {
+  const long = 'Dear Ann,\n\n'.repeat(900);
+  const mail = proposal({ ...command, argv: [], action: 'mail.send', mail: { from: 'me@example.com', to: 'ann@customer.example', subject: 'Re: Invoice', text: long } });
+  assert.equal(mail.body, long);
+  assert.equal(mail.refusal, '');
+  const ticket = { connector: 'desk', conversation: 9, number: 1017, subject: 'PDF', to: 'ann@customer.example', cc: ['b@customer.example'], bcc: [], kind: 'reply', text: 'Hi' };
+  const { host, ...rest } = command;
+  assert.deepEqual(proposal({ ...rest, ticket }).rows, [['On', '#1017 · PDF'], ['To', 'ann@customer.example'], ['Cc', 'b@customer.example']]);
+  const issue = proposal({ ...rest, argv: [], action: 'board.file', input: { repo: 'acme/portal', title: 'PDF', text: 'It fails.' } });
+  assert.deepEqual([issue.body, issue.refusal], ['It fails.', '']);
+});
+
+test('a timeline says who did what', () => {
+  const mine = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_1' }, body: 'Hi' });
+  assert.deepEqual([mine.kind, mine.who, mine.mine, mine.text], ['said', 'You', true, 'Hi']);
+  const desk = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_2', device: 'Desk' }, body: 'Hi' });
+  assert.equal(desk.who, 'You, Desk');
+  const outside = one('event', { origin: 'outsider', connector: 'mail', kind: 'mail.received', title: 'Invoice', body: 'Wrong VAT' });
+  assert.deepEqual([outside.source, outside.text, outside.outside], ['mail · mail.received', 'Invoice', true]);
+  assert.equal(one('answer', { via: 'phone:d_1', answer: { option: 'A' }, label: 'Restart' }).text, 'You chose “Restart”');
+  assert.equal(one('answer', { expired: { option: 'C' } }).text, 'No answer in time, so C counts');
+  assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1' }).text, 'You in CodeScope approved p_1');
+  assert.equal(one('status', { status: 'resolved', by: 'sentinel' }).text, 'Resolved by Sentinel');
+  assert.equal(byWhom('phone:d_3', 'd_1', name), 'you on another phone');
+  assert.equal(one('wake', { bot: 'sentinel', events: 1 }).routine, true);
+  assert.equal(one('wake', { bot: 'sentinel', outcome: 'failed: exit 1', retrying: true }).text, 'Sentinel’s wake failed: exit 1, trying again');
+  const run = one('action', { run: 'r_1', action: 'docker.restart', host: 'web-1', status: 'failed', exit_code: 1, argv: ['docker'], output: 'no', error: 'it ended' });
+  assert.deepEqual([run.text, run.tone, run.why, run.output], ['docker.restart on web-1: failed, exit 1', 'bad', 'It ended', 'no']);
+  assert.equal(one('something.new', undefined).text, 'something.new');
+});
+
+test('earlier entries stay on show, unless the new read does not reach them', () => {
+  const entries = (from, to) => Array.from({ length: to - from + 1 }, (_, n) => ({ id: from + n }));
+  const shown = { older: 1, timeline: entries(1, 6) };
+  assert.deepEqual(joined(shown, { older: 4, timeline: entries(4, 8) }), { older: 1, timeline: entries(1, 8) });
+  assert.equal(joined(shown, { older: 9, timeline: entries(9, 12) }).timeline.length, 4);
+  assert.equal(joined(shown, { timeline: entries(1, 8) }).timeline.length, 8);
+  assert.equal(joined(undefined, { older: 4, timeline: entries(4, 8) }).older, 4);
+});
+
+test('the oldest urgent ask comes first', () => {
+  const asks = [['a_1', '03'], ['a_2', '02'], ['a_3', '01'], ['a_4', '04']].map(([id, hour]) => ({ id, opened_at: `2026-12-15T${hour}:00:00Z` }));
+  const urgent = (ask) => (['a_1', 'a_4'].includes(ask.id) ? 'urgent' : 'normal');
+  assert.deepEqual(inOrder(asks, urgent).map((ask) => ask.id), ['a_1', 'a_4', 'a_3', 'a_2']);
+});
+
+test('a time is short, and a diff shows what comes and goes', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const told = ['2026-12-15T12:00:30Z', '2026-12-15T11:59:00Z', '2026-12-15T09:10:00Z', '2026-12-14T11:00:00Z', '2026-12-10T12:00:00Z', 'x'].map((at) => ago(at, now));
+  assert.deepEqual(told, ['now', '1 min', '2 h', '1 day', '5 days', 'now']);
+  assert.deepEqual(diffLines('--- a\n+++ b\n-old\n+new\n same').map(([tone]) => tone), ['', '', 'del', 'add', '']);
+});

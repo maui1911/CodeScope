@@ -1,0 +1,805 @@
+// The phone page (docs/bots/phone.md). What it shows is always what the host last said: the stream
+// names what changed, and the page reads that again. Every text goes into the page as text.
+
+import { ago, diffLines, inOrder, joined, lines, proposal } from './read.js';
+
+const app = document.getElementById('app');
+const LATEST = 40;
+
+// ─── Drawing ────────────────────────────────────────────────────────
+
+const el = (tag, props = {}, ...kids) => {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (value !== false && value != null) node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...kids.flat(2).filter((kid) => kid != null && kid !== false && kid !== ''));
+  return node;
+};
+
+const drawing = (size, box, parts) => {
+  const make = (tag, values) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(values)) node.setAttribute(key, value);
+    return node;
+  };
+  const svg = make('svg', { viewBox: `0 0 ${box} ${box}`, width: size, height: size, 'aria-hidden': 'true' });
+  svg.append(...parts.map(([tag, values]) => make(tag, values)));
+  return svg;
+};
+
+const ICONS = {
+  finger: ['M12 11v3a8 8 0 0 1-1.6 4.8', 'M8.3 17.6A9 9 0 0 0 9 14v-3a3 3 0 0 1 6 0v2.5a12 12 0 0 1-1.4 5.6', 'M5.6 15.4A8 8 0 0 0 6 13v-2a6 6 0 0 1 12 0v2a18 18 0 0 1-.6 4.4', 'M4 8.5A9 9 0 0 1 20.3 8.6'],
+  needs: ['M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z', 'M10 20.5h4'],
+  cases: ['M4 7h16v12H4z', 'M9 7V4.5h6V7', 'M4 12.5h16'],
+  bots: ['M4 5h16v11H11l-4 3.5V16H4z'],
+  host: ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M7.5 8h.01', 'M7.5 16h.01'],
+  back: ['M14.5 5.5 8 12l6.5 6.5'],
+  go: ['m9.5 6 6 6-6 6'],
+  send: ['M12 19V5', 'm6 11 6-6 6 6'],
+};
+const icon = (name, size = 24) => drawing(size, 24, ICONS[name].map((d) => ['path', { d }]));
+const logo = (size) => {
+  const svg = drawing(size, 256, [
+    ['rect', { width: 256, height: 256, rx: 76, fill: '#0099ff' }],
+    ['rect', { x: 128, y: 55, width: 73, height: 73, rx: 20, fill: '#fff' }],
+  ]);
+  svg.classList.add('logo');
+  return svg;
+};
+
+// ─── What the page knows ────────────────────────────────────────────
+
+const state = {
+  /** `start`, `away` (no host), `unpaired`, `closed` or `open`. */
+  at: 'start',
+  me: null,
+  openUntil: 0,
+  /** The host's clock less this phone's. */
+  skew: 0,
+  bots: [],
+  asks: [],
+  cases: null,
+  older: null,
+  /** Cases by id: those of the lists, and the ones read with their timeline. */
+  known: new Map(),
+  details: new Map(),
+  /** Each bot's conversation: a case, or `new`. */
+  chats: new Map(),
+  botTab: new Map(),
+  drafts: new Map(),
+  /** How often the draft in each box was sent: a box is drawn anew, empty, when that changes. */
+  sent: new Map(),
+  shown: new Set(),
+  toast: '',
+  problem: '',
+  busy: false,
+};
+
+const now = () => Date.now() + state.skew;
+const botName = (id) => (id === 'host' ? 'The host' : state.bots.find((bot) => bot.id === id)?.name ?? id);
+const askById = (id) => state.asks.find((ask) => ask.id === id);
+const priorityOf = (ask) => state.known.get(ask.case)?.priority;
+const sent = (key) => {
+  state.drafts.delete(key);
+  state.sent.set(key, (state.sent.get(key) ?? 0) + 1);
+};
+const hash = () => {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return '';
+  }
+};
+/** The code of a pairing link. A phone that is paired can be paired again: it lost its passkey. */
+const pairing = () => /^pair=(.+)$/.exec(hash())?.[1] ?? '';
+const go = (name) => {
+  location.hash = name;
+};
+
+// ─── The host ───────────────────────────────────────────────────────
+
+class Refused extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** The host was not reached, or answered nothing this page knows. */
+class Away extends Error {}
+
+async function ask(method, path, body, headers) {
+  try {
+    return await askOnce(method, path, body, headers);
+  } catch (error) {
+    // A phone that just woke loses its first request now and then; reading again harms nothing.
+    if (method !== 'GET' || !(error instanceof Away)) throw error;
+    await new Promise((done) => setTimeout(done, 400));
+    return askOnce(method, path, body, headers);
+  }
+}
+
+async function askOnce(method, path, body, headers) {
+  let answer;
+  try {
+    answer = await fetch(path, {
+      method,
+      body,
+      headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+      signal: AbortSignal.timeout(15000),
+    });
+    const date = Date.parse(answer.headers.get('date') ?? '');
+    if (date) state.skew = date - Date.now();
+    const told = await answer.text();
+    if (answer.ok) return told ? JSON.parse(told) : null;
+    const error = JSON.parse(told).error;
+    throw new Refused(error.code, error.message);
+  } catch (error) {
+    if (error instanceof Refused) throw error;
+    throw new Away();
+  }
+}
+
+/** Sends a request, and once more with a fingerprint for it when the host asks for one. */
+async function call(method, path, value) {
+  const body = value === undefined ? undefined : JSON.stringify(value);
+  try {
+    return await ask(method, path, body);
+  } catch (error) {
+    if (error.code !== 'fingerprint') throw error;
+  }
+  const signed = await sign({ method, path, body: body ?? '' });
+  return ask(method, path, body, { 'codescope-fingerprint': JSON.stringify(signed) });
+}
+
+const encode = (buffer) =>
+  btoa(String.fromCharCode(...new Uint8Array(buffer))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+const decode = (text) =>
+  Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), (char) => char.charCodeAt(0));
+
+/** Has the phone sign for opening the page, or for the one request `change` is. */
+async function sign(change) {
+  const asked = await ask('POST', '/v1/phone/challenge', JSON.stringify(change ? { change } : {}));
+  const { id, response } = await navigator.credentials.get({
+    publicKey: {
+      challenge: decode(asked.challenge),
+      allowCredentials: [{ type: 'public-key', id: decode(asked.passkey) }],
+      userVerification: 'required',
+      timeout: 110000,
+    },
+  });
+  return {
+    id,
+    client_data: encode(response.clientDataJSON),
+    authenticator_data: encode(response.authenticatorData),
+    signature: encode(response.signature),
+  };
+}
+
+async function pair(typed) {
+  // As the host reads a code: capitals, no dashes, and the look-alikes it does not use.
+  const code = typed.toUpperCase().replace(/[\s-]/g, '').replaceAll('O', '0').replace(/[IL]/g, '1');
+  const { id, response } = await navigator.credentials.create({
+    publicKey: {
+      challenge: new TextEncoder().encode(`codescope-bots pair ${code}`),
+      rp: { name: 'CodeScope' },
+      user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'CodeScope', displayName: 'CodeScope' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: {
+        authenticatorAttachment: 'platform',
+        residentKey: 'discouraged',
+        userVerification: 'required',
+      },
+      attestation: 'none',
+    },
+  });
+  await ask('POST', '/v1/phone/pair', JSON.stringify({
+    code,
+    device: '',
+    platform: /Android/.test(navigator.userAgent) ? 'android' : /iPhone|iPad/.test(navigator.userAgent) ? 'ios' : 'browser',
+    passkey: {
+      id,
+      client_data: encode(response.clientDataJSON),
+      authenticator_data: encode(response.getAuthenticatorData()),
+    },
+  }));
+}
+
+/** What went wrong, in words; moves the page when that is what it means. */
+function explain(error) {
+  if (error instanceof Away) {
+    state.at = 'away';
+    return '';
+  }
+  if (error.code === 'closed') {
+    state.at = 'closed';
+    return '';
+  }
+  if (error.code === 'unauthorized' || error.code === 'revoked') {
+    state.at = 'unpaired';
+    return error.code === 'revoked' ? error.message : '';
+  }
+  if (error instanceof Refused) return error.message;
+  // The phone's own: cancelled, timed out, or no fingerprint and no screen lock.
+  if (error.name === 'NotAllowedError') return 'Cancelled. Nothing was changed.';
+  if (error.name === 'NotSupportedError') return 'This browser has no fingerprint or screen lock to ask.';
+  console.error(error);
+  return 'That didn’t work. Try again.';
+}
+
+/** Runs what a tap does, one at a time. */
+async function act(work) {
+  if (state.busy) return;
+  state.busy = true;
+  app.setAttribute('aria-busy', 'true');
+  try {
+    await work();
+  } catch (error) {
+    const said = explain(error);
+    if (said) toast(said);
+  } finally {
+    state.busy = false;
+    app.removeAttribute('aria-busy');
+  }
+  await refresh();
+}
+
+// ─── Reading ────────────────────────────────────────────────────────
+
+const keep = (list) => {
+  for (const one of list) state.known.set(one.id, one);
+};
+
+async function readDetail(id) {
+  const read = await ask('GET', `/v1/cases/${id}?limit=${LATEST}`);
+  keep([read]);
+  state.details.set(id, joined(state.details.get(id), read));
+}
+
+async function readView() {
+  const [kind, ...rest] = hash().split('/');
+  const id = rest.join('/');
+  if (kind === 'cases') {
+    const page = await ask('GET', '/v1/cases?limit=50');
+    keep(page.cases);
+    // Older pages that were read on request stay below the newest.
+    const ids = new Set(page.cases.map((one) => one.id));
+    const below = (state.cases ?? []).filter((one) => !ids.has(one) && state.older?.read);
+    state.cases = [...page.cases.map((one) => one.id), ...below];
+    if (!state.older?.read) state.older = { next: page.next, read: false };
+  } else if (kind === 'case' && id) {
+    await readDetail(id);
+  } else if (kind === 'ask' && askById(id)) {
+    const { case: on } = askById(id);
+    if (!state.known.has(on)) keep([await ask('GET', `/v1/cases/${on}?limit=1`)]);
+  } else if (kind === 'bot' && id) {
+    const page = await ask('GET', `/v1/cases?bot=${encodeURIComponent(id)}&limit=50`);
+    keep(page.cases);
+    const chosen = state.chats.get(id);
+    const newest = page.cases.find((one) => one.kind === 'chat')?.id ?? 'new';
+    const on = chosen ?? newest;
+    if (on !== 'new') await readDetail(on);
+    state.botCases = { bot: id, cases: page.cases.map((one) => one.id), on };
+  }
+}
+
+async function readAll() {
+  const me = await ask('GET', '/v1/phone');
+  state.me = me;
+  if (!me.open_until) {
+    state.at = 'closed';
+    return;
+  }
+  state.openUntil = Date.parse(me.open_until);
+  const [bots, asks] = await Promise.all([ask('GET', '/v1/bots'), ask('GET', '/v1/asks?limit=200')]);
+  state.bots = bots.bots;
+  const missing = [...new Set(asks.asks.map((one) => one.case))];
+  // Their case says how urgent they are, and that can change.
+  if (missing.length) {
+    const page = await ask('GET', '/v1/cases?status=needs_you&limit=200');
+    keep(page.cases);
+  }
+  state.asks = inOrder(asks.asks, priorityOf);
+  await readView();
+  state.at = 'open';
+}
+
+let reading = null;
+let again = false;
+/** Reads what is on show again; calls while it reads end in one more read. */
+function refresh() {
+  if (reading) {
+    again = true;
+    return reading;
+  }
+  reading = (async () => {
+    do {
+      again = false;
+      try {
+        await readAll();
+        state.problem = '';
+      } catch (error) {
+        state.problem = explain(error);
+      }
+    } while (again);
+    reading = null;
+    draw();
+    follow();
+  })();
+  return reading;
+}
+
+// ─── The stream ─────────────────────────────────────────────────────
+
+let socket = null;
+let retry = 1000;
+let waiting;
+
+function follow() {
+  clearTimeout(waiting);
+  if (state.at === 'away' && !document.hidden) waiting = setTimeout(refresh, 5000);
+  if (state.at !== 'open' || document.hidden) {
+    socket?.close();
+    socket = null;
+    return;
+  }
+  if (socket) return;
+  const mine = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/v1/phone/stream`);
+  socket = mine;
+  mine.onmessage = () => {
+    retry = 1000;
+    refresh();
+  };
+  mine.onclose = ({ code }) => {
+    if (socket !== mine) return;
+    socket = null;
+    if (code === 4401 || code === 4403) {
+      refresh();
+      return;
+    }
+    waiting = setTimeout(refresh, retry);
+    retry = Math.min(retry * 2, 30000);
+  };
+}
+
+// ─── What a tap does ────────────────────────────────────────────────
+
+let toasting;
+function toast(text) {
+  state.toast = text;
+  clearTimeout(toasting);
+  toasting = setTimeout(() => {
+    state.toast = '';
+    app.querySelector('.toast')?.remove();
+  }, 4500);
+}
+
+const unlock = () => act(async () => {
+  await ask('POST', '/v1/phone/unlock', JSON.stringify(await sign()));
+});
+
+/** Answers `asked` as it is on show: the hash sent is that of the proposal drawn. */
+const answer = (asked, value, approves) => act(async () => {
+  await call('POST', `/v1/asks/${asked.id}/answer`, value);
+  sent(`ask/${asked.id}`);
+  toast(approves ? `Approved. ${botName(asked.asker)} carries on.` : 'Answered.');
+  if (hash() === `ask/${asked.id}`) go('needs');
+});
+
+/**
+ * Sends what was written in `key`'s box. The host takes the same `client_id` once, so a message
+ * whose answer got lost is not written twice when it is sent again.
+ */
+const send = (key, path, more, landed) => act(async () => {
+  const draft = state.drafts.get(key);
+  const said = draft?.text.trim();
+  if (!said) return;
+  if (draft.sent !== said) {
+    draft.sent = said;
+    draft.id = `m_${crypto.randomUUID().replaceAll('-', '')}`;
+  }
+  const posted = await call('POST', path, { ...more, text: said, client_id: draft.id });
+  sent(key);
+  state.bottom = true;
+  landed(posted.case);
+});
+
+// ─── Screens ────────────────────────────────────────────────────────
+
+const button = (kind, label, onclick, finger) =>
+  el('button', { class: `btn ${kind}`, type: 'button', onclick }, finger && icon('finger', 22), el('span', {}, label));
+
+const badge = (id) => {
+  const bot = state.bots.find((one) => one.id === id);
+  const dot = !bot ? '' : bot.paused ? 'off' : bot.needs_you ? 'wait' : bot.working ? 'busy' : 'ok';
+  return el('span', { class: `badge ${dot}`, 'aria-hidden': 'true' }, id === 'host' ? 'Ho' : botName(id).slice(0, 2));
+};
+
+const minutesLeft = () => Math.max(1, Math.ceil((state.openUntil - now()) / 60000));
+const header = (title, back) =>
+  el('header', {},
+    back
+      ? [el('button', { class: 'back', type: 'button', 'aria-label': 'Back', onclick: () => go(back) }, icon('back')), el('b', {}, title)]
+      : [logo(26), el('b', {}, 'CodeScope', el('span', { class: 'on' }, state.me?.host ?? ''))],
+    el('small', { id: 'left' }, `Open for ${minutesLeft()} min`));
+
+const tabs = (current) =>
+  el('footer', { 'data-key': `tabs/${current}/${state.asks.length}` },
+    el('nav', {}, [['needs', 'Needs you'], ['cases', 'Cases'], ['bots', 'Bots'], ['host', 'Host']].map(([id, label]) =>
+      el('button', { type: 'button', 'aria-current': current === id && 'page', onclick: () => go(id) },
+        icon(id), label, id === 'needs' && state.asks.length > 0 && el('i', {}, String(state.asks.length))))));
+
+const writeBox = (key, label, onsend, kind = 'form') => {
+  const draft = state.drafts.get(key);
+  const grow = (box) => {
+    box.style.height = 'auto';
+    box.style.height = `${Math.min(box.scrollHeight, 160)}px`;
+  };
+  const box = el('textarea', {
+    id: 'write', rows: 1, maxlength: 20000, placeholder: label, 'aria-label': label,
+    oninput: () => {
+      state.drafts.set(key, { ...state.drafts.get(key), text: box.value });
+      grow(box);
+    },
+  });
+  box.value = draft?.text ?? '';
+  requestAnimationFrame(() => box.value && grow(box));
+  return el(kind, kind === 'form' ? { onsubmit: (event) => { event.preventDefault(); onsend(); } } : {},
+    box, el('button', { class: 'send', 'aria-label': 'Send', type: 'submit' }, icon('send', 20)));
+};
+const compose = (key, label, onsend) =>
+  el('footer', { 'data-key': `write/${key}/${label}/${state.sent.get(key)}` }, writeBox(key, label, onsend));
+
+const STATUS = { open: 'Open', needs_you: 'Needs you', resolved: 'Resolved' };
+const caseRow = (id) => {
+  const one = state.known.get(id);
+  return el('button', { class: 'row', type: 'button', onclick: () => go(`case/${id}`) },
+    badge(one.bot),
+    el('span', { class: 'grow' }, el('b', {}, one.title),
+      el('small', {}, `${botName(one.bot)} · ${STATUS[one.status] ?? one.status} · ${ago(one.updated_at, now())}`)),
+    icon('go', 20));
+};
+
+const wait = (title, back) => [header(title, back), el('main', {}, el('p', { class: 'empty' }, state.problem || 'Reading…')), tabs('')];
+
+const folded = (id, title, body, cls = '') =>
+  el('details', {
+    class: cls, open: state.shown.has(id),
+    ontoggle: (event) => (event.target.open ? state.shown.add(id) : state.shown.delete(id)),
+  }, el('summary', {}, title), body);
+const output = (text) => el('pre', {}, diffLines(text).map(([tone, line]) => el('span', { class: tone }, `${line}\n`)));
+
+function needs() {
+  const count = state.asks.length;
+  return [
+    header(),
+    el('main', {},
+      el('h1', {}, count === 0 ? 'Nothing needs you' : count === 1 ? '1 thing needs you' : `${count} things need you`),
+      state.asks.map((one) => el('button', { class: 'ask', type: 'button', onclick: () => go(`ask/${one.id}`) },
+        el('span', { class: 'who' }, badge(one.asker), el('span', { class: 'grow' }, botName(one.asker)),
+          priorityOf(one) === 'urgent' && el('span', { class: 'urgent' }, 'Urgent'), el('span', {}, ago(one.opened_at, now()))),
+        el('p', {}, one.question),
+        el('span', { class: 'next' },
+          [one.options.length ? `${one.options.length} choices` : 'Your own words', one.proposal && 'with a proposal'].filter(Boolean).join(', '),
+          icon('go', 20)))),
+      count === 0 && el('p', { class: 'empty' }, 'What a bot asks you shows here.')),
+    tabs('needs'),
+  ];
+}
+
+const clock = (at) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const isToday = (at) => new Date(at).toDateString() === new Date(now()).toDateString();
+const until = (at) => (isToday(at) ? clock(at) : `${day(at)}, ${clock(at)}`);
+const day = (at) => new Date(at).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+
+function proposalCard(view) {
+  return el('section', { class: 'prop', 'aria-label': 'Proposal' },
+    el('div', { class: 'head' }, el('b', {}, view.action), el('span', {}, view.effect)),
+    (view.rows.length > 0 || view.validUntil) && el('dl', {},
+      view.rows.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
+      view.validUntil && [el('dt', {}, 'Valid until'), el('dd', {}, until(view.validUntil))]),
+    view.command && el('pre', {}, view.command),
+    view.body && el('div', { class: 'mail' }, view.body),
+    view.check && el('div', {}, el('p', { class: 'note' }, view.checkCut ? 'What the check said, cut short' : 'What the check said'), output(view.check)),
+    view.refusal && el('p', { class: 'refusal' }, view.refusal));
+}
+
+function askScreen(id) {
+  const one = askById(id);
+  if (!one) {
+    return [header('Answered', 'needs'), el('main', {}, el('h1', {}, 'This is settled'), el('p', { class: 'sub' }, 'The question was answered, or it was withdrawn.'), button('', 'See what needs you', () => go('needs'))), tabs('needs')];
+  }
+  const view = proposal(one.proposal);
+  const key = `ask/${id}`;
+  const own = state.shown.has(`own/${id}`);
+  const choose = (option) => {
+    const approves = view?.option === option.key;
+    const blocked = approves && view.refusal !== '';
+    const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail)],
+      () => answer(one, { option: option.key, ...(approves ? { hash: view.hash } : {}) }, approves), approves);
+    node.disabled = blocked;
+    return node;
+  };
+  const fallback = one.options.find((option) => option.key === one.on_expiry);
+  return [
+    header(botName(one.asker), 'needs'),
+    el('main', {},
+      el('h1', { class: 'asks' }, one.question),
+      one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
+      view && proposalCard(view),
+      el('div', { class: 'two' },
+        button('', 'Open the case', () => go(`case/${one.case}`)),
+        button('', own ? 'Pick a choice' : 'Say it yourself', () => {
+          if (own) state.shown.delete(`own/${id}`);
+          else state.shown.add(`own/${id}`);
+          draw();
+          document.getElementById('write')?.focus();
+        }))),
+    // A change of the proposal draws new buttons, so a tap is always on what is on show.
+    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${view?.refusal}/${state.sent.get(key)}` },
+      own || !one.options.length
+        ? writeBox(key, `Answer ${botName(one.asker)}`, () => {
+          const said = state.drafts.get(key)?.text.trim();
+          if (said) answer(one, { text: said }, false);
+        })
+        : el('div', { class: 'acts' }, one.options.map(choose))),
+  ];
+}
+
+function cases() {
+  if (!state.cases) return wait();
+  const open = state.cases.filter((id) => state.known.get(id).status !== 'resolved');
+  const closed = state.cases.filter((id) => state.known.get(id).status === 'resolved');
+  const part = (title, ids) => ids.length > 0 && el('section', {}, el('h2', {}, title), el('div', { class: 'rows' }, ids.map(caseRow)));
+  return [
+    header(),
+    el('main', {}, el('h1', {}, 'Cases'), part('Open', open), part('Resolved', closed),
+      state.older?.next && button('text', 'Show older cases', () => act(async () => {
+        const page = await ask('GET', `/v1/cases?limit=50&before=${encodeURIComponent(state.older.next)}`);
+        keep(page.cases);
+        state.cases = [...new Set([...state.cases, ...page.cases.map((one) => one.id)])];
+        state.older = { next: page.next, read: true };
+      }))),
+    tabs('cases'),
+  ];
+}
+
+/** A timeline as rows with their time, or as a chat's bubbles. */
+function timeline(detail, chat) {
+  let last = '';
+  const rows = [];
+  for (const line of lines(detail.timeline, state.me.device, botName)) {
+    if (chat && line.routine) continue;
+    if (day(line.at) !== last) {
+      last = day(line.at);
+      rows.push(el('div', { class: 'when' }, last));
+    }
+    const open = line.kind === 'ask' && askById(line.id);
+    const what = line.kind === 'output'
+      ? [el('span', {}, line.text), line.why && el('p', { class: 'sub' }, line.why),
+        (line.command || line.output) && folded(`e/${line.id}`, line.command || 'What it said', [line.output && output(line.output), line.cut && el('p', { class: 'note' }, 'Cut short.')])]
+      : line.kind === 'event'
+        ? [el('p', { class: 'note' }, line.source, line.outside && ' · from outside'), el('span', {}, line.text), line.body && line.body !== line.text && folded(`e/${line.id}`, 'Read it', el('div', { class: 'mail' }, line.body), 'plain')]
+        : line.kind === 'ask'
+          ? [el('span', {}, line.text), open && button('main', 'Answer', () => go(`ask/${line.id}`))]
+          : line.kind === 'said' && !chat
+            ? [el('p', { class: 'note' }, line.who), el('span', { class: 'pre' }, line.text)]
+            : line.text;
+    if (chat && line.kind === 'said') rows.push(el('div', { class: `say ${line.mine ? 'me' : ''}` }, line.who.startsWith('You,') && el('p', { class: 'note' }, line.who), line.text));
+    else rows.push(el('div', { class: `line ${line.kind} ${line.tone ?? ''}` }, el('time', {}, clock(line.at)), el('div', {}, what)));
+  }
+  return rows;
+}
+
+const earlier = (id) => {
+  const detail = state.details.get(id);
+  return detail?.older !== undefined && button('text', 'Show earlier', () => act(async () => {
+    const page = await ask('GET', `/v1/cases/${id}?limit=${LATEST}&before=${detail.older}`);
+    const shown = state.details.get(id);
+    if (shown.older !== detail.older) return;
+    state.details.set(id, { ...shown, older: page.older, timeline: [...page.timeline, ...shown.timeline] });
+  }));
+};
+
+function caseScreen(id) {
+  const detail = state.details.get(id);
+  if (!detail) return wait('Case', 'cases');
+  const open = state.asks.find((one) => one.case === id);
+  const hosts = detail.kind === 'host';
+  const move = (what, done) => act(async () => {
+    await call('POST', `/v1/cases/${id}/${what}`, {});
+    toast(done);
+  });
+  return [
+    header(botName(detail.bot), 'cases'),
+    el('main', {},
+      el('h1', {}, detail.title),
+      detail.summary && el('p', { class: 'sub' }, detail.summary),
+      open && button('main', 'Answer the open question', () => go(`ask/${open.id}`)),
+      earlier(id),
+      el('section', { class: 'log', 'aria-label': 'Timeline' }, timeline(detail, false)),
+      !hosts && (detail.status === 'resolved'
+        ? button('text', 'Reopen this case', () => move('reopen', 'The case is open again.'))
+        : button('text', 'Resolve this case', () => move('resolve', 'The case is resolved.')))),
+    hosts ? tabs('cases') : compose(`case/${id}`, `Message ${botName(detail.bot)}`,
+      () => send(`case/${id}`, `/v1/cases/${id}/messages`, {}, (on) => on !== id && go(`case/${on}`))),
+  ];
+}
+
+function bots() {
+  return [
+    header(),
+    el('main', {}, el('h1', {}, 'Bots'),
+      el('div', { class: 'rows' }, state.bots.map((bot) => el('button', { class: 'row', type: 'button', onclick: () => go(`bot/${bot.id}`) },
+        badge(bot.id),
+        el('span', { class: 'grow' }, el('b', {}, bot.name), el('small', {}, bot.paused ? 'Paused' : bot.working ? 'Working' : bot.purpose)),
+        icon('go', 20))))),
+    tabs('bots'),
+  ];
+}
+
+function botScreen(id) {
+  const bot = state.bots.find((one) => one.id === id);
+  const list = state.botCases?.bot === id && state.botCases;
+  if (!bot || !list) return wait(botName(id), 'bots');
+  const tab = state.botTab.get(id) ?? 'Chat';
+  const pick = el('div', { class: 'seg' }, ['Chat', 'Cases'].map((name) =>
+    el('button', { type: 'button', 'aria-pressed': String(name === tab), onclick: () => {
+      state.botTab.set(id, name);
+      state.bottom = name === 'Chat';
+      draw();
+    } }, name)));
+  if (tab === 'Cases') {
+    return [header(bot.name, 'bots'),
+      el('main', {}, pick, el('div', { class: 'rows' }, list.cases.map(caseRow)), !list.cases.length && el('p', { class: 'empty' }, 'No cases yet.')),
+      tabs('bots')];
+  }
+  const { on } = list;
+  const detail = on !== 'new' && state.details.get(on);
+  const fresh = () => {
+    state.chats.set(id, 'new');
+    refresh();
+  };
+  return [
+    header(bot.name, 'bots'),
+    el('main', { class: 'talk' }, pick, detail && earlier(on),
+      el('div', { class: 'chat' },
+        detail ? timeline(detail, true) : el('p', { class: 'empty' }, `Ask ${bot.name} anything. ${bot.purpose}`),
+        bot.working && el('p', { class: 'note' }, `${bot.name} is working…`)),
+      detail && button('text', 'Start a new conversation', fresh)),
+    compose(`bot/${id}/${on}`, `Message ${bot.name}`, () => {
+      const landed = (made) => state.chats.set(id, made);
+      if (on === 'new') send(`bot/${id}/${on}`, '/v1/cases', { bot: id }, landed);
+      else send(`bot/${id}/${on}`, `/v1/cases/${on}/messages`, {}, landed);
+    }),
+  ];
+}
+
+function hostScreen() {
+  return [
+    header(),
+    el('main', {}, el('h1', {}, state.me.host),
+      el('section', {}, el('h2', {}, 'This phone'),
+        el('p', { class: 'sub' }, `Paired as ${state.me.name}. The page closes by itself 30 minutes after your fingerprint.`)),
+      el('div', { class: 'acts' },
+        button('', 'Close it now', () => act(() => ask('POST', '/v1/phone/lock', '{}'))),
+        state.shown.has('sign-out')
+          ? button('bad', 'Yes, sign this phone out', () => act(async () => {
+            state.shown.delete('sign-out');
+            await ask('POST', '/v1/phone/sign-out', '{}');
+          }))
+          : button('text', 'Sign this phone out', () => {
+            state.shown.add('sign-out');
+            draw();
+          }))),
+    tabs('host'),
+  ];
+}
+
+const cover = (title, text, ...more) => [el('div', { class: 'full' }, logo(92), el('h1', {}, title), el('p', {}, text), more)];
+
+function covers() {
+  if (state.at === 'start') return [el('div', { class: 'full' }, logo(92))];
+  if (state.at === 'away') return cover('Can’t reach the host', 'Turn on Tailscale and try again.', button('main', 'Try again', () => act(async () => {})));
+  if (state.at === 'closed' && !pairing()) {
+    return cover('CodeScope', `Open ${state.me?.host ?? 'the host'} with your fingerprint or screen lock. It stays open for 30 minutes.`, button('main', 'Open', unlock, true));
+  }
+  const linked = pairing();
+  const field = el('input', { id: 'code', autocomplete: 'off', autocapitalize: 'characters', placeholder: '7KQ-4HX-29P', 'aria-label': 'Pairing code' });
+  field.value = linked || (state.drafts.get('code') ?? '');
+  field.addEventListener('input', () => state.drafts.set('code', field.value));
+  const submit = (event) => {
+    event.preventDefault();
+    const code = field.value.trim();
+    if (!code) return;
+    act(async () => {
+      await pair(code);
+      state.drafts.delete('code');
+      history.replaceState(null, '', '/');
+    });
+  };
+  return cover('Pair this phone',
+    linked ? 'Your fingerprint or screen lock will open CodeScope on this phone.' : `${state.problem ? `${state.problem} ` : ''}Open a pairing link on this phone, or type its code.`,
+    el('form', { class: 'pair', onsubmit: submit }, field, el('button', { class: 'btn main', type: 'submit' }, icon('finger', 22), 'Pair')));
+}
+
+function screen() {
+  const [kind, ...rest] = hash().split('/');
+  const id = rest.join('/');
+  if (kind === 'ask' && id) return askScreen(id);
+  if (kind === 'case' && id) return caseScreen(id);
+  if (kind === 'bot' && id) return botScreen(id);
+  return ({ cases, bots, host: hostScreen }[kind] ?? needs)();
+}
+
+let drawn = '';
+let pressed = false;
+let owed = false;
+function draw() {
+  // Between a finger's down and up nothing moves, or the tap would miss its button.
+  owed = pressed;
+  if (pressed) return;
+  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}`;
+  const before = app.querySelector('main');
+  const same = place === drawn;
+  const top = same && before ? before.scrollTop : 0;
+  const atEnd = same && before && before.scrollHeight - before.scrollTop - before.clientHeight < 60;
+  const next = state.at === 'open' && !pairing() ? screen() : covers();
+  // A box someone types in stays the very same one while nothing about it changed.
+  const footer = app.querySelector('footer');
+  const last = next.length - 1;
+  const keeps = same && footer && footer.dataset.key === next[last]?.dataset?.key;
+  // A code half typed stays too.
+  if (same && state.at !== 'away' && document.activeElement?.id === 'code') return;
+  for (const node of [...app.children]) if (!(keeps && node === footer)) node.remove();
+  if (keeps) footer.before(...next.slice(0, last));
+  else app.append(...next);
+  if (state.toast) app.append(el('div', { class: 'toast', role: 'status' }, state.toast));
+  const main = app.querySelector('main');
+  if (main) {
+    const talks = main.classList.contains('talk');
+    main.scrollTop = state.bottom || (talks && (atEnd || !same)) ? main.scrollHeight : top;
+    state.bottom = false;
+  }
+  drawn = place;
+}
+
+addEventListener('pointerdown', () => {
+  pressed = true;
+});
+for (const lifted of ['pointerup', 'pointercancel']) {
+  addEventListener(lifted, () => {
+    // After the click that follows it.
+    setTimeout(() => {
+      pressed = false;
+      if (owed) draw();
+    });
+  });
+}
+addEventListener('hashchange', () => {
+  draw();
+  refresh();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) follow();
+  else refresh();
+});
+addEventListener('online', refresh);
+setInterval(() => {
+  if (state.at !== 'open' || document.hidden) return;
+  if (now() >= state.openUntil) refresh();
+  const left = document.getElementById('left');
+  if (left) left.textContent = `Open for ${minutesLeft()} min`;
+}, 15000);
+
+// Keeps the page itself on the phone, so it can say that the host is out of reach.
+if ('serviceWorker' in navigator) {
+  const own = { createScriptURL: (url) => (url === '/sw.js' ? url : '') };
+  const policy = window.trustedTypes?.createPolicy('worker', own) ?? own;
+  navigator.serviceWorker.register(policy.createScriptURL('/sw.js')).catch((error) => console.error(error));
+}
+
+draw();
+refresh();

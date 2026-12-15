@@ -113,6 +113,7 @@ pub(crate) fn commit_row(commit: &MemoryCommit, now: f64, device: &str) -> Commi
         meta.push(match by.strip_prefix("codescope:") {
             Some(id) if id == device => format!("{did} by you"),
             Some(id) => format!("{did} on {id}"),
+            None if by.starts_with("phone:") => format!("{did} on your phone"),
             None => format!("{did} by {by}"),
         });
     }

@@ -20,12 +20,24 @@ app from a store is in
   memory and its files, pausing a bot, connectors, the plan's usage and
   the log.
 
+It carries CodeScope's logo and name, with the host's name beside them.
+
 The phone does what CodeScope does, with two exceptions: pairing a
 device, and opening a case in a terminal. What guards it is the
 fingerprint (§4), not a list of things it may not do.
 
 The page is plain HTML, CSS and JavaScript in the host's binary, with no
-framework, no build step and nothing loaded from another server.
+framework, no build step and nothing loaded from another server. It
+lives in `bots/src/phone/page/`. Every text goes into it as text, and its
+content policy has the browser refuse HTML built from a string. It
+approves only a proposal it can show whole, as CodeScope does, and the
+hash it sends is that of the proposal on screen. A small service worker
+keeps the page's own files on the phone, and nothing of what the host
+answers, so the page opens and says so when the host is out of reach.
+
+To look at it without a host or a phone, `cargo test -p codescope-bots
+--lib a_host_for_a_browser -- --ignored --nocapture` serves one with
+something to show, on `http://localhost:7443`, and prints a pairing link.
 
 ## 2. Reaching the host
 
@@ -68,11 +80,11 @@ The address serves a list of routes of its own and nothing else:
 
 | Route | For |
 |---|---|
-| the page's own files | — |
+| the page's own files, for anyone who reaches the address | the page; they hold nothing of the host's |
 | the API's routes for bots, memory, files, cases, asks, wakes, connectors, schedules, usage and the log ([host-api.md §3](host-api.md#3-requests)) | the cockpit |
 | `GET /v1/phone` | the host's name, which phone this is, and until when the page is open (`open_until`) |
 | `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id; the page reads it again |
-| `POST /v1/phone/pair`, `/unlock`, `/challenge`, `/push`, `/sign-out` | the phone itself |
+| `POST /v1/phone/pair`, `/unlock`, `/lock`, `/challenge`, `/push`, `/sign-out` | the phone itself; `/lock` closes the page before its half hour is over |
 
 The stream is a WebSocket. It opens with `{"ready": true}`, so what
 changed before is in what the page reads next, and then sends
@@ -231,11 +243,10 @@ One pull request each, on the one before.
    out phones.
 2. **The fingerprint.** *Built.* The passkey at pairing, the 30 minutes,
    and the challenge for a heavy change, with a mark on every route and
-   every question of the host's. The address serves the cockpit's routes,
-   and no page yet.
-3. **The page.** A mockup first, for the owner to look at. Then *Needs
-   you*, a case, a bot's chat, live through the stream, installable, and
-   the notice when the host cannot be reached.
+   every question of the host's. The address serves the cockpit's routes.
+3. **The page.** *Built.* *Needs you*, cases, a bot's chat, live through
+   the stream, installable, and the notice when the host cannot be
+   reached.
 4. **The rest of the cockpit.** Drafts, memory, files, pausing, usage,
    connectors and the log on the page.
 5. **Reach.** The order, the wait and the quiet hours of `owner.json`,

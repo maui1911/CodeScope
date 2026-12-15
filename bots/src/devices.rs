@@ -410,6 +410,15 @@ pub fn open_phone(conn: &Connection, id: &str, until: Millis, now: Millis) -> Re
     Ok(())
 }
 
+/// Closes the page on phone `id`; nothing happens when it is closed.
+pub fn close_phone(conn: &Connection, id: &str, now: Millis) -> Result<()> {
+    let open = "UPDATE devices SET open_until = NULL WHERE id = ?1 AND open_until > ?2";
+    if conn.execute(open, params![id, now])? > 0 {
+        store::log(conn, now, "phone.closed", json!({ "device": id }))?;
+    }
+    Ok(())
+}
+
 /// The CodeScope a bearer token belongs to, revoked or not. A phone's session is none.
 pub fn by_token(conn: &Connection, token: &str) -> Result<Option<Device>> {
     find(conn, Kind::CodeScope, token)

@@ -280,6 +280,7 @@ fn by_whom(by: &str, device: &str, bot_name: &dyn Fn(&str) -> String) -> String 
     match by.strip_prefix("codescope:") {
         Some(id) if id == device => "you".to_string(),
         Some(_) => "you on another device".to_string(),
+        None if by.starts_with("phone:") => "you on your phone".to_string(),
         None if by == "router" => "a new event".to_string(),
         None => clip(&bot_name(by), LABEL_MAX),
     }
@@ -479,7 +480,9 @@ pub(crate) fn lines(
             }
             "approval" => {
                 let who = match text(data, "via") {
-                    via if via.starts_with("codescope:") => by_whom(via, device, bot_name),
+                    via if via.starts_with("codescope:") || via.starts_with("phone:") => {
+                        by_whom(via, device, bot_name)
+                    }
                     _ => format!("you on {}", clip(text(data, "channel"), LABEL_MAX)),
                 };
                 note(format!("{} approved {}", capital(&who), text(data, "proposal")), Tone::Good)
@@ -1476,11 +1479,14 @@ mod tests {
             entry(2, "memory", json!({ "pending": "m_4", "change": "forget",
                 "file": "MEMORY.md", "fact": "web-3 is retired", "accepted": false,
                 "via": "codescope:d_1", "commit": null })),
+            entry(3, "approval", json!({ "proposal": "p_5", "channel": "phone",
+                "via": "phone:d_9" })),
         ]);
         let accepted = "You accepted m_3, to remember \"the portal is slow\"";
         assert_eq!(memory[0], note(accepted, Tone::Good));
         let rejected = "You rejected m_4, to forget \"web-3 is retired\"";
         assert_eq!(memory[1], note(rejected, Tone::Quiet));
+        assert_eq!(memory[2], note("You on your phone approved p_5", Tone::Good));
         assert_eq!(read[1], note("You answered A, which approves p_2", Tone::Good));
         assert_eq!(read[2], note("You approved p_2", Tone::Good));
         assert_eq!(read[3], note("You on telegram approved p_4", Tone::Good));
