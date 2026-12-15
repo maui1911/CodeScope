@@ -214,7 +214,7 @@ pub fn catalog() -> Value {
             "description": "Run an action from your actions whose policy lets you run it by \
                 yourself (auto) for this input. The host resolves the input, checks the policy, \
                 and runs the command after this call; its result comes to you as an event on \
-                this case, in this wake if it is still on or in the next. Anything the policy \
+                this case in a later wake, never in this one. Anything the policy \
                 says ask for goes through propose; on a case with outside text, auto is ask \
                 unless the action says otherwise.",
             "inputSchema": {

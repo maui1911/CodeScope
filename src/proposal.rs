@@ -146,6 +146,30 @@ impl TicketView {
     }
 }
 
+/// What a `board.file` proposal files, as its ask shows it: the repository, the issue's title
+/// and its whole text. The host adds a line that names the bot, its case and its host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssueView {
+    pub repo: String,
+    pub title: String,
+    /// The text, whole: choosing the option approves exactly it.
+    pub text: String,
+}
+
+impl IssueView {
+    fn read(input: &Value) -> Option<IssueView> {
+        let field = |key: &str| {
+            input.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+        };
+        // Each whole, clipped by nothing: the hash covers all of it, and the host bounds them.
+        Some(IssueView {
+            repo: field("repo")?.to_string(),
+            title: field("title")?.to_string(),
+            text: field("text")?.to_string(),
+        })
+    }
+}
+
 const ADDRESSES_SHOWN: usize = 20;
 
 const PROPOSAL_KEYS: [&str; 16] = [
@@ -195,6 +219,8 @@ pub(crate) struct ProposalView {
     pub mail: Option<MailView>,
     /// What it posts on a FreeScout conversation, for a `ticket.note` or `ticket.reply`.
     pub ticket: Option<TicketView>,
+    /// The issue it files, for a `board.file`.
+    pub issue: Option<IssueView>,
     /// It sends a message or posts a text CodeScope cannot read, holds what CodeScope does not
     /// know, or shows nothing of what it does, so CodeScope does not approve it.
     pub unreadable: bool,
@@ -244,6 +270,10 @@ impl ProposalView {
         let sends = data.get("mail").is_some() || text(data, "action") == "mail.send";
         let ticket = data.get("ticket").and_then(TicketView::read);
         let posts = data.get("ticket").is_some();
+        // The host's own board.file runs no command; an action of the owner's that carries the
+        // name on a host without a board does, and its card shows the command.
+        let files = text(data, "action") == "board.file" && argv.is_empty();
+        let issue = data.get("input").filter(|_| files).and_then(IssueView::read);
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
                 || output.lines().count() > CHECK_LINES
@@ -264,12 +294,14 @@ impl ProposalView {
             input: data.get("input").and_then(Value::as_object).cloned().unwrap_or_default(),
             unreadable: (sends && mail.is_none())
                 || (posts && ticket.is_none())
-                || (argv.is_empty() && mail.is_none() && ticket.is_none())
+                || (files && issue.is_none())
+                || (argv.is_empty() && mail.is_none() && ticket.is_none() && issue.is_none())
                 || data.as_object().is_some_and(|keys| {
                     keys.keys().any(|key| !PROPOSAL_KEYS.contains(&key.as_str()))
                 }),
             mail,
             ticket,
+            issue,
         })
     }
 
@@ -280,7 +312,7 @@ impl ProposalView {
 
     /// Whether its ask shows the command: it neither sends a message nor posts a text.
     pub fn command_shown(&self) -> bool {
-        self.mail.is_none() && self.ticket.is_none() && !self.unreadable
+        self.mail.is_none() && self.ticket.is_none() && self.issue.is_none() && !self.unreadable
     }
 
     /// Whether the owner can still edit it.
@@ -300,7 +332,7 @@ impl ProposalView {
         if let Some(mail) = &self.mail {
             return Some(Edit::Draft(mail.text.clone()));
         }
-        if self.ticket.is_some() {
+        if self.ticket.is_some() || self.issue.is_some() {
             let text = self.input.get("text").and_then(Value::as_str)?;
             return Some(Edit::Text(text.to_string()));
         }
@@ -475,6 +507,38 @@ mod tests {
         assert!(!unreadable.editable(), "a message it cannot read is no draft to edit");
         data.as_object_mut().unwrap().remove("mail");
         assert!(!ProposalView::read(&data).unwrap().approvable(), "a send without its message");
+    }
+
+    #[test]
+    fn a_board_file_shows_the_issue_it_files_and_its_text_is_edited() {
+        // Phase 2's run: Concierge proposed filing a bug, and CodeScope could not read it.
+        let text = "What happens: Download PDF returns a 500.\n\nExpected: the PDF downloads.";
+        let mut data = json!({
+            "option": "A", "action": "board.file", "effect": "change", "argv": [],
+            "input": { "repo": "git/acme/portal", "title": "Download PDF returns 500",
+                       "text": text },
+            "commits": { "bots": "5c1c9cd6" },
+            "id": "p_3", "hash": "sha256:1b", "status": "open" });
+        let read = ProposalView::read(&data).unwrap();
+        let issue = read.issue.as_ref().unwrap();
+        assert_eq!(issue.repo, "git/acme/portal");
+        assert_eq!(issue.title, "Download PDF returns 500");
+        assert_eq!(issue.text, text, "the text is whole");
+        assert!(read.approvable(), "{read:?}");
+        assert!(!read.command_shown(), "it runs no command");
+        assert_eq!(read.edit(), Some(Edit::Text(text.into())), "its text is edited, whole");
+        let long = format!("git/acme/{}", "portal-".repeat(20));
+        data["input"]["repo"] = json!(long);
+        let issue = ProposalView::read(&data).unwrap().issue.unwrap();
+        assert_eq!(issue.repo, long, "the repo it goes in, whole");
+        // An action of the owner's own actions.json may carry the name on a host with no board:
+        // it runs a command, and the card shows the command.
+        data["argv"] = json!(["file-issue", "git/acme/portal"]);
+        let command = ProposalView::read(&data).unwrap();
+        assert!(command.issue.is_none() && command.command_shown(), "{command:?}");
+        data["argv"] = json!([]);
+        data["input"]["title"] = Value::Null;
+        assert!(ProposalView::read(&data).unwrap().unreadable, "an issue without its title");
     }
 
     #[test]

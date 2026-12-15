@@ -73,6 +73,8 @@ ask's options. The card then shows the proposal under the options:
 - for a FreeScout reply or note (`ticket.reply`, `ticket.note`), the *Ticket* it goes on, `#1017`
   and its subject, whether it is a reply FreeScout mails to the customer, with their address and
   any copies (*cc*, *bcc*), or an internal note the customer never sees, and its whole text;
+- for an issue on the board (`board.file`), the *Repo* it goes in, its *Title* and its whole
+  text; the host adds the line that says which bot filed it from which case;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.
@@ -101,13 +103,14 @@ old one can no longer be approved, and the case's timeline says *You edited p_1;
 place*. When the host refuses the edit, the dialog says why and keeps what you typed. A command
 whose input has a value of more than one line has no *Edit*.
 
-A reply by mail (`mail.send`) or a FreeScout reply or note opens its whole text instead, in a box
-that keeps its line breaks: `Enter` starts a new line, and `Ctrl+Enter` or *Propose the edit*
-proposes it. For a mail, the host keeps your text as the case's next draft, to the same address
-and in the same thread, and puts it in the mailbox's *Drafts* in place of the bot's; the new
-proposal sends your words, and its Message-ID is the new version's. An empty text is refused:
-*Cancel* keeps the bot's. Should the bot draft again after your edit, its draft replaces yours,
-and approving your proposal then sends nothing: the case says the draft was replaced.
+A reply by mail (`mail.send`), a FreeScout reply or note, or an issue for the board opens its
+whole text instead (an issue keeps its repo and title), in a box that keeps its line breaks:
+`Enter` starts a new line, and `Ctrl+Enter` or *Propose the edit* proposes it. For a mail, the
+host keeps your text as the case's next draft, to the same address and in the same thread, and
+puts it in the mailbox's *Drafts* in place of the bot's; the new proposal sends your words, and
+its Message-ID is the new version's. An empty text is refused: *Cancel* keeps the bot's. Should
+the bot draft again after your edit, its draft replaces yours, and approving your proposal then
+sends nothing: the case says the draft was replaced.
 
 ## Open cases
 

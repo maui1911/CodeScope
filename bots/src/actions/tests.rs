@@ -278,6 +278,14 @@ fn a_mailbox_brings_its_draft_action_which_actions_json_cannot_redeclare() {
     assert_eq!((draft.effect, draft.default), (Effect::Change, Policy::Auto));
     assert!(draft.auto_when_tainted && draft.idempotent);
     assert!(draft.summary().contains("text free text"), "{}", draft.summary());
+    // Phase 2's run: told that auto asks on a case with outside text unless the action says
+    // otherwise, a bot took mail.draft for an action that asked, as its line did not say.
+    assert!(
+        draft.summary().contains("policy auto, on a case with outside text too"),
+        "{}",
+        draft.summary()
+    );
+    assert!(!actions[MAIL_SEND].summary().contains("outside text"));
     // A customer's case is tainted, and a draft still saves by itself: nothing leaves.
     let resolved = draft.resolve(&json!({ "text": "Dear Ann,\n\nIt is fixed.\n" })).unwrap();
     assert!(resolved.argv.is_empty() && resolved.host.is_none());
