@@ -191,7 +191,7 @@ async fn receive(
     let keys = match keys(&hooks.secrets, connector.auth()) {
         Ok(keys) => keys,
         Err(why) => {
-            health(&hooks.state, &name, Some(why)).await;
+            health(&hooks.state, &name, Part::Hook, Some(why)).await;
             return Err(Failure::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -206,7 +206,7 @@ async fn receive(
             "This hook needs its token or its signature.",
         ));
     }
-    health(&hooks.state, &name, None).await;
+    health(&hooks.state, &name, Part::Hook, None).await;
     let now = hooks.state.now();
     let draft = match connector {
         Connector::RepoPush(_) => {
@@ -215,7 +215,13 @@ async fn receive(
         }
         Connector::Webhook(hook) => webhook::event(&name, hook, &body, now),
         Connector::Kuma(kuma) => {
-            kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await
+            match kuma::draft(&hooks.state, &hooks.secrets, &name, kuma, &body).await {
+                Ok(kuma::Heard::Event(draft)) => Ok(*draft),
+                Ok(kuma::Heard::Ignored(event, why)) => {
+                    return Ok(ignored(&hooks.state, &name, Some(event), &why).await);
+                }
+                Err(why) => Err(why),
+            }
         }
         Connector::Mail(_) | Connector::Board(_) => {
             return Err(Failure::not_found("hook of that name"));
@@ -234,10 +240,7 @@ async fn receive(
                 }
                 Ok(freescout::Heard::Ignored(why)) => {
                     let event = event.map(|event| clip(event, EVENT_SHOWN));
-                    let data = json!({ "connector": name, "event": event, "why": why });
-                    note(&hooks.state, "hook.ignored", data).await;
-                    let ignored = json!({ "stored": false, "followed": false });
-                    return Ok((StatusCode::ACCEPTED, axum::Json(ignored)).into_response());
+                    return Ok(ignored(&hooks.state, &name, event, why).await);
                 }
                 Err(why) => Err(why),
             }
@@ -253,6 +256,19 @@ async fn receive(
         .await?;
     let stored = !matches!(routed, Routed::Duplicate);
     Ok(axum::Json(json!({ "stored": stored })).into_response())
+}
+
+/// The answer to a delivery of `connector` the host takes no event from, with `why` in its log.
+async fn ignored(
+    state: &AppState,
+    connector: &str,
+    event: Option<String>,
+    why: &str,
+) -> axum::response::Response {
+    let data = json!({ "connector": connector, "event": event, "why": why });
+    note(state, "hook.ignored", data).await;
+    let answer = json!({ "stored": false, "followed": false });
+    (StatusCode::ACCEPTED, axum::Json(answer)).into_response()
 }
 
 /// Stores and routes a hook's event, unless it was delivered before: by its own ID, or by its
@@ -340,7 +356,7 @@ pub async fn check(hooks: &Hooks) {
     let repo = hooks.state.repo();
     for (name, connector) in repo.connectors.iter().filter(|(_, c)| c.has_hook()) {
         let problem = keys(&hooks.secrets, connector.auth()).err();
-        health(&hooks.state, name, problem).await;
+        health(&hooks.state, name, Part::Hook, problem).await;
     }
 }
 
@@ -392,15 +408,17 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-async fn health(state: &AppState, name: &str, problem: Option<String>) {
+/// Records the `problem` on `part` of connector `name`, or that it has none; logged when that
+/// is news.
+pub(crate) async fn health(state: &AppState, name: &str, part: Part, problem: Option<String>) {
     let (kind, data) = match problem {
-        Some(why) if state.connectors.fail(name, Part::Hook, &why) => {
+        Some(why) if state.connectors.fail(name, part, &why) => {
             eprintln!("codescope-bots: connector {name}: {why}");
-            let data = json!({ "connector": name, "part": Part::Hook.as_str(), "why": why });
+            let data = json!({ "connector": name, "part": part.as_str(), "why": why });
             ("connector.failing", data)
         }
-        None if state.connectors.heal(name, Part::Hook) => {
-            let data = json!({ "connector": name, "part": Part::Hook.as_str() });
+        None if state.connectors.heal(name, part) => {
+            let data = json!({ "connector": name, "part": part.as_str() });
             ("connector.ok", data)
         }
         _ => return,

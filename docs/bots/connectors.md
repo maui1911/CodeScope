@@ -189,10 +189,20 @@ reads Uptime Kuma 2 or later.
 {
   "kuma": { "type": "kuma", "url": "http://kuma.lan:3001",
             "token": { "secret": "kuma-hook" },
-            "metrics_key": { "secret": "kuma-metrics" } }
+            "metrics_key": { "secret": "kuma-metrics" },
+            "monitors": ["web-1 https", 13] }
 }
 ```
 
+- **`monitors`** picks the monitors the host takes news of, each by its
+  whole name or by its number, the last part of its page's address in
+  Kuma. Leave it out and the host follows every monitor of that Kuma,
+  *also those whose notifications don't come to the host*, as the
+  reconcile below reads them all. News of another monitor is dropped: a
+  hook's is answered 202 and logged as `hook.ignored`. A pick that Kuma
+  has no active monitor for, as one renamed or paused, is a problem of
+  the connector's part `monitors`, which the Control room shows. A case
+  open on a monitor you then leave out stays open until you resolve it.
 - **In:** Kuma's *Webhook* notification, request body *Preset -
   application/json*, posting to `/hooks/kuma`. Kuma notifies on
   important beats only — DOWN after UP, UP after DOWN, a first beat
