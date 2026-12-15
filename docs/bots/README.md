@@ -742,7 +742,11 @@ and how it runs. The effect says how far it reaches:
   forced-command wrapper on the server (`bot-actor`,
   [security.md §5](security.md#5-the-sandbox)), which builds the argv
   from its own copy of the template and runs it without a shell, only
-  when it is the argv the host expects, the one approved or allowed;
+  when it is the argv the host expects, the one approved or allowed. An
+  ssh connection that ends after `bot-actor` said it starts the command
+  (`bot-actor: running <id>` on stderr), or with ssh exiting 255 and no
+  sign it failed to connect, is an *unknown outcome*, as a restart
+  mid-run is;
   `ansible` (check mode first, with its diff attached to the ask; on
   approval the same invocation without `--check`). A proposed `ansible`
   action is on its ask as `checking` while a check run fetches the

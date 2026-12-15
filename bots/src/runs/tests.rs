@@ -164,6 +164,42 @@ fn after_a_restart_an_idempotent_run_starts_again_and_any_other_asks_the_owner()
 }
 
 #[test]
+fn ssh_failing_after_the_command_went_out_is_an_unknown_outcome_and_before_it_a_failure() {
+    let ssh = |code, said: &str| {
+        ssh_ended(Ran { exit_code: Some(code), output: said.into(), ..Ran::default() })
+    };
+    for before in [
+        "ssh: connect to host web-1 port 22: Connection timed out\n",
+        "ssh: connect to host web-1 port 22: Connection refused\n",
+        "Connection timed out during banner exchange\n",
+        "kex_exchange_identification: read: Connection reset by peer\n",
+        "Host key verification failed.\n",
+        "bot-actor@web-1: Permission denied (publickey).\n",
+        "ssh: Could not resolve hostname web-9: Name or service not known\n",
+    ] {
+        let ran = ssh(255, before);
+        assert!(!ran.uncertain, "{before}");
+        assert!(ran.error.as_deref().unwrap().contains("nothing ran"), "{before}");
+    }
+    for after in [
+        "Connection to web-1 closed by remote host.\n",
+        "client_loop: send disconnect: Broken pipe\n",
+        "Timeout, server web-1 not responding.\n",
+        "",
+    ] {
+        let ran = ssh(255, after);
+        assert!(ran.uncertain, "{after:?}");
+        assert!(ran.error.as_deref().unwrap().contains("unknown"), "{after:?}");
+    }
+    // Once bot-actor said it starts the command, what follows may be the command's own.
+    let started = ssh(255, "bot-actor: running docker.restart\nPermission denied\n");
+    assert!(started.uncertain, "the command's words are not ssh's");
+    let refused = ssh(2, "bot-actor: refused: 'id' is not one action\n");
+    assert!(!refused.uncertain && refused.error.is_none(), "bot-actor's own exit stays as it is");
+    assert!(!ssh(0, "").uncertain);
+}
+
+#[test]
 fn an_action_goes_to_bot_actor_as_its_id_with_only_known_hosts_and_no_agent() {
     let args = ssh_args(
         std::path::Path::new("/etc/codescope-bots/secrets/bot-actor-key"),

@@ -83,6 +83,7 @@ fn an_action_runs_from_the_servers_own_template_with_checked_input() {
     ] {
         let (code, out, err) = run(&actions, Some(id), &sent(input, argv));
         assert_eq!((code, out.as_str()), (0, printed), "{id} {input}: {err}");
+        assert_eq!(err, format!("bot-actor: running {id}\n"), "the host's sign it started");
     }
     for (id, input, says) in [
         (None, "{}", "runs actions only"),

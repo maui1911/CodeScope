@@ -581,7 +581,7 @@ impl Runner for Ssh {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             match tokio::time::timeout(TIMEOUT, run_child(command, input)).await {
-                Ok(ran) => ran,
+                Ok(ran) => ssh_ended(ran),
                 Err(_) => Ran {
                     uncertain: true,
                     ..failed(format!(
@@ -592,6 +592,44 @@ impl Runner for Ssh {
             }
         })
     }
+}
+
+/// What `bot-actor` writes to stderr just before it starts the command.
+const ACTOR_STARTED: &str = "bot-actor: running ";
+
+/// What ssh's stderr says when it failed before the server started the command: nothing ran.
+const SSH_BEFORE: &[&str] = &[
+    "Connection timed out",
+    "Connection refused",
+    "No route to host",
+    "Network is unreachable",
+    "Could not resolve hostname",
+    "banner exchange",
+    "kex_exchange_identification",
+    "Host key verification failed",
+    "Permission denied",
+    "Connection closed by",
+    "no matching host key type",
+];
+
+/// What an `ssh-exec` run that ended means. ssh exits 255 for an error of its own: before the
+/// session, nothing ran, and the run failed; after the command went out, a dropped connection
+/// says nothing of whether it took effect, so its outcome is unknown (#649). Any other exit is
+/// `bot-actor`'s or the command's.
+pub(crate) fn ssh_ended(ran: Ran) -> Ran {
+    if ran.exit_code != Some(255) || ran.error.is_some() {
+        return ran;
+    }
+    // After bot-actor's sign the output may be the command's own, whatever it says.
+    let started = ran.output.contains(ACTOR_STARTED);
+    if !started && SSH_BEFORE.iter().any(|said| ran.output.contains(said)) {
+        let why = "ssh could not reach the server, so nothing ran".to_string();
+        return Ran { error: Some(why), ..ran };
+    }
+    let why = "ssh's connection ended after the command went out; whether it took effect is \
+               unknown"
+        .to_string();
+    Ran { error: Some(why), uncertain: true, ..ran }
 }
 
 /// The words after `ssh`: no agent, no password, only the known host keys, the actor account,
