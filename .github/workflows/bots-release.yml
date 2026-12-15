@@ -1,0 +1,125 @@
+# The bot host's own release, next to CodeScope's (release.yml).
+#
+# A tag `bots-v0.1.0` builds the host for Linux x64 and arm64, installs each
+# package on its runner, and publishes both as a GitHub release that is never
+# marked "latest": CodeScope's update check follows `releases/latest`
+# (ADR-0034), so that one has to stay a release of CodeScope's.
+#
+# A pull request that touches the packaging builds and installs, and publishes
+# nothing.
+
+name: Bots release
+
+on:
+  push:
+    tags:
+      - 'bots-v[0-9]*.[0-9]*.[0-9]*'
+  pull_request:
+    paths:
+      - '.github/workflows/bots-release.yml'
+      - 'bots/package/**'
+      - 'bots/image/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: The tag names the crate's version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' bots/Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "bots-v$version" ]; then
+            echo "::error::$GITHUB_REF_NAME is not bots-v$version, the version in bots/Cargo.toml"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b  # stable, pinned 2026-05-23
+        with:
+          toolchain: stable
+
+      - name: Test
+        run: cargo test --locked -p codescope-bots -p codescope-bots-proto
+
+      - name: Build
+        run: cargo build --locked --release -p codescope-bots
+
+      - name: Package
+        run: bots/package/package.sh target/release/codescope-bots ${{ matrix.arch }} dist
+
+      # The runner has systemd and Docker, so the package is installed as on a
+      # server, twice: the second run is an update of a host that is there.
+      - name: Install the package
+        run: |
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz -C unpacked --strip-components=1
+          sudo unpacked/install.sh
+          sudo unpacked/install.sh
+          codescope-bots --version
+          systemctl cat codescope-bots
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bots-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: bots-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the checksums
+        working-directory: dist
+        run: |
+          test "$(ls ./*.tar.gz | wc -l)" = 2
+          sha256sum -c -- *.sha256
+
+      - name: Publish
+        run: |
+          guide="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/bots/install-a-host.md"
+          changes="https://github.com/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME/bots"
+          printf '%s\n\n' \
+            "The bot host for a Linux server. This is not CodeScope itself: the desktop app is under [the latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest)." \
+            "Install or update it with [the guide]($guide). What changed is in [the history of \`bots/\`]($changes)." \
+            > "$RUNNER_TEMP/notes.md"
+          flags=(--latest=false --verify-tag)
+          case "$GITHUB_REF_NAME" in *-*-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
+            --title "Bot host ${GITHUB_REF_NAME#bots-}" --notes-file "$RUNNER_TEMP/notes.md" dist/*
+
+      - name: CodeScope's release is still the latest
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "latest: $latest"
+          case "$latest" in
+            v*) ;;
+            *) echo "::error::releases/latest is $latest, which CodeScope's update check follows"
+               exit 1 ;;
+          esac

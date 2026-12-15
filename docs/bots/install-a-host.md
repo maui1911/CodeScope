@@ -3,41 +3,60 @@
 How to run `codescope-bots serve` on a Linux machine with Sentinel, the infra watch of
 [README §7](README.md#7-the-first-bots), woken by Uptime Kuma and reading your servers over
 SSH. The bots repo to start from is [`bots/example-repo`](../../bots/example-repo); the
-servers' wrapper is [`bots/server/bot-read`](../../bots/server/bot-read).
+servers' wrapper is [`bots/server/bot-read`](../../bots/server/bot-read). To update a host
+that runs, see [Update the host](#update-the-host).
 
 Sentinel starts read-only: its `bot.json` lists no actions, so it can diagnose and propose,
 and change nothing.
 
 ## What you need
 
-- A Linux machine with systemd, Docker, `git` and a Rust toolchain, on the same private
-  network as Uptime Kuma and the servers. Wakes run on Linux only.
+- A Linux machine with systemd, Docker and `git`, on the same private network as Uptime Kuma
+  and the servers, x64 or arm64, with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
 - A Claude subscription, and a token for it from `claude setup-token`.
 - Uptime Kuma 2 or later.
 - The servers Sentinel may read, reachable over SSH from the host. The example names them
   `web-*`.
 - A git remote for the bots repo that the host can push to, with a deploy key.
 
-## 1. Build the host and its runtime image
+## 1. Install the host
 
-From a checkout of this repository:
+Take the newest *Bot host* release from
+[the releases page](https://github.com/maui1911/CodeScope/releases?q=bots-v), `x86_64` or
+`aarch64` as `uname -m` says, and install it:
+
+```sh
+version=0.1.0 arch=$(uname -m)
+name=codescope-bots-v$version-$arch-linux
+base=https://github.com/maui1911/CodeScope/releases/download/bots-v$version
+curl -fLO "$base/$name.tar.gz" -O "$base/$name.tar.gz.sha256"
+sha256sum -c "$name.tar.gz.sha256" && tar -xzf "$name.tar.gz"
+cd "$name" && sudo ./install.sh
+```
+
+It puts `codescope-bots` in `/usr/local/bin` and its service next to it, makes the host's
+folders, and builds the image each wake runs in. That image holds Claude Code, which npm
+gives your server directly, so the release has only what it is built from. The example bots
+repo and the servers' wrappers go to `/usr/local/share/codescope-bots`.
+
+A host whose image is missing, or built from other sources, logs `host.wakes_off` with why
+and keeps its wakes queued until it is there.
+
+To build from a checkout of this repository instead, with a Rust toolchain:
 
 ```sh
 cargo build --release -p codescope-bots
-sudo install -m 0755 target/release/codescope-bots /usr/local/bin/
-version=$(codescope-bots --version | awk '{print $2}')
-docker build -f bots/image/Dockerfile -t "codescope-bots-runtime:$version" .
+bots/package/package.sh target/release/codescope-bots "$(uname -m)" dist
 ```
 
-Each wake runs in a container of that image. A host whose image is missing, or built from
-other sources, logs `host.wakes_off` with why and keeps its wakes queued until it is there.
+The package in `dist` is the same as a release's.
 
 ## 2. Make the bots repo
 
-Copy `bots/example-repo` into a repository of its own and push it:
+Copy the example into a repository of its own and push it:
 
 ```sh
-cp -r bots/example-repo ~/ops-bots && cd ~/ops-bots
+cp -r /usr/local/share/codescope-bots/example-repo ~/ops-bots && cd ~/ops-bots
 git init -b main && git add . && git commit -m "Sentinel, read-only"
 git remote add origin git@git.example.com:you/ops-bots.git && git push -u origin main
 ```
@@ -97,27 +116,8 @@ sudo GIT_SSH_COMMAND="ssh -i /etc/codescope-bots/secrets/bots-repo-key -o Identi
   git clone git@git.example.com:you/ops-bots.git /var/lib/codescope-bots/repo
 ```
 
-`/etc/systemd/system/codescope-bots.service`:
-
-```ini
-[Unit]
-Description=CodeScope bot host
-After=network-online.target docker.service
-Wants=network-online.target
-Requires=docker.service
-
-[Service]
-ExecStart=/usr/local/bin/codescope-bots serve
-Restart=on-failure
-KillSignal=SIGTERM
-TimeoutStopSec=30
-
-[Install]
-WantedBy=multi-user.target
-```
-
 ```sh
-sudo systemctl daemon-reload && sudo systemctl enable --now codescope-bots
+sudo systemctl enable --now codescope-bots
 journalctl -u codescope-bots -f
 ```
 
@@ -132,7 +132,8 @@ own copy of `reads.json`, word for word, with no shell. The hook in the wake che
 templates first; the wrapper is the second lock, on the server's side.
 
 Copy three files into a folder on the server, and run the commands below from it:
-`bots/server/bot-read` from this repository, `reads.json` from the bots repo, and
+`bot-read` from the host's `/usr/local/share/codescope-bots/server`, `reads.json` from the
+bots repo, and
 `bot-reader-key.pub` from the host's secret store (`sudo cat
 /etc/codescope-bots/secrets/bot-reader-key.pub` there).
 
@@ -202,7 +203,7 @@ sudo sh -c 'umask 077 && cd /etc/codescope-bots/secrets &&
 ```
 
 On each server, with `bot-actor`, `actions.json` and `bot-actor-key.pub` copied there as for
-step 5:
+step 5 (`bot-actor` is in `/usr/local/share/codescope-bots/server` too):
 
 ```sh
 sudo useradd --system --create-home --shell /bin/sh bot-actor
@@ -288,6 +289,31 @@ If nothing comes:
 - A notification answered 401 has the wrong bearer token; 404, the wrong connector name.
 - `host.wakes_off` says why no wake runs, such as a missing image. A wake that cannot start
   for a missing `claude-oauth-token`, `bot-reader-key` or `known_hosts` ends with that name.
+
+## Update the host
+
+Unpack the new release and run its `sudo ./install.sh`. It builds the new image while the old
+host still runs, then stops the host, copies its database and its binary to
+`/var/lib/codescope-bots/backup/<time>`, and starts the new one. The running wakes go on
+after it. Your secrets, your bots repo and a unit file of your own in `/etc/systemd/system`
+stay as they are.
+
+The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when a release changes
+one, copy it there again.
+
+To go back, put the copy in place. An older host refuses the database of a newer one, so the
+two go together:
+
+```sh
+backup=/var/lib/codescope-bots/backup/<time>
+sudo systemctl stop codescope-bots
+sudo install -m 0755 $backup/codescope-bots /usr/local/bin/codescope-bots
+sudo sh -c "rm -f /var/lib/codescope-bots/host.db* && cp -p $backup/host.db* /var/lib/codescope-bots/"
+sudo systemctl start codescope-bots
+```
+
+The host then knows nothing of what happened since the copy: it can read a mail again and ask
+you again about what you settled.
 
 ## Not yet
 
