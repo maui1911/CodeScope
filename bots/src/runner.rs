@@ -1266,10 +1266,16 @@ fn decide(why: Option<Why>, ending: Option<Ending>, exit: &Exit) -> Ended {
         ended.forget_session = lost(&ending.text) || lost(&exit.stderr);
         return ended;
     }
+    // A last line of NO_REPLY is dropped, and only a message with nothing else stays quiet:
+    // Phase 2's run saw a warning of phishing end on NO_REPLY and never reach the owner.
     let text = ending.text.trim();
-    let quiet = text.is_empty() || text.lines().last().is_some_and(|l| l.trim() == "NO_REPLY");
+    let text = match text.rsplit_once('\n') {
+        Some((above, last)) if last.trim() == "NO_REPLY" => above.trim_end(),
+        None if text == "NO_REPLY" => "",
+        _ => text,
+    };
     let mut ended = Ended::new(Outcome::Done);
-    ended.message = (!quiet).then(|| text.to_string());
+    ended.message = (!text.is_empty()).then(|| text.to_string());
     ended
 }
 
@@ -1295,7 +1301,15 @@ fn record_end(
             params![case, bot, BACKEND],
         )?;
     }
-    if let Some(text) = &ended.message {
+    // A wake that wrote to the owner with reply has said its piece: its last message, most
+    // often the same words again, stays out of the case (Phase 2's run).
+    let replied: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM timeline WHERE case_id = ?1 AND kind = 'message'
+                        AND json_extract(data, '$.wake') = ?2)",
+        params![case, wake_ref(wake)],
+        |row| row.get(0),
+    )?;
+    if let Some(text) = ended.message.as_ref().filter(|_| !replied) {
         cases::timeline(
             conn,
             case,

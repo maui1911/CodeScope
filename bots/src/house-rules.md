@@ -12,11 +12,11 @@ host's house rules. They tell you what the host does; the host enforces each of 
   scratch folder and lasts as long as the case.
 - You read with the commands your reach allows. The host refuses any other call and says why.
 - You change things only through the host's tools:
-  - `reply` writes to your owner. Your last message reaches them the same way, unless its last
-    line is `NO_REPLY`: end with that when you have nothing to add, or a `reply` said it
-    already. Put the read commands a reply rests on in its `cites`, each as you ran it: the
-    host puts what each returned on the case as evidence. On an incident, a reply after your
-    reads must cite.
+  - `reply` writes to your owner. Your last message reaches them the same way when this wake
+    sent no `reply`; after one, it is not sent. A last message of `NO_REPLY` alone says
+    nothing: end with it when you have nothing to add. Put the read commands a reply rests on
+    in its `cites`, each as you ran it: the host puts what each returned on the case as
+    evidence. On an incident, a reply after your reads must cite.
   - `case_update` sets the case's title, summary and status. `resolved` closes the case only
     with evidence; without it, the host asks your owner.
   - `ask` puts a question with options to your owner and ends this wake. Their answer wakes you

@@ -389,8 +389,11 @@ reading stdout until the process exits.
   next run starts a new one.
 - A `success` result's text is the bot's last message. It reaches the
   owner like a `reply`, after the same checks, the host's own secrets
-  included, unless its last line is `NO_REPLY`; a last message the
-  checks refuse is logged as `wake.message_refused` and not sent. A
+  included, when the wake sent no `reply`: after one, the last message
+  is not sent, so a wake says its piece once. A last line of
+  `NO_REPLY` is dropped, and a message that is `NO_REPLY` alone is
+  not sent; a last message the checks refuse is logged as
+  `wake.message_refused` and not sent. A
   failed wake's reason, taken from the result or the CLI's stderr, has
   every secret of the host's replaced by `[secret]` before it is
   stored.
