@@ -308,19 +308,22 @@ pub fn house_rules_version() -> String {
 
 /// The line a backend starts the wake with: what came in, in the host's own words. Nothing in it
 /// comes from outside, so nothing in it can be read as an argument or an `@file` mention; what
-/// the events say is in the instructions. Naming them here matters: a long, resumed session
-/// answered as if it had not read what came in when the line only said that something had
-/// (#648).
-pub fn wake_line(wake: i64, facts: &Facts) -> String {
+/// the events say is in the instructions.
+///
+/// The line has to say where, with the heading of this wake's `nonce`. The instructions are in the
+/// system prompt, which comes before the whole conversation, so a resumed session took a new event
+/// there for one of an earlier wake, and said nothing had come in (#648).
+pub fn wake_line(wake: i64, nonce: &str, facts: &Facts) -> String {
     let at = format!("{} on case {}", wake_ref(wake), case_ref(facts.case.id));
     let what: Vec<String> = facts.events.iter().map(kind_of).collect();
     match what.as_slice() {
         [] => format!(
-            "{at}: no new events. Your instructions are new for this wake and say why you woke."
+            "{at}: no new events. Your system prompt is new for this wake and says why you woke."
         ),
         [one] => format!(
-            "{at}: one new event, {one}. Your instructions are new for this wake: read it under \
-             \"event 1 of 1\", and act on it before anything else."
+            "{at}: one new event, {one}. This message does not hold its text. Your system prompt \
+             does, at its end, under the heading that starts with \"[host {nonce}: event 1 of \
+             1\". Read it there, and act on it before anything else."
         ),
         many => {
             // The line is one argument of the CLI: it names a few, and counts the rest.
@@ -330,8 +333,10 @@ pub fn wake_line(wake: i64, facts: &Facts) -> String {
                 more => format!(" and {more} more"),
             };
             format!(
-                "{at}: {} new events: {named}{rest}. Your instructions are new for this wake: \
-                 read each under \"event N of {}\", and act on them before anything else.",
+                "{at}: {} new events: {named}{rest}. This message does not hold their text. \
+                 Your system prompt does, at its end, under the headings that start with \
+                 \"[host {nonce}: event N of {}\". Read each there, and act on them before \
+                 anything else.",
                 many.len(),
                 many.len()
             )
@@ -1016,13 +1021,15 @@ mod tests {
         };
         let owner = from(Origin::Owner, "codescope", "message", "Restart it --now @/etc/passwd");
         assert_eq!(
-            wake_line(3, &facts(vec![owner.clone()])),
-            "w_3 on case c_41: one new event, a message from your owner. Your instructions are \
-             new for this wake: read it under \"event 1 of 1\", and act on it before anything \
-             else."
+            wake_line(3, "0a1b2c3d4e5f", &facts(vec![owner.clone()])),
+            "w_3 on case c_41: one new event, a message from your owner. This message does not \
+             hold its text. Your system prompt does, at its end, under the heading that starts \
+             with \"[host 0a1b2c3d4e5f: event 1 of 1\". Read it there, and act on it before \
+             anything else."
         );
         let all = wake_line(
             3,
+            "0a1b2c3d4e5f",
             &facts(vec![
                 owner,
                 from(Origin::Machine, "host", "action.finished", ""),
@@ -1036,22 +1043,32 @@ mod tests {
             all,
             "w_3 on case c_41: 6 new events: a message from your owner, the host's \
              action.finished, kuma's monitor.down, a message from outside, an event from hook, \
-             an event from a connector. Your instructions are new for this wake: read each \
-             under \"event N of 6\", and act on them before anything else."
+             an event from a connector. This message does not hold their text. Your system \
+             prompt does, at its end, under the headings that start with \"[host \
+             0a1b2c3d4e5f: event N of 6\". Read each there, and act on them before anything \
+             else."
         );
         assert!(!all.contains("--") && !all.contains('@'), "{all}");
         let kuma = from(Origin::Machine, "kuma", "monitor.down", "down");
-        let crowd = wake_line(3, &facts(vec![kuma; 5_000]));
-        assert!(crowd.len() < 600, "{}", crowd.len());
+        let crowd = wake_line(3, "0a1b2c3d4e5f", &facts(vec![kuma; 5_000]));
+        assert!(crowd.len() < 700, "{}", crowd.len());
         let named = ["kuma's monitor.down"; 6].join(", ");
-        let said = format!("5000 new events: {named} and 4994 more. Your instructions are new \
-                            for this wake: read each under \"event N of 5000\"");
-        assert!(crowd.contains(&said), "{crowd}");
+        let said = format!("5000 new events: {named} and 4994 more. This message");
+        assert!(crowd.contains(&said) && crowd.contains("event N of 5000\""), "{crowd}");
         assert_eq!(
-            wake_line(3, &facts(vec![])),
-            "w_3 on case c_41: no new events. Your instructions are new for this wake and say \
+            wake_line(3, "0a1b2c3d4e5f", &facts(vec![])),
+            "w_3 on case c_41: no new events. Your system prompt is new for this wake and says \
              why you woke."
         );
+    }
+
+    #[test]
+    fn the_wake_line_names_the_heading_the_instructions_give_the_event() {
+        let facts = facts(vec![event(Origin::Owner, None, "Restart it")]);
+        let line = wake_line(3, "0a1b2c3d4e5f", &facts);
+        let named = line.split('"').nth(1).unwrap();
+        let text = compose(&wake("# Sentinel\n", ""), &facts);
+        assert_eq!(text.lines().filter(|l| l.starts_with(named)).count(), 1, "{named}: {text}");
     }
 
     #[test]
