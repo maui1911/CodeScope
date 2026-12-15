@@ -9,12 +9,15 @@ Use it when the cause of a customer's problem is a bug in your owner's
 software: a wrong number, an error, something that worked and stopped.
 Not for a question, a wish or a mistake the customer made.
 
-1. **Is it filed already?** Look in the case for an issue you filed,
-   and in your memory for a known issue with the same symptom. If one
-   exists, say so in your reply to your owner, and file nothing.
-2. **Which repository.** The one whose software has the bug, from your
+1. **Which repository.** The one whose software has the bug, from your
    memory or the case. `board.file` offers the repositories your owner
    set up; when none fits, say so instead of filing.
+2. **Is it filed already?** Look in the case for an issue you filed, in
+   your memory for a known issue, and with `issues` at the open issues
+   of that repository. The same bug can have another title: go by the
+   symptom. If one exists, name its number in your reply to your owner,
+   and file nothing. When you are not sure it is the same, file it, and
+   name the other issue in the text.
 3. **The title.** One line, the symptom, not the customer: *"Invoice
    PDF shows the VAT rate from before 1 December"*.
 4. **The text.**

@@ -672,6 +672,7 @@ The bot works with two kinds of tools:
 | `ask` | put a question with options to the owner; ends the wake |
 | `withdraw` | take back an open ask that events overtook |
 | `overview` | read what stands open on the host: every bot's open cases (a tainted case's title withheld), the asks waiting on the owner, the wakes of the last day and week with what they cost, and the plan |
+| `issues` | read the open issues, number and title, of a repository `board.file` files in, before filing a bug; only for a bot with `board.file`, and it taints the case ([connectors.md §13](connectors.md#13-the-board)) |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |

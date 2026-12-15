@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::actions::{self, Action, Policy, Resolved};
+use crate::board::issues::Listing;
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::evidence;
@@ -27,7 +28,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 9] = [
+pub const NAMES: [&str; 10] = [
     "reply",
     "case_update",
     "ask",
@@ -37,6 +38,7 @@ pub const NAMES: [&str; 9] = [
     "remember",
     "forget",
     "overview",
+    "issues",
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -284,7 +286,8 @@ pub fn catalog() -> Value {
                 waiting on your owner, the wakes of the last day and week with what they cost, \
                 and the plan's two windows. Changes nothing.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }
+        },
+        crate::board::issues::tool()
     ])
 }
 
@@ -300,6 +303,58 @@ pub fn run(
     call: Option<&str>,
     now: Millis,
 ) -> Result<ToolResult> {
+    once(conn, caller, name, arguments, call, now, || {
+        Ok(match name {
+            "reply" => reply(conn, caller, arguments, now)?,
+            "case_update" => case_update(conn, caller, arguments, now)?,
+            "ask" => ask(conn, caller, arguments, now)?,
+            "propose" => propose(conn, repo, caller, arguments, now)?,
+            "act" => act(conn, repo, caller, arguments, now)?,
+            "withdraw" => withdraw(conn, caller, arguments, now)?,
+            "remember" | "forget" => {
+                change_memory(conn, repo, caller, name, arguments, call, now)?
+            }
+            "overview" => overview(conn, arguments, now)?,
+            other => ToolResult::refused(format!(
+                "The host has no tool {:?}. Its tools are {}.",
+                clip(other, 64),
+                NAMES.join(", ")
+            )),
+        })
+    })
+}
+
+/// Gives the bot what the door read for `issues`, and records the call. The titles are outside
+/// text, so they taint the case before the bot reads them.
+pub fn issues(
+    conn: &Connection,
+    caller: Caller,
+    arguments: &Value,
+    call: Option<&str>,
+    read: std::result::Result<Listing, String>,
+    now: Millis,
+) -> Result<ToolResult> {
+    once(conn, caller, "issues", arguments, call, now, || {
+        let listing = checked!(read.map_err(refusal));
+        checked!(held_case(conn, caller, true)?);
+        if listing.outside {
+            cases::taint(conn, caller.case, now)?;
+        }
+        Ok(ToolResult::done(listing.text))
+    })
+}
+
+/// Runs `make` for a call of tool `name`, and records it; a `call` the wake made before gets that
+/// call's result again.
+fn once(
+    conn: &Connection,
+    caller: Caller,
+    name: &str,
+    arguments: &Value,
+    call: Option<&str>,
+    now: Millis,
+    make: impl FnOnce() -> Result<ToolResult>,
+) -> Result<ToolResult> {
     if let Some(id) = call.filter(|id| !wire::is_call_id(id)) {
         let refused = ToolResult::refused(format!(
             "The call's id ({} characters) is not one the host can record, so it refuses the \
@@ -314,21 +369,7 @@ pub fn run(
     {
         return Ok(earlier);
     }
-    let result = match name {
-        "reply" => reply(conn, caller, arguments, now)?,
-        "case_update" => case_update(conn, caller, arguments, now)?,
-        "ask" => ask(conn, caller, arguments, now)?,
-        "propose" => propose(conn, repo, caller, arguments, now)?,
-        "act" => act(conn, repo, caller, arguments, now)?,
-        "withdraw" => withdraw(conn, caller, arguments, now)?,
-        "remember" | "forget" => change_memory(conn, repo, caller, name, arguments, call, now)?,
-        "overview" => overview(conn, arguments, now)?,
-        other => ToolResult::refused(format!(
-            "The host has no tool {:?}. Its tools are {}.",
-            clip(other, 64),
-            NAMES.join(", ")
-        )),
-    };
+    let result = make()?;
     record(conn, caller, name, arguments, call, &result, now)?;
     Ok(result)
 }

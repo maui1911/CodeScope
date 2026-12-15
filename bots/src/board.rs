@@ -20,6 +20,7 @@ use crate::store::case_ref;
 use crate::time::Millis;
 
 pub mod follow;
+pub mod issues;
 
 /// How long one call to a Git host may take.
 const PATIENCE: Duration = Duration::from_secs(30);
