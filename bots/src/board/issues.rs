@@ -13,6 +13,7 @@ use crate::actions::BOARD_FILE;
 use crate::api::AppState;
 use crate::config::Repo;
 use crate::connectors::GitKind;
+use crate::policy::Policy;
 use crate::reads::clip;
 
 /// How long the whole read may take: less than a tool call waits for the host
@@ -43,13 +44,19 @@ struct Asked {
     repo: String,
 }
 
-/// The open issues of the repository `arguments` names, for `bot`; `Err` says why not.
-pub async fn read(state: &AppState, bot: &str, arguments: &Value) -> Result<Listing, String> {
+/// The open issues of the repository `arguments` names, for `bot`, without the secrets `policy`
+/// knows; `Err` says why not, in the host's own words.
+pub async fn read(
+    state: &AppState,
+    bot: &str,
+    policy: &Policy,
+    arguments: &Value,
+) -> Result<Listing, String> {
     let Some(secrets) = state.secrets_dir() else {
         return Err("The host has no secret store".into());
     };
     let repo = state.repo();
-    tokio::time::timeout(WITHIN, list(&repo, &secrets, bot, arguments))
+    tokio::time::timeout(WITHIN, list(&repo, &secrets, bot, policy, arguments))
         .await
         .map_err(|_| format!("The Git host did not answer within {WITHIN:?}"))?
 }
@@ -58,6 +65,7 @@ async fn list(
     repo: &Repo,
     secrets: &Path,
     bot: &str,
+    policy: &Policy,
     arguments: &Value,
 ) -> Result<Listing, String> {
     let Asked { repo: key } = serde_json::from_value(arguments.clone())
@@ -81,7 +89,11 @@ async fn list(
     let host = &board.hosts[host_name];
     let token = crate::hooks::secret(secrets, &host.token.secret)?;
     let api = Api::new(host, token).map_err(|error| format!("{error:#}"))?;
-    let (issues, mut more) = open(&api, owner, name).await.map_err(|why| why.to_string())?;
+    let (issues, mut more) = open(&api, owner, name).await.map_err(|why| {
+        // It can quote the Git host's answer, and a refused call taints nothing.
+        eprintln!("codescope-bots: reading the open issues of {key}: {why}");
+        format!("The Git host did not give the open issues of {key}; the host's log says why")
+    })?;
     if issues.is_empty() && !more {
         return Ok(Listing { text: format!("{key} has no open issue."), outside: false });
     }
@@ -91,7 +103,8 @@ async fn list(
     );
     let mut taken = 0;
     for issue in &issues {
-        let title = clip(issue["title"].as_str().unwrap_or_default().trim(), TITLE_MAX);
+        let title = policy.redact(issue["title"].as_str().unwrap_or_default().trim());
+        let title = clip(&title, TITLE_MAX);
         // Quoted and escaped, so a title stays on its line.
         let line = format!("#{} {title:?}\n", issue["number"].as_u64().unwrap_or_default());
         // As the answer carries it, escaped once more.
@@ -119,7 +132,9 @@ async fn open(api: &Api, owner: &str, name: &str) -> Result<(Vec<Value>, bool), 
     let mut issues = Vec::new();
     for page in 1..=PAGES {
         let read = api.get(&format!("{path}&page={page}")).await?;
-        let read = read.as_array().cloned().unwrap_or_default();
+        let Value::Array(read) = read else {
+            return Err(Failed::Refused(format!("{} answered with no list", api.place(&path))));
+        };
         // Only an empty page is the last: a Gitea may hold less on a page than asked.
         if read.is_empty() {
             return Ok((issues, false));

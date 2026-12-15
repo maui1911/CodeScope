@@ -46,6 +46,8 @@ struct Served {
     page_max: usize,
     /// Whether the issue list answers 500.
     fail_lists: bool,
+    /// What the issue list answers 200 with instead, when given.
+    odd_list: Option<Value>,
     /// Each issue's state as its own page answers it, by number; open when absent.
     states: BTreeMap<u64, Value>,
     /// The comments on every issue.
@@ -109,6 +111,9 @@ async fn issues(
     let creator = query.contains("creator=deskbot") || query.contains("created_by=deskbot");
     if fake.with(|s| s.fail_lists) {
         return json_of(500, json!({ "message": "the list broke" }));
+    }
+    if let Some(odd) = fake.with(|s| s.odd_list.clone()) {
+        return json_of(200, odd);
     }
     let held = fake.with(|s| if s.hide_issues { Vec::new() } else { s.issues.clone() });
     let shown = |issue: &Value| match query.contains("state=open") {
@@ -763,7 +768,11 @@ impl Looking {
         let (case, wake) =
             host.state.db.write(|tx| Ok(crate::tools::tests::case_and_wake(tx))).await.unwrap();
         let repo = host.state.repo();
-        let policy = crate::policy::Policy::new(&repo.bots["sentinel"], &repo, &[]);
+        let policy = crate::policy::Policy::new(
+            &repo.bots["sentinel"],
+            &repo,
+            &["gh-token-1".to_string()],
+        );
         let wake = crate::door::Wake::new(wake, case, "sentinel", policy);
         Looking { host, wake, calls: std::cell::Cell::new(0) }
     }
@@ -875,11 +884,25 @@ async fn only_a_bot_with_board_file_reads_issues_and_only_where_the_board_files(
     assert_eq!(look.host.heard("GET repos/"), 0, "no request left the host");
     assert!(!look.tainted().await);
 
-    // A Git host that fails says so, and the call is an error, not an empty board.
+    // A Git host that fails, or answers with no list, is an error, not an empty board. Its own
+    // words stay with the host: they would reach the bot in a case without outside text.
     let look = Looking::new().await;
     look.host.fake.with(|s| s.fail_lists = true);
     let failed = look.issues("github/acme/portal").await;
-    assert!(failed.is_error && failed.text.contains("500"), "{failed:?}");
+    assert!(failed.is_error && failed.text.contains("github/acme/portal"), "{failed:?}");
+    assert!(!failed.text.contains("the list broke"), "{failed:?}");
+    let look = Looking::new().await;
+    look.host.fake.with(|s| s.odd_list = Some(json!({ "message": "back soon" })));
+    let odd = look.issues("github/acme/portal").await;
+    assert!(odd.is_error && !odd.text.contains("back soon"), "{odd:?}");
+
+    // A secret of the host's in a title is left out.
+    let look = Looking::new().await;
+    look.host.fake.with(|s| {
+        s.issues = vec![json!({ "number": 12, "title": "Login with gh-token-1 fails" })];
+    });
+    let listed = look.issues("github/acme/portal").await;
+    assert!(listed.text.contains("#12 \"Login with [secret] fails\""), "{listed:?}");
 }
 
 /// The events on case 1, oldest first: kind, origin, title.

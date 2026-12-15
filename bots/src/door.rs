@@ -168,7 +168,7 @@ impl Wake {
         // Read before the transaction, which waits for no network.
         let issues = match (&pass, name.as_str()) {
             (Some(_), "issues") => {
-                Some(crate::board::issues::read(state, &bot, &arguments).await)
+                Some(crate::board::issues::read(state, &bot, &self.policy, &arguments).await)
             }
             _ => None,
         };
