@@ -39,6 +39,10 @@ fn an_ask_waits_on_each_channel_that_is_there_before_the_next() {
     let first = reach(r#"{ "order": ["phone", "codescope"] }"#);
     assert_eq!(due(&first, &[PHONE], PHONE, Priority::Background, 7), Some(7));
     assert_eq!(due(&Reach::default(), &[PHONE], PHONE, Priority::Urgent, 0), None);
+    let twice = reach(
+        r#"{ "order": ["codescope", "codescope", "phone"], "escalate_after": { "urgent": "5m" } }"#,
+    );
+    assert_eq!(due(&twice, &[PHONE], PHONE, Priority::Urgent, 0), Some(5 * MINUTE));
 }
 
 #[test]
@@ -88,6 +92,8 @@ struct Fake {
     heard: Mutex<Vec<String>>,
     nobody: AtomicBool,
     down: AtomicBool,
+    /// How long telling takes, on this clock.
+    slow: Option<(Arc<AtomicI64>, Millis)>,
 }
 
 impl Fake {
@@ -112,6 +118,9 @@ impl Channel for Fake {
     }
 
     async fn tell(&self, notice: &Notice) -> Result<()> {
+        if let Some((clock, took)) = &self.slow {
+            clock.fetch_add(*took, Ordering::SeqCst);
+        }
         self.hear(format!("{} asks: {}", notice.asker, notice.question))
     }
 
@@ -226,6 +235,16 @@ async fn quiet_hours_hold_an_ask_until_they_end_and_the_most_urgent_goes_first()
     host.ask("Restart web?", Priority::Urgent).await;
     let morning = host.at(at(7, 0) + DAY).await;
     assert_eq!(morning, ["sentinel asks: Restart web?", "sentinel asks: Reply to Ann?"]);
+}
+
+#[tokio::test]
+async fn quiet_hours_that_begin_during_a_round_hold_the_rest_of_it() {
+    let mut host = Host::new();
+    host.ask("Reply to Ann?", Priority::Normal).await;
+    host.ask("Reply to Bob?", Priority::Normal).await;
+    host.phone.slow = Some((host.clock.clone(), 2 * MINUTE));
+    assert_eq!(host.at(at(22, 29)).await, ["sentinel asks: Reply to Ann?"]);
+    assert_eq!(host.at(at(7, 0) + DAY).await, ["sentinel asks: Reply to Bob?"]);
 }
 
 #[tokio::test]

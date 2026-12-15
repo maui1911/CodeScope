@@ -1,16 +1,18 @@
 //! When an open ask goes to the owner on a channel of their reach: the order, the wait on each
 //! channel and the quiet hours of `owner.json` (docs/bots/README.md §5.5).
 //!
-//! Every ask is in CodeScope from the moment it opens, so the host sends nothing there: it is
-//! where an ask waits first. What another channel was told is kept in `notices`, so a restart
-//! tells nothing twice, and an ask that closed is taken back where it was told.
+//! Every ask is in CodeScope from the moment it opens, so the host sends nothing there: in the
+//! order, it stands for the time an ask waits at the desk. What another channel was told is kept
+//! in `notices`, so a restart tells nothing twice, and an ask that closed is taken back where it
+//! was told.
 
+use std::cmp::Reverse;
 use std::future::Future;
 
 use anyhow::{Context, Result};
 use codescope_bots_proto::Priority;
 use jiff::tz::TimeZone;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::json;
 
 use crate::api::AppState;
@@ -21,7 +23,7 @@ use crate::time::{Millis, parse_duration};
 /// The channel that shows every ask by itself.
 pub const DESK: &str = "codescope";
 
-/// How many asks one round tells a channel about, the most urgent first.
+/// How many asks one round tells a channel of.
 const ROUND: usize = 20;
 
 /// An ask that is due on a channel.
@@ -37,7 +39,6 @@ pub struct Notice {
     pub question: String,
     /// The case's priority now.
     pub priority: Priority,
-    opened: Millis,
 }
 
 /// A way to the owner that the host sends on.
@@ -62,8 +63,14 @@ pub fn due(
     priority: Priority,
     opened: Millis,
 ) -> Option<Millis> {
-    let there = |name: &&String| *name == DESK || served.contains(&name.as_str());
-    let before = reach.order.iter().filter(there).position(|name| name == channel)?;
+    // A channel named twice is one channel.
+    let mut order: Vec<&str> = Vec::new();
+    for name in reach.order.iter().map(String::as_str) {
+        if (name == DESK || served.contains(&name)) && !order.contains(&name) {
+            order.push(name);
+        }
+    }
+    let before = order.iter().position(|name| *name == channel)?;
     if before == 0 {
         return Some(opened);
     }
@@ -102,49 +109,44 @@ pub fn zone(name: &str) -> Result<TimeZone> {
         .with_context(|| format!("{name:?} is not an IANA time zone such as Europe/Amsterdam"))
 }
 
-/// The open asks that are due on `channel` at `now` and were not told there yet: the most urgent
-/// first, then the oldest, and at most a round of them.
-pub fn waiting(
+/// The open ask to tell `channel` of next, if one is due there at `now` and was not told yet: the
+/// most urgent first, then the oldest.
+pub fn next(
     conn: &Connection,
     reach: &Reach,
     served: &[&str],
     channel: &str,
     now: Millis,
-) -> Result<Vec<Notice>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.case_id, a.asker, a.question, c.priority, a.opened_at
+) -> Result<Option<Notice>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, a.case_id, c.priority, a.opened_at
          FROM asks a JOIN cases c ON c.id = a.case_id
          WHERE a.status = 'open' AND (a.expires_at IS NULL OR a.expires_at > ?2)
            AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.ask_id = a.id AND n.channel = ?1)",
     )?;
     let rows = stmt.query_map(params![channel, now], |row| {
-        let notice = Notice {
-            ask: row.get(0)?,
-            case: row.get(1)?,
-            asker: row.get(2)?,
-            question: row.get(3)?,
-            priority: Priority::Normal,
-            opened: row.get(5)?,
-        };
-        Ok((notice, row.get::<_, String>(4)?))
+        Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?))
     })?;
-    let mut found = Vec::new();
+    let mut first: Option<(Reverse<Priority>, Millis, i64, i64)> = None;
     for row in rows {
-        let (notice, priority) = row?;
+        let (ask, case, priority, opened): (i64, i64, String, Millis) = row?;
         let priority = store::decode(&priority, Priority::parse, "priority")?;
-        let notice = Notice { priority, ..notice };
-        let due = due(reach, served, channel, notice.priority, notice.opened);
         let quiet = match &reach.quiet {
-            Some(quiet) => quiet.keeps(notice.priority, now)?,
+            Some(quiet) => quiet.keeps(priority, now)?,
             None => false,
         };
-        if due.is_some_and(|due| due <= now) && !quiet {
-            found.push(notice);
+        let due = due(reach, served, channel, priority, opened).is_some_and(|due| due <= now);
+        let this = (Reverse(priority), opened, ask, case);
+        if due && !quiet && first.is_none_or(|first| this < first) {
+            first = Some(this);
         }
     }
-    found.sort_by_key(|notice| (std::cmp::Reverse(notice.priority), notice.opened, notice.ask));
-    found.truncate(ROUND);
-    Ok(found)
+    let Some((Reverse(priority), _, ask, case)) = first else {
+        return Ok(None);
+    };
+    let sql = "SELECT asker, question FROM asks WHERE id = ?1";
+    let (asker, question) = conn.query_row(sql, [ask], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(Some(Notice { ask, case, asker, question, priority }))
 }
 
 /// Keeps that `notice` was told on `channel`.
@@ -181,16 +183,9 @@ pub fn over(conn: &Connection, ask: i64, channel: &str, now: Millis) -> Result<(
     Ok(())
 }
 
-/// Whether `ask` is still open: it can be answered between reading it and telling of it.
-fn open(conn: &Connection, ask: i64) -> Result<bool> {
-    let status: Option<String> = conn
-        .query_row("SELECT status FROM asks WHERE id = ?1", [ask], |row| row.get(0))
-        .optional()?;
-    Ok(status.as_deref() == Some("open"))
-}
-
 /// One round on `channel`: takes back what closed, then tells what is due. What fails is left
-/// for the next round, and the first failure ends this one: the channel is down then.
+/// for the next round, and the first failure ends this one: the channel is down then. One loop
+/// alone calls it for a channel: two rounds at once would both tell the same ask.
 pub async fn round(
     state: &AppState,
     served: &[&'static str],
@@ -205,16 +200,17 @@ pub async fn round(
         let now = state.now();
         state.db.write(move |tx| over(tx, ask, name, now)).await?;
     }
-    let (repo, now, served) = (state.repo(), state.now(), served.to_vec());
-    let due = state
-        .db
-        .read(move |conn| waiting(conn, &repo.owner.reach, &served, name, now))
-        .await?;
-    for notice in due {
-        let ask = notice.ask;
-        if !state.db.read(move |conn| open(conn, ask)).await? {
-            continue;
-        }
+    for _ in 0..ROUND {
+        // Looked up again for each: while the one before was sent, an ask can be answered or
+        // expire, and quiet hours can begin.
+        let (repo, now, served) = (state.repo(), state.now(), served.to_vec());
+        let due = state
+            .db
+            .read(move |conn| next(conn, &repo.owner.reach, &served, name, now))
+            .await?;
+        let Some(notice) = due else {
+            break;
+        };
         channel.tell(&notice).await?;
         let now = state.now();
         state.db.write(move |tx| told(tx, &notice, name, now)).await?;

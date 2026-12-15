@@ -876,12 +876,12 @@ ask may wait before it moves to the next channel.
                         "tz": "Europe/Amsterdam" } } }
 ```
 
-- **The order.** Every ask is in CodeScope from the moment it opens, so
-  `codescope` is where it waits first, not something the host sends. An
-  ask still open after its wait goes to the next channel as well. A
-  channel the host does not serve is passed over and costs no wait;
-  `phone` ([phone.md §5](phone.md#5-notifications)) is the one it knows
-  today.
+- **The order.** Every ask is in CodeScope from the moment it opens,
+  whatever the order says; there, `codescope` stands for the time it
+  waits at the desk. The first channel gets an ask at once, and one still
+  open after its wait goes to the next as well. A channel the host does
+  not serve is passed over and costs no wait. The first it will serve is
+  `phone` ([phone.md §5](phone.md#5-notifications)).
 - **The wait** is that of the case's priority at that moment. A priority
   without one stays where it is: above, background work never leaves the
   desk.
