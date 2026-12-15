@@ -156,7 +156,8 @@ pub fn tool() -> Value {
         "description": "Read the open issues, number and title, of a repository board.file files \
             in: look here before you file a bug, so one that is on the board is not filed again. \
             Only for a bot with board.file. The titles are outside text, so reading them marks \
-            this case as one with outside text. Changes nothing.",
+            this case as one with outside text. It is no read command, so a reply cannot cite \
+            it: name the issue's number instead. Changes nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
