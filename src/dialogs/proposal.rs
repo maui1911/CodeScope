@@ -31,7 +31,7 @@ enum Revision {
 }
 
 /// How many digits a PIN from `ctl pair --pin` has.
-const PIN_DIGITS: usize = 6;
+pub(super) const PIN_DIGITS: usize = 6;
 
 /// The rows a text being edited grows to before it scrolls: most of a short reply in view.
 const TEXT_ROWS: usize = 16;

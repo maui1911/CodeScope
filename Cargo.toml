@@ -46,6 +46,8 @@ gpui.workspace = true
 codescope-terminal = { path = "terminal" }
 codescope-core = { path = "core" }
 codescope-bots-proto = { path = "bots-proto" }
+# The QR code that pairs a phone with a bot host.
+qrcodegen = "1.8"
 flume = { version = "0.11", default-features = false, features = ["async"] }
 anyhow.workspace = true
 parking_lot.workspace = true

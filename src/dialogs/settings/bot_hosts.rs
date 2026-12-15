@@ -28,6 +28,12 @@ fn check_line(check: Option<&HostCheck>, muted: Hsla) -> (SharedString, Hsla) {
     }
 }
 
+/// Whether the host serves the phone page, so that there are phones to pair.
+fn has_phone_page(check: Option<&HostCheck>) -> bool {
+    let Some(HostCheck::Answered(info)) = check else { return false };
+    info.features.iter().any(|feature| feature == "phones")
+}
+
 fn scopes(host: &BotHost) -> String {
     host.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>().join(" · ")
 }
@@ -75,6 +81,7 @@ impl AppShell {
                 let paired_on = host.paired_at.get(..10).unwrap_or(&host.paired_at);
                 let facts = format!("{} · {} · paired {paired_on}", scopes(host), host.device_id);
                 let again = host.clone();
+                let serves_phones = has_phone_page(check).then(|| host.clone());
                 let forget_id = host.host_id.clone();
                 div()
                     .flex()
@@ -143,6 +150,15 @@ impl AppShell {
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.open_add_bot_host_dialog(Some(&again), window, cx);
+                            }),
+                        )
+                    }))
+                    .children(serves_phones.map(|host| {
+                        button(("settings-bot-host-phones", i), "Phones", ink).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_phones_dialog(host.clone(), window, cx);
                             }),
                         )
                     }))
@@ -232,6 +248,15 @@ mod tests {
             features: vec![],
             backends: vec![],
         }
+    }
+
+    #[test]
+    fn a_host_has_phones_once_it_serves_their_page() {
+        let mut host = info(1);
+        assert!(!has_phone_page(Some(&HostCheck::Answered(host.clone()))));
+        host.features = vec!["connectors".into(), "phones".into()];
+        assert!(has_phone_page(Some(&HostCheck::Answered(host))));
+        assert!(!has_phone_page(None));
     }
 
     #[test]

@@ -706,6 +706,7 @@ impl AppShell {
         let viewport = window.viewport_size();
         let stacked = self.add_board_dialog.is_some()
             || self.add_bot_host_dialog.is_some()
+            || self.phones_dialog.is_some()
             || self.board_settings_dialog.is_some()
             || self.confirm_dialog.is_some();
         if !stacked && !state.focus_handle.is_focused(window) {

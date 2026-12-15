@@ -53,6 +53,7 @@ state folder, not in `settings.json`, and change at once, without *Save*. See
 | *+ Add host* | `hosts[]` | Pairs with a host: its address and a code from `codescope-bots ctl pair`. |
 | A host's last line | none | What CodeScope found when it asked the host, as the page opened. |
 | *Pair again* | `hosts[]` | Shown when the host signed this device out. Opens *+ Add host* with the address filled in. |
+| *Phones* | none | Shown while the host is online and serves the phone page. Lists the host's phones, pairs one with a QR code, and signs one out. See [Pair a phone with a bot host](../how-to/pair-a-phone.md). |
 | *Forget* | `hosts[]` | Deletes the device token for that host. The host keeps the device until it is revoked there. |
 
 ## Board settings

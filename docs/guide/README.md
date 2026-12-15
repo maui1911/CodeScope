@@ -28,6 +28,7 @@ in its drawer. Both open its entry in [Card states](reference/card-states.md).
 - [Set Claude Code's permission mode](how-to/permission-mode.md)
 - [Run a dev build next to the installed one](how-to/second-dev-build.md)
 - [Pair with a bot host](how-to/pair-a-bot-host.md)
+- [Pair a phone with a bot host](how-to/pair-a-phone.md)
 - [Watch your bots and answer their asks](how-to/watch-your-bots.md)
 - [Chat with a bot and follow its cases](how-to/chat-with-a-bot.md)
 

@@ -12,8 +12,9 @@ use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{
     AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
     ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewChat, NewMessage,
-    PairRequest, Paired, PendingRequest, PendingResult, PendingResults, Posted, RevertRequest,
-    ReviseRequest, ScheduleList, ScheduleView, Scope, Usage,
+    PairRequest, Paired, PendingRequest, PendingResult, PendingResults, PhoneCode,
+    PhoneCodeRequest, PhoneList, PhoneView, Posted, RevertRequest, ReviseRequest, ScheduleList,
+    ScheduleView, Scope, Usage,
 };
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
@@ -560,6 +561,34 @@ pub fn move_case(
     };
     let client = connect(Client::builder(), &host.url, app_version)?;
     let url = endpoint(host, &["v1", "cases", case, verb])?;
+    send(signed(client.post(url), host))?;
+    Ok(())
+}
+
+/// The phones that are signed in on the host, oldest first.
+pub fn phones(host: &BotHost, app_version: &str) -> Result<Vec<PhoneView>, HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let list: PhoneList =
+        read(&send(signed(client.get(endpoint(host, &["v1", "phones"])?), host))?)?;
+    Ok(list.phones)
+}
+
+/// Asks for a link that pairs one phone, once, under `name` or the phone's own. It takes this
+/// device's PIN, as a phone approves irreversible actions with its fingerprint.
+pub fn phone_code(
+    host: &BotHost,
+    app_version: &str,
+    name: Option<String>,
+    pin: String,
+) -> Result<PhoneCode, HostError> {
+    let request = PhoneCodeRequest { device: name, pin: Some(pin) };
+    post(host, app_version, &["v1", "phones", "code"], &request)
+}
+
+/// Ends the session of phone `phone`, and its notifications.
+pub fn sign_out_phone(host: &BotHost, app_version: &str, phone: &str) -> Result<(), HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let url = endpoint(host, &["v1", "phones", phone, "sign-out"])?;
     send(signed(client.post(url), host))?;
     Ok(())
 }
@@ -1258,6 +1287,30 @@ mod tests {
             lines,
             ["POST /v1/cases/c_4/resolve HTTP/1.1", "POST /v1/cases/c_4/reopen HTTP/1.1"]
         );
+    }
+
+    #[test]
+    fn a_phone_is_listed_paired_with_the_pin_and_signed_out() {
+        let phone = r#"{"id":"d_2","name":"Pixel","platform":"android",
+                        "paired_at":"2026-12-10T09:30:00Z"}"#;
+        let link = "https://bots.example.ts.net:8443/#pair=7KQ-4HX-29P";
+        let code = format!(r#"{{"link":"{link}","expires_at":"2026-12-10T09:40:00Z"}}"#);
+        let (url, heard) = answer_in_turn(vec![
+            json("200 OK", &format!(r#"{{"phones":[{phone}]}}"#)),
+            json("200 OK", &code),
+            reply("204 No Content", "", ""),
+        ]);
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        assert_eq!(phones(&host, "0.9.5").unwrap()[0].name, "Pixel");
+        let made = phone_code(&host, "0.9.5", Some("Ann".into()), "482913".into()).unwrap();
+        assert_eq!(made.link, link);
+        sign_out_phone(&host, "0.9.5", "d_2").unwrap();
+        assert_eq!(heard.recv().unwrap().request_line, "GET /v1/phones HTTP/1.1");
+        let asked = heard.recv().unwrap();
+        assert_eq!(asked.request_line, "POST /v1/phones/code HTTP/1.1");
+        assert_eq!(asked.body, r#"{"device":"Ann","pin":"482913"}"#);
+        let ended = heard.recv().unwrap().request_line;
+        assert_eq!(ended, "POST /v1/phones/d_2/sign-out HTTP/1.1");
     }
 
     #[test]
