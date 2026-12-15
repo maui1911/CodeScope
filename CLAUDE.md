@@ -38,7 +38,7 @@ intentional deviations in `docs/DECISIONS.md`.
 ## Style
 
 - Idiomatic Rust 2024 (workspace pins `edition = "2024"` — needs
-  Rust 1.85+)
+  Rust 1.100+)
 - **Do not run `cargo fmt`.** The local rustfmt (1.9.0-stable)
   disagrees with whatever formatted this tree and rewrites all 59
   files — and it does that even when given a single file argument

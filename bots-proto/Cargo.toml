@@ -2,6 +2,7 @@
 name = "codescope-bots-proto"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 publish = false
 description = "Types the bot host and CodeScope share: cases, asks, priorities. No runtime."
 
