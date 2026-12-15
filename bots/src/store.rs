@@ -312,6 +312,25 @@ ALTER TABLE drafts ADD COLUMN sent_run INTEGER;
 ALTER TABLE drafts ADD COLUMN tidied_at INTEGER;
 ALTER TABLE asks ADD COLUMN run_id INTEGER REFERENCES runs (id);
 "#,
+    r#"
+CREATE TABLE filed (
+    id          INTEGER PRIMARY KEY,
+    case_id     INTEGER NOT NULL REFERENCES cases (id),
+    run_id      INTEGER NOT NULL REFERENCES runs (id),
+    connector   TEXT NOT NULL,
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL,
+    issue_id    TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    filed_at    INTEGER NOT NULL,
+    column_name TEXT,
+    placed_at   INTEGER,
+    place_error TEXT,
+    UNIQUE (repo, number)
+);
+CREATE INDEX filed_by_case ON filed (case_id);
+"#,
 ];
 
 /// The host's open database.

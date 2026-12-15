@@ -154,6 +154,23 @@ Under *PLAN*, *SCHEDULES* has one line per scheduled watch:
 A schedule missed while the host was down runs once when it is back, if it is still within its
 grace, and only its latest time. A host that offers no schedules has no *SCHEDULES*.
 
+## The board
+
+A bot hands code work to your board: Concierge finds a bug in a customer's mail, and files it with
+`board.file`. The host opens the issue with an account of its own on GitHub or Gitea, never yours,
+in one of the repositories its `connectors.json` allows, and only when that repository is private:
+a customer's words never go into a public issue. The issue ends with *Filed by the bot concierge
+from case c_41*. The host puts it on the board in *Todo* (or *To do*, *Backlog*).
+
+*Todo* starts nothing. Moving the issue into *Research* or *Ready* is yours, on the board, as for
+any issue, and only your own move starts CodeScope's work on it. The case shows *Filed
+github/acme/portal#11 for the board*, and the run's card has the issue's link. When the host
+cannot put it on the board, the card says why; the issue is there, and you can add it yourself.
+
+The host files at most once per run: when it stopped while filing, it finds the issue it filed
+before it files one, and leaves it where it is on the board. When it cannot tell whether an issue
+went in, it asks you, and names the comment the issue's text ends with.
+
 ## The bell
 
 An ask that appears rings the bell with *`<bot>` asks you* and the question. The asks a host

@@ -324,8 +324,9 @@ after a crash cannot send the same reply twice. A tool whose effect lies
 outside the database records its intent first, then the result.
 
 So far the host has `reply`, `case_update`, `ask`, `propose`, `act`,
-`withdraw`, `remember`, `forget` and `overview`, which only reads; `handoff` follows in Phase 2 with the
-board; `wait` and `history`
+`withdraw`, `remember`, `forget` and `overview`, which only reads. A
+handoff to the board is the action `board.file`, through `act`; a
+`handoff` tool to another bot comes with Phase 4. `wait` and `history`
 have no phase yet. What a bot writes through them
 passes the checks of
 [security.md R2](security.md#r2--outside-text-is-data) and

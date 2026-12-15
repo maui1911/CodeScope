@@ -726,28 +726,88 @@ for reasons that are all outside the design:
 
 ## 13. The board
 
-Built in, as the `handoff` target for code work. It speaks the [board
-protocol](../board-protocol.md) through `gh` and `gt` (ADR-0036) itself
-and does not link CodeScope's `core`. The owner keeps issues on both
-GitHub and Gitea, so the host has an account of its own on each, never
-the owner's, and each repository the action allows names its Git host.
-A server has no keyring, so the tokens come from the host's secret
-store: `GH_TOKEN` for `gh`; for `gt`, **verify** how 2.x takes a token
-without one.
+Built in, as the target for code work. It follows the [board
+protocol](../board-protocol.md) and does not link CodeScope's `core`. The
+owner keeps issues on both GitHub and Gitea, so the host has an account
+of its own on each, never the owner's. It speaks their HTTP APIs itself,
+with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
 
-- `board.file` (`change`, `auto`, `auto_when_tainted`): open an issue
-  with the case's evidence in a repository the action allows and add it
-  to the board in *Todo*. The repository must be private — the host
-  checks before it files — because a customer's words must not end up in
-  a public issue.
+```json
+"board": {
+  "type": "board",
+  "hosts": {
+    "github": { "kind": "github", "token": { "secret": "board-github" } },
+    "git": { "kind": "gitea", "url": "https://git.example.com",
+             "token": { "secret": "board-gitea" } }
+  },
+  "repos": {
+    "github/acme/portal": { "board": "https://github.com/orgs/acme/projects/1" },
+    "git/acme/infra": { "board": "https://git.example.com/acme/-/projects/3" }
+  }
+}
+```
+
+- `hosts` names each Git host. `kind` is `github` or `gitea`. `url` is
+  where its API answers: `https://api.github.com` for GitHub unless
+  given (GitHub Enterprise Server: `https://<server>/api/v3`), and the
+  server's address for Gitea, its API under `api/v1/`. A token goes in
+  a header, so `url` is `https`, or `http` only to a server on loopback.
+- `repos` names each repository `board.file` may file in, as
+  `<host>/<owner>/<repo>`, with the address of the board's page its
+  issues go on. A Gitea repository's own board holds only that
+  repository's issues, so `connectors.json` refuses another one's.
+  There is one board connector.
+- **The host's account** needs, on GitHub, write access to each
+  repository and to the board: a collaborator on the repository, and on
+  a user's board an admin adds it under the board's settings. A classic
+  token with the `repo` and `project` scopes reaches both; a
+  fine-grained token cannot reach a user's board. On Gitea it is a
+  member of a team with write on the repositories, and its token has
+  `write:issue`, `write:repository`, `write:organization` (an
+  organisation's board takes nothing less; read on Gitea 28.4.0) and
+  `read:user`. Gitea shows a user's board only to that user, so a board
+  there is an organisation's or a repository's.
+
+- `board.file` (`change`, `auto`, `auto_when_tainted`, idempotent):
+  inputs `repo`, one of `repos`; `title`, one line of up to 200
+  characters; `text`, the case's evidence as free text. A bot lists it
+  in its `bot.json`.
+  - **Private only.** The host reads the repository first and files
+    nothing in a public one, nor in an internal one, which everyone on
+    the host can read: a customer's words must not end up in a public
+    issue.
+  - **The issue** has the bot's text and a footer: *Filed by the bot
+    concierge from case c_41 on its bots host*, and a comment naming
+    the host's install (its `host_id`, as a host installed afresh
+    counts from 1 again), the case and the run.
+  - **Once per run.** A run the host retries after a restart first
+    takes the issue it kept in `filed`. Before it files, a run reads its
+    account's 50 newest issues in the repository for one whose text
+    ends with the run's comment; only the end counts, as the bot's text
+    before it may carry anything. When the answer to filing is lost on
+    the way, the run looks at once, and again after two seconds: it
+    takes the issue it finds, or fails saying nothing was filed. When
+    it cannot look, the outcome is unknown, and the host asks the owner
+    where to look; it never files again by itself.
+  - **A retried run leaves the board alone** when its issue is on the
+    board already, wherever the owner moved it since.
+  - **On the board in *Todo*.** On GitHub the host adds the issue to
+    the project and sets its *Status* to the option whose name is
+    *Todo*, *To do* or *Backlog* (case, punctuation and emoji aside); on
+    Gitea it puts the issue in the column of that name. When that
+    fails, the run still succeeds and says why: the issue is there, and
+    the owner can add it by hand.
+  - **On the case.** The case holds the issue's subject,
+    `board:<host>/<owner>/<repo>#<n>`, and its timeline notes the
+    handoff. The issue is kept in the `filed` table.
 - No action moves an item into *Research* or *Ready*. Those are trigger
   columns, and the board dispatches only on the owner's own move
   (`counts_as_own`, [ADR-0027](../DECISIONS.md)); a move by the host's
   account would be held as someone else's anyway. The case links to the
   issue on the board, and the move is the owner's.
-- Events: the issue's comments, its pull request, its close — subject
-  `board:<git-host>/<owner>/<repo>#<n>`, attached to the case that filed
-  it.
+- Events (Phase 2, part 6b): the issue's comments, its pull request,
+  its close — subject `board:<host>/<owner>/<repo>#<n>`, on the case
+  that filed it.
 
 ## 14. Writing a connector
 
