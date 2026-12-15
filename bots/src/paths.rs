@@ -31,7 +31,7 @@ pub struct HostPaths {
     pub config_dir: PathBuf,
     /// `/var/lib/codescope-bots`, or its dev sibling: the database and the bots repo clone.
     pub state_dir: PathBuf,
-    /// `/run/codescope-bots`, or its dev sibling: the per-wake sockets.
+    /// `/run/codescope-bots`, or its dev sibling: the sockets of the host's own commands.
     pub run_dir: PathBuf,
     /// The API's port; a dev slot moves it.
     pub port: u16,
@@ -185,7 +185,13 @@ impl HostPaths {
     /// The folder of one wake: its sockets, its instructions, its MCP configuration, its SSH
     /// files and its exported bot folder. It goes when the wake ends.
     pub fn wake_dir(&self, wake: &str) -> PathBuf {
-        self.run_dir.join("wakes").join(wake)
+        self.state_dir.join("wakes").join(wake)
+    }
+
+    /// The folders the sandboxes mount, on one filesystem with the cases' own, so a wake's files
+    /// move there and back.
+    pub fn slots_dir(&self) -> PathBuf {
+        self.state_dir.join("slots")
     }
 
     /// The scratch folder of one case, `/work` in its wakes; it lasts as long as the case.

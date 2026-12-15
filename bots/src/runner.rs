@@ -10,7 +10,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::api::AppState;
@@ -49,7 +48,6 @@ pub const NOT_IN_WORK: [&str; 7] = [
     ".git",
 ];
 
-const STDERR_KEPT: usize = 4_096;
 const REASON_MAX: usize = 600;
 const MESSAGE_MAX: usize = 20_000;
 const TICK: Duration = Duration::from_secs(1);
@@ -60,6 +58,17 @@ const TIDY_TURNS: u32 = 2;
 pub trait Launcher: Send + Sync {
     /// Starts the agent of `wake` with `invocation`; the sandbox mounts the wake's folders.
     fn launch(&self, wake: &Prepared, invocation: &Invocation) -> Result<Agent>;
+
+    /// Whether a wake could start now.
+    fn has_room(&self) -> bool {
+        true
+    }
+
+    /// Takes a sandbox for a wake on `case`; blocks until one is free and no other holds the
+    /// case's files.
+    fn seat(&self, _case: i64) -> Result<Box<dyn Seat>> {
+        Ok(Box::new(AsIs))
+    }
 
     /// Refuses to run wakes on a sandbox the host is not built for.
     fn check(&self) -> Result<()> {
@@ -77,12 +86,30 @@ pub trait Launcher: Send + Sync {
 
     /// Blocks until the attached agent of `wake` has ended, or its sandbox is gone.
     fn wait_attached(&self, _wake: &Prepared) {}
+}
 
-    /// Stops every sandbox of this host's that is still there.
-    fn stop_leftovers(&self) -> Result<()> {
-        Ok(())
+/// A sandbox taken for one wake, until this goes.
+pub trait Seat: Send + Sync {
+    /// Puts the wake's folders where the sandbox mounts them, and says where that is.
+    fn fill(&self, wake: Prepared) -> Result<Prepared> {
+        Ok(wake)
     }
 }
+
+/// Where no sandbox can be.
+#[cfg(not(unix))]
+pub struct NoSandbox;
+
+#[cfg(not(unix))]
+impl Launcher for NoSandbox {
+    fn launch(&self, _wake: &Prepared, _invocation: &Invocation) -> Result<Agent> {
+        bail!("wakes run on Linux only")
+    }
+}
+
+struct AsIs;
+
+impl Seat for AsIs {}
 
 /// A wake's folders on the host, as its sandbox mounts them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,104 +171,20 @@ impl Agent {
         }
     }
 
-    /// Starts `command` with its output read by the host; `stop` signals the process by its id.
-    pub fn spawn(
-        mut command: tokio::process::Command,
-        stop: impl Fn(u32, Stop) + Send + Sync + 'static,
-    ) -> Result<Self> {
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn().context("starting the agent")?;
-        let pid = child.id().context("the agent has no process id")?;
-        let stdout = child.stdout.take().context("the agent's stdout")?;
-        let stderr = child.stderr.take().context("the agent's stderr")?;
-        let (lines_to, lines) = mpsc::channel(64);
-        let (exit_to, exit) = oneshot::channel();
-        tokio::spawn(read_lines(stdout, lines_to));
-        tokio::spawn(async move {
-            let tail = tokio::spawn(read_tail(stderr));
-            let status = child.wait().await;
-            let stderr = tail.await.unwrap_or_default();
-            let code = status.ok().and_then(|s| s.code());
-            let _ = exit_to.send(Exit { code, stderr });
-        });
-        Ok(Agent::new(lines, exit, move |how| stop(pid, how)))
+    #[cfg(all(test, unix))]
+    pub(crate) async fn line(&mut self) -> Option<String> {
+        self.lines.recv().await
     }
-}
 
-/// Sends the process `pid` the signal for `how`, with `kill`.
-#[cfg(unix)]
-pub fn signal(pid: u32, how: Stop) {
-    let name = match how {
-        Stop::Interrupt => "INT",
-        Stop::Terminate => "TERM",
-        Stop::Kill => "KILL",
-    };
-    let sent = std::process::Command::new("kill")
-        .args(["-s", name, &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    if !sent.is_ok_and(|s| s.success()) {
-        eprintln!("codescope-bots: could not send SIG{name} to the agent, process {pid}");
+    #[cfg(all(test, unix))]
+    pub(crate) async fn exit(self) -> Exit {
+        self.exit.await.unwrap()
     }
-}
 
-async fn read_lines(reader: impl AsyncRead + Unpin, to: mpsc::Sender<String>) {
-    let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let limit = MAX_LINE as u64 + 1;
-        match (&mut reader).take(limit).read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        if !line.ends_with(b"\n") && line.len() > MAX_LINE {
-            if !skip_line(&mut reader).await {
-                return;
-            }
-            continue;
-        }
-        let text = String::from_utf8_lossy(&line).trim_end().to_string();
-        if to.send(text).await.is_err() {
-            return;
-        }
+    #[cfg(all(test, unix))]
+    pub(crate) fn stop(&self, how: Stop) {
+        (self.stop)(how);
     }
-}
-
-async fn skip_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> bool {
-    let mut rest = Vec::new();
-    loop {
-        rest.clear();
-        match (&mut *reader)
-            .take(MAX_LINE as u64)
-            .read_until(b'\n', &mut rest)
-            .await
-        {
-            Ok(0) | Err(_) => return false,
-            Ok(_) if rest.ends_with(b"\n") => return true,
-            Ok(_) => {}
-        }
-    }
-}
-
-async fn read_tail(mut reader: impl AsyncRead + Unpin) -> String {
-    let mut kept = Vec::new();
-    let mut chunk = [0u8; 4_096];
-    while let Ok(read) = reader.read(&mut chunk).await {
-        if read == 0 {
-            break;
-        }
-        kept.extend_from_slice(&chunk[..read]);
-        if kept.len() > STDERR_KEPT {
-            kept.drain(..kept.len() - STDERR_KEPT);
-        }
-    }
-    String::from_utf8_lossy(&kept).trim().to_string()
 }
 
 /// What the runner needs of the host.
@@ -282,7 +225,7 @@ pub async fn serve_wakes(host: Host, until: impl Future<Output = ()>) {
             _ = tick.tick() => {}
             Some(_) = running.join_next(), if !running.is_empty() => continue,
         }
-        loop {
+        while host.launcher.has_room() {
             let repo = host.state.repo();
             let now = host.state.now();
             let token_at = governor::token_written(&host.paths.secrets_dir());
@@ -403,7 +346,7 @@ struct Ready {
     on_key: bool,
     /// The commit a tidy-up was shown.
     shown: Option<String>,
-    /// The door, the egress and the gateway, open while this lives.
+    /// The door, the egress and the gateway, open while this lives, then the sandbox.
     _open: Vec<Box<dyn Send>>,
 }
 
@@ -460,6 +403,12 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
         );
     };
     let (wake, case) = (started.wake, started.case);
+    if attach && !host.launcher.has_room() {
+        bail!("every sandbox is busy; try again when a wake has ended");
+    }
+    // Before the folders are read: an earlier wake's sandbox may still hold them.
+    let launcher = host.launcher.clone();
+    let seat = tokio::task::spawn_blocking(move || launcher.seat(case)).await??;
     let events = started.events.clone();
     let bot_id = bot.id.clone();
     let (facts, known) = host
@@ -489,8 +438,12 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
         false => None,
     };
     let of_shown = shown.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, of_shown.as_deref())
+    let (prepared, seat) = tokio::task::spawn_blocking(move || {
+        let wake = prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, of_shown.as_deref())?;
+        if attach {
+            answer_first_run(&wake.agent)?;
+        }
+        anyhow::Ok((seat.fill(wake)?, seat))
     })
     .await??;
     let wake_token = match on_key {
@@ -522,6 +475,8 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     }
     let mut open: Vec<Box<dyn Send>> = vec![Box::new(door), Box::new(egress)];
     open.extend(gateway.map(|gateway| Box::new(gateway) as Box<dyn Send>));
+    // Last, as it clears the folders the others have their sockets in.
+    open.push(Box::new(seat));
     Ok(Ready {
         repo,
         bot,
@@ -1045,6 +1000,18 @@ pub fn check_agent(agent: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Answers the CLI's first-run questions in the agent's folder, for a session the owner sees.
+fn answer_first_run(agent: &Path) -> Result<()> {
+    let file = agent.join(".claude.json");
+    let left = match kind_of(&file)? {
+        Some(kind) if kind.is_file() => Some(std::fs::read_to_string(&file)?),
+        Some(_) => bail!("{} is not a file", file.display()),
+        None => None,
+    };
+    std::fs::write(&file, claude::past_first_run(left.as_deref()))
+        .with_context(|| format!("writing {}", file.display()))
 }
 
 fn kind_of(path: &Path) -> Result<Option<std::fs::FileType>> {

@@ -383,8 +383,20 @@ pub struct Store {
 
 impl Store {
     /// Opens or creates the database at `path`, in WAL mode, and brings its schema up to date.
+    /// A database at an older schema is copied next to itself first, as an older host refuses it
+    /// from then on.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::ready(open_file(path)?)
+        let conn = open_file(path)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > 0 && version < MIGRATIONS.len() as i64 {
+            let copy = path.with_extension(format!("schema-{version}.db"));
+            if !copy.exists() {
+                conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])
+                    .with_context(|| format!("copying the database to {}", copy.display()))?;
+                eprintln!("codescope-bots: copied the database to {}", copy.display());
+            }
+        }
+        Self::ready(conn)
     }
 
     /// Opens the database beside a running host, as `ctl` does: it may create a new one, but
@@ -635,6 +647,27 @@ mod tests {
                 (subject(12), 6_000, 8, "1970-01-01T00:00:06Z".into(), Some(9)),
             ]
         );
+    }
+
+    #[test]
+    fn an_older_schema_is_copied_before_it_is_brought_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(MIGRATIONS[0]).unwrap();
+            tx.pragma_update(None, "user_version", 1).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(Store::open(&path).unwrap());
+        let copy = Connection::open(dir.path().join("host.schema-1.db")).unwrap();
+        let version: i64 = copy.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        drop(Store::open(&path).unwrap());
+        let copies = std::fs::read_dir(dir.path()).unwrap().flatten();
+        let copies = copies.filter(|e| e.file_name().to_string_lossy().contains("schema"));
+        assert_eq!(copies.count(), 1);
     }
 
     #[test]

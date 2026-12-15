@@ -34,7 +34,7 @@ over before the host starts.
 | Asset | Where it lives | Who may use it |
 |---|---|---|
 | deploy keys, SMTP and ticket credentials | the host's secret store | action runners and connectors only |
-| the bots repo's deploy key | `bots-repo-key` in the host's secret store | the host's git, to fetch and push that one repository |
+| the bots repo's deploy key or token | `bots-repo-key` or `bots-repo-token` in the host's secret store | the host's git, to fetch and push that one repository |
 | the read-only server account | its key in the host's secret store; a copy in the wake's folder of a bot whose reach names servers, used through the image's `ssh` config | that bot's read templates |
 | customer data (mail, tickets) | the mail and ticket systems; excerpts on cases | the bots handling those cases |
 | the agent subscription token | the host's secret store; in a wake, the agent CLI's own environment only | the agent CLI |
@@ -381,10 +381,18 @@ A refusal tells the bot why and what it can do instead (usually:
 
 ## 5. The sandbox
 
-Each wake runs in a container started for it, from the bot runtime
-image: a pinned agent CLI, its managed settings with the hook, an SSH
-client, `curl`, `rg`, `openssl`, and nothing that writes anywhere it
+Each wake runs in a sandbox: a container of its own from the sandbox
+image, with a pinned agent CLI, its managed settings with the hook, an
+SSH client, `curl`, `rg`, `openssl`, and nothing that writes anywhere it
 matters.
+
+The host does not start it. Whoever may start containers owns the
+machine, since a container can mount its disk, so the host has no Docker
+socket. A few sandboxes stand ready instead
+([ADR-0043](../DECISIONS.md)): `bots/compose.yaml` defines them, and
+Docker keeps them up. A sandbox takes one job, and its container ends
+with the job; Docker then starts it again, with an empty `/tmp` and none
+of the old processes.
 
 | Mount | Mode |
 |---|---|
@@ -392,14 +400,22 @@ matters.
 | the case's scratch directory (`/work`) | read-write; one per case, so two wakes of a bot share nothing the bot writes |
 | the agent CLI's config directory for this bot and case (`/agent`) | read-write for the CLI (the case's session and transcript); checked before every wake; one per case, so a wake never sees another case's transcript |
 | the wake's directory (`/wake`): instructions, MCP config, the wake's two sockets, and, if the bot's reach names servers, a copy of the read-only SSH key and of the servers' host keys | read-only; the sockets take connections |
+| the sandbox's line to the host (`/job`) | read-only, and open to the sandbox's root process only |
 
-- Root filesystem read-only, no capabilities, no new privileges, at
-  most 512 processes and 2 GB of memory, a `/tmp` of 256 MB that goes
-  with the container. The agent runs as a user of its own: uid 10001
-  when the host runs as root, which hands that user what it made for
-  the wake, or else the host's own user. Either way the host mounts an
-  `/etc/passwd` and `/etc/group` that name it, since `ssh` will not
-  start for a uid without a name.
+- Each mount is a folder of that one sandbox in the host's volume. The
+  host moves a wake's files in before it starts and home after it, so a
+  sandbox holds one case at a time and never sees the rest of the
+  volume. After a job the sandbox's root process kills everything else
+  in the container before it says the job is over. When a sandbox or the
+  host goes away in the middle, the files stay until the sandbox's next
+  container reports, and no wake starts on that case before then; after
+  a minute without it, the host takes them back.
+- Root filesystem read-only, no new privileges, at most 512 processes
+  and 2 GB of memory, a `/tmp` of 256 MB that goes with the container.
+  The agent runs as uid 10001, without a capability. The container's
+  root process starts it and stops it, which takes `SETUID`, `SETGID`
+  and `KILL`, and has no other. The agent cannot signal it, read its
+  memory or reach its socket, so it cannot ask the host for a next job.
 - No network: the container's namespace holds only loopback. A relay
   in the sandbox listens on `127.0.0.1:8080`, the agent's
   `HTTPS_PROXY`, and carries each connection to the wake's egress
@@ -420,28 +436,28 @@ matters.
   the name servers of the domain the pattern names. Write the fixed
   labels of a pattern as a domain you control.
 - The bots repo's `.git` is never mounted. The host commits.
-- Every container is named and labelled with its host's ID and its
-  wake. A host that starts removes every container of its own it finds
-  before it resumes anything, and so does a host that stops, after it
-  has dropped its running wakes, which the next start resumes.
-- A host that runs in a container itself drives the machine's docker,
-  which mounts a wake's folders and sockets from the machine. Its
-  config, state and run folders must therefore be mounted at the same
-  paths inside as on the machine.
+- A host that stops drops its running wakes, whose sandboxes end with
+  the connection; the next start resumes them.
+- The host's own container has no right on the machine either: a
+  read-only root, its two volumes, and `CHOWN`, `DAC_OVERRIDE` and
+  `FOWNER`, to hand a wake's files to uid 10001 and take them back. It
+  listens on every address of its container, and the compose file
+  publishes the API on the machine's `127.0.0.1` and the hooks on the
+  one private address you name.
+- What this leaves: containers share the machine's kernel. A hole in it
+  lets an agent out that a virtual machine would hold.
 
-The bot runtime image is built from `bots/image/Dockerfile` in the
-CodeScope repo, with the repo's root as its context: Debian's Node 22,
-the pinned Claude Code, `codescope-bots` built from the same commit as
-the host, the managed settings with the hook, an SSH client set up for
-the relay, `curl`, `rg`, `openssl`, and no `git`. The host runs
-`codescope-bots-runtime:<its version>`, or the image `host.json` named
-under `backends.claude.image` when it started, and never pulls one. At
-start it runs `claude --version` and `codescope-bots --version` in the
-image, and runs no wake on an image whose Claude Code is another
-version than it is built for, or whose `codescope-bots` was built from
-other sources: `--version` carries a hash of the bots crates and
-`bots/image`. It logs why as `host.wakes_off`, the wakes stay queued,
-and it checks again every minute.
+Both images are built from `bots/image/Dockerfile` in the CodeScope
+repo, with the repo's root as its context. The sandbox's has Debian's
+Node 22, the pinned Claude Code, `codescope-bots` built with the host's,
+the managed settings with the hook, an SSH client set up for the relay,
+`curl`, `rg`, `openssl`, and no `git`. A sandbox says which build it is
+when it connects, and the host gives none of another build a job:
+`--version` carries a hash of the bots crates and `bots/image`, the
+pinned Claude Code among them. Without a sandbox it can use, the host
+logs why as `host.wakes_off`, the wakes stay queued, and it looks again
+every minute. On a Docker before 26, which would mount the whole volume
+where a sandbox's own folder belongs, the sandbox refuses to start.
 
 The servers' `bot-reader` key is a secret like the others,
 `bot-reader-key` in the host's secret store, and the servers' host keys
@@ -479,22 +495,22 @@ input, never a command line.
 
 ## 6. Secrets
 
-- Stored by the host: a root-only file or systemd credentials, decided
-  at install. Referenced by name from `connectors.json` and
+- Stored by the host: one file each, for root only, in a volume no
+  sandbox mounts. Referenced by name from `connectors.json` and
   `actions.json`. A name there is a file name in the store, in
   lowercase so no other spelling opens the same file, and never one of
-  the host's own secrets (the Claude token, the bots repo's deploy key,
+  the host's own secrets (the Claude token, the bots repo's key and token,
   the reader key): a connector sends its secrets to the address its
   config names, so a commit naming the Claude token as Kuma's metrics
-  key would hand it to whoever that address is. Only those three are
+  key would hand it to whoever that address is. Only those are
   kept from a commit; any other secret in the store, another hook's
   token included, a commit can send the same way (§9).
 - Given only to what needs them: a connector gets its secrets in
   `initialize` ([connectors.md §2](connectors.md#2-the-protocol)), a
   runner as an environment variable or a file descriptor; never on a
-  command line. `docker run` gets the names of a wake's variables and
-  takes their values from its own environment; `docker inspect` shows
-  them to whoever can reach the Docker daemon, who is root anyway.
+  command line. A wake's variables go to its sandbox over the socket,
+  and nothing of them is in the container's own configuration, which
+  `docker inspect` shows.
 - The agent's own credential: the subscription token in the CLI's
   environment only, an API key never in the sandbox (R3).
 - Never in a prompt, in memory (R6 refuses them), in a tool call, or in

@@ -2259,3 +2259,54 @@ goes on the home screen and gets notifications. The design is in
   Telegram, Matrix, Signal and WhatsApp come when someone wants them.
 * Nothing is sent to Apple's or a store's review, and an update of the
   host updates the page.
+
+## ADR-0043 — The bot host runs in containers that stand ready, with no say over Docker
+
+**Date:** 2026-12-15
+**Status:** Accepted
+
+The host (ADR-0039) was a root service that started a container per wake
+with `docker run`. Installing it took root, systemd and a machine of its
+own to feel safe about it. Putting that host in a container would have
+changed nothing: it needs the Docker socket to start others, and whoever
+has the socket can mount the machine's disk.
+
+**Decision:** one `docker compose up` starts the host and a fixed number
+of sandboxes, and nothing in it has a right on the machine.
+
+* **The sandboxes stand ready.** Each is a container without a network,
+  a capability for the agent, or a mount but its own folders. Its root
+  process connects to the host over a Unix socket, takes one job, runs
+  the agent as another user, and ends. Docker starts the container again,
+  so each wake still gets an empty one.
+* **The host moves files, not mounts.** A wake's files go into the
+  sandbox's folders and home again, within one volume, so a sandbox sees
+  one case at a time.
+* **It replaces the root service**, with its installer, its restore
+  script and its release workflow, which were never released. One way to
+  run the host is one to secure and to test.
+* **The bots repo over HTTPS with a token** too, as not every git server
+  has SSH.
+* **Crates:** `nix` (MIT) and `libc` (MIT or Apache-2.0), on Unix only,
+  for the terminal of an attached session and for ending a job's
+  processes. Both were in the tree already.
+
+**Alternatives:**
+
+* **The Docker socket in the host's container**: one wake, one `docker
+  run`, as many as wanted, at the price of root on the machine. Not
+  chosen.
+* **bubblewrap or Landlock in one container**: no fixed number, but it
+  needs user namespaces, which Docker's default profile and several
+  distributions keep from containers, or it cannot take the network away.
+  Not chosen.
+* **A virtual machine**: the strongest wall, and more than someone who
+  wants to try a bot will set up. It remains a fine place to run this.
+
+**Consequences:**
+
+* How many wakes run at once is set in the compose file, up to eight.
+* It takes Docker Engine 26, for mounting a folder of a volume.
+* The sandboxes share the machine's kernel, as the containers before did.
+* The host's image holds nothing of Anthropic's and could be published;
+  the sandbox's is built on the owner's machine.

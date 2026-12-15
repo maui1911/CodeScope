@@ -6,8 +6,8 @@ room; see [Watch your bots and answer their asks](watch-your-bots.md). The bot h
 described in [the bots design](../../bots/README.md).
 
 You need a bot host that runs `codescope-bots serve`, and an address on which this machine reaches
-the host's API. Until the host serves TLS itself, its API listens on `127.0.0.1` only, on port 7341
-unless a dev slot moves it:
+the host's API. Until the host serves TLS itself, its machine has the API on `127.0.0.1` only, on
+port 7341 unless you moved it:
 
 - On the host's own machine, the address is `127.0.0.1:7341`.
 - From another machine, put a reverse proxy with TLS or a tunnel in front of the API and use its
@@ -22,6 +22,9 @@ On the host, run:
 ```sh
 codescope-bots ctl pair --scopes read,chat
 ```
+
+Without `codescope-bots` on the machine's `PATH`, run `docker compose exec host codescope-bots ctl
+pair …` in the folder the host was started from.
 
 It prints a code such as `Pairing code: 7KQ-4HX-29P (valid 10 minutes, once)`. The scopes say
 what this CodeScope may do: `read` sees bots and cases, `chat` adds messages and answers, and

@@ -5,6 +5,9 @@
 /// `codescope-bots` inside the sandbox: the hook, the MCP server, the relay and `connect`.
 pub const BINARY: &str = "/usr/local/bin/codescope-bots";
 
+/// The user and group the agent runs as in its sandbox; the image names them.
+pub const SANDBOX_USER: (u32, u32) = (10001, 10001);
+
 /// Where the agent finds its HTTP proxy inside the sandbox.
 pub const PROXY: &str = "127.0.0.1:8080";
 

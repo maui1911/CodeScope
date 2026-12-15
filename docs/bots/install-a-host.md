@@ -1,8 +1,13 @@
 # Install a bot host with Sentinel
 
-How to run `codescope-bots serve` on a Linux machine with Sentinel, the infra watch of
+How to run a bot host in Docker with Sentinel, the infra watch of
 [README §7](README.md#7-the-first-bots), woken by Uptime Kuma and reading your servers over
-SSH. The bots repo to start from is [`bots/example-repo`](../../bots/example-repo); the
+SSH.
+
+The host and the sandboxes its bots work in are containers that one `docker compose up` starts.
+They get no folder of the machine, no Docker socket and no right on the machine, so it takes no
+virtual machine and no root service. A bot works in a sandbox without a network, and reaches the
+outside through the host only ([security.md §5](security.md#5-the-sandbox)). The bots repo to start from is [`bots/example-repo`](../../bots/example-repo); the
 servers' wrapper is [`bots/server/bot-read`](../../bots/server/bot-read). To update a host
 that runs, see [Update the host](#update-the-host).
 
@@ -11,8 +16,11 @@ and change nothing.
 
 ## What you need
 
-- A Linux machine with systemd, Docker and `git`, on the same private network as Uptime Kuma
-  and the servers, x64 or arm64, with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
+- A Linux machine, x64 or arm64, with Docker Engine 26 or newer and Docker Compose 2.26 or newer,
+  on the same private network as Uptime Kuma and the servers. You need to be allowed to use
+  `docker`; nothing below asks for root but the optional command in step 4.
+- Memory for the sandboxes: each takes up to 2 GB while a bot works in it, and next to nothing
+  while it waits. The compose file starts three.
 - A Claude subscription and a token for it from `claude setup-token`, or an API key.
 
   **Check Anthropic's terms first.** Bots run unattended, and the terms for a subscription
@@ -23,56 +31,38 @@ and change nothing.
 - Uptime Kuma 2 or later.
 - The servers Sentinel may read, reachable over SSH from the host. The example names them
   `web-*`.
-- A git remote for the bots repo that the host can push to, with a deploy key.
+- A git remote for the bots repo that the host can push to, over HTTPS with a token or over SSH
+  with a deploy key.
 
-## 1. Install the host
+## 1. Build the images
 
-There is no release yet: build the package from a checkout, as at the end of this step, and
-run its `install.sh`. Once there is one, take the newest *Bot host* release from
-[the releases page](https://github.com/maui1911/CodeScope/releases?q=bots-v), `x86_64` or
-`aarch64` as `uname -m` says, and install it:
+There is no release yet, so build from a checkout of this repository on the machine:
 
 ```sh
-version=0.1.0 arch=$(uname -m)
-name=codescope-bots-v$version-$arch-linux
-base=https://github.com/maui1911/CodeScope/releases/download/bots-v$version
-curl -fLO "$base/$name.tar.gz" -O "$base/$name.tar.gz.sha256"
-sha256sum -c "$name.tar.gz.sha256" && tar -xzf "$name.tar.gz"
-cd "$name" && sudo ./install.sh
+git clone https://github.com/maui1911/CodeScope.git && cd CodeScope/bots
+docker compose build
 ```
 
-It puts `codescope-bots` in `/usr/local/bin` and its service next to it, makes the host's
-folders, and builds the image each wake runs in. That image holds Claude Code, which npm
-gives your server directly, so the release has only what it is built from. The example bots
-repo and the servers' wrappers go to `/usr/local/share/codescope-bots`.
-
-A host whose image is missing, or built from other sources, logs `host.wakes_off` with why
-and keeps its wakes queued until it is there.
-
-To build from a checkout of this repository instead, with a Rust toolchain:
-
-```sh
-cargo build --release -p codescope-bots
-bots/package/package.sh target/release/codescope-bots "$(uname -m)" dist
-```
-
-The package in `dist` is the same as a release's.
+That makes two images: the host's, and the sandbox's, which holds Claude Code. npm gives your
+machine Claude Code directly; it is not ours to hand out. The first build compiles the host and
+takes a few minutes. Run every `docker compose` command below from this `bots` folder.
 
 ## 2. Make the bots repo
 
 Copy the example into a repository of its own and push it:
 
 ```sh
-cp -r /usr/local/share/codescope-bots/example-repo ~/ops-bots && cd ~/ops-bots
+cp -r example-repo ~/ops-bots && cd ~/ops-bots
 git init -b main && git add . && git commit -m "Sentinel, read-only"
 git remote add origin git@git.example.com:you/ops-bots.git && git push -u origin main
 ```
 
 Then make it yours:
 
-- `host.json`: `hooks.listen` is the private address and port Kuma posts to. Use one of
-  the host's own addresses on the network Kuma is on.
-- `connectors.json`: `kuma.url` is where the host reads Kuma's `/metrics`.
+- `host.json`: `hooks.listen` is the private address and port Kuma posts to. Use one of the
+  machine's own addresses on the network Kuma is on, and keep port 7342: step 4 publishes it.
+- `connectors.json`: `kuma.url` is where the host reads Kuma's `/metrics`. The host's own
+  `localhost` is its container, so name Kuma by an address or a name on your network.
 - `bots/sentinel/bot.json`: `reach.ssh` and `reach.http` name the servers and sites
   Sentinel may read. A pattern's first label alone may hold `*` or `?`.
 - `bots/sentinel/SOUL.md` and `skills/`: how Sentinel works, in your words.
@@ -81,55 +71,79 @@ The host refuses a commit with a field it does not know, so a misspelt name fail
 
 ## 3. Put the secrets in place
 
-The host keeps secrets in `/etc/codescope-bots/secrets`, one file each, readable by root
-only:
+The host keeps its secrets in a Docker volume of its own, one file each, that no sandbox mounts.
+`ctl secret` takes one from the terminal without showing it:
 
 ```sh
-sudo install -d -m 0700 /etc/codescope-bots/secrets
-sudo install -m 0600 ~/.ssh/ops-bots-deploy /etc/codescope-bots/secrets/bots-repo-key
-sudo sh -c 'umask 077 && cd /etc/codescope-bots/secrets &&
-  printf %s "<token from claude setup-token>" > claude-oauth-token &&
-  openssl rand -hex 32 > kuma-hook &&
-  printf %s "<a Kuma API key>" > kuma-metrics &&
-  ssh-keygen -q -t ed25519 -N "" -C bot-reader -f bot-reader-key'
-sudo ls -l /etc/codescope-bots/secrets
+alias host='docker compose run --rm host'
+host codescope-bots ctl secret claude-oauth-token
+host codescope-bots ctl secret bots-repo-token
+host codescope-bots ctl secret kuma-metrics
+host codescope-bots ctl secret kuma-hook --random
+host codescope-bots ctl secret bot-reader-key --ssh-key
 ```
 
-Everything there but `bot-reader-key.pub` should read `-rw-------` and belong to root. The
-whole store is root's: the shell you type in never changes into it.
-
-- `claude-oauth-token` signs Sentinel's wakes in on your subscription.
-- `kuma-hook` is the bearer token Kuma sends with each notification (step 6).
+- `claude-oauth-token`, what `claude setup-token` printed, signs Sentinel's wakes in on your
+  subscription.
+- `bots-repo-token` is a token of the git server that can write to the bots repo: the host
+  commits what Sentinel remembers. Make it for an account that reaches that repo and nothing
+  else. The host sends it to the repo's own server only, and only over `https`.
 - `kuma-metrics` is a Kuma API key (*Settings → API Keys*), for the reconcile that catches
   a notification the host missed.
-- `bots-repo-key` is the repo's deploy key, with write access: the host commits what
-  Sentinel remembers.
-- `bot-reader-key` is the key of the servers' `bot-reader` account (step 5).
-  `bot-reader-key.pub` goes to the servers.
+- `kuma-hook` is the bearer token Kuma sends with each notification (step 6). `--random` makes it
+  and shows it.
+- `bot-reader-key` is the key of the servers' `bot-reader` account (step 5). `--ssh-key` makes it
+  and shows its public half, which goes to the servers.
 
-Then the servers' host keys, which a wake's `ssh` trusts and nothing else. Check each
-fingerprint against the server's own (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
-there):
+For a bots repo over SSH, make a deploy key in place of the token, and give its public half write
+access on the repo: `host codescope-bots ctl secret bots-repo-key --ssh-key`.
 
-```sh
-ssh-keyscan -t ed25519 web-1 web-2 | sudo tee /etc/codescope-bots/known_hosts
-```
-
-## 4. Clone the bots repo and start the host
+Then the servers' host keys, which a wake's `ssh` trusts and nothing else, with the git server's
+among them if the repo goes over SSH. Check each fingerprint against the server's own
+(`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there):
 
 ```sh
-sudo install -d -m 0700 /var/lib/codescope-bots
-sudo GIT_SSH_COMMAND="ssh -i /etc/codescope-bots/secrets/bots-repo-key -o IdentitiesOnly=yes" \
-  git clone git@git.example.com:you/ops-bots.git /var/lib/codescope-bots/repo
+host sh -c 'ssh-keyscan -t ed25519 web-1 web-2 > /etc/codescope-bots/known_hosts &&
+  ssh-keygen -lf /etc/codescope-bots/known_hosts'
+```
+
+## 4. Start the host
+
+Write what is yours in a file `.env` in the `bots` folder: the bots repo, which the host clones
+on its first start, and the machine's private address for the hooks.
+
+```sh
+CODESCOPE_BOTS_REPO=https://git.example.com/you/ops-bots.git
+CODESCOPE_BOTS_HOOKS=10.0.0.5:7342
 ```
 
 ```sh
-sudo systemctl enable --now codescope-bots
-journalctl -u codescope-bots -f
+docker compose up --detach
+docker compose logs --follow host
 ```
 
-It says `ops serves on http://127.0.0.1:7341`. A stop (SIGTERM) stops the running wakes,
-and the next start resumes them.
+It says `ops serves on http://0.0.0.0:7341`, which is inside its container: the compose file
+publishes the API on the machine's `127.0.0.1` only. A stop interrupts the running wakes, and the
+next start resumes them. The host and its sandboxes come back by themselves after a reboot.
+
+CodeScope's *Open in terminal* runs `codescope-bots` on the machine over SSH, as a user who may
+use `docker`. For that, and for shorter commands from here on, put the small script that passes
+it on to the container on the machine's `PATH`:
+
+```sh
+sudo install -m 0755 codescope-bots /usr/local/bin/
+```
+
+Without it, `docker compose exec host codescope-bots` does the same for `ctl`.
+
+### More bots at once
+
+You can have any number of bots. A wake waits in the queue until a sandbox is free, urgent ones
+first. As many run at once as there are sandboxes, up to `max_wakes` in `host.json` and
+`parallel_wakes` in each `bot.json`. To add one, copy a `sandbox-…` block in `compose.yaml` and
+count on in its name and its five folders, up to eight, raise `max_wakes`, and run
+`docker compose up --detach` again. The host finds it by itself. Keep one more sandbox than
+`max_wakes` for a session you open in a terminal.
 
 ## 5. Let Sentinel read the servers
 
@@ -139,10 +153,9 @@ own copy of `reads.json`, word for word, with no shell. The hook in the wake che
 templates first; the wrapper is the second lock, on the server's side.
 
 Copy three files into a folder on the server, and run the commands below from it:
-`bot-read` from the host's `/usr/local/share/codescope-bots/server`, `reads.json` from the
-bots repo, and
-`bot-reader-key.pub` from the host's secret store (`sudo cat
-/etc/codescope-bots/secrets/bot-reader-key.pub` there).
+`bot-read` from `bots/server` in the checkout, `reads.json` from the bots repo, and
+`bot-reader-key.pub`, the public half step 3 showed (`docker compose exec host cat
+/etc/codescope-bots/secrets/bot-reader-key.pub` shows it again).
 
 ```sh
 sudo useradd --system --create-home --shell /bin/sh bot-reader
@@ -166,10 +179,9 @@ give the account a password or another key.
 Check it from the host, with the key and the host keys the wakes use:
 
 ```sh
-sudo ssh -i /etc/codescope-bots/secrets/bot-reader-key \
-  -o UserKnownHostsFile=/etc/codescope-bots/known_hosts bot-reader@web-1 docker ps -a
-sudo ssh -i /etc/codescope-bots/secrets/bot-reader-key \
-  -o UserKnownHostsFile=/etc/codescope-bots/known_hosts bot-reader@web-1 id
+read_as() { docker compose exec host ssh -i /etc/codescope-bots/secrets/bot-reader-key "$@"; }
+read_as bot-reader@web-1 docker ps -a
+read_as bot-reader@web-1 id
 ```
 
 The first lists the containers, stopped ones too; the second says `bot-read: refused: 'id' fits no read
@@ -182,7 +194,7 @@ In Kuma, add a notification:
 - *Notification Type*: Webhook.
 - *Post URL*: `http://<hooks.listen>/hooks/kuma`, such as `http://10.0.0.5:7342/hooks/kuma`.
 - *Request Body*: Preset - application/json.
-- *Additional Headers*: `{ "Authorization": "Bearer <the contents of kuma-hook>" }`.
+- *Additional Headers*: `{ "Authorization": "Bearer <kuma-hook, as step 3 showed it>" }`.
 
 Apply it to the monitors Sentinel watches, and press *Test*. The host answers 200 and logs
 a `kuma.message` on its host case; no watch matches a test.
@@ -191,7 +203,7 @@ a `kuma.message` on its host case; no watch matches a test.
 
 Follow [Pair with a bot host](../guide/how-to/pair-a-bot-host.md): `codescope-bots ctl pair
 --scopes read,chat` on the host, and an SSH forward or a reverse proxy with TLS from your
-machine, since the API listens on `127.0.0.1` only. Sentinel shows in the sidebar.
+machine, since the API is on the machine's `127.0.0.1` only. Sentinel shows in the sidebar.
 
 ## 8. Give a bot hands
 
@@ -205,12 +217,11 @@ server whose copy differs from the repo's runs nothing for that action.
 On the host, make the actor key:
 
 ```sh
-sudo sh -c 'umask 077 && cd /etc/codescope-bots/secrets &&
-  ssh-keygen -q -t ed25519 -N "" -C bot-actor -f bot-actor-key'
+codescope-bots ctl secret bot-actor-key --ssh-key
 ```
 
 On each server, with `bot-actor`, `actions.json` and `bot-actor-key.pub` copied there as for
-step 5 (`bot-actor` is in `/usr/local/share/codescope-bots/server` too):
+step 5 (`bot-actor` is in `bots/server` too):
 
 ```sh
 sudo useradd --system --create-home --shell /bin/sh bot-actor
@@ -235,19 +246,20 @@ effect, and the host does not run it again by itself unless the action says `ide
 
 ### Ansible
 
-An `ansible` action runs `ansible-playbook` on the host itself, from a repository of yours
+An `ansible` action runs `ansible-playbook` in the host's container, from a repository of yours
 that `host.json` names:
 
 ```json
 "repos": { "infra": { "url": "git@github.com:me/infra.git", "branch": "main" } }
 ```
 
-Install `ansible-core` on the host, give the repository a read-only deploy key, and put the
-keys in the secret store:
+Add `EXTRA_PACKAGES=ansible-core` to `.env` and run `docker compose up --detach --build`, which
+puts Debian's Ansible in the host's image. Give the repository a read-only deploy key, and put
+the keys in the secret store:
 
 ```sh
-sudo install -m 0600 ~/.ssh/infra-deploy /etc/codescope-bots/secrets/repo-infra-key
-sudo install -m 0600 ~/.ssh/ansible /etc/codescope-bots/secrets/ansible-key
+codescope-bots ctl secret repo-infra-key < ~/.ssh/infra-deploy
+codescope-bots ctl secret ansible-key < ~/.ssh/ansible
 ```
 
 `ansible-key` is the key the playbook logs in to the servers with, as the user your inventory
@@ -292,36 +304,58 @@ same case, and Sentinel asks to resolve it.
 
 If nothing comes:
 
-- `journalctl -u codescope-bots` shows each hook, wake and refusal.
+- `docker compose logs host` shows each hook, wake and refusal.
 - A notification answered 401 has the wrong bearer token; 404, the wrong connector name.
-- `host.wakes_off` says why no wake runs, such as a missing image. A wake that cannot start
+- `host.wakes_off` says why no wake runs, such as a sandbox of another build;
+  `docker compose logs sandbox-1` is the other side of it. A wake that cannot start
   for a missing `claude-oauth-token`, `bot-reader-key` or `known_hosts` ends with that name.
 
 ## Update the host
 
-Unpack the new release and run its `sudo ./install.sh`. It builds the new image while the old
-host still runs, then stops the host, copies its database and its binary to
-`/var/lib/codescope-bots/backup/<time>`, and starts the new one. The running wakes go on
-after it. Your secrets, your bots repo and a unit file of your own in `/etc/systemd/system`
-stay as they are.
-
-The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when a release changes
-one, copy it there again.
-
-To go back, list the copies and put one in place:
-
 ```sh
-sudo /usr/local/share/codescope-bots/restore.sh
-sudo /usr/local/share/codescope-bots/restore.sh <time>
+git pull && docker compose up --detach --build
 ```
 
-The database goes back with the host, as an older host refuses a newer one's. The host then
-knows nothing of what happened since the copy: it can read a mail again and ask you again
-about what you settled. What it replaces is kept as a copy too.
+It builds both images while the old host still runs, then replaces the containers. The running
+wakes go on after it. Your secrets and the bots repo are in the volumes, and stay.
+
+The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when an update changes one,
+copy it there again. The same goes for `/usr/local/bin/codescope-bots`.
+
+A newer host can change the database, and an older one refuses it then. Before it does, it copies
+the database to `host.schema-<n>.db` next to it, and says so in its log. To go back over such a
+change, put the copy in place and start the older checkout:
+
+```sh
+docker compose stop host
+docker compose run --rm host sh -c 'cd /var/lib/codescope-bots && ls host.*'
+docker compose run --rm host sh -c 'cd /var/lib/codescope-bots && rm -f host.db-wal host.db-shm &&
+  mv host.db host.newer.db && mv host.schema-<n>.db host.db'
+git checkout <the older commit> && docker compose up --detach --build
+```
+
+The host then knows nothing of what happened since the copy: it can read a mail again and ask you
+again about what you settled.
+
+Everything the host has is in the volumes `codescope-bots_config`, the secrets, and
+`codescope-bots_state`. `docker compose down` keeps them; `docker compose down --volumes` deletes
+them for good. To back them up, stop the host first:
+
+```sh
+docker compose stop host
+docker compose run --rm --no-TTY host tar -C / -cz etc/codescope-bots var/lib/codescope-bots \
+  > bots-backup.tar.gz
+docker compose start host
+```
+
+The file holds your secrets, so keep it as one.
 
 ## Not yet
 
 - The host does not serve TLS itself; the API stays on loopback behind a proxy or tunnel.
+- The host trusts the certificate authorities its image and its libraries come with, so a git
+  server or Kuma behind a private one needs a public certificate.
+- `host.json`'s `repos`, for Ansible, go over SSH only.
 - The example's Sentinel has no actions; step 8 gives a bot one.
 - Concierge reads what its case holds: the thread or conversation, and an earlier case this
   one follows. It cannot search a customer's older cases yet; the `history` tool has no

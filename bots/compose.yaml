@@ -1,0 +1,102 @@
+# A bot host and the sandboxes its bots' wakes run in. See docs/bots/install-a-host.md.
+#
+#   docker compose up --detach --build
+#
+# Nothing here gets a folder of the machine, its Docker socket or a right on the machine: the host
+# keeps what it has in two volumes, and a sandbox has no network and sees only its own folders.
+# The settings below come from the environment or from a file `.env` next to this one.
+
+name: codescope-bots
+
+x-sandbox: &sandbox
+  image: codescope-bots-sandbox
+  build: { context: .., dockerfile: bots/image/Dockerfile, target: sandbox }
+  # A sandbox ends with its wake, and starts again empty.
+  restart: always
+  depends_on:
+    folders: { condition: service_completed_successfully }
+  init: true
+  network_mode: none
+  read_only: true
+  tmpfs: ["/tmp:rw,nosuid,nodev,size=256m"]
+  # For its root process, to run the agent as another user and to stop it. The agent has none.
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID, KILL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 512
+  mem_limit: 2g
+  memswap_limit: 2g
+  logging: &logging { driver: local, options: { max-size: 10m, max-file: "3" } }
+
+x-host: &host
+  image: codescope-bots-host
+  build:
+    context: ..
+    dockerfile: bots/image/Dockerfile
+    target: host
+    args: { EXTRA_PACKAGES: "${EXTRA_PACKAGES:-}" }
+  init: true
+  read_only: true
+  tmpfs:
+    - "/tmp:rw,nosuid,nodev,size=256m"
+    - "/run/codescope-bots:rw,nosuid,nodev,noexec,size=16m,mode=0700"
+  # To hand a wake's files to the sandbox's user and take them back.
+  cap_drop: [ALL]
+  cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+  security_opt: ["no-new-privileges:true"]
+  logging: *logging
+  volumes:
+    - config:/etc/codescope-bots
+    - state:/var/lib/codescope-bots
+
+services:
+  # Makes the folders the sandboxes mount, and ends.
+  folders:
+    <<: *host
+    command: ["codescope-bots", "sandboxes"]
+    network_mode: none
+
+  host:
+    <<: *host
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      # Where the host clones the bots repo from on its first start.
+      CODESCOPE_BOTS_REPO: "${CODESCOPE_BOTS_REPO:-}"
+      CODESCOPE_BOTS_BRANCH: "${CODESCOPE_BOTS_BRANCH:-}"
+    ports:
+      # The API, for CodeScope: this machine only.
+      - "127.0.0.1:${CODESCOPE_BOTS_PORT:-7341}:7341"
+      # The hooks: set this to the machine's own private address and a port, 10.0.0.5:7342.
+      - "${CODESCOPE_BOTS_HOOKS:-127.0.0.1:7342}:7342"
+
+  # As many wakes run at once as there are sandboxes, up to max_wakes in host.json. For one more,
+  # copy a block and count on in its name and its four folders, up to 8.
+  sandbox-1:
+    <<: *sandbox
+    volumes:
+      - { type: volume, source: state, target: /job, read_only: true, volume: { subpath: slots/1/job } }
+      - { type: volume, source: state, target: /bot, read_only: true, volume: { subpath: slots/1/bot } }
+      - { type: volume, source: state, target: /wake, read_only: true, volume: { subpath: slots/1/wake } }
+      - { type: volume, source: state, target: /work, volume: { subpath: slots/1/work } }
+      - { type: volume, source: state, target: /agent, volume: { subpath: slots/1/agent } }
+  sandbox-2:
+    <<: *sandbox
+    volumes:
+      - { type: volume, source: state, target: /job, read_only: true, volume: { subpath: slots/2/job } }
+      - { type: volume, source: state, target: /bot, read_only: true, volume: { subpath: slots/2/bot } }
+      - { type: volume, source: state, target: /wake, read_only: true, volume: { subpath: slots/2/wake } }
+      - { type: volume, source: state, target: /work, volume: { subpath: slots/2/work } }
+      - { type: volume, source: state, target: /agent, volume: { subpath: slots/2/agent } }
+  sandbox-3:
+    <<: *sandbox
+    volumes:
+      - { type: volume, source: state, target: /job, read_only: true, volume: { subpath: slots/3/job } }
+      - { type: volume, source: state, target: /bot, read_only: true, volume: { subpath: slots/3/bot } }
+      - { type: volume, source: state, target: /wake, read_only: true, volume: { subpath: slots/3/wake } }
+      - { type: volume, source: state, target: /work, volume: { subpath: slots/3/work } }
+      - { type: volume, source: state, target: /agent, volume: { subpath: slots/3/agent } }
+
+volumes:
+  config:
+  state:

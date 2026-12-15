@@ -22,7 +22,6 @@ pub mod connectors;
 pub mod ctl;
 pub mod db;
 pub mod devices;
-pub mod docker;
 pub mod door;
 pub mod board;
 pub mod drafts;
@@ -53,6 +52,8 @@ pub mod runs;
 pub mod schedules;
 pub mod sandbox;
 pub mod sending;
+#[cfg(unix)]
+pub mod slots;
 pub mod serve;
 pub mod store;
 pub mod stream;

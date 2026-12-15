@@ -1069,32 +1069,6 @@ fn a_link_in_the_agent_folder_counts_as_there_and_is_never_written_through() {
 }
 
 #[tokio::test]
-async fn the_agent_process_is_read_by_line_and_stopped_by_signal() {
-    let mut command = tokio::process::Command::new("sh");
-    command.args([
-        "-c",
-        concat!(
-            "echo one; echo two; echo oops >&2; trap 'echo stopped; exit 3' INT; ",
-            "while :; do sleep 0.05; done"
-        ),
-    ]);
-    let mut agent = Agent::spawn(command, signal).unwrap();
-    assert_eq!(agent.lines.recv().await.unwrap(), "one");
-    assert_eq!(agent.lines.recv().await.unwrap(), "two");
-    (agent.stop)(Stop::Interrupt);
-    assert_eq!(agent.lines.recv().await.unwrap(), "stopped");
-    assert_eq!(agent.lines.recv().await, None);
-    let exit = agent.exit.await.unwrap();
-    assert_eq!(
-        exit,
-        Exit {
-            code: Some(3),
-            stderr: "oops".into()
-        }
-    );
-}
-
-#[tokio::test]
 async fn the_runner_starts_what_the_scheduler_lets_run() {
     let f = Fixture::new(
         says(&[result("success", false, "NO_REPLY")]),
