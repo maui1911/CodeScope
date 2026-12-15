@@ -47,6 +47,10 @@ sides.
   a second delivery. While the address cannot be bound, the host
   logs `hooks.off` and tries again every minute. A host in a dev slot
   leaves the address to the real host and logs `hooks.off` with why.
+- **The phone page** has an address of its own too, `phone` in
+  `host.json`, on loopback behind a proxy that brings TLS. What it serves
+  is in [phone.md §2](phone.md#2-reaching-the-host). `GET /v1/host` lists
+  `phones` under `features` when the host serves it.
 
 ## 2. Pairing and devices
 
@@ -128,6 +132,9 @@ POST /v1/pair
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook`, `reconcile`, or `intake` for a mailbox), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
 | `GET /v1/schedules` | read | every watch with a schedule, by bot: `cron`, `tz`, `paused`, the `precheck`'s kind, when it comes due next (`next_due`), and the latest occurrence the host settled (`last_due`) with how (`last_outcome`: `woke`, `skipped` when its precheck found nothing wrong, or `missed` when the host was down past its grace) |
 | `GET /v1/usage` | read | the governor's view: `five_hour` and `seven_day` (`percent`, `resets_at`), when they were read (`read_at`), whether that reading is `fresh`, why the last read failed (`unread`), `limit_until` and `signed_out`; whether `host.json` lets background work run without a reading (`background_without_reading`) and until when a wake's warning holds it (`warned_until`); each bot's estimated share of both windows (`bots`); and the queued wakes it holds back (`held`: `wake`, `case`, `bot`, `priority`, `why`: `no_reading`, `ceiling`, `plan_limit`, `signed_out` or `warned`) |
+| `GET /v1/phones` | read | the phones that are signed in: `id`, `name`, `platform`, `paired_at`, `last_used_at` ([phone.md §3](phone.md#3-pairing-a-phone)) |
+| `POST /v1/phones/code` | approve | `{pin, device}`: a `link` that pairs a phone, once, and when it expires (`expires_at`). `pin` is the asking device's, refused as for an `irreversible` approval; `device` names the phone. 409 `no_phone_page` on a host without `phone` in `host.json` |
+| `POST /v1/phones/{device}/sign-out` | chat | end a phone's session and its stream at once; 404 for a device that is no phone |
 | `GET /v1/log?after=` | read | the audit log, paged |
 
 A message's `client_id` is the client's own ID for it: sending the same

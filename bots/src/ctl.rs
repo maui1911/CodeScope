@@ -7,9 +7,13 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::connectors::is_secret_name;
-use crate::devices::{self, CODE_LIFETIME};
+use crate::config::HostConfig;
+use crate::devices::{self, CODE_LIFETIME, Kind};
+use crate::git::Git;
 use crate::paths::HostPaths;
+use crate::phone;
 use crate::store::Store;
+use crate::sync;
 use crate::time::{self, MINUTE, rfc3339};
 
 fn open(paths: &HostPaths) -> Result<Store> {
@@ -18,19 +22,26 @@ fn open(paths: &HostPaths) -> Result<Store> {
 }
 
 /// `ctl pair [--device NAME] [--scopes read,chat,approve] [--pin]`: prints a pairing code, and
-/// with `--pin` the PIN the device approves `irreversible` actions with.
+/// with `--pin` the PIN the device approves `irreversible` actions with. `ctl pair --phone`
+/// prints the link that pairs a phone.
 pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
     let mut device = None;
-    let mut scopes = "read,chat";
+    let mut scopes = None;
     let mut pin = false;
+    let mut phone = false;
     let mut rest = args.iter();
     while let Some(&flag) = rest.next() {
-        if flag == "--pin" {
-            pin = true;
-            continue;
-        }
-        if !matches!(flag, "--device" | "--scopes") {
-            bail!("ctl pair takes --device, --scopes and --pin, not {flag}");
+        match flag {
+            "--pin" => {
+                pin = true;
+                continue;
+            }
+            "--phone" => {
+                phone = true;
+                continue;
+            }
+            "--device" | "--scopes" => {}
+            _ => bail!("ctl pair takes --device, --scopes, --pin and --phone, not {flag}"),
         }
         let Some(&value) = rest.next() else {
             bail!("{flag} needs a value");
@@ -38,9 +49,18 @@ pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
         if flag == "--device" {
             device = Some(value);
         } else {
-            scopes = value;
+            scopes = Some(value);
         }
     }
+    if phone {
+        if pin || scopes.is_some() {
+            bail!(
+                "a phone does what CodeScope does and has a passkey: --phone takes --device only"
+            );
+        }
+        return pair_phone(paths, device);
+    }
+    let scopes = scopes.unwrap_or("read,chat");
     let mut store = open(paths)?;
     let tx = store.begin()?;
     let (code, pin) = if pin {
@@ -63,6 +83,29 @@ pub fn pair(paths: &HostPaths, args: &[&str]) -> Result<String> {
     Ok(said)
 }
 
+fn pair_phone(paths: &HostPaths, device: Option<&str>) -> Result<String> {
+    let mut store = open(paths)?;
+    let git = Git::new(paths.repo_dir());
+    // What the host serves, which is not `HEAD` while it refuses that.
+    let commit = match sync::accepted(store.conn())? {
+        Some(commit) => commit,
+        None => git.head()?,
+    };
+    let text = git.read(&commit, "host.json")?.context("the bots repo has no host.json")?;
+    let host: HostConfig = serde_json::from_str(&text).context("reading host.json")?;
+    let Some((_, url)) = phone::address(&host)? else {
+        bail!("host.json has no phone, so this host serves no phone page; see docs/bots/phone.md");
+    };
+    let tx = store.begin()?;
+    let code = devices::create_phone_code(&tx, device, time::now())?;
+    tx.commit()?;
+    Ok(format!(
+        "Open this on the phone (valid {} minutes, once):\n{}",
+        CODE_LIFETIME / MINUTE,
+        url.pairing_link(&code)
+    ))
+}
+
 /// `ctl devices`: every device ever paired.
 pub fn list(paths: &HostPaths) -> Result<String> {
     let store = open(paths)?;
@@ -82,7 +125,11 @@ pub fn list(paths: &HostPaths) -> Result<String> {
             format!(
                 "{}  {}  {}  {}  paired {}  {used}{state}",
                 d.id,
-                d.name,
+                if d.kind == Kind::Phone.as_str() {
+                    format!("{} (phone)", d.name)
+                } else {
+                    d.name.clone()
+                },
                 if d.platform.is_empty() {
                     "-"
                 } else {
@@ -260,13 +307,48 @@ mod tests {
     }
 
     #[test]
+    fn pair_prints_a_phones_link_when_the_host_serves_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HostPaths::resolve(None, &Roots::under(dir.path()));
+        let repo = paths.repo_dir();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("host.json"), r#"{ "name": "ops" }"#).unwrap();
+        crate::git::tests::commit_all(&repo);
+        let off = pair(&paths, &["--phone"]).unwrap_err().to_string();
+        assert!(off.contains("host.json has no phone"), "{off}");
+        let on = r#"{ "name": "ops", "phone": { "listen": "127.0.0.1:7343",
+                      "url": "https://bots.example.com" } }"#;
+        std::fs::write(repo.join("host.json"), on).unwrap();
+        crate::git::tests::commit_all(&repo);
+        for both in [&["--phone", "--pin"][..], &["--phone", "--scopes", "read"]] {
+            let error = pair(&paths, both).unwrap_err().to_string();
+            assert!(error.contains("--phone takes --device only"), "{error}");
+        }
+        let said = pair(&paths, &["--phone", "--device", "My phone"]).unwrap();
+        let link = said.lines().last().unwrap();
+        let code = link.strip_prefix("https://bots.example.com/#pair=").unwrap().to_string();
+        let store = open(&paths).unwrap();
+        let request = codescope_bots_proto::api::PairRequest {
+            code,
+            device: String::new(),
+            platform: String::new(),
+            app_version: String::new(),
+        };
+        let now = time::now();
+        assert!(devices::redeem(store.conn(), &request, "ops", now).unwrap().is_none());
+        assert!(devices::redeem_phone(store.conn(), &request, "ops", now).unwrap().is_some());
+        drop(store);
+        assert!(list(&paths).unwrap().contains("My phone (phone)"));
+    }
+
+    #[test]
     fn pair_names_the_flag_it_does_not_take() {
         let dir = tempfile::tempdir().unwrap();
         let paths = HostPaths::resolve(None, &Roots::under(dir.path()));
         let error = pair(&paths, &["--code"]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "ctl pair takes --device, --scopes and --pin, not --code"
+            "ctl pair takes --device, --scopes, --pin and --phone, not --code"
         );
         let error = pair(&paths, &["--device"]).unwrap_err();
         assert_eq!(error.to_string(), "--device needs a value");

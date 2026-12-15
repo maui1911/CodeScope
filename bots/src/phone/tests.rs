@@ -1,0 +1,506 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use axum::body::Body as Sent;
+use axum::http::request::Builder;
+use futures_util::StreamExt;
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tower::ServiceExt;
+
+use super::*;
+use crate::api;
+use crate::cases::{self, Asker, NewAsk};
+use crate::config::Repo;
+use crate::config::tests::write_repo;
+use crate::db::Db;
+use crate::time::DAY;
+
+const URL: &str = "https://bots.example.ts.net:8443";
+const NAME: &str = "bots.example.ts.net:8443";
+
+struct Host {
+    _dir: tempfile::TempDir,
+    state: AppState,
+    phones: Phones,
+    clock: Arc<AtomicI64>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        write_repo(&root);
+        let db = Db::open(&dir.path().join("host.db")).unwrap();
+        let clock = Arc::new(AtomicI64::new(10 * DAY));
+        let reading = clock.clone();
+        let now = Arc::new(move || reading.load(Ordering::SeqCst));
+        let state = AppState::new(db, Repo::load(&root).unwrap(), now);
+        let url = PhoneUrl::parse(URL).unwrap();
+        state.set_phone(url.clone());
+        Host { _dir: dir, phones: Phones::new(state.clone(), url), state, clock }
+    }
+
+    async fn phone_code(&self, name: Option<&'static str>) -> String {
+        let now = self.state.now();
+        let made = self.state.db.write(move |tx| devices::create_phone_code(tx, name, now));
+        made.await.unwrap()
+    }
+
+    async fn code(&self) -> (String, String) {
+        let now = self.state.now();
+        let scopes = "read,chat,approve";
+        let made = self.state.db.write(move |tx| {
+            devices::create_code_with_pin(tx, Some("Desk"), scopes, now)
+        });
+        made.await.unwrap()
+    }
+
+    /// A paired CodeScope with every scope: its token and its PIN.
+    async fn desk(&self) -> (String, String) {
+        let (code, pin) = self.code().await;
+        let (status, paired) = self.api("POST", "/v1/pair", None, json!({ "code": code })).await;
+        assert_eq!(status, StatusCode::OK, "{paired}");
+        (paired["token"].as_str().unwrap().to_string(), pin)
+    }
+
+    async fn api(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = request.header("content-type", "application/json");
+        let answered = api::router(self.state.clone())
+            .oneshot(request.body(Sent::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let (status, _, body) = read(answered).await;
+        (status, body)
+    }
+
+    async fn send(&self, request: Builder, body: Value) -> (StatusCode, HeaderMap, Value) {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let request = request.body(Sent::from(body)).unwrap();
+        read(router(self.phones.clone()).oneshot(request).await.unwrap()).await
+    }
+
+    async fn get(&self, path: &str, session: &str) -> (StatusCode, Value) {
+        let request = from_page("GET", path).header("cookie", format!("{COOKIE}={session}"));
+        let (status, _, body) = self.send(request, Value::Null).await;
+        (status, body)
+    }
+
+    async fn pair(&self, code: &str) -> (StatusCode, HeaderMap, Value) {
+        let body = json!({ "code": code, "device": "Pixel", "platform": "android" });
+        self.send(from_page("POST", "/v1/phone/pair"), body).await
+    }
+
+    /// A paired phone's session.
+    async fn phone(&self) -> String {
+        let (status, headers, body) = self.pair(&self.phone_code(None).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        session_in(&headers)
+    }
+}
+
+async fn read(response: Response) -> (StatusCode, HeaderMap, Value) {
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (parts.status, parts.headers, body)
+}
+
+/// A request as a browser sends it from the page itself.
+fn from_page(method: &str, path: &str) -> Builder {
+    let request = Request::builder().method(method).uri(path).header("host", NAME);
+    let request = request.header("content-type", "application/json");
+    if method == "GET" { request } else { request.header("origin", URL) }
+}
+
+fn session_in(headers: &HeaderMap) -> String {
+    let set = headers["set-cookie"].to_str().unwrap();
+    let (session, rest) = set.strip_prefix(COOKIE).unwrap()[1..].split_once(';').unwrap();
+    assert_eq!(rest, " Path=/; Max-Age=34560000; Secure; HttpOnly; SameSite=Strict");
+    session.to_string()
+}
+
+fn code_of(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn the_page_has_one_address_with_a_name_and_tls() {
+    let url = PhoneUrl::parse("https://bots.example.ts.net:8443/").unwrap();
+    assert_eq!(url.origin(), URL);
+    assert_eq!(url.pairing_link("7KQ-4HX-29P"), format!("{URL}/#pair=7KQ-4HX-29P"));
+    let plain = PhoneUrl::parse("https://bots.example.com:443").unwrap();
+    assert_eq!(plain, PhoneUrl::parse("https://bots.example.com").unwrap());
+    assert_eq!(plain.origin(), "https://bots.example.com");
+    assert!(plain.is_host("Bots.example.com") && plain.is_host("bots.example.com:443"));
+    assert!(!plain.is_host("bots.example.com:8443") && !plain.is_host("example.com"));
+    assert_eq!(PhoneUrl::parse("http://localhost:7343").unwrap().origin(), "http://localhost:7343");
+    for wrong in [
+        "bots.example.com",
+        "http://bots.example.com",
+        "http://127.0.0.1:7343",
+        "https://10.0.0.5",
+        "https://[::1]:8443",
+        "https://Bots.example.com",
+        "https://bots.example.com/page",
+        "https://bots.example.com?x=1",
+        "https://bots.example.com#x",
+        "https://me@bots.example.com",
+        "https://bots.example.com:0",
+        "https://bots.example.com:99999",
+        "https://bots..example.com",
+        "https://-bots.example.com",
+        "https://",
+    ] {
+        assert!(PhoneUrl::parse(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn the_page_is_served_on_loopback_only_and_not_in_public() {
+    let host = |phone: Value| -> HostConfig {
+        serde_json::from_value(json!({ "name": "ops", "phone": phone })).unwrap()
+    };
+    let on = host(json!({ "listen": "127.0.0.1:7343", "url": URL }));
+    let (at, url) = address(&on).unwrap().unwrap();
+    assert_eq!((at.to_string().as_str(), url.origin()), ("127.0.0.1:7343", URL));
+    for (wrong, says) in [
+        (json!({ "listen": "0.0.0.0:7343", "url": URL }), "not loopback"),
+        (json!({ "listen": "10.0.0.5:7343", "url": URL }), "not loopback"),
+        (json!({ "listen": "7343", "url": URL }), "phone.listen"),
+        (json!({ "listen": "127.0.0.1:7343", "url": "http://x.example" }), "phone.url"),
+        (json!({ "listen": "127.0.0.1:7343", "url": URL, "public": true }), "phone.public"),
+    ] {
+        let error = address(&host(wrong.clone())).unwrap_err().to_string();
+        assert!(error.contains(says), "{wrong}: {error}");
+    }
+    let off: HostConfig = serde_json::from_value(json!({ "name": "ops" })).unwrap();
+    assert!(address(&off).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_request_under_another_name_or_from_another_page_is_refused() {
+    let host = Host::new();
+    let session = host.phone().await;
+    let cookie = format!("{COOKIE}={session}");
+    let ask = |method: &str, headers: &[(&str, &str)]| {
+        let path = if method == "GET" { "/v1/phone" } else { "/v1/phone/sign-out" };
+        let request = Request::builder().method(method).uri(path).header("cookie", &cookie);
+        headers.iter().fold(request, |request, (name, value)| request.header(*name, *value))
+    };
+    for names in [
+        &[("host", "evil.example")][..],
+        &[("host", "127.0.0.1:7343")],
+        &[("host", NAME), ("host", "evil.example")],
+        &[],
+    ] {
+        let (status, _, body) = host.send(ask("GET", names), Value::Null).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::MISDIRECTED_REQUEST, "wrong_host"));
+    }
+    let absolute = Request::builder().uri("http://evil.example/v1/phone").header("host", NAME);
+    let (status, ..) = host.send(absolute, Value::Null).await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+    for from in [
+        &[("host", NAME)][..],
+        &[("host", NAME), ("origin", "null")],
+        &[("host", NAME), ("origin", "https://evil.example")],
+        &[("host", NAME), ("origin", "https://bots.example.ts.net")],
+        &[("host", NAME), ("origin", URL), ("origin", "https://evil.example")],
+    ] {
+        let (status, _, body) = host.send(ask("POST", from), Value::Null).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "wrong_origin"));
+    }
+    let (status, headers, me) = host.send(ask("GET", &[("host", NAME)]), Value::Null).await;
+    assert_eq!((status, &me["name"]), (StatusCode::OK, &json!("Pixel")), "nothing signed it out");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["content-security-policy"], "default-src 'none'; frame-ancestors 'none'");
+}
+
+#[tokio::test]
+async fn a_phone_pairs_with_a_phones_code_and_gets_a_session_of_its_own() {
+    let host = Host::new();
+    let code = host.phone_code(Some("My phone")).await;
+    let (status, headers, body) = host.pair(&code).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = session_in(&headers);
+    assert!(!body.to_string().contains(&session), "only the cookie holds it: {body}");
+    let (status, me) = host.get("/v1/phone", &session).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me, json!({ "host": "ops", "device": body["device"], "name": "My phone" }));
+    let (status, _, again) = host.pair(&code).await;
+    assert_eq!((status, code_of(&again)), (StatusCode::FORBIDDEN, "pair_refused"), "once");
+    let late = host.phone_code(None).await;
+    host.clock.fetch_add(devices::CODE_LIFETIME, Ordering::SeqCst);
+    assert_eq!(host.pair(&late).await.0, StatusCode::FORBIDDEN, "ten minutes");
+}
+
+#[tokio::test]
+async fn a_phone_and_a_codescope_never_use_each_others_code_or_session() {
+    let host = Host::new();
+    let (phone, (desk, _)) = (host.phone().await, host.desk().await);
+    let (phones, (desks, _)) = (host.phone_code(None).await, host.code().await);
+    assert_eq!(host.pair(&desks).await.0, StatusCode::FORBIDDEN);
+    let (status, _) = host.api("POST", "/v1/pair", None, json!({ "code": phones })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = host.api("GET", "/v1/host", Some(&phone), Value::Null).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::UNAUTHORIZED, "unauthorized"));
+    assert_eq!(host.get("/v1/phone", &desk).await.0, StatusCode::UNAUTHORIZED);
+    for token in [&phone, &desk] {
+        let bearer = format!("Bearer {token}");
+        let bearer = from_page("GET", "/v1/phone").header("authorization", bearer);
+        assert_eq!(host.send(bearer, Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let two = format!("{COOKIE}=x; {COOKIE}={phone}");
+    let twice = from_page("GET", "/v1/phone").header("cookie", two);
+    assert_eq!(host.send(twice, Value::Null).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn five_wrong_links_withdraw_the_phones_codes_and_no_others() {
+    let host = Host::new();
+    let (phones, (desks, _)) = (host.phone_code(None).await, host.code().await);
+    for _ in 0..devices::WRONG_CODES {
+        assert_eq!(host.pair("000-000-000").await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(host.pair(&phones).await.0, StatusCode::FORBIDDEN, "withdrawn");
+    let (status, body) = host.api("POST", "/v1/pair", None, json!({ "code": desks })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let phones = host.phone_code(None).await;
+    for _ in 0..devices::WRONG_CODES {
+        host.api("POST", "/v1/pair", None, json!({ "code": "000-000-000" })).await;
+    }
+    assert_eq!(host.pair(&phones).await.0, StatusCode::OK, "nor the other way round");
+}
+
+#[tokio::test]
+async fn the_apis_other_routes_are_not_there_for_a_phone() {
+    let host = Host::new();
+    let session = host.phone().await;
+    for path in ["/v1/host", "/v1/cases", "/v1/asks", "/v1/log", "/v1/stream", "/v1/phones", "/"] {
+        let (status, body) = host.get(path, &session).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::NOT_FOUND, "not_found"), "{path}");
+    }
+    for path in ["/v1/pair", "/v1/phones/code", "/hooks/kuma"] {
+        let request = from_page("POST", path).header("cookie", format!("{COOKIE}={session}"));
+        assert_eq!(host.send(request, json!({})).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _) = host.get("/v1/phone/pair", &session).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let large = json!({ "code": "x".repeat(MAX_BODY) });
+    let (status, _, body) = host.send(from_page("POST", "/v1/phone/pair"), large).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::BAD_REQUEST, "bad_request"));
+}
+
+#[tokio::test]
+async fn a_phone_signs_itself_out_and_pairing_again_ends_the_session_before() {
+    let host = Host::new();
+    let first = host.phone().await;
+    let (code, body) = (host.phone_code(None).await, json!({ "code": "000-000-000" }));
+    let with = |path: &str, session: &str| {
+        from_page("POST", path).header("cookie", format!("{COOKIE}={session}"))
+    };
+    let (status, ..) = host.send(with("/v1/phone/pair", &first), body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(host.get("/v1/phone", &first).await.0, StatusCode::OK, "a wrong code ends nothing");
+    let (status, headers, _) =
+        host.send(with("/v1/phone/pair", &first), json!({ "code": code })).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = session_in(&headers);
+    let (status, body) = host.get("/v1/phone", &first).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::UNAUTHORIZED, "revoked"));
+    let (status, headers, _) = host.send(with("/v1/phone/sign-out", &second), Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let set = headers["set-cookie"].to_str().unwrap();
+    assert!(set.starts_with(&format!("{COOKIE}=; Path=/; Max-Age=0;")), "{set}");
+    assert_eq!(host.get("/v1/phone", &second).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn codescope_makes_the_link_with_its_pin_lists_the_phones_and_signs_one_out() {
+    let host = Host::new();
+    let (desk, pin) = host.desk().await;
+    let (_, about) = host.api("GET", "/v1/host", Some(&desk), Value::Null).await;
+    assert!(about["features"].as_array().unwrap().contains(&json!("phones")), "{about}");
+    let make = |body: Value| host.api("POST", "/v1/phones/code", Some(&desk), body);
+    for wrong in [json!({}), json!({ "pin": "x" })] {
+        let (status, body) = make(wrong).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "pin_wrong"));
+    }
+    let (status, made) = make(json!({ "pin": pin, "device": "My phone" })).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["expires_at"], "1970-01-11T00:10:00Z");
+    let code = made["link"].as_str().unwrap().strip_prefix(&format!("{URL}/#pair=")).unwrap();
+    let (status, headers, _) = host.pair(code).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = session_in(&headers);
+
+    let (_, listed) = host.api("GET", "/v1/phones", Some(&desk), Value::Null).await;
+    let phones = listed["phones"].as_array().unwrap();
+    assert_eq!(phones.len(), 1, "the desk is no phone: {listed}");
+    assert_eq!(phones[0]["name"], "My phone");
+    assert_eq!(phones[0]["platform"], "android");
+    let out = |id: &str| format!("/v1/phones/{id}/sign-out");
+    let id = phones[0]["id"].as_str().unwrap();
+    let rows = host.state.db.read(devices::list).await.unwrap();
+    let own = rows.iter().find(|d| d.kind == "codescope").unwrap().id.clone();
+    for other in [own.as_str(), "d_none"] {
+        let (status, _) = host.api("POST", &out(other), Some(&desk), Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}");
+    }
+    let (status, _) = host.api("POST", &out(id), Some(&desk), Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(host.get("/v1/phone", &session).await.0, StatusCode::UNAUTHORIZED);
+    let (_, listed) = host.api("GET", "/v1/phones", Some(&desk), Value::Null).await;
+    assert_eq!(listed, json!({ "phones": [] }));
+    let log = host.state.db.read(move |conn| store::log_after(conn, 0, 100)).await.unwrap();
+    assert!(log.iter().all(|e| !e.data.to_string().contains(code)), "no log has the code");
+}
+
+#[tokio::test]
+async fn a_device_without_a_pin_or_the_approve_scope_makes_no_link() {
+    let host = Host::new();
+    let now = host.state.now();
+    for (scopes, why) in [("read,chat,approve", "pin"), ("read,chat", "scope")] {
+        let made = host.state.db.write(move |tx| devices::create_code(tx, None, scopes, now));
+        let body = json!({ "code": made.await.unwrap() });
+        let (_, paired) = host.api("POST", "/v1/pair", None, body).await;
+        let token = paired["token"].as_str().unwrap();
+        let (status, body) =
+            host.api("POST", "/v1/phones/code", Some(token), json!({ "pin": "123456" })).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, why), "{body}");
+    }
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(
+    at: SocketAddr,
+    headers: &[(&'static str, &str)],
+) -> Result<Socket, tungstenite::Error> {
+    let mut request = format!("ws://{at}/v1/phone/stream").into_client_request().unwrap();
+    request.headers_mut().remove("host");
+    for (name, value) in headers {
+        request.headers_mut().insert(*name, value.parse().unwrap());
+    }
+    Ok(tokio_tungstenite::connect_async(request).await?.0)
+}
+
+async fn next(socket: &mut Socket) -> tungstenite::Message {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the stream sent nothing in 5 s")
+            .expect("the stream ended")
+            .unwrap();
+        if !matches!(message, tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_)) {
+            return message;
+        }
+    }
+}
+
+async fn told(socket: &mut Socket) -> Value {
+    match next(socket).await {
+        tungstenite::Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("expected a change, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_stream_names_what_changed_and_ends_when_the_phone_is_signed_out() {
+    let host = Host::new();
+    let cookie = format!("{COOKIE}={}", host.phone().await);
+    let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = bound.local_addr().unwrap();
+    let limits = Limits { answered_within: Duration::from_millis(400), ..LIMITS };
+    let app = router(host.phones.clone());
+    tokio::spawn(listener::serve(bound, app, limits, host.state.stopping()));
+    for (headers, status) in [
+        (vec![("host", NAME), ("origin", URL)], StatusCode::UNAUTHORIZED),
+        (vec![("host", NAME), ("cookie", &cookie)], StatusCode::FORBIDDEN),
+        (
+            vec![("host", NAME), ("cookie", &cookie), ("origin", "https://evil.example")],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let refused = connect(at, &headers).await.unwrap_err();
+        assert!(
+            matches!(&refused, tungstenite::Error::Http(r) if r.status() == status),
+            "{headers:?}: {refused}"
+        );
+    }
+    let page = [("host", NAME), ("origin", URL), ("cookie", cookie.as_str())];
+    let mut socket = connect(at, &page).await.unwrap();
+    assert_eq!(told(&mut socket).await, json!({ "ready": true }));
+    // It outlives the time a request has.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let now = host.state.now();
+    let (case, ask) = host
+        .state
+        .db
+        .write(move |tx| {
+            let case = cases::host_case(tx, now)?;
+            let ask = NewAsk {
+                case,
+                asker: Asker::Host(cases::HostPurpose::SyncStopped),
+                question: "Is this secret?",
+                options: vec![codescope_bots_proto::AskOption {
+                    key: "A".into(),
+                    label: "secret".into(),
+                    detail: String::new(),
+                    recommended: false,
+                }],
+                expires_at: None,
+                on_expiry: None,
+            };
+            Ok((case, cases::open_ask(tx, &ask, now)?))
+        })
+        .await
+        .unwrap();
+    let change = told(&mut socket).await;
+    assert_eq!(change["asks"], json!([ask_ref(ask)]), "{change}");
+    let case = json!(store::case_ref(case));
+    assert!(change["cases"].as_array().unwrap().contains(&case), "{change}");
+    assert!(!change.to_string().contains("secret"), "names alone: {change}");
+    let rows = host.state.db.read(devices::list).await.unwrap();
+    let id = rows[0].id.clone();
+    host.state.db.write(move |tx| devices::revoke(tx, &id, now)).await.unwrap();
+    loop {
+        match next(&mut socket).await {
+            tungstenite::Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), REVOKED);
+                break;
+            }
+            tungstenite::Message::Text(_) => {}
+            other => panic!("expected a close, got {other:?}"),
+        }
+    }
+    host.state.stop();
+}
+
+#[test]
+fn a_checked_proposal_touches_the_ask_it_is_on_and_odd_names_touch_nothing() {
+    let store = store::Store::in_memory().unwrap();
+    let entry = |data: Value| LogEntry { seq: 1, at: 0, kind: "x".into(), data };
+    let entries = [
+        entry(json!({ "case": "c_4", "ask": "a_2", "bot": "sentinel", "question": "Why?" })),
+        entry(json!({ "case": "c_4", "bot": "host" })),
+        entry(json!({ "case": "<b>", "ask": 7, "bot": "../x", "proposal": "p_99" })),
+        entry(json!({ "secret": "x" })),
+    ];
+    let touched = Touched::by(store.conn(), &entries).unwrap();
+    assert_eq!(
+        serde_json::to_value(&touched).unwrap(),
+        json!({ "cases": ["c_4"], "asks": ["a_2"], "bots": ["host", "sentinel"] })
+    );
+    assert!(Touched::by(store.conn(), &entries[3..]).unwrap().is_empty());
+}

@@ -12,6 +12,7 @@ use crate::actions::{self, Action};
 use crate::connectors::{self, Connector};
 use crate::git::Git;
 use crate::hooks;
+use crate::phone;
 use crate::reads::{self, ReadTemplate};
 use crate::time::{DAY, Millis, parse_duration};
 
@@ -36,6 +37,9 @@ pub struct HostConfig {
     /// Where hooks are heard besides the API's port; read when the host starts.
     #[serde(default)]
     pub hooks: Option<HooksConfig>,
+    /// Where the phone page is served; off when absent, and read when the host starts.
+    #[serde(default)]
+    pub phone: Option<PhoneConfig>,
     /// The repositories an `ansible` action runs from, by the name its `runner.repo` gives.
     #[serde(default)]
     pub repos: BTreeMap<String, RepoSource>,
@@ -100,6 +104,19 @@ fn check_repos(host: &HostConfig) -> Result<()> {
 pub struct HooksConfig {
     /// A private address and a port, `10.0.0.5:7342`, served with the hooks alone.
     pub listen: String,
+}
+
+/// `host.json`'s `phone`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneConfig {
+    /// A loopback address and a port, `127.0.0.1:7343`, for the proxy that brings TLS.
+    pub listen: String,
+    /// The one address phones open the page at, `https://bots.example.ts.net:8443`.
+    pub url: String,
+    /// Whether the internet reaches the proxy; no host serves that yet.
+    #[serde(default)]
+    pub public: bool,
 }
 
 fn default_max_wakes() -> usize {
@@ -501,6 +518,7 @@ impl Repo {
             check_schedule("host.json: tidy", tidy)?;
         }
         hooks::address(&host)?;
+        phone::address(&host)?;
         check_repos(&host)?;
         let owner: OwnerConfig = read_json(root, "owner.json")?;
         check_owner(&owner)?;

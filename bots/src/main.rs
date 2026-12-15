@@ -7,7 +7,8 @@ use codescope_bots::{attach, ctl, hook, mcp, serve, wire};
 use codescope_bots::{egress, sandbox, slots};
 
 const USAGE: &str = "usage: codescope-bots serve | paths | --version
-       codescope-bots ctl pair [--device NAME] [--scopes read,chat,approve]
+       codescope-bots ctl pair [--device NAME] [--scopes read,chat,approve] [--pin]
+       codescope-bots ctl pair --phone [--device NAME]
        codescope-bots ctl devices [revoke <id>]
        codescope-bots ctl secret NAME [--random | --ssh-key]
        codescope-bots hook pre-tool-use [--socket PATH]

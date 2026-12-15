@@ -28,7 +28,39 @@ pub const PIN_DIGITS: usize = 6;
 /// The most characters the host keeps of a device's name, platform or app version.
 pub const LABEL_LENGTH: usize = 64;
 
-const TOKEN_PREFIX: &str = "csb_";
+/// What a device is, and so which of the host's addresses its token works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A CodeScope, on the API.
+    CodeScope,
+    /// A phone, on the phone page's address.
+    Phone,
+}
+
+impl Kind {
+    /// As the database has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::CodeScope => "codescope",
+            Kind::Phone => "phone",
+        }
+    }
+
+    fn token_prefix(self) -> &'static str {
+        match self {
+            Kind::CodeScope => "csb_",
+            Kind::Phone => "csp_",
+        }
+    }
+
+    /// Where the wrong codes in a row are counted: one kind's never withdraw the other's.
+    fn wrong_codes(self) -> &'static str {
+        match self {
+            Kind::CodeScope => "wrong_codes",
+            Kind::Phone => "wrong_phone_codes",
+        }
+    }
+}
 
 /// Reads `read,chat,approve`. Scopes build on each other: `read` always, `approve` with `chat`.
 pub fn parse_scopes(text: &str) -> Result<Vec<Scope>> {
@@ -65,7 +97,12 @@ pub fn create_code(
     scopes: &str,
     now: Millis,
 ) -> Result<String> {
-    put_code(conn, device, scopes, None, now)
+    put_code(conn, Kind::CodeScope, device, scopes, None, now)
+}
+
+/// Makes a code that pairs one phone, and nothing but a phone. A phone does what CodeScope does.
+pub fn create_phone_code(conn: &Connection, device: Option<&str>, now: Millis) -> Result<String> {
+    put_code(conn, Kind::Phone, device, "read,chat,approve", None, now)
 }
 
 /// Makes a code as [`create_code`] does, for a device that also gets a PIN for `irreversible`
@@ -82,7 +119,7 @@ pub fn create_code_with_pin(
     let pin = new_pin()?;
     let salt = random_hex(16)?;
     let stored = format!("{salt}:{}", sha256(&format!("{salt}{pin}")));
-    Ok((put_code(conn, device, scopes, Some(&stored), now)?, pin))
+    Ok((put_code(conn, Kind::CodeScope, device, scopes, Some(&stored), now)?, pin))
 }
 
 fn new_pin() -> Result<String> {
@@ -99,6 +136,7 @@ fn new_pin() -> Result<String> {
 
 fn put_code(
     conn: &Connection,
+    kind: Kind,
     device: Option<&str>,
     scopes: &str,
     pin_hash: Option<&str>,
@@ -106,28 +144,31 @@ fn put_code(
 ) -> Result<String> {
     let scopes = parse_scopes(scopes)?;
     let device = device.map(label).filter(|d| !d.is_empty());
-    set_wrong_codes(conn, 0)?;
+    set_wrong_codes(conn, kind, 0)?;
     let symbols: String = random_bytes(PAIRING_CODE_LENGTH)?
         .iter()
         .map(|b| char::from(PAIRING_ALPHABET[usize::from(b & 31)]))
         .collect();
     conn.execute(
-        "INSERT INTO pairing_codes (code_hash, device, scopes, created_at, expires_at, pin_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO pairing_codes (code_hash, device, scopes, created_at, expires_at, pin_hash,
+                                    kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             sha256(&symbols),
             device,
             join_scopes(&scopes),
             now,
             now + CODE_LIFETIME,
-            pin_hash
+            pin_hash,
+            kind.as_str()
         ],
     )?;
     store::log(
         conn,
         now,
         "pair.code",
-        json!({ "device": device, "scopes": scopes, "pin": pin_hash.is_some(),
+        json!({ "kind": kind.as_str(), "device": device, "scopes": scopes,
+                "pin": pin_hash.is_some(),
                 "expires_at": rfc3339(now + CODE_LIFETIME) }),
     )?;
     Ok(format!(
@@ -138,23 +179,45 @@ fn put_code(
     ))
 }
 
-/// Redeems a pairing code: the device is paired and its token returned, this once. `None` for a
-/// code that is wrong, used, burned or expired; the [`WRONG_CODES`]th in a row burns the rest.
+/// Redeems a CodeScope's pairing code: the device is paired and its token returned, this once.
+/// `None` for a code that is wrong, used, burned, expired or a phone's; the [`WRONG_CODES`]th in
+/// a row burns the rest.
 pub fn redeem(
     conn: &Connection,
     request: &PairRequest,
     host_name: &str,
     now: Millis,
 ) -> Result<Option<Paired>> {
+    redeem_as(conn, Kind::CodeScope, request, host_name, now)
+}
+
+/// Redeems a phone's pairing code as [`redeem`] does a CodeScope's. The token is its session's.
+pub fn redeem_phone(
+    conn: &Connection,
+    request: &PairRequest,
+    host_name: &str,
+    now: Millis,
+) -> Result<Option<Paired>> {
+    redeem_as(conn, Kind::Phone, request, host_name, now)
+}
+
+fn redeem_as(
+    conn: &Connection,
+    kind: Kind,
+    request: &PairRequest,
+    host_name: &str,
+    now: Millis,
+) -> Result<Option<Paired>> {
     let Some(code) = pairing_code(&request.code) else {
-        return refuse(conn, now);
+        return refuse(conn, kind, now);
     };
     let hash = sha256(&code);
     let row = conn
         .query_row(
             "SELECT device, scopes, pin_hash FROM pairing_codes
-             WHERE code_hash = ?1 AND used_at IS NULL AND burned_at IS NULL AND expires_at > ?2",
-            params![hash, now],
+             WHERE code_hash = ?1 AND used_at IS NULL AND burned_at IS NULL AND expires_at > ?2
+               AND kind = ?3",
+            params![hash, now, kind.as_str()],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -165,9 +228,9 @@ pub fn redeem(
         )
         .optional()?;
     let Some((named, scopes, pin_hash)) = row else {
-        return refuse(conn, now);
+        return refuse(conn, kind, now);
     };
-    set_wrong_codes(conn, 0)?;
+    set_wrong_codes(conn, kind, 0)?;
     conn.execute(
         "UPDATE pairing_codes SET used_at = ?2 WHERE code_hash = ?1",
         params![hash, now],
@@ -177,14 +240,17 @@ pub fn redeem(
         .map(|n| label(&n))
         .filter(|n| !n.is_empty())
         .or_else(|| Some(label(&request.device)).filter(|n| !n.is_empty()))
-        .unwrap_or_else(|| "A device".to_string());
+        .unwrap_or_else(|| match kind {
+            Kind::CodeScope => "A device".to_string(),
+            Kind::Phone => "A phone".to_string(),
+        });
     let (platform, app_version) = (label(&request.platform), label(&request.app_version));
     let device_id = format!("d_{}", hex(&random_bytes(6)?));
-    let token = format!("{TOKEN_PREFIX}{}", hex(&random_bytes(32)?));
+    let token = format!("{}{}", kind.token_prefix(), hex(&random_bytes(32)?));
     conn.execute(
         "INSERT INTO devices (id, name, platform, app_version, scopes, token_hash, paired_at,
-                              pin_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                              pin_hash, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             device_id,
             name,
@@ -193,7 +259,8 @@ pub fn redeem(
             join_scopes(&scopes),
             sha256(&token),
             now,
-            pin_hash
+            pin_hash,
+            kind.as_str()
         ],
     )?;
     let host_case = cases::host_case(conn, now)?;
@@ -202,14 +269,14 @@ pub fn redeem(
         host_case,
         "device",
         json!({ "device": device_id, "name": name, "paired": true, "scopes": scopes,
-                "platform": platform }),
+                "platform": platform, "kind": kind.as_str() }),
         now,
     )?;
     store::log(
         conn,
         now,
         "device.paired",
-        json!({ "device": device_id, "name": name, "scopes": scopes }),
+        json!({ "device": device_id, "name": name, "scopes": scopes, "kind": kind.as_str() }),
     )?;
     Ok(Some(Paired {
         host_id: host_id(conn)?,
@@ -220,28 +287,28 @@ pub fn redeem(
     }))
 }
 
-fn refuse(conn: &Connection, now: Millis) -> Result<Option<Paired>> {
+fn refuse(conn: &Connection, kind: Kind, now: Millis) -> Result<Option<Paired>> {
     let wrong = store::optional_i64(
         conn,
-        "SELECT CAST(value AS INTEGER) FROM host_meta WHERE key = 'wrong_codes'",
-        [],
+        "SELECT CAST(value AS INTEGER) FROM host_meta WHERE key = ?1",
+        [kind.wrong_codes()],
     )?
     .unwrap_or(0)
         + 1;
     if wrong >= WRONG_CODES {
-        burn_codes(conn, now)?;
-        set_wrong_codes(conn, 0)?;
+        burn_codes(conn, kind, now)?;
+        set_wrong_codes(conn, kind, 0)?;
     } else {
-        set_wrong_codes(conn, wrong)?;
+        set_wrong_codes(conn, kind, wrong)?;
     }
     Ok(None)
 }
 
-fn set_wrong_codes(conn: &Connection, count: i64) -> Result<()> {
+fn set_wrong_codes(conn: &Connection, kind: Kind, count: i64) -> Result<()> {
     conn.execute(
-        "INSERT INTO host_meta (key, value) VALUES ('wrong_codes', ?1)
-         ON CONFLICT (key) DO UPDATE SET value = ?1",
-        [count.to_string()],
+        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = ?2",
+        [kind.wrong_codes(), &count.to_string()],
     )?;
     Ok(())
 }
@@ -252,15 +319,16 @@ pub fn label(text: &str) -> String {
     visible.trim().chars().take(LABEL_LENGTH).collect()
 }
 
-/// Withdraws every code not yet redeemed; returns how many there were.
-pub fn burn_codes(conn: &Connection, now: Millis) -> Result<usize> {
+/// Withdraws every code of a kind not yet redeemed; returns how many there were.
+pub fn burn_codes(conn: &Connection, kind: Kind, now: Millis) -> Result<usize> {
     let burned = conn.execute(
         "UPDATE pairing_codes SET burned_at = ?1
-         WHERE used_at IS NULL AND burned_at IS NULL AND expires_at > ?1",
-        [now],
+         WHERE used_at IS NULL AND burned_at IS NULL AND expires_at > ?1 AND kind = ?2",
+        params![now, kind.as_str()],
     )?;
     if burned > 0 {
-        store::log(conn, now, "pair.burned", json!({ "codes": burned }))?;
+        let what = json!({ "codes": burned, "kind": kind.as_str() });
+        store::log(conn, now, "pair.burned", what)?;
     }
     Ok(burned)
 }
@@ -280,15 +348,25 @@ pub struct Device {
     pub last_used_at: Option<Millis>,
 }
 
-/// The device a bearer token belongs to, revoked or not.
+/// The CodeScope a bearer token belongs to, revoked or not. A phone's session is none.
 pub fn by_token(conn: &Connection, token: &str) -> Result<Option<Device>> {
-    if !token.starts_with(TOKEN_PREFIX) {
+    find(conn, Kind::CodeScope, token)
+}
+
+/// The phone a session belongs to, revoked or not. A CodeScope's token is none.
+pub fn by_session(conn: &Connection, session: &str) -> Result<Option<Device>> {
+    find(conn, Kind::Phone, session)
+}
+
+fn find(conn: &Connection, kind: Kind, token: &str) -> Result<Option<Device>> {
+    if !token.starts_with(kind.token_prefix()) {
         return Ok(None);
     }
     let row = conn
         .query_row(
-            "SELECT id, name, scopes, revoked_at, last_used_at FROM devices WHERE token_hash = ?1",
-            [sha256(token)],
+            "SELECT id, name, scopes, revoked_at, last_used_at FROM devices
+             WHERE token_hash = ?1 AND kind = ?2",
+            [sha256(token).as_str(), kind.as_str()],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -369,6 +447,8 @@ pub struct DeviceRow {
     pub id: String,
     /// The name it was paired under.
     pub name: String,
+    /// `codescope` or `phone`.
+    pub kind: String,
     /// What the device said it runs on.
     pub platform: String,
     /// `read,chat`.
@@ -384,7 +464,7 @@ pub struct DeviceRow {
 /// Every device ever paired, oldest first.
 pub fn list(conn: &Connection) -> Result<Vec<DeviceRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, platform, scopes, paired_at, last_used_at, revoked_at
+        "SELECT id, name, platform, scopes, paired_at, last_used_at, revoked_at, kind
          FROM devices ORDER BY paired_at, id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -396,6 +476,7 @@ pub fn list(conn: &Connection) -> Result<Vec<DeviceRow>> {
             paired_at: row.get(4)?,
             last_used_at: row.get(5)?,
             revoked_at: row.get(6)?,
+            kind: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -501,6 +582,21 @@ mod tests {
         assert_eq!(check_pin(&tx, &without, Some(&pin), 5).unwrap(), Pin::NotSet);
     }
 
+    #[test]
+    fn a_device_paired_before_there_were_phones_is_a_codescope() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.begin().unwrap();
+        tx.execute(
+            "INSERT INTO devices (id, name, platform, app_version, scopes, token_hash, paired_at)
+             VALUES ('d_1', 'Desk', '', '', 'read', ?1, 0)",
+            [sha256("csb_old")],
+        )
+        .unwrap();
+        assert_eq!(by_token(&tx, "csb_old").unwrap().unwrap().id, "d_1");
+        assert_eq!(by_session(&tx, "csb_old").unwrap(), None);
+        assert_eq!(list(&tx).unwrap()[0].kind, "codescope");
+    }
+
     fn request(code: &str) -> PairRequest {
         PairRequest {
             code: code.into(),
@@ -547,7 +643,7 @@ mod tests {
         let later = CODE_LIFETIME;
         let burned = create_code(&tx, None, "read", later).unwrap();
         assert_eq!(
-            burn_codes(&tx, later + 1).unwrap(),
+            burn_codes(&tx, Kind::CodeScope, later + 1).unwrap(),
             1,
             "the expired code is not counted"
         );

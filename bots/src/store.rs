@@ -374,6 +374,11 @@ ALTER TABLE filed DROP COLUMN polled_at;
 ALTER TABLE filed DROP COLUMN comments_since;
 ALTER TABLE filed DROP COLUMN closed_at;
 "#,
+    // A phone is a device of its own kind, with codes of its own.
+    r#"
+ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'codescope';
+ALTER TABLE pairing_codes ADD COLUMN kind TEXT NOT NULL DEFAULT 'codescope';
+"#,
 ];
 
 /// The host's open database.
