@@ -69,7 +69,8 @@ pre { margin: 0; font: 13.5px/1.55 var(--mono); white-space: pre-wrap; overflow-
 dl { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; font-size: 14px; }
 dt { color: var(--faint); }
 dd { margin: 0; overflow-wrap: anywhere; }
-.mail, .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* What someone accepts or approves shows its spaces as they are. */
+dd, .card p, .facts li, .mail, .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .acts { display: grid; gap: 8px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
