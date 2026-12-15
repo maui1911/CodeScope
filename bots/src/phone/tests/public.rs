@@ -133,6 +133,36 @@ async fn a_stranger_gets_the_same_empty_answer_whatever_they_ask() {
     let rows = host.state.db.read(devices::list).await.unwrap();
     assert_eq!(rows.iter().filter(|d| d.kind == "phone").count(), 2, "nobody paired");
     host.state.stop();
+    assert_eq!(host.restarted(false).pair(&code).await.0, StatusCode::OK, "the code is still good");
+}
+
+#[tokio::test]
+async fn a_stranger_is_told_so_without_the_database_and_a_phone_that_it_is_out() {
+    let host = Host::new();
+    let phone = host.phone().await;
+    let host = host.restarted(true);
+    assert_eq!(host.get("/v1/phone", &phone).await.0, StatusCode::OK);
+    let gone = host.state.db.write(|tx| Ok(tx.execute_batch("ALTER TABLE devices RENAME TO d")?));
+    gone.await.unwrap();
+    let unknown = format!("{}x", &phone[..phone.len() - 1]);
+    assert_eq!(host.get("/v1/phone", &unknown).await, (StatusCode::NOT_FOUND, Value::Null));
+    let out = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+    assert_eq!(host.get("/v1/phone", &phone).await, out, "not a 404: it is still paired");
+    // Nor before the sessions were ever read.
+    let host = host.restarted(true);
+    assert_eq!(host.get("/v1/phone", &phone).await, out);
+    let (status, ..) = host.send(from_page("GET", "/"), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "without a session there is nothing to look up");
+}
+
+#[tokio::test]
+async fn a_public_page_the_host_case_does_not_know_of_is_not_served() {
+    let host = Host::new().restarted(true);
+    let gone = host.state.db.write(|tx| Ok(tx.execute_batch("ALTER TABLE events RENAME TO e")?));
+    gone.await.unwrap();
+    let listening = listen("127.0.0.1:0".parse().unwrap(), host.phones.clone());
+    tokio::time::timeout(Duration::from_secs(5), listening).await.expect("it gives up");
+    assert_eq!(host.state.db.read(served).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -284,20 +314,23 @@ async fn the_host_case_says_when_the_page_becomes_public_and_when_it_no_longer_i
     let host = Host::new();
     let at = |public| PhoneUrl::parse(URL).unwrap().reached_by_all(public);
     let mut said = Vec::new();
-    for public in [false, true, true, false] {
+    for public in [Some(false), Some(true), Some(true), Some(false), None, Some(true), None, None] {
         host.later(MINUTE);
         let now = host.state.now();
         let kinds = host.state.db.write(move |tx| {
             // As a start does, before the page is served.
             keep_served(tx, None)?;
             assert_eq!(served(tx)?, None);
-            now_served(tx, &at(public), now)?;
-            assert_eq!(served(tx)?, Some(at(public)));
+            match public {
+                Some(public) => now_served(tx, &at(public), now)?,
+                None => none_served(tx, now)?,
+            }
+            assert_eq!(served(tx)?, public.map(at));
             let mut read = tx.prepare("SELECT kind FROM events ORDER BY id")?;
             let kinds = read.query_map([], |row| row.get::<_, String>(0))?;
             Ok(kinds.collect::<rusqlite::Result<Vec<_>>>()?)
         });
         said = kinds.await.unwrap();
     }
-    assert_eq!(said, ["phone.public", "phone.private"]);
+    assert_eq!(said, ["phone.public", "phone.private", "phone.public", "phone.private"]);
 }

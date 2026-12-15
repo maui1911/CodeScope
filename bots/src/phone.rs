@@ -227,12 +227,29 @@ fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
 /// Writes down where the page is served from now on, and puts on the host case that the internet
 /// reaches it, or no longer does.
 fn now_served(conn: &Connection, url: &PhoneUrl, now: Millis) -> Result<()> {
-    let was = meta(conn, PUBLIC)?.is_some_and(|value| value == yes_or_no(true));
+    let was = was_public(conn)?;
     keep_served(conn, Some(url))?;
     if was == url.public {
         return Ok(());
     }
-    let (kind, title, body) = if url.public {
+    note_public(conn, url.public, now)
+}
+
+/// Notes for a host that starts without a phone page that the internet no longer reaches one.
+pub fn none_served(conn: &Connection, now: Millis) -> Result<()> {
+    if !was_public(conn)? {
+        return Ok(());
+    }
+    conn.execute("DELETE FROM host_meta WHERE key = ?1", [PUBLIC])?;
+    note_public(conn, false, now)
+}
+
+fn was_public(conn: &Connection) -> Result<bool> {
+    Ok(meta(conn, PUBLIC)?.is_some_and(|value| value == yes_or_no(true)))
+}
+
+fn note_public(conn: &Connection, public: bool, now: Millis) -> Result<()> {
+    let (kind, title, body) = if public {
         (
             "phone.public",
             "The phone page is public",
@@ -241,7 +258,11 @@ fn now_served(conn: &Connection, url: &PhoneUrl, now: Millis) -> Result<()> {
              approvals, memory and files stay at the desk.",
         )
     } else {
-        ("phone.private", "The phone page is no longer public", "host.json sets no phone.public.")
+        (
+            "phone.private",
+            "The phone page is no longer public",
+            "host.json no longer sets phone.public, or has no phone page.",
+        )
     };
     let event = Event {
         id: format!("phone/{kind}/{now}"),
@@ -253,7 +274,7 @@ fn now_served(conn: &Connection, url: &PhoneUrl, now: Millis) -> Result<()> {
         occurred_at: rfc3339(now),
         title: title.into(),
         body: body.into(),
-        data: json!({ "url": url.origin() }),
+        data: json!({}),
     };
     router::record_on_host_case(conn, &event, now)?;
     Ok(())
@@ -262,8 +283,7 @@ fn now_served(conn: &Connection, url: &PhoneUrl, now: Millis) -> Result<()> {
 /// Where the host serves the phone page, as [`keep_served`] wrote it.
 pub fn served(conn: &Connection) -> Result<Option<PhoneUrl>> {
     let Some(url) = meta(conn, "phone_url")? else { return Ok(None) };
-    let public = meta(conn, PUBLIC)?.is_some_and(|value| value == yes_or_no(true));
-    Ok(Some(PhoneUrl::parse(&url)?.reached_by_all(public)))
+    Ok(Some(PhoneUrl::parse(&url)?.reached_by_all(was_public(conn)?)))
 }
 
 /// What a phone was asked to sign.
@@ -398,6 +418,8 @@ impl Phones {
 
     /// The answer for a request that gets none, if it is one: from the internet while the page is
     /// for the owner's own network, or without the session of a paired phone while it is public.
+    /// A session that cannot be looked up is a 503: after a 404 a phone takes itself for signed
+    /// out, and drops what was being typed.
     async fn nothing_for(&self, parts: &mut Parts) -> Option<Response> {
         if !self.url.public {
             return parts.headers.contains_key(FUNNEL).then(|| nothing(StatusCode::NOT_FOUND));
@@ -584,6 +606,10 @@ pub async fn listen(address: SocketAddr, phones: Phones) {
     let (served, now) = (phones.url.clone(), state.now());
     if let Err(error) = state.db.write(move |tx| now_served(tx, &served, now)).await {
         eprintln!("codescope-bots: keeping where the phone page is: {error:#}");
+        if phones.url.public {
+            eprintln!("codescope-bots: so the phone page is not served, as it would be public");
+            return;
+        }
     }
     state.set_phone((*phones.url).clone());
     let (url, public) = (phones.url.origin().to_string(), phones.url.public);

@@ -93,8 +93,9 @@ internet reaches the host's own code, with nothing in front of it. Notifications
 Approving what can't be undone, and a bot's memory, then stay in CodeScope. The Control room shows
 *The phone page is public.* under the host.
 
-To go back, run the `tailscale serve` command from above again, which turns Funnel off, and take
-`"public": true` out. While it is out, the host answers nothing that comes in over Funnel.
+To go back, run the `tailscale serve` command from above again, which turns Funnel off. Then take
+`"public": true` out, push, wait a minute and restart the host. From then on it answers nothing
+that comes in over Funnel.
 
 ## Sign a phone out
 

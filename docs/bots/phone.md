@@ -247,7 +247,9 @@ What changes with `"public": true`:
 
 - Anything without a valid session gets an empty 404, the page itself
   included, and the same one for every path. A stranger learns that
-  something answers, and not what.
+  something answers, and not what. When the host cannot look a session
+  up, its answer is an empty 503, so that a phone does not take itself
+  for signed out.
 - Pairing is off, and no link is made. A phone is paired at home first;
   one that was paired stays so, as the address is the same.
 - A stranger costs the host little. They are answered before their body
@@ -258,7 +260,8 @@ What changes with `"public": true`:
 - `irreversible` approvals, memory and files stay at the desk, and so
   does an answer that throws something away (§4): a mistake in the host's
   code then costs less.
-- The host case notes it, also when it ends, and the Control room shows
+- The host case notes it, also when it ends, and a host that cannot
+  write that down does not serve the page. The Control room shows
   *The phone page is public.*
 
 An address that keeps failing does not wait longer each time, as was the
