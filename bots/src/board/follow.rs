@@ -326,7 +326,9 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             events.push(event(id, MERGED, said, merged_by.as_deref()));
         }
     }
-    let closed = now["state"].as_str() == Some("closed");
+    // A close waits until every comment before it is read, as it ends the reading. A cursor that
+    // did not move would read the same pages again, so it waits for nothing.
+    let closed = now["state"].as_str() == Some("closed") && !(more && cursor > since);
     if closed {
         let closed_at = now["closed_at"].as_str().unwrap_or_default().to_string();
         let by = match api.kind {

@@ -859,7 +859,8 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
 
   A round reads up to five pages of comments and of the timeline.
   Comments left over wait for the next round: the cursor then stops at
-  the last comment read, not at the newest edit. Timeline events past
+  the last comment read, not at the newest edit, and a close waits with
+  them. Timeline events past
   five pages are not read. An
   issue whose page answers 404 or 410 while its repository still
   answers was deleted or moved: the host follows it no further and says

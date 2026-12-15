@@ -1262,6 +1262,27 @@ async fn more_comments_than_a_page_holds_are_all_read() {
 }
 
 #[tokio::test]
+async fn a_close_waits_for_the_comments_before_it() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = (1..=530)
+            .map(|n| {
+                let at = format!("2026-12-14T10:{:02}:{:02}Z", n / 60, n % 60);
+                comment(n, "carol", "more", &at)
+            })
+            .collect();
+        s.states.insert(11, closed("ann", "2026-12-14T11:00:05Z"));
+    });
+    follow(&host).await;
+    assert_eq!(on_case(&host).await.len(), 500, "five pages, and no close yet");
+    follow(&host).await;
+    let got = on_case(&host).await;
+    assert_eq!(got.len(), 531);
+    assert_eq!(got[530].0, "issue.closed");
+}
+
+#[tokio::test]
 async fn an_issue_deleted_from_a_repository_the_host_reads_is_followed_no_further() {
     let host = Host::new().await;
     host.run(host.queued("github/acme/portal").await).await;
