@@ -1570,6 +1570,20 @@ async fn the_owner_edits_the_draft_a_send_proposes_and_approves_their_own_words(
         .await
         .unwrap();
     assert!(body.contains("a corrected invoice follows"), "{body}");
+    // Phase 2's run: told only that p_2 was approved, the bot took draft 2 for a draft of its
+    // own made by mistake. The answer says the owner edited p_1 into it.
+    let closed = api
+        .state
+        .db
+        .read(|conn| {
+            let sql = "SELECT data FROM events WHERE kind = 'ask.closed'";
+            Ok(conn.query_row(sql, [], |r| r.get::<_, String>(0))?)
+        })
+        .await
+        .unwrap();
+    let closed: Value = serde_json::from_str(&closed).unwrap();
+    assert_eq!(closed["answer"]["owner_edited"], json!("p_1"), "{closed}");
+    assert_eq!(closed["answer"]["draft"], json!(2), "{closed}");
 }
 
 /// An edit the host refuses leaves the draft and the proposal as they were: a send's input, an

@@ -1294,7 +1294,24 @@ async fn answer(
                         idempotent,
                         now,
                     )?;
-                    let note = json!({ "approved": name, "run": crate::runs::run_ref(run) });
+                    let mut note = json!({ "approved": name, "run": crate::runs::run_ref(run) });
+                    // What the owner approved after an edit is their words: the bot is told
+                    // which of its proposals they edited, so it does not take the result for
+                    // something of its own.
+                    let edited: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM proposals WHERE ask_id = ?1 AND option = ?2
+                             AND status = 'revised' ORDER BY id LIMIT 1",
+                            params![id, key],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(edited) = edited {
+                        note["owner_edited"] = json!(proposals::proposal_ref(edited));
+                        if let Some(draft) = body["mail"]["draft"].as_i64() {
+                            note["draft"] = json!(draft);
+                        }
+                    }
                     cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
                     return Ok(Answering::Done);
                 }
