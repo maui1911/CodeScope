@@ -145,9 +145,22 @@ fn news(phones: &[PhoneView], before: &[String], asked: Instant, until: Instant)
     }
 }
 
-/// The link's two halves, for someone who types them: the page's address and the code.
+/// The link's two halves, for someone who types them: the page's address and the code. None for
+/// what is no link to pair a phone by, so that the dialog never has a camera open anything else.
+/// As on the host, plain http does for localhost only.
 fn typed(link: &str) -> Option<(&str, &str)> {
-    link.split_once("/#pair=")
+    let (page, code) = link.split_once("/#pair=")?;
+    let local = |at: &&str| at.split(':').next() == Some("localhost");
+    let address = page
+        .strip_prefix("https://")
+        .or_else(|| page.strip_prefix("http://").filter(local))?;
+    let in_address = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':');
+    let in_code = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    let fits = !address.is_empty()
+        && !code.is_empty()
+        && address.bytes().all(in_address)
+        && code.bytes().all(in_code);
+    fits.then_some((page, code))
 }
 
 /// The QR code with its light edge, dark on white in every theme: a camera reads it the other way
@@ -257,6 +270,10 @@ impl AppShell {
         let phones = match answer {
             Ok(phones) => phones,
             Err(err) => {
+                // The link is over, whether the host can say who used it or not.
+                if matches!(&state.mode, PhonesMode::Link { until, .. } if asked >= *until) {
+                    state.turn_to(PhonesMode::List);
+                }
                 state.error = Some(err.to_string());
                 return;
             }
@@ -352,8 +369,11 @@ impl AppShell {
                 return None;
             }
         };
-        let Ok(qr) = QrCode::encode_text(&code.link, QrCodeEcc::Medium) else {
-            state.error = Some("The host's link is too long for a QR code.".to_string());
+        let qr = typed(&code.link)
+            .and_then(|_| QrCode::encode_text(&code.link, QrCodeEcc::Medium).ok());
+        let Some(qr) = qr else {
+            let what = "The host answered with something else than a link to pair a phone by.";
+            state.error = Some(what.to_string());
             return None;
         };
         state.turn_to(PhonesMode::Link {
@@ -825,7 +845,21 @@ mod tests {
     fn a_link_falls_apart_into_what_someone_types() {
         let halves = Some(("https://bots.example.ts.net:8443", "7KQ-4HX-29P"));
         assert_eq!(typed(LINK), halves);
-        assert_eq!(typed("https://bots.example.ts.net:8443/"), None);
+        let local = Some(("http://localhost:7343", "7KQ-4HX-29P"));
+        assert_eq!(typed("http://localhost:7343/#pair=7KQ-4HX-29P"), local);
+        for other in [
+            "https://bots.example.ts.net:8443/",
+            "http://localhost.example/#pair=7KQ-4HX-29P",
+            "http://bots.example.ts.net/#pair=7KQ-4HX-29P",
+            "javascript:alert(1)/#pair=7KQ-4HX-29P",
+            "https://bots.example.ts.net@other.example/#pair=7KQ-4HX-29P",
+            "https://bots.example.ts.net/away/#pair=7KQ-4HX-29P",
+            "https://bots.example.ts.net/#pair=7KQ 4HX",
+            "https:///#pair=7KQ-4HX-29P",
+            "https://bots.example.ts.net/#pair=",
+        ] {
+            assert_eq!(typed(other), None, "{other}");
+        }
     }
 
     #[test]
