@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use axum::http::{HeaderMap, StatusCode as Code};
 use axum::routing::post;
 use axum::{Router, body::Bytes as Body};
+use codescope_bots_proto::api::PairRequest;
+use serde_json::Value;
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey as Verifier};
 
 use super::*;
@@ -118,12 +120,15 @@ impl Service {
     }
 }
 
-/// A host whose asks go to the phone at once, and whose notifications hold the question.
+/// A host whose asks go to the phone at once, and whose notifications hold the question. It sends
+/// to this machine too, where its push service is.
 fn host() -> Host {
-    Host::with(|root| {
+    let mut host = Host::with(|root| {
         let owner = r#"{ "reach": { "order": ["phone", "codescope"], "preview": true } }"#;
         std::fs::write(root.join("owner.json"), owner).unwrap();
-    })
+    });
+    host.phones.push.sends_to = |url| is_service(url) || url.host_str() == Some("127.0.0.1");
+    host
 }
 
 /// Pairs a phone; returns its session and its id.
@@ -317,6 +322,34 @@ async fn a_new_device_is_told_until_a_phone_takes_it_and_holds_up_no_other_phone
 }
 
 #[tokio::test]
+async fn a_message_fits_whatever_the_names_and_goes_to_no_stray_address() {
+    let (mut host, service) = (host(), Service::start().await);
+    let (session, device) = phone(&host).await;
+    let at = format!("{}/one", service.address);
+    host.phones.push().keep(Browser::new().line(&device, &at)).await.unwrap();
+    host.later(MINUTE);
+    let now = host.state.now();
+    let paired = host.state.db.write(move |tx| {
+        let code = devices::create_code(tx, None, "read", now)?;
+        let device = "\u{202e}\u{1f41f}".repeat(4000);
+        let (platform, app_version) = (String::new(), String::new());
+        let request = PairRequest { code, device, platform, app_version };
+        devices::redeem(tx, &request, &"h".repeat(9000), now)
+    });
+    assert!(paired.await.unwrap().is_some());
+    host.phones.push().paired().await.unwrap();
+    let body = service.got().remove(0).1;
+    assert!(body.len() < 1024, "{}", body.len());
+
+    host.phones.push.sends_to = is_service;
+    ask_with(&host, Some("change")).await;
+    round(&host).await.unwrap_err();
+    assert!(service.got().is_empty());
+    let problem = standing_of(&host, &session).await["problem"].clone();
+    assert_eq!(problem, "its address is of no push service the host knows");
+}
+
+#[tokio::test]
 async fn a_phone_that_is_away_when_its_ask_closes_does_not_keep_the_next_from_another() {
     let (host, service) = (host(), Service::start().await);
     let (_, one) = phone(&host).await;
@@ -418,8 +451,9 @@ fn a_subscription_points_the_host_only_at_a_push_service() {
 
 #[test]
 fn a_question_is_cut_to_one_line_a_notification_holds() {
-    assert_eq!(cut("Restart\n\n  api?"), "Restart api?");
-    let long = cut(&"é".repeat(500));
+    assert_eq!(cut("Restart\n\n  api?", PREVIEW), "Restart api?");
+    assert_eq!(cut("De\u{202e}sk\u{200b}", NAME), "Desk");
+    let long = cut(&"é".repeat(500), PREVIEW);
     assert_eq!(long.chars().count(), PREVIEW + 1);
     assert!(long.ends_with('…'));
 }

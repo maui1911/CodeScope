@@ -98,7 +98,8 @@ POST /v1/pair
   as wrong, and the device approves nothing `irreversible` until it is
   paired again; a right one starts the count afresh.
 - What a device says about itself (name, platform, app version) is kept
-  without control characters and cut at 64 characters.
+  without control characters and those that hide or turn text, and cut
+  at 64 characters.
 - Pairing a device tells the owner on every phone that has notifications
   on ([phone.md §5](phone.md#5-notifications)), and leaves a `device`
   entry on the host case.

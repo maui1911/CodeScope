@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use futures_util::future::join_all;
 use codescope_bots_proto::Priority;
 use reqwest::{StatusCode, Url};
@@ -15,7 +15,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::api::AppState;
 use crate::config::Repo;
@@ -24,6 +24,7 @@ use crate::passkey::{decode, encode};
 use crate::reach::{self, Channel, Notice};
 use crate::store::{self, ask_ref};
 use crate::time::{HOUR, Millis};
+use crate::written::hides;
 
 /// The channel's name in `reach.order`.
 pub const PHONE: &str = "phone";
@@ -53,8 +54,10 @@ const TICK: Duration = Duration::from_secs(15);
 const SLOWEST: Duration = Duration::from_secs(60);
 
 const LONGEST_ENDPOINT: usize = 2048;
-/// The most characters of a question on a locked screen.
+/// The most characters of a question on a locked screen, and of a name. With them a message stays
+/// far under the 4 KB a push service takes.
 const PREVIEW: usize = 180;
+const NAME: usize = 64;
 /// The record size a message names; one record holds all of it.
 const RECORD: u32 = 4096;
 
@@ -341,6 +344,8 @@ impl Sent {
 pub struct Push {
     state: AppState,
     client: reqwest::Client,
+    /// [`is_service`]; the tests have a service of their own.
+    sends_to: fn(&Url) -> bool,
 }
 
 impl Push {
@@ -351,7 +356,7 @@ impl Push {
             // A known service could send the host on to an address that is not.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Push { state, client })
+        Ok(Push { state, client, sends_to: is_service })
     }
 
     /// Keeps `line`, and from then on sends there.
@@ -369,7 +374,7 @@ impl Push {
         let message = Message {
             tag: "test".into(),
             title: "Notifications work".into(),
-            body: format!("{} can reach this phone.", self.state.repo().host.name),
+            body: format!("{} can reach this phone.", cut(&self.state.repo().host.name, NAME)),
             silent: false,
             urgent: true,
         };
@@ -387,15 +392,19 @@ impl Push {
     }
 
     async fn paired_on(&self, line: Line) -> Result<()> {
-        let device = line.device.clone();
-        for new in self.state.db.read(move |conn| newcomers(conn, &device)).await? {
+        let next = |line: &Line| {
+            let line = line.clone();
+            self.state.db.read(move |conn| newcomer(conn, &line))
+        };
+        // Looked up again for each: the phone can be signed out meanwhile.
+        while let Some(new) = next(&line).await? {
             let message = Message {
                 tag: new.id,
                 title: "A device was paired".into(),
                 body: format!(
                     "“{}” can now use {}. Not you? Sign it out in CodeScope.",
-                    new.name,
-                    self.state.repo().host.name
+                    cut(&new.name, NAME),
+                    cut(&self.state.repo().host.name, NAME)
                 ),
                 silent: false,
                 urgent: true,
@@ -416,6 +425,9 @@ impl Push {
 
     async fn post(&self, line: &Line, message: &Message) -> Result<Sent> {
         let url = Url::parse(&line.endpoint)?;
+        if !(self.sends_to)(&url) {
+            return Ok(Sent::Refused("its address is of no push service the host knows".into()));
+        }
         let body = seal(&serde_json::to_vec(message)?, &line.key, &line.auth)?;
         let key = self.state.db.write(|tx| own_key(tx)).await?;
         let request = self
@@ -474,10 +486,11 @@ fn name_of(repo: &Repo, asker: &str) -> String {
     }
 }
 
-/// `question` on one line, cut to what a notification holds.
-fn cut(question: &str) -> String {
-    let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(PREVIEW) {
+/// `text` on one line of at most `most` characters, without those that hide or turn the rest.
+fn cut(text: &str, most: usize) -> String {
+    let shown: String = text.chars().filter(|c| c.is_whitespace() || !hides(*c)).collect();
+    let line = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", line[..at].trim_end()),
         None => line,
     }
@@ -498,9 +511,9 @@ impl Channel for Push {
         let repo = self.state.repo();
         let message = Message {
             tag: ask_ref(notice.ask),
-            title: format!("{} needs you", name_of(&repo, &notice.asker)),
+            title: format!("{} needs you", cut(&name_of(&repo, &notice.asker), NAME)),
             body: match repo.owner.reach.preview {
-                true => cut(&notice.question),
+                true => cut(&notice.question, PREVIEW),
                 false => "Open CodeScope to read it.".into(),
             },
             silent: false,
@@ -561,16 +574,16 @@ struct Newcomer {
     paired_at: Millis,
 }
 
-/// The devices paired since `device` last heard of one.
-fn newcomers(conn: &Connection, device: &str) -> Result<Vec<Newcomer>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT d.id, d.name, d.paired_at FROM devices d JOIN pushes p ON p.device_id = ?1
-         WHERE d.id <> ?1 AND d.paired_at > p.heard ORDER BY d.paired_at",
-    )?;
-    let rows = stmt.query_map([device], |row| {
+/// The first device paired since the phone on `line` last heard of one; none once that line is no
+/// more.
+fn newcomer(conn: &Connection, line: &Line) -> Result<Option<Newcomer>> {
+    let sql = "SELECT d.id, d.name, d.paired_at FROM devices d
+               JOIN pushes p ON p.device_id = ?1 AND p.endpoint = ?2
+               WHERE d.id <> ?1 AND d.paired_at > p.heard ORDER BY d.paired_at LIMIT 1";
+    let read = |row: &rusqlite::Row| {
         Ok(Newcomer { id: row.get(0)?, name: row.get(1)?, paired_at: row.get(2)? })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    Ok(conn.query_row(sql, [&line.device, &line.endpoint], read).optional()?)
 }
 
 /// When the phones were told of `ask`.
@@ -581,17 +594,11 @@ fn told_at(conn: &Connection, ask: i64) -> Result<Millis> {
 
 /// The device that answered `ask`, as `kind:id`; none when it closed another way.
 fn answered_via(conn: &Connection, ask: i64) -> Result<Option<String>> {
-    let sql = "SELECT t.data FROM timeline t JOIN asks a ON a.case_id = t.case_id
-               WHERE a.id = ?1 AND t.kind = 'answer' ORDER BY t.id DESC";
-    let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt.query_map([ask], |row| row.get::<_, String>(0))?;
-    for data in rows {
-        let entry: Value = serde_json::from_str(&data?).context("a timeline entry")?;
-        if entry["ask"] == ask_ref(ask) {
-            return Ok(entry["via"].as_str().map(str::to_string));
-        }
-    }
-    Ok(None)
+    let sql = "SELECT json_extract(t.data, '$.via') FROM timeline t
+               JOIN asks a ON a.case_id = t.case_id
+               WHERE a.id = ?1 AND t.kind = 'answer' AND json_extract(t.data, '$.ask') = ?2";
+    let via = conn.query_row(sql, params![ask, ask_ref(ask)], |row| row.get(0)).optional()?;
+    Ok(via.flatten())
 }
 
 /// Tells the phones what is due, until the host stops. The one loop of this channel.
