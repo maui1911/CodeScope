@@ -500,6 +500,45 @@ fn a_message_from_the_owner_to_a_bot_opens_a_chat_and_never_waits() {
 }
 
 #[test]
+fn a_wake_is_told_the_last_messages_earlier_wakes_on_its_case_had() {
+    let mut host = Host::with_concierge();
+    let told = |host: &Host, wake: &Started| {
+        crate::instructions::facts(host.store.conn(), wake.wake, wake.case, &wake.events).unwrap()
+    };
+    let opened = host.route(&ticket("t0", 7, "a@example.com"), None, 1_000);
+    let case = single(&opened).case.unwrap();
+    let first = host.start_next(1_001).unwrap();
+    assert!(told(&host, &first).before.is_empty());
+    host.finish(first.wake, Outcome::Done, 1_002);
+
+    let subject = codescope_subject(case);
+    let say = owner_message("m1", Some("concierge"), &subject, &"é".repeat(4_000));
+    host.route(&say, Some("codescope"), 2_000);
+    let second = host.start_next(2_001).unwrap();
+    let facts = told(&host, &second);
+    let had: Vec<_> = facts.before.iter().map(|(wake, e)| (*wake, e.origin.as_str())).collect();
+    assert_eq!(had, [(first.wake, "outsider")], "its own event is no earlier one");
+    host.finish(second.wake, Outcome::Done, 2_002);
+
+    // Mail after mail: the owner's one message stays.
+    for at in 1..=6 {
+        host.route(&ticket(&format!("t{at}"), 7, "a@example.com"), None, 3_000 * at);
+        let wake = host.start_next(3_000 * at + 1).unwrap();
+        host.finish(wake.wake, Outcome::Done, 3_000 * at + 2);
+    }
+    let asks = owner_message("m2", Some("concierge"), &subject, "And now?");
+    host.route(&asks, Some("codescope"), 30_000);
+    let last = host.start_next(30_001).unwrap();
+    assert_eq!(last.case, case);
+    let facts = told(&host, &last);
+    let from: Vec<&str> = facts.before.iter().map(|(_, event)| event.origin.as_str()).collect();
+    assert_eq!(from, ["owner", "outsider", "outsider", "outsider", "outsider"]);
+    let (had, message) = &facts.before[0];
+    assert_eq!(*had, second.wake);
+    assert!(message.body.ends_with("\n(cut at 4096 bytes)"), "{}", message.body.len());
+}
+
+#[test]
 fn nobody_but_the_owner_can_address_a_bot() {
     let mut host = Host::with_concierge();
     let mut forged = ticket("t1", 481, "customer@example.org");

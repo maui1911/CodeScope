@@ -594,7 +594,10 @@ async fn a_tidy_up_runs_without_tools_and_the_host_commits_its_plan() {
         assert!(!args.join(" ").contains("mcp.json"), "no host tool either");
         assert!(args.join(" ").contains("--max-turns 2"));
         let told = &seen[0].instructions;
-        assert!(told.contains(": memory tidy-up]\n"), "{told}");
+        let line = args.last().unwrap();
+        let heading = line.split('"').nth(1).unwrap();
+        assert!(heading.ends_with(": memory tidy-up]"), "{line}");
+        assert!(told.contains(&format!("{heading}\n")), "{line}: {told}");
         assert!(told.contains("- fact 1 (from c_1)\n"), "{told}");
         assert!(told.contains("- api runs on web-1 (your owner's: leave it)\n"), "{told}");
     }

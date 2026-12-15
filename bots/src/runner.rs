@@ -476,7 +476,10 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
         _ => Session::New(claude::new_session()?),
     };
     let nonce = instructions::nonce()?;
-    let line = instructions::wake_line(wake, &nonce, &facts);
+    let line = match started.tidy {
+        true => nightly::wake_line(wake, case, &nonce),
+        false => instructions::wake_line(wake, &nonce, &facts),
+    };
     let (paths, of_bot) = (host.paths.clone(), bot.clone());
     let of_repo = repo.clone();
     let tidy = started.tidy;
