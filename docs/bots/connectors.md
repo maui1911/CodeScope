@@ -641,8 +641,9 @@ Subjects: `zammad:ticket/<id>`, `gitea:<owner>/<repo>#<n>`.
 
 ## 9. Telegram
 
-Built in. The first phone channel: an official bot API, buttons, and no
-public endpoint needed.
+Built in, and later: the phone page comes first ([phone.md](phone.md),
+ADR-0042), as what Telegram shows passes through Telegram. An official
+bot API, buttons, and no public endpoint needed.
 
 - **In:** `getUpdates` long polling — outbound only, so it works behind
   NAT and the bot host stays private. Updates wait on Telegram's side

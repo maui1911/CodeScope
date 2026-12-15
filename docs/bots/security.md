@@ -157,6 +157,7 @@ what an answer on it is worth:
 | Channel | Identity from | May approve |
 |---|---|---|
 | CodeScope | a paired device token with the *approve* scope | everything; `irreversible` with the device's PIN |
+| The phone page | a paired phone's session, and a passkey on each approval ([phone.md §4](phone.md#4-answering-and-approving)) | up to `outward` |
 | Signal | the sender's number, end-to-end encrypted | up to `outward` |
 | Telegram | the user ID Telegram reports | up to `outward` |
 | Matrix | the sender's user ID on the owner's own homeserver | up to `outward` |
