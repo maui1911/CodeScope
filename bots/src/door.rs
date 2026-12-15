@@ -166,12 +166,17 @@ impl Wake {
         let commits = matches!(name.as_str(), "remember" | "forget");
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
-        let issues = match (&pass, name.as_str()) {
+        let (mut issues, mut found) = (None, None);
+        match (&pass, name.as_str()) {
             (Some(_), "issues") => {
-                Some(crate::board::issues::read(state, &bot, &self.policy, &arguments).await)
+                let read = crate::board::issues::read(state, &bot, &self.policy, &arguments).await;
+                issues = Some(read);
             }
-            _ => None,
-        };
+            (Some(_), "follow_issue") => {
+                found = Some(crate::board::issues::find(state, &bot, &arguments).await);
+            }
+            _ => {}
+        }
         let ran = state
             .db
             .write(move |tx| {
@@ -190,6 +195,10 @@ impl Wake {
                 };
                 if let Some(read) = issues {
                     return tools::issues(tx, caller, &arguments, call.as_deref(), read, now);
+                }
+                if let Some(found) = found {
+                    let call = call.as_deref();
+                    return tools::follow_issue(tx, caller, &arguments, call, found, now);
                 }
                 tools::run(tx, &repo, caller, &name, &arguments, call.as_deref(), now)
             })

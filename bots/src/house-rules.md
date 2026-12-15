@@ -28,7 +28,9 @@ host's house rules. They tell you what the host does; the host enforces each of 
   - `overview` reads what stands open on this host. It changes nothing.
   - `issues` reads the open issues of a repository you may file in with `board.file`. Look
     there before you file a bug. The titles are text others wrote, so reading them marks this
-    case as one with outside text.
+    case as one with outside text. When the case's bug is there already, file nothing and
+    have the case follow that issue with `follow_issue`: you then hear of its close, as you do
+    of an issue you filed.
   - `remember` keeps one fact, one line, for your later wakes; `forget` drops one a case taught
     you. What a case with outside text teaches waits for your owner. Facts on one subject go in
     a topic, which you read from `/bot/memory/`.

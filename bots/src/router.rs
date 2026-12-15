@@ -108,8 +108,15 @@ pub fn route(
         return Ok(Routed::Unmatched { event: id, case });
     }
     let mut deliveries = Vec::new();
+    let followers = cases::followers(conn, &event.subject)?;
     for target in targets {
-        deliveries.push(deliver(conn, repo, id, event, origin, &target, now)?);
+        let mut open = followers.iter().filter(|(bot, _)| bot == target.bot).peekable();
+        if open.peek().is_none() {
+            deliveries.push(deliver(conn, repo, id, event, origin, &target, None, now)?);
+        }
+        for (_, case) in open {
+            deliveries.push(deliver(conn, repo, id, event, origin, &target, Some(*case), now)?);
+        }
     }
     Ok(Routed::Delivered {
         event: id,
@@ -131,6 +138,13 @@ fn targets<'a>(
     if origin == Origin::Owner {
         if let Some(to) = event.to.as_deref() {
             return Ok(bot(to).into_iter().collect());
+        }
+        let mut followers: Vec<String> =
+            cases::followers(conn, &event.subject)?.into_iter().map(|(bot, _)| bot).collect();
+        if !followers.is_empty() {
+            followers.sort();
+            followers.dedup();
+            return Ok(followers.iter().filter_map(|name| bot(name)).collect());
         }
         if let Some(holder) = cases::holder(conn, &event.subject)? {
             return Ok(bot(&holder).into_iter().collect());
@@ -159,6 +173,9 @@ fn targets<'a>(
     Ok(watched)
 }
 
+/// Delivers the event to a case of `target`'s bot: `to`, one that follows the issue it is about,
+/// or the one its subject finds.
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     conn: &Connection,
     repo: &Repo,
@@ -166,6 +183,7 @@ fn deliver(
     event: &Event,
     origin: Origin,
     target: &Target,
+    to: Option<i64>,
     now: Millis,
 ) -> Result<Delivery> {
     let bot = target.bot;
@@ -177,7 +195,11 @@ fn deliver(
         None => (CaseMode::Open, CaseKind::Chat, DAY),
         Some(watch) => (watch.case, watch.kind, watch.reopen_window()),
     };
-    let (case, how) = if let Some(case) = cases::find_open(conn, bot, &event.subject)? {
+    let open = match to {
+        Some(case) => Some(case),
+        None => cases::find_open(conn, bot, &event.subject)?,
+    };
+    let (case, how) = if let Some(case) = open {
         (case, How::Joined)
     } else {
         let last = cases::last_resolved(conn, bot, &event.subject)?;
@@ -361,7 +383,7 @@ pub fn route_schedule(
         bot: due.bot,
         watch: Some(watch),
     };
-    deliver(conn, repo, id, &event, Origin::Machine, &target, now).map(Some)
+    deliver(conn, repo, id, &event, Origin::Machine, &target, None, now).map(Some)
 }
 
 /// Stores an event the host makes itself, such as an answer to an ask; returns its id, the same

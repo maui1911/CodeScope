@@ -508,6 +508,10 @@ pub(crate) fn lines(
                 let (issue, title) = (text(data, "issue"), clip(text(data, "title"), NOTE_MAX));
                 note(format!("Filed {issue} for the board: \"{title}\""), Tone::Good)
             }
+            "follow" => {
+                let issue = text(data, "issue");
+                note(format!("Follows {issue}, which is on the board already"), Tone::Quiet)
+            }
             "attach" => match text(data, "outcome") {
                 "started" => note("You opened this case in a terminal".to_string(), Tone::Quiet),
                 _ => note(format!("The terminal closed: {}", text(data, "why")), Tone::Quiet),
@@ -1369,6 +1373,8 @@ mod tests {
                 "url": "https://github.com/acme/portal/issues/11" })),
             entry(16, "handoff", json!({ "issue": "github/acme/portal#11", "gone": true,
                 "why": "github.com answers 404" })),
+            entry(17, "follow", json!({ "issue": "github/acme/portal#12",
+                "url": "https://github.com/acme/portal/issues/12" })),
         ]);
         assert_eq!(
             read,
@@ -1408,6 +1414,10 @@ mod tests {
                 ),
                 note(
                     "github/acme/portal#11 is gone; the host follows it no further",
+                    Tone::Quiet,
+                ),
+                note(
+                    "Follows github/acme/portal#12, which is on the board already",
                     Tone::Quiet,
                 ),
             ]

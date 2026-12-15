@@ -537,7 +537,10 @@ the clone's own config names for it (`origin` by default), so
 3. **It finds its case.** Every event has a *subject* from its
    connector — `kuma:monitor/12`, `mail:thread/<root Message-ID>`,
    `freescout:conversation/481`, `codescope:case/c_41`. An open case of that bot
-   with that subject takes it. For a watch with `"case": "open"`, a case
+   with that subject takes it; an issue on the board is the one subject
+   several cases of a bot can hold, and each of them gets its events
+   ([connectors.md §13](connectors.md#13-the-board)). For a watch with
+   `"case": "open"`, a case
    of that subject resolved less than a day ago (`reopen_within` on the
    watch) reopens, and otherwise a new case opens, linked to an older
    one if there is one (*follows case 41*). A watch with `"case":
@@ -681,6 +684,7 @@ The bot works with two kinds of tools:
 | `withdraw` | take back an open ask that events overtook |
 | `overview` | read what stands open on the host: every bot's open cases (a tainted case's title withheld), the asks waiting on the owner, the wakes of the last day and week with what they cost, and the plan |
 | `issues` | read the open issues, number and title, of a repository `board.file` files in, before filing a bug; only for a bot with `board.file`, and it taints the case ([connectors.md §13](connectors.md#13-the-board)) |
+| `follow_issue` | have this case follow an issue that is on the board already, so its comments, pull requests and close reach this case too; only for a bot with `board.file` |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |

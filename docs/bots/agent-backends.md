@@ -324,9 +324,10 @@ after a crash cannot send the same reply twice. A tool whose effect lies
 outside the database records its intent first, then the result.
 
 So far the host has `reply`, `case_update`, `ask`, `propose`, `act`,
-`withdraw`, `remember`, `forget`, and two that only read, `overview` and
-`issues`. The door reads a repository's issues before it opens the
-call's transaction, which waits for no network. A handoff to the board is the action `board.file`, through `act`; a
+`withdraw`, `remember`, `forget`, `follow_issue`, and two that only
+read, `overview` and `issues`. The door reads a repository's issues, or
+the one to follow, before it opens the call's transaction, which waits
+for no network. A handoff to the board is the action `board.file`, through `act`; a
 `handoff` tool to another bot comes with Phase 4. `wait` and `history`
 have no phase yet. What a bot writes through them
 passes the checks of

@@ -778,15 +778,23 @@ impl Looking {
     }
 
     async fn issues(&self, repo: &str) -> crate::wire::ToolResult {
+        self.call("issues", json!({ "repo": repo }), 2).await
+    }
+
+    /// Has the wake's case follow issue `number` of `repo`, asked at `now`.
+    async fn follow(&self, repo: &str, number: u64, now: i64) -> crate::wire::ToolResult {
+        self.call("follow_issue", json!({ "repo": repo, "number": number }), now).await
+    }
+
+    async fn call(&self, tool: &str, arguments: Value, now: i64) -> crate::wire::ToolResult {
         self.calls.set(self.calls.get() + 1);
-        let arguments = json!({ "repo": repo });
         let question = crate::wire::Question::PreToolUse {
-            tool_name: "mcp__host__issues".into(),
+            tool_name: format!("mcp__host__{tool}"),
             tool_input: arguments.clone(),
             tool_use_id: Some(format!("toolu_{}", self.calls.get())),
         };
-        assert!(self.wake.answer(&self.host.state.db, question, 1).await.allow);
-        self.wake.call(&self.host.state, "issues".into(), arguments, 2).await
+        assert!(self.wake.answer(&self.host.state.db, question, now).await.allow);
+        self.wake.call(&self.host.state, tool.into(), arguments, now).await
     }
 
     async fn tainted(&self) -> bool {
@@ -907,14 +915,18 @@ async fn only_a_bot_with_board_file_reads_issues_and_only_where_the_board_files(
 
 /// The events on case 1, oldest first: kind, origin, title.
 async fn on_case(host: &Host) -> Vec<(String, String, String)> {
+    events_on(host, 1).await
+}
+
+async fn events_on(host: &Host, case: i64) -> Vec<(String, String, String)> {
     host.state
         .db
-        .read(|conn| {
+        .read(move |conn| {
             let mut rows = conn.prepare(
                 "SELECT e.kind, e.origin, e.title FROM case_events c JOIN events e
-                 ON e.id = c.event_id WHERE c.case_id = 1 ORDER BY e.id",
+                 ON e.id = c.event_id WHERE c.case_id = ?1 ORDER BY e.id",
             )?;
-            let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = rows.query_map([case], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
@@ -992,6 +1004,168 @@ async fn a_filed_issues_comments_pull_request_and_close_come_back_to_its_case() 
     follow(&host).await;
     assert_eq!(page(&host), read);
     assert_eq!(on_case(&host).await.len(), 5);
+}
+
+/// Issue `number`'s page once `login` closed it at `at`.
+fn closed(login: &str, at: &str) -> Value {
+    json!({ "state": "closed", "closed_at": at, "closed_by": { "login": login },
+            "html_url": "https://git.test/i" })
+}
+
+/// How many wakes case `case` has in the queue.
+async fn queued_on(host: &Host, case: i64) -> i64 {
+    let sql = "SELECT COUNT(*) FROM wakes WHERE case_id = ?1 AND status = 'queued'";
+    host.state.db.read(move |c| Ok(c.query_row(sql, [case], |r| r.get(0))?)).await.unwrap()
+}
+
+/// The lab's second report of a bug filed nothing, and its case never heard of the fix (#674).
+#[tokio::test]
+async fn a_case_that_follows_an_issue_another_case_filed_hears_it_close_too() {
+    for closes in ["ann", "carol"] {
+        let look = Looking::new().await;
+        let (host, second) = (&look.host, look.wake.case);
+        host.run(host.queued("github/acme/portal").await).await;
+        let followed = look.follow("github/acme/portal", 11, 2).await;
+        assert!(!followed.is_error && followed.text.contains("portal#11"), "{followed:?}");
+        assert!(!look.tainted().await, "nothing from outside came in");
+        let again = look.follow("github/acme/portal", 11, 3).await;
+        assert!(!again.is_error && again.text.contains("already"), "{again:?}");
+
+        host.fake.with(|s| {
+            s.comments = vec![comment(503, "carol", "Mine too.", "2026-12-14T10:02:00Z")];
+            s.states.insert(11, closed(closes, "2026-12-14T11:00:05Z"));
+        });
+        follow(host).await;
+        let first = on_case(host).await;
+        let kinds: Vec<&str> = first.iter().map(|(kind, ..)| kind.as_str()).collect();
+        assert_eq!(kinds, ["issue.commented", "issue.closed"]);
+        assert_eq!(events_on(host, second).await, first, "closed by {closes}");
+        assert_eq!((queued_on(host, 1).await, queued_on(host, second).await), (1, 1));
+        assert_eq!(host.heard("GET repos/acme/portal/issues/11/comments"), 1, "read once for both");
+    }
+}
+
+/// An issue the owner wrote by hand is followed as one the host filed is.
+#[tokio::test]
+async fn a_case_follows_an_issue_the_host_did_not_file() {
+    for repo in ["github/acme/portal", "git/acme/portal"] {
+        let look = Looking::new().await;
+        let (host, case) = (&look.host, look.wake.case);
+        let followed = look.follow(repo, 40, 2).await;
+        assert!(!followed.is_error, "{followed:?}");
+        host.fake.with(|s| s.states.insert(40, closed("ann", "2026-12-14T11:00:05Z")));
+        follow(host).await;
+        let heard = events_on(host, case).await;
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].2, format!("{repo}#40 was closed"));
+        assert!(on_case(host).await.is_empty(), "the other case follows nothing");
+    }
+}
+
+#[tokio::test]
+async fn a_case_follows_only_an_open_issue_where_its_bot_files() {
+    let look = Looking::new().await;
+    look.host.fake.with(|s| {
+        s.states.insert(41, closed("ann", "2026-12-14T11:00:05Z"));
+        s.states.insert(42, json!({ "state": "open", "pull_request": { "url": "u" } }));
+        s.deleted.push(43);
+    });
+    for (repo, number, why) in [
+        ("github/acme/portal", 41, "closed already"),
+        ("github/acme/portal", 42, "pull request"),
+        ("github/acme/portal", 43, "no issue #43"),
+        ("github/acme/secret", 12, "github/acme/portal"),
+    ] {
+        let refused = look.follow(repo, number, 2).await;
+        assert!(refused.is_error && refused.text.contains(why), "{refused:?}");
+    }
+    let mut repo = (*look.host.state.repo()).clone();
+    repo.bots.get_mut("sentinel").unwrap().config.actions.clear();
+    look.host.state.accept(repo);
+    let refused = look.follow("github/acme/portal", 12, 2).await;
+    assert!(refused.is_error && refused.text.contains("board.file"), "{refused:?}");
+    look.host.fake.with(|s| s.heard.clear());
+    follow(&look.host).await;
+    assert_eq!(look.host.heard("GET repos/"), 0, "nothing is followed");
+}
+
+#[tokio::test]
+async fn a_case_follows_ten_open_issues_at_most() {
+    let look = Looking::new().await;
+    for number in 1..=10 {
+        assert!(!look.follow("github/acme/portal", number, 2).await.is_error);
+    }
+    let refused = look.follow("github/acme/portal", 11, 2).await;
+    assert!(refused.is_error && refused.text.contains("10 open issues"), "{refused:?}");
+    look.host.fake.with(|s| s.states.insert(3, closed("ann", "2026-12-14T11:00:05Z")));
+    follow(&look.host).await;
+    assert!(!look.follow("github/acme/portal", 11, 2_000).await.is_error, "one was closed");
+}
+
+/// The host follows a closed issue no further, so one opened again is followed from anew.
+#[tokio::test]
+async fn an_issue_opened_again_can_be_followed_again() {
+    let look = Looking::new().await;
+    let (host, second) = (&look.host, look.wake.case);
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| s.states.insert(11, closed("ann", "2026-12-14T11:00:05Z")));
+    follow(host).await;
+    host.fake.with(|s| s.states.clear());
+    // The round above read the close at 1000. A bot whose read of the issue began before that
+    // would wait for a close that was told already.
+    let late = look.follow("github/acme/portal", 11, 1_000).await;
+    assert!(late.is_error && late.text.contains("closed just now"), "{late:?}");
+    assert!(!look.follow("github/acme/portal", 11, 2_000).await.is_error);
+    host.fake.with(|s| s.states.insert(11, closed("ann", "2026-12-15T09:00:00Z")));
+    follow(host).await;
+    assert_eq!(events_on(host, second).await.len(), 1);
+    assert_eq!(on_case(host).await.len(), 2, "the case that filed it hears both");
+}
+
+#[tokio::test]
+async fn a_case_opened_again_follows_its_issue_beside_the_other_one() {
+    let look = Looking::new().await;
+    let (host, second) = (&look.host, look.wake.case);
+    host.run(host.queued("github/acme/portal").await).await;
+    assert!(!look.follow("github/acme/portal", 11, 2).await.is_error);
+    host.state
+        .db
+        .write(|tx| {
+            crate::cases::resolve(tx, 1, "owner", 10)?;
+            crate::cases::reopen(tx, 1, "owner", 20)
+        })
+        .await
+        .unwrap();
+    host.fake.with(|s| s.states.insert(11, closed("carol", "2026-12-14T11:00:05Z")));
+    follow(host).await;
+    assert_eq!(on_case(host).await.len(), 1);
+    assert_eq!(events_on(host, second).await.len(), 1);
+}
+
+/// The owner's events go to the bot whose case holds the subject; here that is two bots.
+#[tokio::test]
+async fn the_owners_close_reaches_the_cases_of_every_bot_that_follow_the_issue() {
+    let look = Looking::new().await;
+    let host = &look.host;
+    host.run(host.queued("github/acme/portal").await).await;
+    assert!(!look.follow("github/acme/portal", 11, 2).await.is_error);
+    let second = look.wake.case;
+    let mut repo = (*host.state.repo()).clone();
+    let other = repo.bots["sentinel"].clone();
+    repo.bots.insert("concierge".into(), other);
+    host.state.accept(repo);
+    host.state
+        .db
+        .write(move |tx| {
+            tx.execute("UPDATE cases SET bot = 'concierge' WHERE id = ?1", [second])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    host.fake.with(|s| s.states.insert(11, closed("ann", "2026-12-14T11:00:05Z")));
+    follow(host).await;
+    assert_eq!(on_case(host).await.len(), 1);
+    assert_eq!(events_on(host, second).await.len(), 1);
 }
 
 /// Against the lab's Gitea, as `a_real_gitea_takes_the_issue_into_todo_…`, with the token of the
@@ -1125,8 +1299,8 @@ async fn an_issue_in_a_repository_the_host_no_longer_reads_is_its_health() {
         .state
         .db
         .read(|c| {
-            let at = c.query_row("SELECT polled_at FROM filed", [], |r| r.get::<_, Option<i64>>(0));
-            Ok(at?)
+            let sql = "SELECT polled_at FROM followed";
+            Ok(c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))?)
         })
         .await
         .unwrap();
