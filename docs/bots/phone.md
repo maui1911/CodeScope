@@ -55,21 +55,25 @@ The address serves the routes the page uses and nothing else:
 | Route | For |
 |---|---|
 | the page's own files | — |
-| `GET /v1/bots`, `/v1/cases`, `/v1/cases/{case}`, `/v1/asks`, `/v1/stream` | reading |
+| `GET /v1/bots`, `/v1/cases`, `/v1/cases/{case}`, `/v1/asks` | reading |
+| `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id |
 | `POST /v1/cases`, `/v1/cases/{case}/messages` | chat |
 | `POST /v1/asks/{ask}/answer` | an answer, and an approval with a passkey |
 | `POST /v1/phone/pair`, `/passkey`, `/push`, `/sign-out` | the phone itself |
 
 A route not on this list is 404 there, so a new route of the API reaches
-the phone only when someone adds it here.
+the phone only when someone adds it here. The stream is the phone's own:
+the API's sends every line of the audit log, held memory among it. The
+phone's names what changed, and the page reads that again.
 
 ## 3. Pairing a phone
 
 In CodeScope, *Settings → Bot hosts → Pair a phone* shows a QR code for
 ten minutes. On the phone it opens the page and pairs it. `ctl pair
---phone` prints the same link on the server. The rules for a code are
-those of [host-api.md §2](host-api.md#2-pairing-and-devices): once, five
-wrong ones withdraw it. The code sits behind the `#` of the link, which
+--phone` prints the same link on the server. A code works once, as in
+[host-api.md §2](host-api.md#2-pairing-and-devices), and only for a
+phone. Five wrong ones withdraw the phones' codes and no others, so
+nobody at this address can spoil the pairing of a CodeScope. The code sits behind the `#` of the link, which
 a browser does not send, so it reaches no proxy's log.
 
 - A phone is a device of kind `phone`. Its session works only on the
@@ -83,8 +87,15 @@ a browser does not send, so it reaches no proxy's log.
 
 ## 4. Answering and approving
 
-An answer without a proposal needs the session. An **approval** also
-needs the phone's fingerprint or screen lock, each time:
+An answer without a proposal needs the session, unless the answer itself
+does something that cannot be undone. The host's question about a bots
+repo it cannot sync is one: *Take the remote's* drops commits. Such an
+ask says *Answer in CodeScope*, and the host refuses an answer to it from
+a phone. Each kind of question the host asks is marked for the phone or
+not, and a new kind is not until someone marks it.
+
+An **approval** also needs the phone's fingerprint or screen lock, each
+time:
 
 1. The page shows the whole proposal. A tap on its option asks the host
    for a challenge, which the host ties to that ask, that option and that
@@ -99,6 +110,13 @@ The host takes a passkey only as part of pairing, under the same code. A
 phone that lost its passkey is paired again, so a stolen session cannot
 add one of its own.
 
+**A message from the phone holds its case back**, as outside text does
+([security.md R6](security.md#r6--memory-is-input)): what the bot learns
+there waits for you in CodeScope, and an `auto` action asks first, unless
+the action says `auto_when_tainted`. Otherwise whoever holds a session
+could have a bot remember a lie, or run an action no one approves. The
+message is still yours to the bot.
+
 So an unlocked phone in someone's hand, or a stolen session, can read and
 chat but send no mail. `irreversible` is not approved from a phone: the
 page shows it with *Approve in CodeScope*.
@@ -109,9 +127,10 @@ Web push, in the host. It encrypts each message to the phone's own key
 (RFC 8291), so the push service, Google's for Chrome, sees that a message
 came and how large it is, and not what it says.
 
-- It holds the bot's name and the question, cut to fit. No draft and no
-  customer's mail. `"preview": false` under `reach` in `owner.json`
-  leaves the question out too.
+- It holds the bot's name and that it needs you. `"preview": true` under
+  `reach` in `owner.json` adds the question, cut to fit. A bot writes its
+  question itself and can quote a customer in it, and a notification can
+  show on a locked screen.
 - It only opens the page. An answer is given there, next to the whole
   proposal.
 - The channel is `phone` in the reach of `owner.json`. The order, the
@@ -148,7 +167,7 @@ nobody's login in front of it. That is the price of not needing a VPN.
 |---|---|---|
 | the address, private | nothing | — |
 | the address, public | see that a server answers | tell what it is, pair, read |
-| a stolen session | read cases, chat, answer asks without a proposal, until you sign the phone out | approve |
+| a stolen session | read cases, chat, have a bot look up what it may read, answer asks without a proposal, until you sign the phone out | approve, answer what stays at the desk, change what a bot remembers, start an `auto` action that is not marked `auto_when_tainted` |
 | the unlocked phone | the same | approve without your fingerprint or screen lock |
 | the phone and its screen lock | approve up to `outward` | approve `irreversible`, change a bot or its memory |
 | text in a customer's mail | be shown as text | run as a script: the page builds no HTML from data, and its content policy allows its own script files only |
@@ -159,7 +178,9 @@ One pull request each, on the one before.
 
 1. **The address.** `phone` in `host.json`, the route list, the cookie
    session, the `Host` and `Origin` checks, the device kind, pairing with
-   a link, listing and signing out phones.
+   a link and codes of its own, the phone's stream, the case a phone
+   message holds back, the host's questions that stay at the desk, listing
+   and signing out phones.
 2. **The page.** A mockup first, for the owner to look at. Then *Needs
    you*, a case, a bot's chat, live through the stream, installable, and
    the notice when the host cannot be reached.
