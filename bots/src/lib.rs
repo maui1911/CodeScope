@@ -46,6 +46,7 @@ pub mod paths;
 pub mod policy;
 pub mod proposals;
 pub mod reads;
+pub mod remote;
 pub mod router;
 pub mod runner;
 pub mod runs;

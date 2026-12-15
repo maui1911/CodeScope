@@ -17,6 +17,7 @@ use crate::docker::Docker;
 use crate::git::Git;
 use crate::hooks::{self, Hooks};
 use crate::paths::HostPaths;
+use crate::remote;
 use crate::runner::{self, Launcher};
 use crate::store;
 use crate::sync::{self, Places};
@@ -39,17 +40,18 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let _lock = lock_instance(&paths.run_dir)?;
     let db = Db::open(&paths.database_file())?;
     let repo_dir = paths.repo_dir();
+    clone_once(paths)?;
     let accepted = db.read(sync::accepted).await?;
     let git = Git::new(&repo_dir);
     let places = Places {
-        key: paths.deploy_key_file(),
+        access: paths.repo_access(),
         secrets: paths.secrets_dir(),
     };
     let secrets = places.secrets()?;
     let (repo, refused) = sync::load_at_start(&git, accepted.as_deref(), &secrets)
         .with_context(|| {
             format!(
-                "reading the bots repo at {}; clone it there first",
+                "reading the bots repo at {}; set CODESCOPE_BOTS_REPO to have the host clone it",
                 repo_dir.display()
             )
         })?;
@@ -116,7 +118,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     let secrets_dir = paths.secrets_dir();
     let read_secrets = Arc::new(move || {
         let places = Places {
-            key: PathBuf::new(),
+            access: Default::default(),
             secrets: secrets_dir.clone(),
         };
         places.secrets().unwrap_or_default()
@@ -203,6 +205,19 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Ok(())
+}
+
+/// Clones the bots repo `CODESCOPE_BOTS_REPO` names, on `CODESCOPE_BOTS_BRANCH` when that is
+/// set, for a host that has no clone yet. A clone that is there stays as it is.
+fn clone_once(paths: &HostPaths) -> Result<()> {
+    let dir = paths.repo_dir();
+    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    let Some(url) = set("CODESCOPE_BOTS_REPO").filter(|_| !dir.exists()) else {
+        return Ok(());
+    };
+    eprintln!("codescope-bots: cloning the bots repo from {url}");
+    remote::clone_to(&url, set("CODESCOPE_BOTS_BRANCH").as_deref(), &paths.repo_access(), &dir)
+        .with_context(|| format!("cloning the bots repo from {url}"))
 }
 
 /// Takes the lock that only one `serve` per set of folders can hold; it lasts while the file is

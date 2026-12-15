@@ -531,7 +531,12 @@ impl Git {
         Ok(output.stdout)
     }
 
-    fn network(&self, args: &[&str], env: &[(&str, &str)], patience: Duration) -> Result<()> {
+    pub(crate) fn network(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        patience: Duration,
+    ) -> Result<()> {
         let mut child = self.command(args, false, env)?.spawn().context("starting git")?;
         let drain = |pipe: Option<Box<dyn Read + Send>>| {
             std::thread::spawn(move || {

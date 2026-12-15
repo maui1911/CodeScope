@@ -9,6 +9,9 @@ pub const DEFAULT_PORT: u16 = 7341;
 /// The secret store's file of the bots repo's deploy key.
 pub const DEPLOY_KEY: &str = "bots-repo-key";
 
+/// The secret store's file of the token for a bots repo over HTTPS.
+pub const REPO_TOKEN: &str = "bots-repo-token";
+
 /// The secret store's file of the servers' `bot-reader` key.
 pub const READER_KEY: &str = "bot-reader-key";
 
@@ -137,6 +140,15 @@ impl HostPaths {
     /// deploy key that can write to that repository only.
     pub fn deploy_key_file(&self) -> PathBuf {
         self.secrets_dir().join(DEPLOY_KEY)
+    }
+
+    /// How the host signs in at the bots repo's remote: the deploy key over SSH, or a token over
+    /// HTTPS.
+    pub fn repo_access(&self) -> crate::remote::Access {
+        crate::remote::Access {
+            key: self.deploy_key_file(),
+            token: self.secrets_dir().join(REPO_TOKEN),
+        }
     }
 
     /// The private key of the servers' `bot-reader` account, a secret like the others.

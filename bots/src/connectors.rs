@@ -15,7 +15,12 @@ use crate::{claude, paths, webhook};
 pub const RESERVED: [&str; 2] = [crate::config::HOST, "codescope"];
 
 /// The secrets the host keeps for itself, which no connector may name.
-pub const HOST_SECRETS: [&str; 3] = [claude::TOKEN_SECRET, paths::DEPLOY_KEY, paths::READER_KEY];
+pub const HOST_SECRETS: [&str; 4] = [
+    claude::TOKEN_SECRET,
+    paths::DEPLOY_KEY,
+    paths::REPO_TOKEN,
+    paths::READER_KEY,
+];
 
 /// The header a signature comes in when `connectors.json` names none; GitHub, Gitea and
 /// Forgejo all send it.
