@@ -41,6 +41,9 @@ struct Served {
     added: Vec<String>,
     /// Whether the issue list shows nothing, as when the issue is past the newest 50.
     hide_issues: bool,
+    /// The most issues a page of the open ones holds, whatever the request asks; 0 is no limit
+    /// of its own.
+    page_max: usize,
     /// Whether the issue list answers 500.
     fail_lists: bool,
     /// Each issue's state as its own page answers it, by number; open when absent.
@@ -117,6 +120,19 @@ async fn issues(
     };
     let mut listed: Vec<Value> = held.into_iter().filter(shown).collect();
     listed.reverse();
+    if query.contains("state=open") {
+        let asked = |name: &str| {
+            let value = query.split('&').find_map(|part| part.strip_prefix(name));
+            value.and_then(|v| v.parse::<usize>().ok())
+        };
+        let size = asked("per_page=").or(asked("limit=")).unwrap_or(30);
+        let size = match fake.with(|s| s.page_max) {
+            0 => size,
+            most => size.min(most),
+        };
+        let skipped = size * (asked("page=").unwrap_or(1) - 1);
+        listed = listed.into_iter().skip(skipped).take(size).collect();
+    }
     json_of(200, json!(listed))
 }
 
@@ -798,6 +814,45 @@ async fn a_bot_that_files_issues_reads_the_open_ones_and_their_titles_taint_its_
         assert_eq!(lines[2], r#"#12 "Invoice PDF shows last year's VAT""#);
         assert!(look.tainted().await);
     }
+}
+
+/// A listing that looks whole and is not would have the bot file a bug that is there.
+#[tokio::test]
+async fn a_listing_of_issues_is_whole_or_says_it_is_not_and_fits_the_hosts_answer() {
+    let issue = |number: u64| json!({ "number": number, "title": format!("Bug {number}") });
+
+    // A Gitea whose pages hold less than the host asks for.
+    let look = Looking::new().await;
+    look.host.fake.with(|s| {
+        s.page_max = 25;
+        s.issues = (1..=40).map(issue).collect();
+    });
+    let listed = look.issues("git/acme/portal").await;
+    assert_eq!(listed.text.lines().count(), 41, "{}", listed.text);
+    assert!(listed.text.contains("#1 ") && !listed.text.contains("not listed"));
+
+    // GitHub lists pull requests among the issues: 550 newer ones hide none.
+    let look = Looking::new().await;
+    look.host.fake.with(|s| {
+        s.issues = vec![issue(1)];
+        s.issues.extend((2..=551).map(|number| {
+            json!({ "number": number, "title": "A pull request", "pull_request": { "url": "u" } })
+        }));
+    });
+    let listed = look.issues("github/acme/portal").await;
+    assert!(listed.text.contains("#1 \"Bug 1\""), "{}", listed.text);
+
+    // More and longer titles than the host's answer holds.
+    let look = Looking::new().await;
+    look.host.fake.with(|s| {
+        let long = "\u{8acb}".repeat(115);
+        let long = |number: u64| json!({ "number": number, "title": long });
+        s.issues = (1..=300).map(long).collect();
+    });
+    let listed = look.issues("github/acme/portal").await;
+    let answer = serde_json::to_vec(&listed).unwrap();
+    assert!(answer.len() < crate::wire::MAX_ANSWER, "{}", answer.len());
+    assert!(listed.text.contains("#300 ") && listed.text.contains("not listed"));
 }
 
 #[tokio::test]
