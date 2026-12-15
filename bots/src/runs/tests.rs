@@ -62,6 +62,14 @@ fn a_run_records_its_intent_before_it_starts_and_its_result_wakes_the_bot() {
         .query_row("SELECT kind FROM events ORDER BY id DESC LIMIT 1", [], |row| row.get(0))
         .unwrap();
     assert_eq!(event, "action.finished");
+    // A later wake reads its history against instructions written after it, and Phase 2's run
+    // saw a bot take its own run's result for a second run of it: the event names its wake.
+    let event: String = conn
+        .query_row("SELECT data FROM events ORDER BY id DESC LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["queued_by"], json!(crate::store::wake_ref(wake)));
+    assert_eq!(entries[2].get("queued_by"), None, "the timeline shows the run as it was");
 
     let failing = queue(conn, case, "sentinel", None, None, &body("c1"), "ssh-exec", false, 5_000)
         .unwrap();

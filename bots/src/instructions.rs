@@ -313,7 +313,7 @@ pub fn wake_line(wake: i64, facts: &Facts) -> String {
         n => format!("{n} new events"),
     };
     format!(
-        "{} on case {}: {events}. Your instructions say what came in.",
+        "{} on case {}: {events}. Your instructions are new for this wake and say what came in.",
         wake_ref(wake),
         case_ref(facts.case.id)
     )
@@ -970,7 +970,8 @@ mod tests {
         let facts = facts(vec![event(Origin::Outsider, None, "--resume x")]);
         assert_eq!(
             wake_line(3, &facts),
-            "w_3 on case c_41: one new event. Your instructions say what came in."
+            "w_3 on case c_41: one new event. Your instructions are new for this wake and say \
+             what came in."
         );
     }
 

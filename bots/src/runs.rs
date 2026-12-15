@@ -313,12 +313,14 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
          WHERE id = ?1",
         params![id, status, now, exit_code, output, error, pinned],
     )?;
-    let (case, bot, body, kind, proposal): (i64, String, String, String, Option<i64>) = conn
-        .query_row(
-            "SELECT case_id, bot, body, kind, proposal_id FROM runs WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
+    type Row = (i64, String, String, String, Option<i64>, Option<i64>);
+    let (case, bot, body, kind, proposal, wake): Row = conn.query_row(
+        "SELECT case_id, bot, body, kind, proposal_id, wake_id FROM runs WHERE id = ?1",
+        [id],
+        |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+        },
+    )?;
     let body: Value = serde_json::from_str(&body)?;
     let mut entry = summary(id, &kind, &body, status);
     entry["exit_code"] = json!(exit_code);
@@ -367,7 +369,13 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
                 "exit_code": exit_code }),
     )?;
     let external_id = format!("run/{}/{status}", run_ref(id));
-    wake_with(conn, case, &bot, &external_id, "action.finished", entry, now)
+    // The next wake reads its history against instructions written after it: the wake that
+    // queued the run tells the bot this result is of its own act, not of a second one.
+    let mut event = entry;
+    if let Some(wake) = wake {
+        event["queued_by"] = json!(store::wake_ref(wake));
+    }
+    wake_with(conn, case, &bot, &external_id, "action.finished", event, now)
 }
 
 pub(crate) fn wake_with(
