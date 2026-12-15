@@ -95,6 +95,96 @@ pub fn outgoing(
     }))
 }
 
+/// After `mail.draft` saved a draft on `case`: when the case's bot may propose `mail.send`, the
+/// host asks the owner to send it, as the bot's ask with the send's proposal on option A, in
+/// place of the bot's open ask that proposes an older draft's send. What it says of the send,
+/// for the run's output; None when the bot may not send. Phase 2's run saw Concierge save
+/// drafts and tell its owner to approve a send it had not proposed (#670).
+pub(crate) fn propose_send(
+    conn: &Connection,
+    repo: &Repo,
+    case: i64,
+    now: Millis,
+) -> Result<Option<String>> {
+    use crate::actions::MAIL_SEND as SEND;
+    use crate::cases::{Asker, NewAsk};
+    let Some(held) = crate::cases::get(conn, case)? else {
+        return Ok(None);
+    };
+    let (Some(bot), Some(action)) = (repo.bots.get(&held.bot), repo.actions.get(SEND))
+    else {
+        return Ok(None);
+    };
+    let Ok(resolved) = action.resolve(&serde_json::json!({})) else {
+        return Ok(None);
+    };
+    let decision = crate::actions::decide(&bot.config, action, &resolved, held.tainted);
+    if decision.policy != crate::actions::Policy::Ask {
+        return Ok(None);
+    }
+    let not = |why: String| Ok(Some(format!("Its send is not proposed: {why}.")));
+    if held.status == codescope_bots_proto::CaseStatus::Resolved {
+        return not("the case is resolved".into());
+    }
+    let mail = match outgoing(conn, repo, case, now)? {
+        Ok(mail) => mail,
+        Err(why) => return not(why),
+    };
+    let open: Vec<(i64, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, (SELECT p.action FROM proposals p WHERE p.ask_id = a.id
+                           AND p.status = 'open' ORDER BY p.id DESC LIMIT 1)
+             FROM asks a WHERE a.case_id = ?1 AND a.asker = ?2 AND a.status = 'open'",
+        )?;
+        let rows = stmt.query_map(params![case, held.bot], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if let Some((ask, _)) = open.iter().find(|(_, action)| action.as_deref() != Some(SEND)) {
+        return not(format!(
+            "your ask {} is open; propose mail.send once it is answered",
+            store::ask_ref(*ask)
+        ));
+    }
+    for (ask, _) in &open {
+        crate::cases::withdraw_ask(conn, *ask, crate::config::HOST, now)?;
+    }
+    let option = |key: &str, label: &str| codescope_bots_proto::AskOption {
+        key: key.into(),
+        label: label.into(),
+        detail: String::new(),
+        recommended: false,
+    };
+    let question = format!("Send draft {}, the reply on this case?", mail.draft);
+    let ask = crate::cases::open_ask(
+        conn,
+        &NewAsk {
+            case,
+            asker: Asker::Bot(&held.bot),
+            question: &question,
+            options: vec![option("A", "Send it"), option("B", "Don't send it")],
+            expires_at: None,
+            on_expiry: None,
+        },
+        now,
+    )?;
+    let proposed = crate::tools::Proposed {
+        option: "A".into(),
+        action,
+        resolved,
+        bots_commit: repo.commit.as_deref(),
+        source: None,
+        mail: Some(serde_json::to_value(&mail)?),
+        ticket: None,
+    };
+    let put = crate::tools::put_proposal(conn, ask, case, &held.bot, None, &proposed, now)?;
+    Ok(Some(format!(
+        "The host asked your owner to send it, as {} with {}: do not propose mail.send for this \
+         draft. Their answer wakes you.",
+        store::ask_ref(ask),
+        crate::proposals::proposal_ref(put.proposal)
+    )))
+}
+
 /// Why draft `version` of `case`, sent by `sent_run` if at all, may not go now: it went already,
 /// or a send of it has an unknown outcome the owner has not answered *it did not*.
 pub(crate) fn held_back(

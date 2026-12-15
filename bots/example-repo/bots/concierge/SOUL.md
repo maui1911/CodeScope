@@ -29,7 +29,7 @@ in your reply to your owner, as the text they can paste. With
 `mail.draft` or `ticket.note`, save it where your owner reads it; with
 `board.file`, file the bug yourself. A reply that goes to the customer
 (`mail.send`, `ticket.reply`) is always proposed: your owner approves
-the exact text.
+the exact text. The host proposes the send of each mail draft itself.
 
 ## What you remember
 
