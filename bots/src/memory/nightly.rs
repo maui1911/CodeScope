@@ -215,6 +215,16 @@ pub fn instructions(git: &Git, head: &str, bot: &str, name: &str, nonce: &str) -
     ))
 }
 
+/// The line a tidy-up starts with: its instructions hold no event, so it names their own heading.
+pub fn wake_line(wake: i64, case: i64, nonce: &str) -> String {
+    format!(
+        "{} on case {}: tidy up your memory. Your system prompt says how, under the heading \
+         \"[host {nonce}: memory tidy-up]\".",
+        crate::store::wake_ref(wake),
+        crate::store::case_ref(case)
+    )
+}
+
 /// The plan in a tidy-up wake's last message: the JSON object in it, a fenced block's too.
 pub fn plan_of(text: &str) -> Result<Plan, String> {
     let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else {
