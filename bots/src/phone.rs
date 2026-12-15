@@ -760,8 +760,8 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
     let mut stopping = state.stopping();
     // The cursor first: a sign-out after it is in the log the loop reads.
     let mut cursor = state.db.read(store::last_seq).await?;
-    let mut left = match left_open(state, phone).await? {
-        Ok(left) => left,
+    let mut until = match open_until(state, phone).await? {
+        Ok(until) => until,
         Err(closing) => return Ok(closing),
     };
     // What changed before this is in what the page reads once it has this.
@@ -771,17 +771,7 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
     let mut heard = Instant::now();
     let mut ping = tokio::time::interval(PING);
     ping.tick().await;
-    let mut read_lock = tokio::time::Instant::now();
     loop {
-        // Before anything is sent: the page may have closed while this slept, or been opened
-        // again for longer.
-        if read_lock.elapsed() >= left {
-            left = match left_open(state, phone).await? {
-                Ok(left) => left,
-                Err(closing) => return Ok(closing),
-            };
-            read_lock = tokio::time::Instant::now();
-        }
         changes.borrow_and_update();
         let (from, id) = (cursor, phone.to_string());
         let (last, full, revoked, touched) = state
@@ -799,12 +789,21 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
         if revoked {
             return Ok(SIGNED_OUT);
         }
+        // By the host's clock, as for a request: a timer stands still while the machine sleeps.
+        // The page may also have been opened again for longer.
+        if state.now() >= until {
+            until = match open_until(state, phone).await? {
+                Ok(until) => until,
+                Err(closing) => return Ok(closing),
+            };
+        }
         if !touched.is_empty() && !send(socket, &touched).await {
             return Ok(None);
         }
         if full {
             continue;
         }
+        let left = Duration::from_millis(u64::try_from(until - state.now()).unwrap_or_default());
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
@@ -812,7 +811,7 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
                 }
             }
             () = async { let _ = stopping.wait_for(|stop| *stop).await; } => return Ok(STOPPING),
-            _ = tokio::time::sleep_until(read_lock + left) => {}
+            _ = tokio::time::sleep(left) => {}
             _ = ping.tick() => {
                 let gone = heard.elapsed() > SILENT;
                 if gone || socket.send(Message::Ping(Default::default())).await.is_err() {
@@ -829,16 +828,13 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
     }
 }
 
-/// How long the page on `phone` stays open from now, or how its stream closes.
-async fn left_open(state: &AppState, phone: &str) -> Result<Result<Duration, Closing>> {
+/// Until when the page on `phone` is open, or how its stream closes.
+async fn open_until(state: &AppState, phone: &str) -> Result<Result<Millis, Closing>> {
     let (id, now) = (phone.to_string(), state.now());
     let Some(lock) = state.db.read(move |conn| devices::lock(conn, &id)).await? else {
         return Ok(Err(SIGNED_OUT));
     };
-    let Some(until) = lock.open_until.filter(|until| now < *until) else {
-        return Ok(Err(PAGE_CLOSED));
-    };
-    Ok(Ok(Duration::from_millis(u64::try_from(until - now).unwrap_or_default())))
+    Ok(lock.open_until.filter(|until| now < *until).ok_or(PAGE_CLOSED))
 }
 
 async fn send(socket: &mut WebSocket, what: &impl Serialize) -> bool {

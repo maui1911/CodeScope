@@ -574,6 +574,17 @@ async fn the_stream_names_what_changed_and_ends_when_the_phone_is_signed_out() {
         tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), CLOSED),
         other => panic!("expected a close, got {other:?}"),
     }
+    // Nor does it tell anything after the machine slept past the half hour.
+    let cookie = format!("{COOKIE}={}", host.phone().await);
+    let page = [("host", NAME), ("origin", URL), ("cookie", cookie.as_str())];
+    let mut socket = connect(at, &page).await.unwrap();
+    assert_eq!(told(&mut socket).await, json!({ "ready": true }));
+    host.clock.fetch_add(OPEN_FOR, Ordering::SeqCst);
+    ask_with(&host, Some("change")).await;
+    match next(&mut socket).await {
+        tungstenite::Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), CLOSED),
+        other => panic!("expected a close, got {other:?}"),
+    }
     host.state.stop();
 }
 
