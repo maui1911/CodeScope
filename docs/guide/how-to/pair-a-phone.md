@@ -15,7 +15,7 @@ it all works is in [the phone page's design](../../bots/phone.md).
 1. On the host's machine, put Tailscale in front of the page:
 
    ```sh
-   tailscale serve --bg --https=8443 http://127.0.0.1:7343
+   sudo tailscale serve --bg --https=8443 http://127.0.0.1:7343
    ```
 
    It prints the page's address, such as `https://bots.example-tailnet.ts.net:8443`. It needs
@@ -41,7 +41,8 @@ it all works is in [the phone page's design](../../bots/phone.md).
    A priority without a time, here *background*, never rings. Set `tz`: a host in a container has
    the clock of UTC.
 
-4. Push the bots repo and restart the host, which reads `phone` only when it starts:
+4. Push the bots repo and wait a minute, in which the host fetches it. Then restart the host, as it
+   reads `phone` only when it starts:
 
    ```sh
    docker compose restart host
@@ -53,7 +54,8 @@ it all works is in [the phone page's design](../../bots/phone.md).
 2. In CodeScope, open *Settings → Bot hosts* and click *Phones* on the host's row. The button is
    there once the host is online and serves the page; open the settings again after a restart.
 3. Click *Pair a phone*. Type a name if you like, and the PIN that `ctl pair --pin` printed for
-   this CodeScope. Five wrong PINs in a row block it until you pair this CodeScope again.
+   this CodeScope, and click *Show the code*. Five wrong PINs in a row block the PIN until you pair
+   this CodeScope again.
 4. Scan the QR code with the phone's camera, open the link, and tap *Pair*. The phone asks for your
    fingerprint or screen lock. CodeScope says that it is paired and shows it in the list.
 

@@ -40,8 +40,37 @@ enum PhonesMode {
     List,
     /// The name of the phone to pair, and this device's PIN.
     Ask { name: TextField, pin: TextField, focused: PhoneField },
-    /// The link, until a phone that is not in `before` used it.
+    /// The link, until a phone that is not in `before` used it. `until` counts from when the link
+    /// came, not from the host's `expires_at`: two machines' clocks differ.
     Link { link: SharedString, qr: Arc<QrCode>, until: Instant, before: Vec<String> },
+}
+
+/// Which answers to a read of the list still count: they can come in another order than they were
+/// asked for, and what the dialog did since can make one old.
+#[derive(Default)]
+struct Reads {
+    asked: u64,
+    settled: u64,
+}
+
+impl Reads {
+    /// The number of a read that starts now.
+    fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// Whether the answer to `read` counts. It makes every earlier read old.
+    fn answer(&mut self, read: u64) -> bool {
+        let counts = read > self.settled;
+        self.settled = self.settled.max(read);
+        counts
+    }
+
+    /// Makes every read that runs old.
+    fn drop_running(&mut self) {
+        self.settled = self.asked;
+    }
 }
 
 pub struct PhonesDialogState {
@@ -53,14 +82,27 @@ pub struct PhonesDialogState {
     /// A request for a link runs.
     busy: bool,
     error: Option<String>,
+    reads: Reads,
     /// Tells this dialog from one that was closed: an answer for another lands nowhere.
     number: u64,
+    /// The try at pairing a phone that is on, so that one that was left neither shows its link nor
+    /// keeps looking for its phone.
+    attempt: u64,
 }
 
 impl PhonesDialogState {
     /// Whether someone can type in it.
     pub fn takes_text(&self) -> bool {
         matches!(self.mode, PhonesMode::Ask { .. })
+    }
+
+    /// Goes to `mode`, and leaves what ran for the mode before it.
+    fn turn_to(&mut self, mode: PhonesMode) {
+        self.mode = mode;
+        self.error = None;
+        self.busy = false;
+        self.attempt += 1;
+        self.reads.drop_running();
     }
 
     fn field_mut(&mut self) -> Option<&mut TextField> {
@@ -84,6 +126,23 @@ fn facts(phone: &PhoneView) -> String {
         facts.push(format!("last used {}", day(used)));
     }
     facts.join(" · ")
+}
+
+/// What a list, asked for at `asked`, says of a link that works until `until`.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkNews {
+    Waits,
+    Paired(String),
+    Expired,
+}
+
+fn news(phones: &[PhoneView], before: &[String], asked: Instant, until: Instant) -> LinkNews {
+    match phones.iter().find(|phone| !before.contains(&phone.id)) {
+        Some(phone) => LinkNews::Paired(phone.name.clone()),
+        // Only a list from after the end shows that no phone came at the last moment.
+        None if asked >= until => LinkNews::Expired,
+        None => LinkNews::Waits,
+    }
 }
 
 /// The link's two halves, for someone who types them: the page's address and the code.
@@ -149,7 +208,9 @@ impl AppShell {
             mode: PhonesMode::List,
             busy: false,
             error: None,
+            reads: Reads::default(),
             number,
+            attempt: 0,
         });
         self.read_phones(cx);
         cx.notify();
@@ -167,63 +228,72 @@ impl AppShell {
     }
 
     fn read_phones(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = &self.phones_dialog else { return };
-        let (host, number) = (state.host.clone(), state.number);
+        let Some(state) = &mut self.phones_dialog else { return };
+        let (host, number, read) = (state.host.clone(), state.number, state.reads.ask());
+        let asked = Instant::now();
         cx.spawn(async move |this, cx| {
-            let read = cx
+            let answer = cx
                 .background_spawn(async move {
                     bot_hosts::phones(&host, env!("CARGO_PKG_VERSION"))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.phones_were_read(number, read, cx));
+            let read = (number, read, asked);
+            let _ = this.update(cx, |this, cx| this.phones_were_read(read, answer, cx));
         })
         .detach();
     }
 
     fn phones_were_read(
         &mut self,
-        number: u64,
-        read: Result<Vec<PhoneView>, HostError>,
+        (number, read, asked): (u64, u64, Instant),
+        answer: Result<Vec<PhoneView>, HostError>,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.phones_dialog_of(number) else { return };
-        match read {
-            Ok(phones) => {
-                let new = match &state.mode {
-                    PhonesMode::Link { before, .. } => {
-                        phones.iter().find(|phone| !before.contains(&phone.id))
-                    }
-                    _ => None,
-                };
-                let paired = new.map(|phone| format!("{} is paired", phone.name));
-                state.phones = Some(phones);
-                state.error = None;
-                if let Some(title) = paired {
-                    state.mode = PhonesMode::List;
-                    self.push_toast(ToastKind::Ok, title, None, cx);
-                }
-            }
-            Err(err) => state.error = Some(err.to_string()),
+        if !state.reads.answer(read) {
+            return;
         }
         cx.notify();
+        let phones = match answer {
+            Ok(phones) => phones,
+            Err(err) => {
+                state.error = Some(err.to_string());
+                return;
+            }
+        };
+        let news = match &state.mode {
+            PhonesMode::Link { before, until, .. } => news(&phones, before, asked, *until),
+            _ => LinkNews::Waits,
+        };
+        state.phones = Some(phones);
+        state.error = None;
+        match news {
+            LinkNews::Waits => {}
+            LinkNews::Paired(name) => {
+                state.turn_to(PhonesMode::List);
+                self.push_toast(ToastKind::Ok, format!("{name} is paired"), None, cx);
+            }
+            LinkNews::Expired => {
+                state.turn_to(PhonesMode::List);
+                state.error = Some("That link expired before a phone used it.".to_string());
+            }
+        }
     }
 
     fn ask_for_phone(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.phones_dialog.as_mut() else { return };
-        state.error = None;
-        state.mode = PhonesMode::Ask {
+        state.turn_to(PhonesMode::Ask {
             name: TextField::new(),
             pin: TextField::new(),
             focused: PhoneField::Name,
-        };
+        });
         self.wake_text_blink(cx);
         cx.notify();
     }
 
     fn show_phones(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.phones_dialog.as_mut() else { return };
-        state.mode = PhonesMode::List;
-        state.error = None;
+        state.turn_to(PhonesMode::List);
         self.read_phones(cx);
         cx.notify();
     }
@@ -240,7 +310,7 @@ impl AppShell {
         }
         state.busy = true;
         state.error = None;
-        let (host, number) = (state.host.clone(), state.number);
+        let (host, attempt) = (state.host.clone(), (state.number, state.attempt));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let made = cx
@@ -252,13 +322,11 @@ impl AppShell {
                     Ok((before, bot_hosts::phone_code(&host, app, name, pin)?))
                 })
                 .await;
-            let shown = this.update(cx, |this, cx| this.phone_code_came(number, made, cx));
-            if !shown.unwrap_or(false) {
-                return;
-            }
+            let shown = this.update(cx, |this, cx| this.phone_code_came(attempt, made, cx));
+            let Ok(Some(attempt)) = shown else { return };
             loop {
                 cx.background_executor().timer(LOOK_AGAIN).await;
-                let waits = this.update(cx, |this, cx| this.look_for_phone(number, cx));
+                let waits = this.update(cx, |this, cx| this.look_for_phone(attempt, cx));
                 if !waits.unwrap_or(false) {
                     return;
                 }
@@ -267,48 +335,47 @@ impl AppShell {
         .detach();
     }
 
-    /// Shows the link; whether it did.
+    /// Shows the link; the attempt that now waits for its phone.
     fn phone_code_came(
         &mut self,
-        number: u64,
+        (number, attempt): (u64, u64),
         made: Result<(Vec<PhoneView>, PhoneCode), HostError>,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(state) = self.phones_dialog_of(number) else { return false };
+    ) -> Option<(u64, u64)> {
+        let state = self.phones_dialog_of(number).filter(|state| state.attempt == attempt)?;
         state.busy = false;
         cx.notify();
         let (before, code) = match made {
             Ok(made) => made,
             Err(err) => {
                 state.error = Some(err.to_string());
-                return false;
+                return None;
             }
         };
         let Ok(qr) = QrCode::encode_text(&code.link, QrCodeEcc::Medium) else {
             state.error = Some("The host's link is too long for a QR code.".to_string());
-            return false;
+            return None;
         };
-        state.mode = PhonesMode::Link {
+        state.turn_to(PhonesMode::Link {
             link: code.link.into(),
             qr: Arc::new(qr),
             until: Instant::now() + LINK_FOR,
             before: before.into_iter().map(|phone| phone.id).collect(),
-        };
-        true
+        });
+        Some((number, state.attempt))
     }
 
     /// Reads the list again while a link waits for its phone; whether it still does.
-    fn look_for_phone(&mut self, number: u64, cx: &mut Context<Self>) -> bool {
-        let Some(state) = self.phones_dialog_of(number) else { return false };
-        let PhonesMode::Link { until, .. } = &state.mode else { return false };
-        if Instant::now() >= *until {
-            state.mode = PhonesMode::List;
-            state.error = Some("That link expired before a phone used it.".to_string());
-            cx.notify();
-            return false;
+    fn look_for_phone(
+        &mut self,
+        (number, attempt): (u64, u64),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let waits = self.phones_dialog_of(number).is_some_and(|state| state.attempt == attempt);
+        if waits {
+            self.read_phones(cx);
         }
-        self.read_phones(cx);
-        true
+        waits
     }
 
     fn sign_out_phone(&mut self, phone: PhoneView, window: &mut Window, cx: &mut Context<Self>) {
@@ -341,7 +408,10 @@ impl AppShell {
                     return;
                 };
                 match done {
-                    Ok(()) => this.read_phones(cx),
+                    Ok(()) => {
+                        state.reads.drop_running();
+                        this.read_phones(cx);
+                    }
                     Err(err) => state.error = Some(err.to_string()),
                 }
                 cx.notify();
@@ -594,6 +664,7 @@ impl AppShell {
         if phones.is_empty() {
             return note("No phone is paired with this host.");
         }
+        let can_sign_out = state.host.scopes.contains(&Scope::Chat);
         let rows = phones.iter().enumerate().map(|(i, phone)| {
             let this_one = phone.clone();
             let about = div()
@@ -647,7 +718,7 @@ impl AppShell {
                 .border_color(divider)
                 .rounded(px(8.0))
                 .child(about)
-                .child(sign_out)
+                .children(can_sign_out.then_some(sign_out))
         });
         div()
             .id("phones-list")
@@ -770,15 +841,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_row_says_what_the_host_knows_of_the_phone() {
-        let mut phone = PhoneView {
-            id: "d_1".into(),
+    fn pixel(id: &str) -> PhoneView {
+        PhoneView {
+            id: id.into(),
             name: "Pixel".into(),
             platform: "android".into(),
             paired_at: "2026-12-10T09:30:00Z".into(),
             last_used_at: Some("2026-12-14T21:02:00Z".into()),
-        };
+        }
+    }
+
+    #[test]
+    fn an_older_answer_changes_nothing() {
+        let mut reads = Reads::default();
+        let (first, second) = (reads.ask(), reads.ask());
+        assert!(reads.answer(second));
+        assert!(!reads.answer(first), "it came after a newer one");
+        let running = reads.ask();
+        reads.drop_running();
+        assert!(!reads.answer(running), "a phone was signed out since");
+        let next = reads.ask();
+        assert!(reads.answer(next));
+    }
+
+    #[test]
+    fn a_link_waits_until_a_list_from_after_its_end_has_no_new_phone() {
+        let (start, before) = (Instant::now(), ["d_1".to_string()]);
+        let until = start + LINK_FOR;
+        let old = [pixel("d_1")];
+        assert_eq!(news(&old, &before, start, until), LinkNews::Waits);
+        assert_eq!(news(&old, &before, until, until), LinkNews::Expired);
+        let both = [pixel("d_1"), pixel("d_2")];
+        for asked in [start, until + LOOK_AGAIN] {
+            assert_eq!(news(&both, &before, asked, until), LinkNews::Paired("Pixel".into()));
+        }
+    }
+
+    #[test]
+    fn a_row_says_what_the_host_knows_of_the_phone() {
+        let mut phone = pixel("d_1");
         assert_eq!(facts(&phone), "android · paired 2026-12-10 · last used 2026-12-14");
         phone.platform.clear();
         phone.last_used_at = None;
