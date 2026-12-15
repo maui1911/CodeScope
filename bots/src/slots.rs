@@ -47,15 +47,21 @@ const JOINING: Duration = Duration::from_secs(30);
 
 /// Makes the folders the sandboxes mount, for the containers to start on.
 pub fn make_folders(slots: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     for number in 1..=MOST {
         for name in MOUNTS.into_iter().chain([JOB]) {
             let dir = slots.join(number.to_string()).join(name);
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            close(&dir)?;
         }
     }
     Ok(())
+}
+
+/// Gives a folder to its owner alone.
+fn close(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting the permissions of {}", dir.display()))
 }
 
 /// Whose files a sandbox holds, and where they go when it is done.
@@ -323,6 +329,10 @@ impl Shared {
 
     /// Moves what the slot holds back where it belongs and clears the rest of its folders.
     fn empty(&self, number: u32, slot: &mut Slot) -> Result<()> {
+        // The agent had two of them as its own, and may have closed them.
+        for name in MOUNTS {
+            close(&self.folder(number, name))?;
+        }
         if let Some(held) = &slot.held {
             for (name, home) in [("work", &held.work), ("agent", &held.agent)] {
                 std::fs::create_dir_all(home)?;
@@ -341,6 +351,17 @@ impl Shared {
         Ok(())
     }
 
+    /// Writes down whose files the slot gets, whole or not at all, as a host that starts reads it.
+    fn record(&self, number: u32, held: &Held) -> Result<()> {
+        let record = self.folder(number, JOB).join(HELD);
+        let new = record.with_extension("new");
+        let mut file = std::fs::File::create(&new)?;
+        std::io::Write::write_all(&mut file, &serde_json::to_vec(held)?)?;
+        file.sync_all()?;
+        std::fs::rename(&new, &record)?;
+        Ok(())
+    }
+
     fn fill(&self, number: u32, mut wake: Prepared) -> Result<Prepared> {
         let held = Held {
             case: wake.case,
@@ -350,7 +371,7 @@ impl Shared {
         let mut state = self.lock();
         let slot = state.slots.get_mut(&number).context("the sandbox is gone")?;
         self.empty(number, slot)?;
-        std::fs::write(self.folder(number, JOB).join(HELD), serde_json::to_vec(&held)?)?;
+        self.record(number, &held)?;
         slot.held = Some(held);
         slot.taken = Some((Some(wake.wake), wake.case));
         for (name, place) in [
@@ -540,12 +561,14 @@ impl Launcher for Slots {
     fn ended(&self, wake: &Prepared) {
         let until = Instant::now() + ENDING;
         let mut state = self.0.lock();
+        let mut told = false;
         while Instant::now() < until && !state.stopping {
             let Some(slot) = state.of(wake.wake) else { return };
             if !slot.runs() {
                 return;
             }
-            if let Some(input) = slot.input.take() {
+            if let Some(input) = slot.input.as_ref().filter(|_| !told) {
+                told = true;
                 let _ = input.send(Frame::Signal(Stop::Kill));
             }
             state = self.0.wait(state);
@@ -556,14 +579,21 @@ impl Launcher for Slots {
 /// Carries an attached session's terminal between the sandbox and the owner's `terminal`.
 async fn carry(listener: tokio::net::UnixListener, running: Running) -> Result<()> {
     let Running { input, mut output } = running;
+    // Held weakly: once the host is done with the session its sandbox goes, also when the owner's
+    // terminal hangs and takes nothing any more.
+    let input = {
+        let held = input;
+        held.downgrade()
+    };
+    let send = |frame| input.upgrade().is_some_and(|input| input.send(frame).is_ok());
     let Ok(joined) = tokio::time::timeout(JOINING, listener.accept()).await else {
-        let _ = input.send(Frame::Signal(Stop::Kill));
+        send(Frame::Signal(Stop::Kill));
         bail!("nobody joined it");
     };
     let (mut from, mut to) = joined?.0.into_split();
     let typed = async {
         while let Ok(Some(frame)) = Frame::next(&mut from).await {
-            if matches!(frame, Frame::Input(_) | Frame::Size(..)) && input.send(frame).is_err() {
+            if matches!(frame, Frame::Input(_) | Frame::Size(..)) && !send(frame) {
                 break;
             }
         }

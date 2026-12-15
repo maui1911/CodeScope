@@ -136,6 +136,10 @@ pub fn secret(paths: &HostPaths, name: &str, how: &[&str]) -> Result<String> {
             Ok(format!("Kept the secret {name}, for the other side too:\n{made}"))
         }
         ["--ssh-key"] => {
+            let public = dir.join(format!("{name}.pub"));
+            if public.exists() {
+                bail!("there is a {name}.pub already; remove {} first", public.display());
+            }
             let made = std::process::Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"])
                 .arg(&file)
@@ -144,7 +148,7 @@ pub fn secret(paths: &HostPaths, name: &str, how: &[&str]) -> Result<String> {
             if !made.status.success() {
                 bail!("ssh-keygen: {}", String::from_utf8_lossy(&made.stderr).trim());
             }
-            let public = std::fs::read_to_string(dir.join(format!("{name}.pub")))?;
+            let public = std::fs::read_to_string(public)?;
             Ok(format!("Kept the key {name}. Its public half:\n{}", public.trim()))
         }
         _ => bail!("ctl secret takes --random or --ssh-key, not {how:?}"),
@@ -240,6 +244,12 @@ mod tests {
         assert!(again.contains("already"), "{again}");
         keep(&file, "typed\n").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "typed\n");
+        let other = paths.secrets_dir().join("deploy.pub");
+        keep(&other, "another secret\n").unwrap();
+        let over = secret(&paths, "deploy", &["--ssh-key"]).unwrap_err().to_string();
+        assert!(over.contains("deploy.pub already"), "{over}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "another secret\n");
+        std::fs::remove_file(&other).unwrap();
         assert_eq!(std::fs::read_dir(paths.secrets_dir()).unwrap().count(), 1);
         #[cfg(unix)]
         {

@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use nix::sys::termios::{self, SetArg, Termios};
 
 use super::frames::Frame;
@@ -51,7 +51,7 @@ pub fn join(socket: &Path) -> Result<i32> {
             _ => {}
         }
     }
-    Ok(0)
+    bail!("the session's sandbox went away, or the host stopped")
 }
 
 /// The owner's terminal in raw mode, put back when this goes.

@@ -24,7 +24,8 @@ impl Side {
     /// Sandbox `number`'s root process for one life, which ends with its job.
     fn container(&self, number: u32) -> std::thread::JoinHandle<bool> {
         let socket = self.dir.path().join(format!("slots/{number}/job/job.sock"));
-        let ways = Ways { before: vec![], user: None, folder: "/", sweep: || {} };
+        let ways =
+            Ways { before: vec![], user: None, folder: "/", sweep: || {}, leave: || {} };
         std::thread::spawn(move || {
             one_job(UnixStream::connect(socket).unwrap(), &ways).unwrap_or(false)
         })
@@ -223,6 +224,66 @@ async fn an_attached_session_gets_a_terminal_until_the_host_ends_it() {
     side.slots.ended(&placed);
     ended.await.unwrap();
     assert!(!side.slots.0.lock().slots[&1].open, "nothing of it runs any more");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_when_its_agent_reads_nothing_and_its_owner_hangs() {
+    let side = Side::new();
+    let container = side.container(1);
+    let seat = side.seat(1).await;
+    let placed = seat.fill(side.wake(4, 1)).unwrap();
+    let script = "stty raw -echo; echo on; while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done";
+    let join = side.slots.start_attached(&placed, &sh(script)).unwrap();
+    let mut owner = UnixStream::connect(&join[2]).unwrap();
+    assert!(matches!(Frame::read(&mut owner).unwrap(), Some(Frame::Out(_))));
+    // More than a terminal holds, and from here on the owner reads nothing either.
+    for _ in 0..16 {
+        Frame::Input(vec![b'x'; 4_096]).write(&mut owner).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let slots = side.slots.clone();
+    tokio::task::spawn_blocking(move || {
+        slots.ended(&placed);
+        drop(seat);
+    })
+    .await
+    .unwrap();
+    side.until(|state| state.slots[&1].since.is_some() || !state.slots[&1].open).await;
+    for _ in 0..1_000 {
+        if container.is_finished() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the sandbox still runs");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_the_agent_closed_is_open_for_the_next_wake() {
+    let side = Side::new();
+    side.container(1);
+    let seat = side.seat(1).await;
+    let placed = seat.fill(side.wake(1, 1)).unwrap();
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::write(placed.work.join("n"), "x").unwrap();
+    std::fs::set_permissions(&placed.work, mode(0o000)).unwrap();
+    std::fs::set_permissions(&placed.agent, mode(0o777)).unwrap();
+    drop(seat);
+    assert!(side.has("work/c_1/n"));
+    for folder in [&placed.work, &placed.agent] {
+        assert_eq!(std::fs::metadata(folder).unwrap().permissions().mode() & 0o7777, 0o700);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_killed_while_it_wrote_its_record_starts_again() {
+    let dir = tempfile::tempdir().unwrap();
+    make_folders(&dir.path().join("slots")).unwrap();
+    std::fs::write(dir.path().join("slots/1/job/held.new"), "{\"case\":").unwrap();
+    let side = Side::on(dir);
+    side.container(1);
+    side.until(|state| state.slots[&1].is_free()).await;
+    drop(side.seat(1).await.fill(side.wake(1, 1)).unwrap());
 }
 
 #[tokio::test]

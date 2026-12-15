@@ -616,9 +616,9 @@ fn holds_transcript(dir: &Path, id: &str) -> bool {
         return false;
     };
     entries.flatten().any(|entry| {
-        let path = entry.path();
-        match path.is_dir() {
-            true => holds_transcript(&path, id),
+        // Not through a link: the agent made what is here.
+        match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            true => holds_transcript(&entry.path(), id),
             false => entry.file_name().to_string_lossy() == name,
         }
     })

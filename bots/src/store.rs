@@ -391,7 +391,14 @@ impl Store {
         if version > 0 && version < MIGRATIONS.len() as i64 {
             let copy = path.with_extension(format!("schema-{version}.db"));
             if !copy.exists() {
-                conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])
+                // Under another name until it is whole.
+                let new = copy.with_extension("db.new");
+                if new.exists() {
+                    std::fs::remove_file(&new)?;
+                }
+                conn.execute("VACUUM INTO ?1", [new.to_string_lossy()])
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| Ok(std::fs::rename(&new, &copy)?))
                     .with_context(|| format!("copying the database to {}", copy.display()))?;
                 eprintln!("codescope-bots: copied the database to {}", copy.display());
             }
@@ -660,6 +667,8 @@ mod tests {
             tx.pragma_update(None, "user_version", 1).unwrap();
             tx.commit().unwrap();
         }
+        // What a host that was killed while it copied left behind.
+        std::fs::write(dir.path().join("host.schema-1.db.new"), "half").unwrap();
         drop(Store::open(&path).unwrap());
         let copy = Connection::open(dir.path().join("host.schema-1.db")).unwrap();
         let version: i64 = copy.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();

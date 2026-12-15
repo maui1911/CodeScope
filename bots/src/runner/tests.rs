@@ -1135,3 +1135,17 @@ async fn a_stopped_runner_lets_go_of_its_wakes_and_leaves_them_for_the_next_star
     assert_eq!(f.wake_row(wake).await.0, "running");
     assert!(f.fake.ended.lock().unwrap().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_transcript_is_not_looked_for_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, outside) = (dir.path().join("agent"), dir.path().join("outside"));
+    std::fs::create_dir_all(agent.join("projects")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("s.jsonl"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, agent.join("link")).unwrap();
+    assert!(!holds_transcript(&agent, "s"));
+    std::fs::write(agent.join("projects/s.jsonl"), "").unwrap();
+    assert!(holds_transcript(&agent, "s"));
+}

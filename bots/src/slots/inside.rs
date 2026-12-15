@@ -34,6 +34,8 @@ pub struct Ways {
     pub folder: &'static str,
     /// Ends every process the job left behind.
     pub sweep: fn(),
+    /// Ends this process, when the host is gone in the middle of a job.
+    pub leave: fn(),
 }
 
 /// Serves one job from the host's socket. Refuses to run anywhere but in a container of its own,
@@ -46,6 +48,7 @@ pub fn serve(socket: &Path) -> Result<()> {
         user: Some(SANDBOX_USER),
         folder: "/work",
         sweep,
+        leave: || std::process::exit(0),
     };
     loop {
         // Until the host is there, and again when it went away before it had a job.
@@ -107,11 +110,12 @@ pub fn one_job(mut stream: UnixStream, ways: &Ways) -> Result<bool> {
         }
     };
     let pid = Pid::from_raw(child.id() as i32);
-    let sweep = ways.sweep;
+    let (sweep, leave) = (ways.sweep, ways.leave);
     let over = Arc::new(Mutex::new(false));
     let seen = over.clone();
     std::thread::spawn(move || {
-        let mut terminal = terminal.map(std::fs::File::from);
+        let terminal = terminal.map(std::fs::File::from);
+        let typed = terminal.as_ref().and_then(|terminal| terminal.try_clone().ok()).map(typist);
         while let Ok(Some(frame)) = Frame::read(&mut stream) {
             match frame {
                 // Reaped, its number may be another's.
@@ -119,8 +123,8 @@ pub fn one_job(mut stream: UnixStream, ways: &Ways) -> Result<bool> {
                     let _ = kill(pid, signal(how));
                 }
                 Frame::Input(bytes) => {
-                    if let Some(terminal) = &mut terminal {
-                        let _ = terminal.write_all(&bytes);
+                    if let Some(typed) = &typed {
+                        let _ = typed.send(bytes);
                     }
                 }
                 Frame::Size(rows, columns) => {
@@ -135,7 +139,7 @@ pub fn one_job(mut stream: UnixStream, ways: &Ways) -> Result<bool> {
         if !*lock(&seen) {
             let _ = kill(pid, Signal::SIGKILL);
             sweep();
-            std::process::exit(0);
+            leave();
         }
     });
     let status = child.wait().context("waiting for the agent")?;
@@ -150,6 +154,20 @@ pub fn one_job(mut stream: UnixStream, ways: &Ways) -> Result<bool> {
     }
     Frame::Exit(status.code()).write(&mut *lock(&to_host))?;
     Ok(true)
+}
+
+/// Types into the terminal on a thread of its own: an agent that reads nothing fills it, and the
+/// host's word to stop has to come through all the same.
+fn typist(mut terminal: std::fs::File) -> std::sync::mpsc::Sender<Vec<u8>> {
+    let (typed, to_type) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(bytes) = to_type.recv() {
+            if terminal.write_all(&bytes).is_err() {
+                return;
+            }
+        }
+    });
+    typed
 }
 
 type Started = (Child, Vec<std::thread::JoinHandle<()>>, Option<OwnedFd>);
