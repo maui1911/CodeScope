@@ -3,6 +3,8 @@
 //! requests that name it, and its close. Each becomes an event on the issue's subject, which
 //! every case that filed or follows it holds. See `docs/bots/connectors.md` §13.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, anyhow, bail};
 use codescope_bots_proto::Event;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -254,6 +256,7 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
     let path = format!("{base}/comments?since={}", rfc3339(since));
     let (comments, more) = pages(api, &path).await?;
     let (timeline, _) = pages(api, &format!("{base}/timeline?")).await?;
+    let edited = edited_by_others(api, at, &comments).await?;
     let subject = at.subject(number);
     let named = format!("{}#{number}", at.key());
     let mut events = Vec::new();
@@ -267,15 +270,21 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
             continue;
         }
         let text = comment["body"].as_str().unwrap_or_default();
+        let others = edited.contains(&id);
+        let said = match others {
+            true => format!("{login}'s comment on {named}, which someone else may have edited"),
+            false => format!("{login} commented on {named}"),
+        };
         events.push(Event {
             id: format!("{named}/comment/{id}"),
             connector: at.connector.to_string(),
             kind: COMMENTED.to_string(),
             subject: subject.clone(),
-            actor: at.actor(Some(login)),
+            // Under the owner's name, whatever someone else made of it would steer the bot.
+            actor: at.actor((!others).then_some(login)),
             to: None,
             occurred_at: comment["created_at"].as_str().unwrap_or_default().to_string(),
-            title: line(&format!("{login} commented on {named}")),
+            title: line(&said),
             body: crate::reads::clip(text, TEXT_MAX).to_string(),
             data: json!({ "issue": named, "url": comment["html_url"] }),
         });
@@ -353,6 +362,62 @@ async fn read(api: &Api, at: &Place<'_>, issue: &Followed) -> Result<Read> {
         });
     }
     Ok(Read { events, since: rfc3339(cursor), closed, gone: None })
+}
+
+/// The ids of the `comments` whose text someone other than their author may have edited, as
+/// anyone with write access can. GitHub names the editors, and is asked of every comment but the
+/// host's own: an edit within the second a comment was written leaves its times equal. Gitea has
+/// only those times, so there every comment that changed later is one.
+async fn edited_by_others(
+    api: &Api,
+    at: &Place<'_>,
+    comments: &[Value],
+) -> Result<BTreeSet<u64>> {
+    if api.kind == GitKind::Gitea {
+        let time = |comment: &Value, field: &str| comment[field].as_str().and_then(parse_rfc3339);
+        let changed = comments.iter().filter(|c| {
+            let created = time(c, "created_at");
+            created.is_none() || created != time(c, "updated_at")
+        });
+        return Ok(changed.filter_map(|c| c["id"].as_u64()).collect());
+    }
+    let own = |c: &Value| {
+        c["user"]["login"].as_str().is_some_and(|login| login.eq_ignore_ascii_case(at.login))
+    };
+    let others: Vec<&Value> = comments.iter().filter(|c| !own(c)).collect();
+    let mut edited = BTreeSet::new();
+    for asked in others.chunks(100) {
+        let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment {
+            id lastEditedAt
+            userContentEdits(first: 100) { totalCount nodes { editor { login } } } } } }";
+        let ids: Vec<&Value> = asked.iter().map(|c| &c["node_id"]).collect();
+        let said = api.graphql(query, json!({ "ids": ids })).await?;
+        let nodes = said["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for comment in asked {
+            let node = nodes.iter().find(|n| n["id"].is_string() && n["id"] == comment["node_id"]);
+            let author = comment["user"]["login"].as_str().unwrap_or_default();
+            if !node.is_some_and(|node| is_authors_own(node, author)) {
+                edited.extend(comment["id"].as_u64());
+            }
+        }
+    }
+    Ok(edited)
+}
+
+/// Whether GitHub's `comment` was never edited, or by `author` alone. An edit it does not show,
+/// or whose editor is gone, is someone else's, and an answer without the fields proves nothing.
+fn is_authors_own(comment: &Value, author: &str) -> bool {
+    if comment.get("lastEditedAt") == Some(&Value::Null) {
+        return true;
+    }
+    let edits = &comment["userContentEdits"];
+    let shown = edits["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let by_author = |edit: &Value| {
+        edit["editor"]["login"].as_str().is_some_and(|login| login.eq_ignore_ascii_case(author))
+    };
+    !shown.is_empty()
+        && edits["totalCount"].as_u64() == Some(shown.len() as u64)
+        && shown.iter().all(by_author)
 }
 
 /// The pull requests `timeline` says name the issue: each with whether it was merged, who named

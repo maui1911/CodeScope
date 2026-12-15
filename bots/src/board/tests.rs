@@ -52,6 +52,8 @@ struct Served {
     states: BTreeMap<u64, Value>,
     /// The comments on every issue.
     comments: Vec<Value>,
+    /// What GitHub's GraphQL says of a comment, by node id; never edited when absent.
+    edits: BTreeMap<String, Value>,
     /// The timeline of every issue, besides the board's own events on Gitea.
     timeline: Vec<Value>,
     /// The issues whose page answers 404, as a deleted one does.
@@ -181,6 +183,15 @@ async fn graphql(
             .collect();
         let project = json!({ "id": "PVT_1", "field": { "id": "PVTSSF_1", "options": options } });
         return json_of(200, json!({ "data": { "owner": { "projectV2": project } } }));
+    }
+    if query.contains("userContentEdits") {
+        let ids = variables["ids"].as_array().cloned().unwrap_or_default();
+        let node = |id: &Value| {
+            let edited = fake.with(|s| s.edits.get(id.as_str().unwrap_or_default()).cloned());
+            edited.unwrap_or_else(|| json!({ "id": id, "lastEditedAt": null }))
+        };
+        let nodes: Vec<Value> = ids.iter().map(node).collect();
+        return json_of(200, json!({ "data": { "nodes": nodes } }));
     }
     if query.contains("projectItems") {
         let id = variables["issue"].as_str().unwrap_or_default().to_string();
@@ -940,8 +951,8 @@ async fn follow(host: &Host) {
 }
 
 fn comment(id: u64, login: &str, body: &str, at: &str) -> Value {
-    json!({ "id": id, "user": { "login": login }, "body": body, "created_at": at,
-            "updated_at": at, "html_url": format!("https://git.test/c/{id}") })
+    json!({ "id": id, "node_id": format!("IC_{id}"), "user": { "login": login }, "body": body,
+            "created_at": at, "updated_at": at, "html_url": format!("https://git.test/c/{id}") })
 }
 
 #[tokio::test]
@@ -1004,6 +1015,72 @@ async fn a_filed_issues_comments_pull_request_and_close_come_back_to_its_case() 
     follow(&host).await;
     assert_eq!(page(&host), read);
     assert_eq!(on_case(&host).await.len(), 5);
+}
+
+/// What GitHub's GraphQL says of comment `id`, edited by `editors`, of `total` edits in all.
+fn edited(id: u64, editors: &[Option<&str>], total: usize) -> (String, Value) {
+    let nodes: Vec<Value> =
+        editors.iter().map(|e| json!({ "editor": e.map(|l| json!({ "login": l })) })).collect();
+    let node = format!("IC_{id}");
+    let said = json!({ "id": node, "lastEditedAt": "2026-12-14T10:05:00Z",
+                       "userContentEdits": { "totalCount": total, "nodes": nodes } });
+    (node, said)
+}
+
+/// Someone with write access can edit the owner's comment, and an owner's words steer a bot
+/// (#676).
+#[tokio::test]
+async fn an_owners_comment_that_someone_else_edited_is_outside_text() {
+    let host = Host::new().await;
+    host.run(host.queued("github/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = (1..=9)
+            .map(|id| {
+                let mut said = comment(id, "ann", "Do it.", "2026-12-14T10:00:00Z");
+                // On GitHub this time moves without an edit too.
+                said["updated_at"] = json!("2026-12-14T10:05:00Z");
+                said
+            })
+            .collect();
+        s.comments[0]["updated_at"] = json!("2026-12-14T10:00:00Z");
+        // Edited within the second it was written.
+        s.comments[8]["updated_at"] = json!("2026-12-14T10:00:00Z");
+        s.edits = BTreeMap::from([
+            edited(3, &[Some("Ann"), Some("ann")], 2),
+            edited(4, &[Some("ann"), Some("carol"), Some("ann")], 3),
+            edited(5, &[Some("ann"), None], 2),
+            edited(6, &[Some("ann")], 101),
+            ("IC_7".to_string(), Value::Null),
+            ("IC_8".to_string(), json!({ "id": "IC_8" })),
+            edited(9, &[Some("ann"), Some("carol")], 2),
+        ]);
+    });
+    follow(&host).await;
+    let got = on_case(&host).await;
+    let origins: Vec<&str> = got.iter().map(|(_, origin, _)| origin.as_str()).collect();
+    assert_eq!(origins, [["owner"; 3].as_slice(), ["outsider"; 6].as_slice()].concat());
+    assert_eq!(got[2].2, "ann commented on github/acme/portal#11");
+    assert!(got[3].2.contains("may have edited"), "{:?}", got[3]);
+    assert_eq!(host.heard("POST graphql"), 4, "three for the board, and one for all comments");
+}
+
+/// Gitea says when a comment changed, not who changed it.
+#[tokio::test]
+async fn on_gitea_an_edited_comment_is_outside_text() {
+    let host = Host::new().await;
+    host.run(host.queued("git/acme/portal").await).await;
+    host.fake.with(|s| {
+        s.comments = vec![
+            comment(1, "ann", "Do it.", "2026-12-14T10:00:00Z"),
+            comment(2, "ann", "Do it.", "2026-12-14T10:01:00Z"),
+        ];
+        s.comments[0]["updated_at"] = json!("2026-12-14T11:00:00+01:00");
+        s.comments[1]["updated_at"] = json!("2026-12-14T10:01:07Z");
+    });
+    follow(&host).await;
+    let got = on_case(&host).await;
+    let origins: Vec<&str> = got.iter().map(|(_, origin, _)| origin.as_str()).collect();
+    assert_eq!(origins, ["owner", "outsider"]);
 }
 
 /// Issue `number`'s page once `login` closed it at `at`.
