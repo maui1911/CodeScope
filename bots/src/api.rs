@@ -580,23 +580,37 @@ fn case_id(text: &str) -> Answered<i64> {
     parse_ref("c", text).ok_or_else(|| Failure::not_found(&format!("case {text}")))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineQuery {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
 async fn case(
     device: Device,
     State(state): State<AppState>,
     Segment(text): Segment,
+    Params(query): Params<TimelineQuery>,
 ) -> Answered<Json<CaseDetail>> {
     allow(&device, Scope::Read)?;
     let id = case_id(&text)?;
+    let before = match query.before.as_deref() {
+        None => None,
+        Some(text) => Some(
+            text.parse::<i64>()
+                .map_err(|_| Failure::bad(format!("{text:?} is not a timeline entry")))?,
+        ),
+    };
+    let limit = query.limit.unwrap_or(200).clamp(1, 1_000);
     let detail = state
         .db
         .read(move |conn| {
             let Some(case) = views::case(conn, id)? else {
                 return Ok(None);
             };
-            Ok(Some(CaseDetail {
-                case,
-                timeline: views::timeline(conn, id)?,
-            }))
+            let (timeline, older) = views::timeline(conn, id, before, limit)?;
+            Ok(Some(CaseDetail { case, timeline, older }))
         })
         .await?;
     detail

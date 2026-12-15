@@ -313,8 +313,11 @@ pub struct CaseDetail {
     /// The case.
     #[serde(flatten)]
     pub case: CaseView,
-    /// Everything that happened on it, oldest first.
+    /// What happened on it, oldest first: the newest `limit` entries before `before`.
     pub timeline: Vec<TimelineEntry>,
+    /// Pass as `before` for the entries before these; absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older: Option<i64>,
 }
 
 /// `GET /v1/cases`: newest first.

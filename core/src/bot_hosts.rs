@@ -488,10 +488,22 @@ pub fn cases(host: &BotHost, app_version: &str, bot: &str) -> Result<Vec<CaseVie
     Ok(page.cases)
 }
 
-/// Case `case` with its timeline.
-pub fn case(host: &BotHost, app_version: &str, case: &str) -> Result<CaseDetail, HostError> {
+/// How many timeline entries one read of a case takes.
+const TIMELINE_PAGE: &str = "200";
+
+/// Case `case` with the newest page of its timeline, or the page before entry `before`.
+pub fn case(
+    host: &BotHost,
+    app_version: &str,
+    case: &str,
+    before: Option<i64>,
+) -> Result<CaseDetail, HostError> {
     let client = connect(Client::builder(), &host.url, app_version)?;
-    let url = endpoint(host, &["v1", "cases", case])?;
+    let mut url = endpoint(host, &["v1", "cases", case])?;
+    url.query_pairs_mut().append_pair("limit", TIMELINE_PAGE);
+    if let Some(before) = before {
+        url.query_pairs_mut().append_pair("before", &before.to_string());
+    }
     read(&send(signed(client.get(url), host))?)
 }
 
@@ -1193,10 +1205,15 @@ mod tests {
                 "data":{"body":"disk?"}}]}"#,
         );
         let (url, heard) = answer_once(json("200 OK", &detail));
-        let detail = case(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "c_4").unwrap();
+        let detail = case(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "c_4", None).unwrap();
         assert_eq!(detail.case.title, "disk?");
         assert_eq!(detail.timeline[0].data["body"], "disk?");
-        assert_eq!(heard.recv().unwrap().request_line, "GET /v1/cases/c_4 HTTP/1.1");
+        assert_eq!(heard.recv().unwrap().request_line, "GET /v1/cases/c_4?limit=200 HTTP/1.1");
+        let empty = CASE.replace(r#""open_asks":[]}"#, r#""open_asks":[],"timeline":[]}"#);
+        let (url, heard) = answer_once(json("200 OK", &empty));
+        case(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "c_4", Some(7)).unwrap();
+        let line = heard.recv().unwrap().request_line;
+        assert_eq!(line, "GET /v1/cases/c_4?limit=200&before=7 HTTP/1.1");
     }
 
     #[test]

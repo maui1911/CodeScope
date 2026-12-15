@@ -43,6 +43,26 @@ pub(crate) fn button(
         .child(text.into())
 }
 
+/// A line of the timeline that reads or shows more of it.
+fn timeline_link(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    theme: &Arc<Theme>,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = theme::frost_10(theme);
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .text_size(px(12.0))
+        .text_color(theme::accent(theme))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(text.into())
+}
+
 fn status_chip(case: &CaseView) -> Option<gpui::Div> {
     match (case.status, case.priority) {
         (CaseStatus::NeedsYou, _) => Some(chip("NEEDS YOU", theme::signal_warn())),
@@ -526,13 +546,34 @@ impl AppShell {
         if entries.is_empty() {
             list = list.child(quiet_line("Nothing on it yet.", theme::ink_dim(theme)));
         }
-        let (earlier, entries) = drawn(&entries);
+        let (earlier, entries, later) = drawn(&entries, page.reading_back);
         if earlier > 0 {
             let said = format!("{earlier} earlier entries aren't shown.");
             list = list.child(quiet_line(said, theme::ink_dim(theme)));
+        } else if detail.older.is_some() {
+            let said = match page.reading_earlier {
+                true => "Reading earlier entries…",
+                false => "Read earlier entries",
+            };
+            list = list.child(
+                timeline_link("bot-timeline-earlier", said, theme).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.read_earlier_entries(cx)),
+                ),
+            );
         }
         for entry in entries {
             list = list.child(self.entry(live, &detail.case, entry, now, theme, cx));
+        }
+        if later > 0 {
+            let said = format!("{later} later entries aren't shown. Show the newest");
+            list = list.child(
+                timeline_link("bot-timeline-newest", said, theme)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.show_newest_entries(cx)),
+                    ),
+            );
         }
         list
     }

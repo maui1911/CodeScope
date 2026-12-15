@@ -117,7 +117,7 @@ POST /v1/pair
 | `POST /v1/bots/{bot}/memory/accept` | approve | `{pending: ["m_3", …]}`, 1 to 50: make held changes take effect, each as a commit of the bot's that names the device in `Accepted-By:`; `/reject` drops them. 200 with a result per id: `committed` (with `commit`), `unchanged`, `rejected`, `refused` (with `why`: memory refuses it now, as a fact already forgotten; it stays held) or `gone` (no change of this bot waits under that id). Each accept or reject is a `memory` entry on the case that taught it |
 | `POST /v1/bots/{bot}/pause` · `/resume` | chat | stop or restart a bot's wakes; running wakes finish |
 | `GET /v1/cases?bot=&status=&before=` | read | cases, newest first, paged |
-| `GET /v1/cases/{case}` | read | a case with its timeline |
+| `GET /v1/cases/{case}` | read | a case with the newest `limit` entries of its timeline (default 200, at most 1000, and no more than 512 KiB of JSON), oldest first; `before=<entry id>` gives the page before that entry, and `older` names the entry to pass as `before` next, absent when nothing is earlier |
 | `POST /v1/cases` | chat | `{bot, text, client_id}`: start a conversation with a bot, which is a new case of kind `chat`; 201 with `{case, wake}` |
 | `POST /v1/cases/{case}/messages` | chat | `{text, client_id}`: write on a case; wakes the bot. 202 with the case that took it, a new one that follows a case resolved more than a day ago |
 | `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
