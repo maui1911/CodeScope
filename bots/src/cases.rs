@@ -668,12 +668,14 @@ struct OpenAsk {
     case: i64,
     asker: String,
     purpose: Option<HostPurpose>,
+    question: String,
     options: Vec<AskOption>,
     on_expiry: Option<String>,
 }
 
 impl OpenAsk {
-    /// What option `key` says, for the timeline: the ask can be many pages before its answer.
+    /// What option `key` says. Whoever reads the answer may not have the ask: it can be pages
+    /// before on the timeline, and the bot never sees one the host made.
     fn label(&self, key: &str) -> Option<&str> {
         self.options.iter().find(|o| o.key == key).map(|o| o.label.as_str())
     }
@@ -682,7 +684,7 @@ impl OpenAsk {
 fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
     let row = conn
         .query_row(
-            "SELECT case_id, asker, purpose, options, on_expiry, status, wake_id, run_id
+            "SELECT case_id, asker, purpose, options, on_expiry, status, wake_id, run_id, question
              FROM asks WHERE id = ?1",
             [id],
             |row| {
@@ -695,11 +697,12 @@ fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, String>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((case, asker, purpose, options, on_expiry, status, wake, run)) = row else {
+    let Some((case, asker, purpose, options, on_expiry, status, wake, run, question)) = row else {
         bail!("no ask {}", ask_ref(id));
     };
     if store::decode(&status, AskStatus::parse, "ask status")? != AskStatus::Open {
@@ -717,6 +720,7 @@ fn read_open_ask(conn: &Connection, id: i64) -> Result<OpenAsk> {
         case,
         asker,
         purpose,
+        question,
         options: serde_json::from_str(&options)?,
         on_expiry,
     })
@@ -932,13 +936,17 @@ fn follow_answer(
     if !wakes_the_bot {
         return wakes::queue_left_over(conn, case.id, &case.bot, now);
     }
+    let mut told = json!({ "ask": ask_ref(id), "question": ask.question, "answer": answer });
+    if let Some(label) = told["answer"]["option"].as_str().and_then(|key| ask.label(key)) {
+        told["label"] = json!(label);
+    }
     let event = crate::router::record_host_event(
         conn,
         &format!("ask/{}", ask_ref(id)),
         "ask.closed",
         &crate::router::codescope_subject(ask.case),
         origin,
-        json!({ "ask": ask_ref(id), "answer": answer }),
+        told,
         now,
     )?;
     wakes::enqueue(conn, ask.case, &case.bot, event, None, priority, false, now)?;

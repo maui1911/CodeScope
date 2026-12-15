@@ -837,6 +837,9 @@ advice, and optionally a proposal on one of its options. Asking ends the
 wake. Nothing waits in memory: the answer, from whichever channel,
 becomes an event on the case and wakes the bot again.
 
+- **The answer says what was asked.** The bot reads the question and what
+  the chosen option said with the answer, as it never saw an ask the
+  host made itself.
 - **An open ask holds its case.** Until it is answered, new events on
   the case are folded and wait, unless they are urgent or a message
   from you. When they do wake the bot, it sees its own open ask and keeps
