@@ -412,9 +412,10 @@ impl HostPurpose {
             HostPurpose::SyncStopped => option == "B",
             // C drops the wake, and with it what came in.
             HostPurpose::PlanWait { .. } => option == "C",
+            // A, *it did*, has the host delete a sent mail's copies from the Drafts folder.
+            HostPurpose::UnknownOutcome { .. } => option == "A",
             HostPurpose::RetryWake { .. }
             | HostPurpose::ConfirmResolved
-            | HostPurpose::UnknownOutcome { .. }
             | HostPurpose::SignedOut => false,
         }
     }

@@ -123,8 +123,10 @@ that check. There are two locks:
   resolves a case and pauses a bot.
 - **A heavy change** takes it again, each time: approving a proposal,
   changing a bot's memory or a file of it, and an answer of which the
-  host says that it throws something away, such as *Take the remote's*
-  for a bots repo that cannot sync.
+  host says that it throws something away: *Take the remote's* for a bots
+  repo that cannot sync, *I'll look myself* for a wake the plan stops, and *It
+  did* for a run whose outcome is unknown, as the host then deletes a
+  sent mail's copies from the Drafts folder.
 
 For a heavy change the host makes a challenge tied to the exact request:
 its path, its body and, for a proposal, the hash of what the page showed.

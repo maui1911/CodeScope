@@ -355,7 +355,7 @@ async fn five_wrong_links_withdraw_the_phones_codes_and_no_others() {
 async fn a_route_that_is_not_marked_for_a_phone_is_not_there() {
     let host = Host::new();
     let session = host.phone().await;
-    for path in ["/v1/stream", "/v1/phones", "/v1/phones/code", "/hooks/kuma", "/v1/new", "/"] {
+    for path in ["/v1/host", "/v1/stream", "/v1/phones", "/v1/phones/code", "/v1/new", "/"] {
         let (status, body) = host.get(path, &session).await;
         assert_eq!((status, code_of(&body)), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
@@ -648,8 +648,52 @@ fn each_route_says_what_a_phone_may_do_with_it() {
     );
     assert_eq!(
         marked(OnPhone::Never),
-        ["/v1/pair", "/v1/phones", "/v1/phones/code", "/v1/phones/{device}/sign-out", "/v1/stream"]
+        [
+            "/v1/pair",
+            "/v1/host",
+            "/v1/phones",
+            "/v1/phones/code",
+            "/v1/phones/{device}/sign-out",
+            "/v1/stream",
+        ]
     );
+}
+
+#[test]
+fn each_of_the_hosts_questions_says_which_answers_throw_something_away() {
+    use cases::HostPurpose as Asked;
+    let store = store::Store::in_memory().unwrap();
+    let conn = store.conn();
+    let (case, wake) = crate::tools::tests::case_and_wake(conn);
+    // A change here is a change of docs/bots/phone.md §4.
+    for (purpose, heavy) in [
+        (Asked::RetryWake { wake }, ""),
+        (Asked::ConfirmResolved, ""),
+        (Asked::SyncStopped, "B"),
+        (Asked::UnknownOutcome { run: None }, "A"),
+        (Asked::PlanWait { wake }, "C"),
+        (Asked::SignedOut, ""),
+    ] {
+        let option = |key: &str| codescope_bots_proto::AskOption {
+            key: key.into(),
+            label: key.into(),
+            detail: String::new(),
+            recommended: false,
+        };
+        let ask = NewAsk {
+            case,
+            asker: Asker::Host(purpose),
+            question: "Which?",
+            options: vec![option("A"), option("B"), option("C")],
+            expires_at: None,
+            on_expiry: None,
+        };
+        let ask = cases::open_ask(conn, &ask, 1).unwrap();
+        for key in ["A", "B", "C"] {
+            let away = cases::throws_away(conn, ask, key).unwrap();
+            assert_eq!(away, key == heavy, "{purpose:?} {key}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -660,7 +704,7 @@ async fn the_page_closes_after_half_an_hour_and_a_fingerprint_opens_it() {
     let (status, cases) = host.get("/v1/cases", &phone).await;
     assert_eq!(status, StatusCode::OK, "pairing took the fingerprint: {cases}");
     let closed = async |why: &str| {
-        for path in ["/v1/cases", "/v1/asks", "/v1/host", "/v1/log", "/v1/phone/stream"] {
+        for path in ["/v1/cases", "/v1/asks", "/v1/usage", "/v1/log", "/v1/phone/stream"] {
             let (status, body) = host.get(path, &phone).await;
             assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "closed"), "{why}");
         }

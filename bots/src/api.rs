@@ -211,7 +211,8 @@ pub(crate) enum OnPhone {
 pub(crate) fn routes() -> Vec<(&'static str, MethodRouter<AppState>, OnPhone)> {
     vec![
         ("/v1/pair", post(pair), OnPhone::Never),
-        ("/v1/host", get(host), OnPhone::Open),
+        // The phone has `GET /v1/phone` for what it needs of this.
+        ("/v1/host", get(host), OnPhone::Never),
         ("/v1/bots", get(bots), OnPhone::Open),
         ("/v1/bots/{bot}", get(bot), OnPhone::Open),
         ("/v1/bots/{bot}/pause", post(pause), OnPhone::Open),
