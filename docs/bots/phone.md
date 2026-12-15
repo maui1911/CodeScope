@@ -73,8 +73,9 @@ ten minutes. On the phone it opens the page and pairs it. `ctl pair
 --phone` prints the same link on the server. A code works once, as in
 [host-api.md §2](host-api.md#2-pairing-and-devices), and only for a
 phone. Five wrong ones withdraw the phones' codes and no others, so
-nobody at this address can spoil the pairing of a CodeScope. The code sits behind the `#` of the link, which
-a browser does not send, so it reaches no proxy's log.
+nobody at this address can spoil the pairing of a CodeScope. The code
+sits behind the `#` of the link, which a browser does not send, so it
+reaches no proxy's log.
 
 - A phone is a device of kind `phone`. Its session works only on the
   phone's address, and a CodeScope token only on the API's.
@@ -110,7 +111,8 @@ The host takes a passkey only as part of pairing, under the same code. A
 phone that lost its passkey is paired again, so a stolen session cannot
 add one of its own.
 
-**A message from the phone holds its case back**, as outside text does
+**A message or an answer from the phone holds its case back**, as outside
+text does, unless it is an approval with the passkey
 ([security.md R6](security.md#r6--memory-is-input)): what the bot learns
 there waits for you in CodeScope, and an `auto` action asks first, unless
 the action says `auto_when_tainted`. Otherwise whoever holds a session
