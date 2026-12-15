@@ -75,6 +75,27 @@ in it, which a locked screen shows to anyone.
 
 When one doesn't arrive, *Host* on the phone says why.
 
+## Open it without Tailscale on the phone
+
+Tailscale Funnel puts the page on the internet, so a paired phone opens it with Tailscale off. Only
+a phone that is paired sees anything: everyone else gets an empty answer. It does mean that the
+internet reaches the host's own code, with nothing in front of it. Notifications don't need this.
+
+1. Pair the phone first. None can be paired while the page is public.
+2. In the bots repo, add `"public": true` to `phone` in `host.json`. Push it, wait a minute and
+   restart the host.
+3. On the host's machine, turn Funnel on for the same port:
+
+   ```sh
+   sudo tailscale funnel --bg --https=8443 http://127.0.0.1:7343
+   ```
+
+Approving what can't be undone, and a bot's memory, then stay in CodeScope. The Control room shows
+*The phone page is public.* under the host.
+
+To go back, run the `tailscale serve` command from above again, which turns Funnel off, and take
+`"public": true` out. While it is out, the host answers nothing that comes in over Funnel.
+
 ## Sign a phone out
 
 Lost it, or sold it? Click *Phones* on the host's row, then *Sign out*. The page closes at once and

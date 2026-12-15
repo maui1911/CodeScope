@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use crate::connectors::is_secret_name;
 use crate::devices::{self, CODE_LIFETIME, Kind};
 use crate::paths::HostPaths;
+use crate::api::PAIR_AT_HOME;
 use crate::phone;
 use crate::store::Store;
 use crate::time::{self, MINUTE, rfc3339};
@@ -88,6 +89,9 @@ fn pair_phone(paths: &HostPaths, device: Option<&str>) -> Result<String> {
              log says why when the page cannot be served"
         );
     };
+    if url.is_public() {
+        bail!(PAIR_AT_HOME);
+    }
     let tx = store.begin()?;
     let code = devices::create_phone_code(&tx, device, time::now())?;
     tx.commit()?;
@@ -323,6 +327,9 @@ mod tests {
         let now = time::now();
         assert!(devices::redeem(store.conn(), &request, "ops", now).unwrap().is_none());
         assert!(devices::redeem_phone(store.conn(), &request, "ops", now).unwrap().is_some());
+        phone::keep_served(store.conn(), Some(&url.reached_by_all(true))).unwrap();
+        let public = pair(&paths, &["--phone"]).unwrap_err().to_string();
+        assert!(public.contains("phone.public"), "{public}");
         phone::keep_served(store.conn(), None).unwrap();
         drop(store);
         assert!(pair(&paths, &["--phone"]).is_err());

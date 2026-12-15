@@ -276,6 +276,10 @@ impl Failure {
         }
     }
 
+    pub(crate) fn is(&self, status: StatusCode) -> bool {
+        self.status == status
+    }
+
     pub(crate) fn not_found(what: &str) -> Self {
         Failure::new(
             StatusCode::NOT_FOUND,
@@ -464,6 +468,7 @@ async fn host(device: Device, State(state): State<AppState>) -> Answered<Json<Ho
             .iter()
             .copied()
             .chain(state.0.phone.get().map(|_| "phones"))
+            .chain(state.0.phone.get().filter(|url| url.is_public()).map(|_| "phones_public"))
             .map(str::to_string)
             .collect(),
         backends: state.repo().host.backends.keys().cloned().collect(),
@@ -487,6 +492,11 @@ async fn phones(device: Device, State(state): State<AppState>) -> Answered<Json<
     Ok(Json(PhoneList { phones }))
 }
 
+/// Why no link is made while the internet reaches the phone page.
+pub(crate) const PAIR_AT_HOME: &str =
+    "The phone page is public, and no phone pairs with it then. Set phone.public in host.json to \
+     false, restart the host, pair the phone, and set it back.";
+
 async fn phone_code(
     device: Device,
     State(state): State<AppState>,
@@ -499,6 +509,9 @@ async fn phone_code(
             "This host serves no phone page; host.json's phone turns it on when the host starts.",
         ));
     };
+    if url.is_public() {
+        return Err(Failure::conflict("phone_page_public", PAIR_AT_HOME));
+    }
     let now = state.now();
     // A phone approves irreversible actions with its passkey, so pairing one takes what approving
     // one here does.
@@ -1034,6 +1047,7 @@ enum Answering {
     UnknownOption,
     NeedsApprove,
     NeedsFingerprint,
+    AtDesk,
     NotShown,
     Pin(devices::Pin),
     Expired(String),
@@ -1400,6 +1414,8 @@ async fn answer(
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
     let (pin, device_id) = (request.pin, device.id.clone());
     let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
+    // What cannot be taken back is not answered over a page the internet reaches.
+    let in_public = on_phone && state.0.phone.get().is_some_and(PhoneUrl::is_public);
     let repo = state.repo();
     let answer = match (request.option, request.text) {
         (Some(key), None) => Answer::Option(key),
@@ -1429,8 +1445,11 @@ async fn answer(
                 if !options.iter().any(|o| &o.key == key) {
                     return Ok(Answering::UnknownOption);
                 }
-                if on_phone && !fingerprint && cases::throws_away(tx, id, key)? {
-                    return Ok(Answering::NeedsFingerprint);
+                if on_phone && (in_public || !fingerprint) && cases::throws_away(tx, id, key)? {
+                    return Ok(match in_public {
+                        true => Answering::AtDesk,
+                        false => Answering::NeedsFingerprint,
+                    });
                 }
                 // A proposal still being checked, or whose check failed, approves nothing, and
                 // choosing its option does not answer the ask either.
@@ -1445,6 +1464,9 @@ async fn answer(
                     }
                     if hash.as_deref() != Some(proposal.hash.as_str()) {
                         return Ok(Answering::NotShown);
+                    }
+                    if in_public && proposal.effect == Effect::Irreversible {
+                        return Ok(Answering::AtDesk);
                     }
                     if on_phone && !fingerprint {
                         return Ok(Answering::NeedsFingerprint);
@@ -1539,6 +1561,12 @@ async fn answer(
              scope.",
         )),
         Answering::NeedsFingerprint => Err(Failure::fingerprint()),
+        Answering::AtDesk => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "at_desk",
+            "That cannot be taken back, so answer it in CodeScope: the internet reaches this page. \
+             Nothing was changed.",
+        )),
         Answering::NotShown => Err(Failure::conflict(
             "proposal_changed",
             format!(

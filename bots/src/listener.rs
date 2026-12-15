@@ -3,17 +3,19 @@
 //! tying up the host. See `docs/bots/host-api.md` §1.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::body::Body;
+use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum::middleware;
 use axum::response::Response;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tower::ServiceExt;
 
 use crate::api::AppState;
 use crate::store;
@@ -23,12 +25,31 @@ const RETRY: Duration = Duration::from_secs(60);
 /// What one address gives whoever connects to it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
-    /// The most connections open at once.
+    /// The most connections open at once, of those without a place of their own.
     pub connections: usize,
+    /// How many more there are for requests that [`Place::own`] gives one.
+    pub own: usize,
     /// How long a request's headers may take.
     pub headers_within: Duration,
     /// How long a connection lasts, unless it becomes a WebSocket.
     pub answered_within: Duration,
+}
+
+/// The place a connection takes among those open at once; each request has it as an extension.
+#[derive(Clone)]
+pub(crate) struct Place {
+    held: Arc<Mutex<OwnedSemaphorePermit>>,
+    own: Arc<Semaphore>,
+}
+
+impl Place {
+    /// Moves the connection to a place strangers cannot take, if one is left, so that its work
+    /// keeps nobody out and nobody keeps it out.
+    pub fn own(&self) {
+        if let Ok(place) = self.own.clone().try_acquire_owned() {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = place;
+        }
+    }
 }
 
 /// How an address that cannot be bound is told.
@@ -71,7 +92,8 @@ pub(crate) async fn serve(
     limits: Limits,
     mut stopping: tokio::sync::watch::Receiver<bool>,
 ) {
-    let permits = Arc::new(tokio::sync::Semaphore::new(limits.connections));
+    let permits = Arc::new(Semaphore::new(limits.connections));
+    let own = Arc::new(Semaphore::new(limits.own));
     // hyper's own `keep_alive(false)` writes `connection: close` over a WebSocket's `upgrade`.
     let app = app.layer(middleware::map_response(|mut response: Response| async {
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
@@ -80,7 +102,6 @@ pub(crate) async fn serve(
         }
         response
     }));
-    let service = TowerToHyperService::new(app);
     loop {
         let permit = tokio::select! {
             permit = permits.clone().acquire_owned() => permit,
@@ -99,9 +120,15 @@ pub(crate) async fn serve(
                 continue;
             }
         };
-        let service = service.clone();
+        let app = app.clone();
+        let place = Place { held: Arc::new(Mutex::new(permit)), own: own.clone() };
         tokio::spawn(async move {
-            let _held = permit;
+            let _held = place.clone();
+            let service = hyper::service::service_fn(move |request| {
+                let mut request: Request<Body> = Request::map(request, Body::new);
+                request.extensions_mut().insert(place.clone());
+                app.clone().oneshot(request)
+            });
             // A connection that becomes a WebSocket is done here: whoever took it over counts it.
             let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())

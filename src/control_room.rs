@@ -840,6 +840,12 @@ fn case_card(
         )
 }
 
+/// Whether the internet reaches the page the host serves to phones.
+fn has_public_phone_page(live: &LiveHost) -> bool {
+    let features = live.lists.as_ref().map(|lists| lists.host.features.as_slice());
+    features.unwrap_or_default().iter().any(|feature| feature == "phones_public")
+}
+
 fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement {
     let (dot, state) = match &live.link {
         Link::Live => (theme::signal_ok(), "live".to_string()),
@@ -892,6 +898,9 @@ fn host_block(live: &LiveHost, now: f64, theme: &Arc<Theme>) -> impl IntoElement
                     scopes.join(", ")
                 ))),
         )
+        .when(has_public_phone_page(live), |s| {
+            s.child(quiet_line("The phone page is public.", theme::signal_warn()))
+        })
         .children(live.error.as_ref().map(|why| {
             quiet_line(format!("Its lists can't be read: {why}"), theme::danger())
         }))

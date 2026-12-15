@@ -74,7 +74,8 @@ the hooks' ([host-api.md §1](host-api.md#1-transport)), off unless
   changes something or opens the stream from another `Origin` (403).
   `http://localhost:…` does for development.
 - **`public`** says that the proxy is reachable from the internet (§6).
-  Until part 8 a `host.json` that sets it is refused.
+  While it is off, the host answers nothing that came in over Tailscale
+  Funnel, so a Funnel switched on by mistake opens nothing.
 
 `host.json` is read for this when the host starts. A host in a dev slot
 leaves the address to the real one and logs `phone.off`, as does a host
@@ -114,8 +115,9 @@ the phone only when someone adds it and says which lock of §4 it has.
 ## 3. Pairing a phone
 
 In CodeScope, *Settings → Bot hosts → Phones → Pair a phone* shows a QR
-code for ten minutes ([the steps](../guide/how-to/pair-a-phone.md)). On the phone it opens the page and pairs it. CodeScope asks
-its PIN for that: a phone approves `irreversible` actions with its
+code for ten minutes ([the steps](../guide/how-to/pair-a-phone.md)). On
+the phone it opens the page and pairs it. CodeScope asks its PIN for that:
+a phone approves `irreversible` actions with its
 passkey, so pairing one takes what approving one at the desk does, and a
 stolen token alone makes no phone. `ctl pair --phone` prints the same
 link on the server, without a PIN. A code works once, as in
@@ -237,21 +239,32 @@ came and how large it is, and not what it says.
 
 **Tailscale Funnel** gives the same address to the whole internet, so the
 phone needs nothing switched on. TLS still ends on your own machine;
-Tailscale's relays pass it on encrypted. It is off by default, and is
-built only after a security review of its own (§8, part 8).
+Tailscale's relays pass it on encrypted. It is off by default, and takes
+two switches: `tailscale funnel` on the machine, and `"public": true` in
+`host.json`, which counts from the host's next start.
 
 What changes with `"public": true`:
 
 - Anything without a valid session gets an empty 404, the page itself
-  included. A stranger learns that something answers, and not what.
-- Pairing is off. A phone is paired at home first.
-- A body is at most 64 KiB, headers have 10 seconds, and connections are
-  capped, with places kept for paired phones. An address that keeps
-  failing waits longer each time, which never locks out a valid session.
-- `irreversible` approvals, memory and files stay at the desk: a mistake
-  in the host's code then costs less. Part 8's review can widen this.
-- The host case notes it, and the Control room shows *phone page is
-  public*.
+  included, and the same one for every path. A stranger learns that
+  something answers, and not what.
+- Pairing is off, and no link is made. A phone is paired at home first;
+  one that was paired stays so, as the address is the same.
+- A stranger costs the host little. They are answered before their body
+  is read and without a look at the database, and they fill no log. A
+  body is at most 64 KiB, headers have 10 seconds, and connections are
+  capped; a request of a paired phone moves to one of 64 places that
+  strangers cannot take.
+- `irreversible` approvals, memory and files stay at the desk, and so
+  does an answer that throws something away (§4): a mistake in the host's
+  code then costs less.
+- The host case notes it, also when it ends, and the Control room shows
+  *The phone page is public.*
+
+An address that keeps failing does not wait longer each time, as was the
+plan. There is nothing to guess: a session is 256 random bits, and no code
+is taken. Having someone wait only keeps their connection open, which is
+what they would want.
 
 What stays: the whole page rests on the host's own code being right, with
 nobody's login in front of it. That is the price of not needing a VPN.
@@ -294,11 +307,11 @@ One pull request each, on the one before.
 6. **Push.** *Built.* The keys, the subscription, the encryption, and
    `phone` as a channel of the reach.
 7. **CodeScope.** *Built, but for the run.* *Pair a phone* with its QR
-   code, the list, signing one out, and the guide. Then the *Done when* run with a real phone, over
-   Tailscale.
-8. **Public.** `"public": true` and Funnel, with the limits of §6, stubs
-   that attack the address from outside, and a security review before it
-   is merged.
+   code, the list, signing one out, and the guide. Then the *Done when*
+   run with a real phone, over Tailscale.
+8. **Public.** *Built.* `"public": true` and Funnel, with the limits of
+   §6, tests that attack the address from outside, and a security review
+   before it is merged. Not yet run behind a real Funnel.
 
 **Done when:** an urgent ask unanswered at the desk reaches your phone,
 and an approval there runs exactly as one in CodeScope.
@@ -308,11 +321,14 @@ and an approval there runs exactly as one in CodeScope.
 Each is settled in the part that needs it, not assumed here.
 
 - Whether Funnel marks its requests so that the host can tell them from
-  the tailnet's. If it does, the host refuses them while `public` is
-  `false`, so a Funnel switched on by mistake opens nothing. (Part 8.)
+  the tailnet's. *It does:* `tailscaled` sets `Tailscale-Funnel-Request`
+  on each, and takes one off that a stranger sent (its `serve.go`,
+  December 2026).
 - Whether one port goes from `serve` to Funnel and keeps its address, so
-  that a paired phone stays paired. Funnel takes only 443, 8443 and
-  10000, so `url` uses one of those from the start. (Parts 1 and 8.)
+  that a paired phone stays paired. *By its source it does:* Funnel is a
+  mark on the port that `serve` already has, and `serve` on that port
+  takes it off again. Funnel takes only 443, 8443 and 10000, so `url` uses
+  one of those from the start.
 - Whether Chrome on Android installs a page from an address only the
   tailnet reaches as an app, or as a shortcut. (Part 3.)
 - How soon a push arrives on a phone that has been idle for hours.

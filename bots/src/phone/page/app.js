@@ -147,6 +147,8 @@ async function askOnce(method, path, body, headers) {
     if (date) state.skew = date - Date.now();
     const told = await answer.text();
     if (answer.ok) return told ? JSON.parse(told) : null;
+    // All that a page the internet reaches says to a phone it does not know.
+    if (answer.status === 404 && !told) throw new Refused('unknown', 'The host doesn’t know this phone, or takes it only over your own network.');
     const error = JSON.parse(told).error;
     throw new Refused(error.code, error.message);
   } catch (error) {
@@ -326,12 +328,12 @@ function explain(error) {
     state.at = 'closed';
     return '';
   }
-  if (error.code === 'unauthorized' || error.code === 'revoked') {
+  if (['unauthorized', 'revoked', 'unknown'].includes(error.code)) {
     // Once: a code that is being typed is a draft too.
     if (!signedOut) forget();
     signedOut = true;
     state.at = 'unpaired';
-    return error.code === 'revoked' ? error.message : '';
+    return error.code === 'unauthorized' ? '' : error.message;
   }
   if (error instanceof Refused) return error.message;
   // The phone's own: cancelled, timed out, or no fingerprint and no screen lock.
@@ -413,7 +415,7 @@ async function readView() {
     const on = chosen ?? newest;
     if (on !== 'new') await readDetail(on);
     state.botCases = { bot: id, cases: page.cases.map((one) => one.id), on };
-    if (state.botTab.get(id) === 'Memory') {
+    if (state.botTab.get(id) === 'Memory' && !state.me.public) {
       const of = `/v1/bots/${encodeURIComponent(id)}/memory`;
       const [view, history] = await Promise.all([ask('GET', of), ask('GET', `${of}/history`)]);
       state.memory = { bot: id, ...view, commits: history.commits };
@@ -696,9 +698,11 @@ function askScreen(id) {
   const edit = state.edits.get(id);
   if (edit) return editScreen(one, view, edit);
   const own = state.shown.has(`own/${id}`);
+  // The host refuses it too.
+  const atDesk = state.me.public && one.proposal?.effect === 'irreversible';
   const choose = (option) => {
     const approves = view?.option === option.key;
-    const blocked = approves && (view.refusal !== '' || changed);
+    const blocked = approves && (view.refusal !== '' || changed || atDesk);
     const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail)],
       () => answer(one, { option: option.key, ...(approves ? { hash: view.hash } : {}) }, approves), approves);
     node.disabled = blocked;
@@ -712,6 +716,7 @@ function askScreen(id) {
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view),
+      atDesk && el('p', { class: 'note' }, 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
       changed && button('', 'I read the change', () => {
         state.seen.set(id, markOf(view));
         draw();
@@ -908,7 +913,10 @@ function botScreen(id) {
         !bot.paused && button('text', `Pause ${bot.name}`, () => turn('pause', `${bot.name} is paused. What runs now still finishes.`))),
       tabs('bots')];
   }
-  if (tab === 'Memory') return [header(bot.name, 'bots'), el('main', {}, pick, memory(id)), tabs('bots')];
+  if (tab === 'Memory') {
+    const away = el('p', { class: 'empty' }, 'Memory stays in CodeScope while the internet reaches this page.');
+    return [header(bot.name, 'bots'), el('main', {}, pick, state.me.public ? away : memory(id)), tabs('bots')];
+  }
   const { on } = list;
   const detail = on !== 'new' && state.details.get(on);
   const fresh = () => {
