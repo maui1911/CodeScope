@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
-use crate::proposal::{Effect, MailView, ProposalView, Standing, TicketView};
+use crate::proposal::{Effect, IssueView, MailView, ProposalView, Standing, TicketView};
 use crate::dialogs::settings::SettingsSection;
 use crate::theme;
 
@@ -594,6 +594,7 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
         (Some(_), _) => "message",
         (None, Some(ticket)) if ticket.reply => "reply",
         (None, Some(_)) => "note",
+        (None, None) if proposal.issue.is_some() => "issue",
         (None, None) => "command",
     };
     let standing = match (&proposal.standing, left) {
@@ -643,6 +644,7 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
         })
         .when_some(proposal.mail.as_ref(), |s, mail| s.child(mail_block(mail, theme)))
         .when_some(proposal.ticket.as_ref(), |s, ticket| s.child(ticket_block(ticket, theme)))
+        .when_some(proposal.issue.as_ref(), |s, issue| s.child(issue_block(issue, theme)))
         .when_some(proposal.check.clone(), |s, check| {
             s.child(quiet_line("What its check says it would change:", theme::ink_dim(theme)))
                 .child(
@@ -723,6 +725,47 @@ fn ticket_block(ticket: &TicketView, theme: &Arc<Theme>) -> gpui::Div {
                 .text_size(px(12.5))
                 .text_color(theme::ink(theme))
                 .child(SharedString::from(ticket.text.clone())),
+        )
+}
+
+/// What a `board.file` proposal files: the repository, the issue's title and its whole text.
+/// A long title wraps: approving approves all of it.
+fn issue_block(issue: &IssueView, theme: &Arc<Theme>) -> gpui::Div {
+    let header = |label: &str, value: &str| {
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .w(px(56.0))
+                    .flex_none()
+                    .text_color(theme::text_faint())
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_color(theme::ink(theme))
+                    .child(SharedString::from(value.to_string())),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(header("Repo", &issue.repo))
+        .child(header("Title", &issue.title))
+        .child(
+            div()
+                .p(px(8.0))
+                .rounded(px(4.0))
+                .bg(theme::canvas(theme))
+                .text_size(px(12.5))
+                .text_color(theme::ink(theme))
+                .child(SharedString::from(issue.text.clone())),
         )
 }
 
