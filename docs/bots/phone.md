@@ -229,7 +229,7 @@ came and how large it is, and not what it says.
   not yours.
 - A phone that is off gets what came in the last week. One phone's push
   service taking the message is enough; with none, the host tries again,
-  after 5 minutes at most. `phone.push_failed` in the log and the page
+  every minute at least. `phone.push_failed` in the log and the page
   say why. A service that forgot a phone gets nothing more, and the page
   subscribes again by itself the next time you open it.
 

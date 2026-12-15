@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::future::join_all;
 use codescope_bots_proto::Priority;
 use reqwest::{StatusCode, Url};
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -49,7 +50,7 @@ const SIGNED_FOR: Millis = 12 * HOUR;
 const PATIENCE: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_secs(15);
 /// The longest wait after a round that failed.
-const SLOWEST: Duration = Duration::from_secs(5 * 60);
+const SLOWEST: Duration = Duration::from_secs(60);
 
 const LONGEST_ENDPOINT: usize = 2048;
 /// The most characters of a question on a locked screen.
@@ -63,6 +64,8 @@ const RECORD: u32 = 4096;
 pub struct Subscription {
     /// The address at the push service that stands for this browser.
     endpoint: String,
+    /// The phone the page subscribes for: its session can have become another one's meanwhile.
+    device: String,
     /// The browser's public key, base64url.
     p256dh: String,
     /// The secret it shares with the host, base64url.
@@ -81,6 +84,9 @@ pub(super) struct Line {
 impl Subscription {
     /// The line to `device`, when it goes to a push service the host knows and its keys do.
     pub(super) fn check(self, device: &str) -> Result<Line, String> {
+        if self.device != device {
+            return Err("This browser was paired again meanwhile.".into());
+        }
         if self.endpoint.len() > LONGEST_ENDPOINT {
             return Err("That subscription's address is too long.".into());
         }
@@ -217,8 +223,13 @@ fn authorization(key: &EcdsaKeyPair, url: &Url, now: Millis) -> Result<String> {
     Ok(format!("vapid t={signed}.{}, k={public}", encode(signature.as_ref())))
 }
 
-/// Keeps `line` as the one to its phone.
+/// Keeps `line` as the one to its phone. Nothing is kept of a phone that was signed out while it
+/// asked.
 fn keep(conn: &Connection, line: &Line, now: Millis) -> Result<()> {
+    let paired = "SELECT 1 FROM devices WHERE id = ?1 AND revoked_at IS NULL";
+    if store::optional_i64(conn, paired, [&line.device])?.is_none() {
+        return Ok(());
+    }
     let before: Option<String> = conn
         .query_row("SELECT endpoint FROM pushes WHERE device_id = ?1", [&line.device], |row| {
             row.get(0)
@@ -367,32 +378,38 @@ impl Push {
     }
 
     /// Tells each phone of the devices that were paired after it, whatever the reach and the hour:
-    /// someone who paired one at night without the owner is what it is for.
+    /// someone who paired one at night without the owner is what it is for. A phone hears of one
+    /// until its service takes it, and holds up no other phone.
     async fn paired(&self) -> Result<()> {
-        for (line, _) in self.state.db.read(lines).await? {
-            let device = line.device.clone();
-            for new in self.state.db.read(move |conn| newcomers(conn, &device)).await? {
-                let message = Message {
-                    tag: new.id,
-                    title: "A device was paired".into(),
-                    body: format!(
-                        "“{}” can now use {}. Not you? Sign it out in CodeScope.",
-                        new.name,
-                        self.state.repo().host.name
-                    ),
-                    silent: false,
-                    urgent: true,
-                };
-                if let Sent::Lost(why) = self.send(&line, &message).await? {
-                    bail!("{} was not told of a new device: {why}", line.device);
-                }
-                let (device, at) = (line.device.clone(), new.paired_at);
-                let heard = self.state.db.write(move |tx| {
-                    let sql = "UPDATE pushes SET heard = ?2 WHERE device_id = ?1";
-                    Ok(tx.execute(sql, params![device, at])?)
-                });
-                heard.await?;
+        let all = self.state.db.read(lines).await?;
+        let each = all.into_iter().map(|(line, _)| self.paired_on(line));
+        join_all(each).await.into_iter().collect()
+    }
+
+    async fn paired_on(&self, line: Line) -> Result<()> {
+        let device = line.device.clone();
+        for new in self.state.db.read(move |conn| newcomers(conn, &device)).await? {
+            let message = Message {
+                tag: new.id,
+                title: "A device was paired".into(),
+                body: format!(
+                    "“{}” can now use {}. Not you? Sign it out in CodeScope.",
+                    new.name,
+                    self.state.repo().host.name
+                ),
+                silent: false,
+                urgent: true,
+            };
+            if let Some(why) = self.send(&line, &message).await?.problem() {
+                bail!("{} was not told of a new device: {why}", line.device);
             }
+            let (device, at) = (line.device.clone(), new.paired_at);
+            let heard = self.state.db.write(move |tx| {
+                // Never back: the phone can have turned them off and on meanwhile.
+                let sql = "UPDATE pushes SET heard = max(heard, ?2) WHERE device_id = ?1";
+                Ok(tx.execute(sql, params![device, at])?)
+            });
+            heard.await?;
         }
         Ok(())
     }
@@ -489,9 +506,11 @@ impl Channel for Push {
             silent: false,
             urgent: notice.priority == Priority::Urgent,
         };
+        // To all at once: a slow service would make the next phone ring for what is settled.
+        let all = self.state.db.read(lines).await?;
         let (mut taken, mut why) = (false, None);
-        for (line, _) in self.state.db.read(lines).await? {
-            let sent = self.send(&line, &message).await?;
+        for sent in join_all(all.iter().map(|(line, _)| self.send(line, &message))).await {
+            let sent = sent?;
             taken |= sent == Sent::Taken;
             why = why.or(sent.problem().map(str::to_string));
         }
@@ -517,12 +536,13 @@ impl Channel for Push {
             silent: true,
             urgent: false,
         };
+        let has_it = |(line, since): &&(Line, Millis)| {
+            *since <= told_at && via.as_deref() != Some(&format!("phone:{}", line.device))
+        };
+        let each = all.iter().filter(has_it).map(|(line, _)| self.send(line, &message));
         let (mut answered, mut lost) = (false, None);
-        for (line, since) in all {
-            if since > told_at || via.as_deref() == Some(&format!("phone:{}", line.device)) {
-                continue;
-            }
-            match self.send(&line, &message).await? {
+        for sent in join_all(each).await {
+            match sent? {
                 Sent::Lost(why) => lost = Some(why),
                 _ => answered = true,
             }

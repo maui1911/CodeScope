@@ -231,29 +231,41 @@ const pushes = async () => {
   return registration.pushManager;
 };
 
+/** A browser asks its push service, which can leave it without an answer. */
+const within = (work) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error('the push service does not answer')), 10000))]);
+
+let changing = Promise.resolve();
+/** One change of the subscription at a time, or mending it could undo *Turn off*. */
+const inTurn = (work) => {
+  const mine = changing.then(work);
+  changing = mine.catch(() => {});
+  return mine;
+};
+
 /** Subscribes this browser under the host's key, and tells the host where that is. */
-async function subscribe(key) {
+async function subscribe(key, device) {
   const pushManager = await pushes();
   // One from before can be bound to another host's key, or be gone at its service.
-  await (await pushManager.getSubscription())?.unsubscribe();
-  const made = await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decode(key) });
+  await unsubscribe();
+  const made = await within(pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decode(key) }));
   const { endpoint, keys } = made.toJSON();
-  await ask('POST', '/v1/phone/push', JSON.stringify({ endpoint, p256dh: keys.p256dh, auth: keys.auth }));
+  await ask('POST', '/v1/phone/push', JSON.stringify({ device, endpoint, p256dh: keys.p256dh, auth: keys.auth }));
 }
 
 async function unsubscribe() {
   if (!canNotify) return;
-  await (await (await pushes()).getSubscription())?.unsubscribe();
+  const mine = await (await pushes()).getSubscription();
+  if (mine) await within(mine.unsubscribe());
 }
 
 /** Reads how the notifications are, and mends them: a browser can change its address by itself. */
-async function mend() {
+async function mend(device) {
   let push = await ask('GET', '/v1/phone/push');
   if (canNotify && push.endpoint && Notification.permission === 'granted') {
     try {
       const mine = await (await pushes()).getSubscription();
       if (push.gone || mine?.endpoint !== push.endpoint) {
-        await subscribe(push.key);
+        await subscribe(push.key, device);
         push = await ask('GET', '/v1/phone/push');
       }
     } catch (error) {
@@ -273,7 +285,7 @@ async function readPush() {
   mending = true;
   const whose = state.me?.device;
   try {
-    const push = await mend();
+    const push = await inTurn(() => mend(whose));
     if (state.at === 'open' && state.me?.device === whose) state.push = push;
     draw();
   } catch (error) {
@@ -288,9 +300,12 @@ async function readPush() {
 async function tidy() {
   if (!canNotify) return;
   const registration = await navigator.serviceWorker.getRegistration();
-  for (const shown of (await registration?.getNotifications()) ?? []) {
-    if (/^a_/.test(shown.tag) && !askById(shown.tag)) shown.close();
-  }
+  const shown = (await registration?.getNotifications()) ?? [];
+  const old = shown.filter(({ tag }) => /^a_/.test(tag) && !askById(tag));
+  if (!old.length) return;
+  // Asked anew: one can have opened, and rung, since the page read them.
+  const open = new Set((await readPages('/v1/asks?limit=500', 'asks')).map((one) => one.id));
+  for (const one of old) if (!open.has(one.tag)) one.close();
 }
 
 let signedOut = false;
@@ -1000,7 +1015,7 @@ function notifications() {
       toast('The browser does not allow notifications for this page.');
       return;
     }
-    await subscribe(state.push.key);
+    await inTurn(() => subscribe(state.push.key, state.me.device));
     toast('Notifications are on.');
   }));
   const parts = () => {
@@ -1021,8 +1036,10 @@ function notifications() {
           toast('Sent. It should be here in a moment.');
         })),
         button('text', 'Turn off', () => act(async () => {
-          await ask('DELETE', '/v1/phone/push');
-          await unsubscribe().catch((error) => console.error(error));
+          await inTurn(async () => {
+            await ask('DELETE', '/v1/phone/push');
+            await unsubscribe().catch((error) => console.error(error));
+          });
         }))),
     ];
   };
@@ -1050,8 +1067,8 @@ function hostScreen() {
           ? button('bad', 'Yes, sign this phone out', () => act(async () => {
             state.shown.delete('sign-out');
             await ask('POST', '/v1/phone/sign-out', '{}');
-            // The host sends nothing more either way.
-            await unsubscribe().catch((error) => console.error(error));
+            // Not waited for: the host sends nothing more either way.
+            inTurn(unsubscribe).catch((error) => console.error(error));
           }))
           : button('text', 'Sign this phone out', () => {
             state.shown.add('sign-out');

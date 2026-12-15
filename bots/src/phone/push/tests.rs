@@ -292,12 +292,69 @@ async fn a_phone_hears_of_a_device_paired_after_it_once_and_nothing_once_it_is_s
 }
 
 #[tokio::test]
+async fn a_new_device_is_told_until_a_phone_takes_it_and_holds_up_no_other_phone() {
+    let (host, service) = (host(), Service::start().await);
+    let mut phones = [phone(&host).await.1, phone(&host).await.1];
+    phones.sort();
+    let [down, up] = phones;
+    let at = format!("{}/up", service.address);
+    host.phones.push().keep(Browser::new().line(&down, "http://127.0.0.1:9/")).await.unwrap();
+    host.phones.push().keep(Browser::new().line(&up, &at)).await.unwrap();
+    host.later(MINUTE);
+    host.desk().await;
+    service.answers(503);
+    host.phones.push().paired().await.unwrap_err();
+    service.answers(410);
+    host.phones.push().paired().await.unwrap_err();
+    assert_eq!(service.got().len(), 2);
+    // It subscribes again, and still hears of the device.
+    service.answers(201);
+    host.later(MINUTE);
+    host.phones.push().keep(Browser::new().line(&up, &at)).await.unwrap();
+    host.phones.push().paired().await.unwrap_err();
+    host.phones.push().paired().await.unwrap_err();
+    assert_eq!(service.got().len(), 1);
+}
+
+#[tokio::test]
+async fn a_phone_that_is_away_when_its_ask_closes_does_not_keep_the_next_from_another() {
+    let (host, service) = (host(), Service::start().await);
+    let (_, one) = phone(&host).await;
+    let at = |phone: &str| format!("{}/{phone}", service.address);
+    host.phones.push().keep(Browser::new().line(&one, &at("one"))).await.unwrap();
+    let (ask, _) = ask_with(&host, Some("change")).await;
+    round(&host).await.unwrap();
+    host.later(MINUTE);
+    let (_, two) = phone(&host).await;
+    host.phones.push().keep(Browser::new().line(&two, &at("two"))).await.unwrap();
+    host.phones.push().keep(Browser::new().line(&one, "http://127.0.0.1:9/")).await.unwrap();
+    service.got();
+    answer(&host, &ask, "codescope:d_1".into()).await;
+    ask_with(&host, Some("change")).await;
+    round(&host).await.unwrap_err();
+    assert_eq!(service.got().len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_kept_of_a_phone_signed_out_while_it_subscribes() {
+    let host = host();
+    let (_, device) = phone(&host).await;
+    let line = Browser::new().line(&device, "https://fcm.googleapis.com/fcm/send/abc");
+    let revoked = host.state.db.write(move |tx| devices::revoke(tx, &device, 1)).await;
+    assert!(revoked.unwrap());
+    host.phones.push().keep(line).await.unwrap();
+    let count = "SELECT count(*) FROM pushes";
+    let kept = host.state.db.read(move |conn| store::optional_i64(conn, count, [])).await;
+    assert_eq!(kept.unwrap(), Some(0));
+}
+
+#[tokio::test]
 async fn a_page_turns_notifications_on_and_off_only_while_it_is_open() {
     let host = Host::new();
-    let (session, _) = phone(&host).await;
+    let (session, device) = phone(&host).await;
     let browser = Browser::new();
     let to = |endpoint: &str| {
-        json!({ "endpoint": endpoint, "p256dh": encode(&browser.key),
+        json!({ "device": device, "endpoint": endpoint, "p256dh": encode(&browser.key),
                 "auth": encode(&browser.auth) })
     };
     let good = to("https://fcm.googleapis.com/fcm/send/abc");
@@ -313,7 +370,10 @@ async fn a_page_turns_notifications_on_and_off_only_while_it_is_open() {
     off_curve["p256dh"] = json!(encode(&[4; 65]));
     let mut short = good.clone();
     short["auth"] = json!(encode(&[4; 15]));
-    for odd in [off_curve, short, to("https://192.168.1.1/fcm/send/abc"), to("nonsense")] {
+    let mut of_another = good.clone();
+    of_another["device"] = json!("d_other");
+    let inside = to("https://192.168.1.1/fcm/send/abc");
+    for odd in [off_curve, short, of_another, inside, to("nonsense")] {
         let (status, body) = host.post("/v1/phone/push", &session, odd).await;
         assert_eq!(status, Code::BAD_REQUEST, "{body}");
     }

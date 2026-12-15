@@ -184,8 +184,9 @@ pub fn over(conn: &Connection, ask: i64, channel: &str, now: Millis) -> Result<(
 }
 
 /// One round on `channel`: takes back what closed, then tells what is due. What fails is left
-/// for the next round, and the first failure ends this one: the channel is down then. One loop
-/// alone calls it for a channel: two rounds at once would both tell the same ask.
+/// for the next round. A failure to tell ends this one, as the channel is down then; one to take
+/// back does not, as that can be about someone who is no longer there. One loop alone calls it
+/// for a channel: two rounds at once would both tell the same ask.
 pub async fn round(
     state: &AppState,
     served: &[&'static str],
@@ -195,8 +196,12 @@ pub async fn round(
     if !channel.ready().await? {
         return Ok(());
     }
+    let mut taken_back = Ok(());
     for ask in state.db.read(move |conn| closed(conn, name)).await? {
-        channel.over(ask).await?;
+        taken_back = channel.over(ask).await;
+        if taken_back.is_err() {
+            break;
+        }
         let now = state.now();
         state.db.write(move |tx| over(tx, ask, name, now)).await?;
     }
@@ -215,7 +220,7 @@ pub async fn round(
         let now = state.now();
         state.db.write(move |tx| told(tx, &notice, name, now)).await?;
     }
-    Ok(())
+    taken_back
 }
 
 #[cfg(test)]
