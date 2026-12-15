@@ -2035,10 +2035,10 @@ turns in existing worktrees the person names in *Project settings…*
 The `labs/agent-bots` prototype (ADR-0023) gave CodeScope coding bots
 driven by a bash runner. It hardened that runner through 52 findings and
 never got a way to wake a bot or talk to one; the coding half of the
-idea landed instead as the board (ADR-0027). The owner wants bots for a
-different job: running a small business's infrastructure and support,
-woken by alerts, mail, tickets and messages, reachable from CodeScope and
-later from a phone, on the agent subscription they already pay for. Orca
+idea landed instead as the board (ADR-0027). Bots are for a different
+job: running a small business's infrastructure and support, woken by
+alerts, mail, tickets and messages, reachable from CodeScope and later
+from a phone, through the agent CLI their owner already uses. Orca
 ships bots of that shape on the desktop; reading its code settled what to
 borrow and what does not fit a business that has to stay up. The full
 design is in [docs/bots/](bots/README.md).
@@ -2105,10 +2105,10 @@ design is in [docs/bots/](bots/README.md).
   products and services should use an API key, that plan credentials may
   not be routed on behalf of other users, and that an end user may sign
   the unmodified Claude Code binary in with their own subscription. An
-  owner-only host stays on that last side. The terms do not name
-  unattended wakes; the owner reads them, for their own business, as
-  ordinary use, so the host runs in subscription mode, and switching a
-  backend to `api_key` is a line in `host.json`.
+  owner-only host is built to stay on that last side. The terms do not
+  name unattended wakes, so whoever runs a host decides that for
+  themselves: subscription mode is the default, and switching a backend
+  to `api_key` is a line in `host.json`.
 * The bots repo becomes a CodeScope project like any other, so a skill or
   a soul can be improved through the board. Push access to the branch the
   host follows is power over the bots, and the host shows every policy
@@ -2212,8 +2212,8 @@ Phase 3 of the bots (ADR-0039) brings asks to the owner's phone. The plan
 had Telegram first, as it has buttons and needs no public address. Built
 on it, every customer mail and draft an ask shows would pass through
 Telegram, whose bot chats are not end-to-end encrypted, and a proposal
-over 4096 characters could not be approved there. The owner has an
-Android phone, and Tailscale that is often off to save its battery.
+over 4096 characters could not be approved there. A phone's VPN is often
+off to save its battery, so a notification has to arrive without it.
 
 **Decision:** the bot host serves a small web page for the phone, which
 goes on the home screen and gets notifications. The design is in
@@ -2222,8 +2222,7 @@ goes on the home screen and gets notifications. The design is in
 * **An address of its own**, on loopback behind a TLS proxy, with a fixed
   list of the API's routes.
 * **The phone does what CodeScope does**, but for pairing a device and
-  the terminal. The owner wants as much as possible there, and the
-  private network and the fingerprint carry that.
+  the terminal. The private network and the fingerprint carry that.
 * **A phone is a paired device** with a session of its own. Opening the
   page takes a passkey, so the fingerprint or the screen lock, and holds
   for 30 minutes. An approval, `irreversible` too, and a change to memory

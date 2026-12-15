@@ -446,7 +446,7 @@ reviewed like any other change to what bots are.
 
 ## 3. Authentication and the subscription
 
-The owner wants bots to run on the subscription they already have.
+Bots can run on the subscription their owner already has.
 Technically that works: `claude setup-token` prints a one-year OAuth
 token that authenticates with the owner's plan, and the host keeps it in
 its secret store and warns 30 days before the year is up.
@@ -488,17 +488,16 @@ on the allowed side as written. The design stays there:
   only ([security.md §3](security.md#3-who-can-ask)), so no request runs
   on the owner's plan on someone else's behalf. A customer whose mail
   Concierge reads is not a user of the host — the owner is, handling
-  their own mail — but that is a reading, and part of the question to
-  Anthropic.
+  their own mail — but that is a reading, not something the terms say.
 - **Nothing sits between the sign-in and Anthropic.** The host keeps the
   token `claude setup-token` printed and hands it to the CLI; it never
   proxies, rewrites or shares it (§2.2).
 - **The binary is unmodified**, and its sign-in methods are untouched.
 
-The terms do not name unattended wakes on a server, day and night. The
-owner reads them as *ordinary, individual usage*: one person's own
-business, on their own plan, through the unmodified binary, with the
-governor keeping the bots inside the plan's windows. So:
+The terms do not name unattended wakes on a server, day and night.
+Whether those are *ordinary, individual usage* is for whoever runs a host
+to decide for their own case. Nothing here is legal advice, and the terms
+quoted above can have changed since. So:
 
 - Subscription mode is the default.
 - The backend has two auth modes, chosen per backend in `host.json`:

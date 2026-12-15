@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "codescope-bots"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "codescope-bots-proto"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

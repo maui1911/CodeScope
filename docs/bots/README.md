@@ -308,8 +308,9 @@ of what it did (the lab's F-36, closed by layout instead of by checks).
   --workspace` and the tests keep running on Windows; what needs Linux
   (containers, systemd credentials) sits behind
   `cfg(target_os = "linux")`. It ships for Linux x64 and arm64 only, as
-  its own cargo-dist artefact plus a container image, under tags of its
-  own (`bots-v0.1.0`) that are never marked *latest* (§10, question 7).
+  a package with an installer ([install-a-host.md](install-a-host.md)),
+  under tags of its own (`bots-v0.1.0`) that are never marked *latest*
+  (§10, question 7).
 
 One binary, several entry points:
 
@@ -1346,11 +1347,11 @@ a security review of its own.
 
 ## 10. Open questions
 
-1. **Unattended use of a subscription — settled.** The owner reads
-   unattended wakes for their own business as ordinary use of their plan
-   ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)),
-   so the host runs in subscription mode. `api_key` mode stays available
-   per backend.
+1. **Unattended use of a subscription — for each owner to decide.**
+   Anthropic's terms do not name unattended wakes
+   ([agent-backends.md §3](agent-backends.md#3-authentication-and-the-subscription)).
+   Subscription mode is the default, `api_key` mode is there per backend,
+   and the install guide tells an owner to check the terms first.
 2. **The plan-usage endpoint with a long-lived token — answered: no.**
    ADR-0032 reads the windows with the CLI's own OAuth token. The token
    `claude setup-token` prints is refused there: the Phase 1 *Done when*
@@ -1374,11 +1375,12 @@ a security review of its own.
    `allow` runs a tool that `dontAsk` would deny, so only the host tools
    stay in `--allowedTools`
    ([agent-backends.md §2.3](agent-backends.md#23-the-veto)).
-7. **Host releases next to desktop releases.** A `bots-v…` release in
-   this repository must not become `releases/latest` or reach the tag
-   parsing of the desktop's update check
-   ([ADR-0034](../DECISIONS.md)). If that cannot be guaranteed, the host
-   is released from a repository of its own.
+7. **Host releases next to desktop releases — settled.** A `bots-v…`
+   tag runs a workflow of its own (`bots-release.yml`), which publishes
+   with `--latest=false` and then checks that `releases/latest`, which
+   the desktop's update check follows ([ADR-0034](../DECISIONS.md)), is
+   still one of CodeScope's. The runtime image is not published: it
+   holds Claude Code, so the installer builds it on the server.
 8. **Codex's thread API.** Whether `thread/start` takes the bot's
    instructions and MCP servers per thread, or only `turn/start` does,
    is not on the documentation page; the schema that `codex app-server
