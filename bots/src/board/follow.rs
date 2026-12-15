@@ -38,6 +38,8 @@ struct Followed {
     id: i64,
     repo: String,
     number: u64,
+    /// When a case last came to follow it, as the round read it.
+    followed_at: Millis,
     /// Comments updated from this time on are read, RFC 3339.
     since: String,
 }
@@ -114,8 +116,9 @@ async fn account(board: &Board, secrets: &std::path::Path, name: &str) -> Accoun
     Ok((api, login))
 }
 
-/// Has the host read issue `number` of `repo` from now on, until it is closed. One it reads
-/// already stays as it is; one that was closed is read again, as it was opened again since.
+/// Has the host read issue `number` of `repo`, which is open now, until it is closed. One it
+/// reads already goes on from where it was, less a round under way, which may have read an
+/// earlier close; one that was closed is read from now on, as it was opened again since.
 pub fn start(
     conn: &Connection,
     connector: &str,
@@ -124,12 +127,20 @@ pub fn start(
     now: Millis,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO followed (subject, connector, repo, number, followed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO followed (subject, connector, repo, number, followed_at, comments_since)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (subject) DO UPDATE SET followed_at = excluded.followed_at,
-             polled_at = NULL, comments_since = NULL, closed_at = NULL
-         WHERE closed_at IS NOT NULL",
-        params![super::subject(connector, repo, number), connector, repo, number as i64, now],
+             comments_since = CASE WHEN closed_at IS NULL THEN comments_since
+                                   ELSE excluded.comments_since END,
+             closed_at = NULL",
+        params![
+            super::subject(connector, repo, number),
+            connector,
+            repo,
+            number as i64,
+            now,
+            rfc3339(now)
+        ],
     )?;
     Ok(())
 }
@@ -164,13 +175,12 @@ fn followed(conn: &Connection, connector: &str) -> Result<Vec<Followed>> {
          ORDER BY COALESCE(polled_at, 0), id LIMIT ?2",
     )?;
     let rows = query.query_map(params![connector, FOLLOWED_A_ROUND as i64], |row| {
-        let followed_at: Millis = row.get(3)?;
-        let since: Option<String> = row.get(4)?;
         Ok(Followed {
             id: row.get(0)?,
             repo: row.get(1)?,
             number: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
-            since: since.unwrap_or_else(|| rfc3339(followed_at)),
+            followed_at: row.get(3)?,
+            since: row.get(4)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -395,7 +405,9 @@ fn line(text: &str) -> String {
     crate::reads::clip(one.trim(), 200).to_string()
 }
 
-/// Routes what a round read, and keeps how far it read and whether the issue closed.
+/// Routes what a round read, and keeps how far it read and whether the issue closed. Nothing of
+/// it counts when a case came to follow the issue since the round began: the issue was open
+/// then, so a close the round read may be an earlier one. The next round reads it anew.
 fn keep(
     conn: &Connection,
     repo: &crate::config::Repo,
@@ -404,6 +416,12 @@ fn keep(
     read: Read,
     now: Millis,
 ) -> Result<Vec<String>> {
+    let followed_at: Option<Millis> = conn
+        .query_row("SELECT followed_at FROM followed WHERE id = ?1", [issue.id], |row| row.get(0))
+        .optional()?;
+    if followed_at.is_some_and(|at| at != issue.followed_at) {
+        return Ok(Vec::new());
+    }
     let mut shown = Vec::new();
     for event in &read.events {
         let routed = router::route(conn, repo, event, Some(IDENTITY), now)?;
@@ -429,4 +447,30 @@ fn keep(
         }
     }
     Ok(shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    /// The owner opens an issue again while a round that read its close is under way, and a case
+    /// follows it: that close is not the one the case waits for.
+    #[test]
+    fn a_round_that_read_a_close_before_a_case_followed_the_issue_counts_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::config::tests::write_repo(dir.path());
+        let repo = crate::config::Repo::load(dir.path()).unwrap();
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        start(conn, "board", "github/acme/portal", 11, 5).unwrap();
+        let round = followed(conn, "board").unwrap().remove(0);
+        start(conn, "board", "github/acme/portal", 11, 9).unwrap();
+        let read = || Read { events: Vec::new(), since: rfc3339(7), closed: true, gone: None };
+        keep(conn, &repo, "board", &round, read(), 10).unwrap();
+        let next = followed(conn, "board").unwrap().remove(0);
+        assert_eq!(next.since, rfc3339(5), "what was read before is read again");
+        keep(conn, &repo, "board", &next, read(), 20).unwrap();
+        assert!(followed(conn, "board").unwrap().is_empty());
+    }
 }

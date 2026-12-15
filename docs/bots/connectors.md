@@ -830,8 +830,9 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
   (#674). The host reads the issue first: it has to be open, and no pull
   request. Who filed it does not matter, so one the owner wrote by hand
   can be followed. The case then holds the issue's subject, beside the
-  case that filed it, and its timeline notes it. A case follows ten open
-  issues at most, the ones it filed among them. The answer holds none of
+  case that filed it, and its timeline notes it. A case with ten open
+  issues, the ones it filed among them, follows no other; filing is not
+  held to that. The answer holds none of
   the issue's text, so it taints nothing.
 - No action moves an item into *Research* or *Ready*. Those are trigger
   columns, and the board dispatches only on the owner's own move

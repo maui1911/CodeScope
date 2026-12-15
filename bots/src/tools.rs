@@ -55,7 +55,7 @@ const SHORTEST_EXPIRY_MINUTES: u32 = 10;
 const LONGEST_EXPIRY_MINUTES: u32 = 7 * 24 * 60;
 const ASKS_PER_WAKE: i64 = 3;
 const EXPIRIES_PER_CASE: i64 = 3;
-/// How many open issues a case follows, the ones it filed among them.
+/// With how many open issues, the ones it filed among them, a case follows no other.
 const ISSUES_PER_CASE: i64 = 10;
 const LOGGED: usize = 1_000;
 const UNKEPT_REASON: &str = "Refused, and nothing was changed; the reason quoted the call's own \
@@ -373,11 +373,12 @@ pub fn follow_issue(
             return Ok(refusal(why));
         }
         if held && closed.is_none() {
+            follow::start(conn, &connector, &repo, number, now)?;
             return Ok(ToolResult::done(format!("This case follows {named} already.")));
         }
         if follow::open_on(conn, case.id)? >= ISSUES_PER_CASE {
             return Ok(refusal(format!(
-                "This case follows {ISSUES_PER_CASE} open issues, the most one can"
+                "This case has {ISSUES_PER_CASE} open issues already, so it follows no other"
             )));
         }
         follow::start(conn, &connector, &repo, number, now)?;

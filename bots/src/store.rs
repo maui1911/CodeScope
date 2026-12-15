@@ -361,14 +361,15 @@ CREATE TABLE followed (
     repo           TEXT NOT NULL,
     number         INTEGER NOT NULL,
     followed_at    INTEGER NOT NULL,
+    comments_since TEXT NOT NULL,
     polled_at      INTEGER,
-    comments_since TEXT,
     closed_at      INTEGER
 );
-INSERT INTO followed (subject, connector, repo, number, followed_at, polled_at, comments_since,
+INSERT INTO followed (subject, connector, repo, number, followed_at, comments_since, polled_at,
                       closed_at)
     SELECT connector || ':' || repo || '#' || number, connector, repo, number, filed_at,
-           polled_at, comments_since, closed_at FROM filed ORDER BY id;
+           COALESCE(comments_since, strftime('%Y-%m-%dT%H:%M:%SZ', filed_at / 1000, 'unixepoch')),
+           polled_at, closed_at FROM filed ORDER BY id;
 ALTER TABLE filed DROP COLUMN polled_at;
 ALTER TABLE filed DROP COLUMN comments_since;
 ALTER TABLE filed DROP COLUMN closed_at;
@@ -608,7 +609,7 @@ mod tests {
                 "INSERT INTO filed (case_id, run_id, connector, repo, number, issue_id, url, title,
                                     filed_at, polled_at, comments_since, closed_at)
                  VALUES (1, 1, 'board', 'github/acme/portal', 11, 'a', 'u', 't', 5, 7, 's', NULL),
-                        (1, 2, 'board', 'github/acme/portal', 12, 'b', 'u', 't', 6, 8, NULL, 9);",
+                        (1, 2, 'board', 'github/acme/portal', 12, 'b', 'u', 't', 6000, 8, NULL, 9);",
             )
             .unwrap();
         }
@@ -620,7 +621,7 @@ mod tests {
                  ORDER BY id",
             )
             .unwrap();
-        type Row = (String, i64, i64, Option<String>, Option<i64>);
+        type Row = (String, i64, i64, String, Option<i64>);
         let rows: Vec<Row> = query
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .unwrap()
@@ -629,7 +630,10 @@ mod tests {
         let subject = |number: u64| format!("board:github/acme/portal#{number}");
         assert_eq!(
             rows,
-            [(subject(11), 5, 7, Some("s".into()), None), (subject(12), 6, 8, None, Some(9))]
+            [
+                (subject(11), 5, 7, "s".into(), None),
+                (subject(12), 6_000, 8, "1970-01-01T00:00:06Z".into(), Some(9)),
+            ]
         );
     }
 
