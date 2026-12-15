@@ -112,16 +112,22 @@ impl Wake {
         if !verdict.allow {
             entry["reason"] = json!(clip(&self.policy.redact(&verdict.reason), LOGGED_REASON));
         }
-        // A read the hook lets run is kept with its call, so its output can become evidence.
-        let read = match (&tool_use_id, verdict.allow && tool_name == "Bash") {
-            (Some(call), true) => self.policy.read_of(&tool_input).map(|read| {
+        // A read the hook lets run is kept with its call, so its output can become evidence; one
+        // of outside text taints the case, with a call id or without.
+        let template = match verdict.allow && tool_name == "Bash" {
+            true => self.policy.read_of(&tool_input),
+            false => None,
+        };
+        let outside = template.is_some_and(|read| read.outside);
+        let read = match (&tool_use_id, template) {
+            (Some(call), Some(read)) => {
                 let command = tool_input["command"].as_str().unwrap_or_default().to_string();
-                (call.clone(), read.to_string(), command)
-            }),
+                Some((call.clone(), read.id.clone(), command))
+            }
             _ => None,
         };
         if !self.record(db, "wake.tool", entry, now).await
-            || !self.record_read(db, read, now).await
+            || !self.record_read(db, read, outside, now).await
         {
             verdict = Verdict::deny("The host could not record this call, so it is refused.");
         }
@@ -254,14 +260,26 @@ impl Wake {
         &self,
         db: &Db,
         read: Option<(String, String, String)>,
+        outside: bool,
         now: Millis,
     ) -> bool {
-        let Some((call, read, command)) = read else {
+        if read.is_none() && !outside {
             return true;
-        };
+        }
         let (wake, case) = (self.wake, self.case);
         let kept = db
-            .write(move |tx| evidence::ran(tx, wake, case, &call, &read, &command, now))
+            .write(move |tx| {
+                // Its output reaches the bot after this: outside text taints the case first.
+                if outside {
+                    crate::cases::taint(tx, case, now)?;
+                }
+                match read {
+                    Some((call, read, command)) => {
+                        evidence::ran(tx, wake, case, &call, &read, &command, now)
+                    }
+                    None => Ok(()),
+                }
+            })
             .await;
         if let Err(error) = &kept {
             eprintln!("codescope-bots: recording a read of {}: {error:#}", wake_ref(self.wake));
@@ -457,10 +475,18 @@ mod tests {
     const TOKEN: &str = "sk-ant-oat01-0123456789abcdef";
 
     async fn setup() -> (tempfile::TempDir, AppState, Arc<Wake>) {
+        setup_with(None).await
+    }
+
+    /// With `reads` as the repo's `reads.json`, when given.
+    async fn setup_with(reads: Option<&str>) -> (tempfile::TempDir, AppState, Arc<Wake>) {
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = dir.path().join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
         write_repo(&repo_dir);
+        if let Some(reads) = reads {
+            std::fs::write(repo_dir.join("reads.json"), reads).unwrap();
+        }
         let repo = Repo::load(&repo_dir).unwrap();
         let db = Db::open(&dir.path().join("host.db")).unwrap();
         let (case, wake) = db
@@ -512,6 +538,38 @@ mod tests {
             .unwrap();
         let docker_ps = ("toolu_1".into(), "docker-ps".into(), "ssh web-1 docker ps".into());
         assert_eq!(kept, [docker_ps]);
+    }
+
+    async fn tainted(state: &AppState, wake: &Wake) -> bool {
+        let case = wake.case;
+        let read = state.db.read(move |conn| crate::cases::get(conn, case)).await;
+        read.unwrap().unwrap().tainted
+    }
+
+    #[tokio::test]
+    async fn a_read_of_outside_text_taints_its_case_and_one_the_owner_vouches_for_does_not() {
+        // A template says nothing: its output is outside text, as a log or a fetched page is.
+        let (_dir, state, wake) = setup().await;
+        assert!(!wake.answer(&state.db, bash("ssh web-1 reboot"), 1).await.allow);
+        assert!(!tainted(&state, &wake).await, "a refused read brings in nothing");
+        assert!(wake.answer(&state.db, bash("ssh web-1 docker ps"), 2).await.allow);
+        assert!(tainted(&state, &wake).await);
+
+        // A call that names no tool_use_id keeps no evidence, but its output still comes in.
+        let (_dir, state, wake) = setup().await;
+        let unnamed = Question::PreToolUse {
+            tool_name: "Bash".into(),
+            tool_input: json!({ "command": "ssh web-1 docker ps" }),
+            tool_use_id: None,
+        };
+        assert!(wake.answer(&state.db, unnamed, 1).await.allow);
+        assert!(tainted(&state, &wake).await, "a read without an id taints too");
+
+        let vouched = r#"[ { "id": "docker-ps", "argv": ["ssh", "{host}", "docker", "ps"],
+                             "outside": false } ]"#;
+        let (_dir, state, wake) = setup_with(Some(vouched)).await;
+        assert!(wake.answer(&state.db, bash("ssh web-1 docker ps"), 1).await.allow);
+        assert!(!tainted(&state, &wake).await);
     }
 
     #[tokio::test]

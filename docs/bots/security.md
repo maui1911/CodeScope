@@ -211,7 +211,17 @@ instructions-shaped input on a later wake (the lab's F-41). So:
 - secret-shaped strings (keys, tokens, passwords) are refused the same
   way;
 - facts remembered in a **tainted** case — one that has had outside text
-  — wait until the owner accepts them, whoever started the wake;
+  — wait until the owner accepts them, whoever started the wake. Outside
+  text comes in two ways: an event someone outside wrote, and the output
+  of a read command that can hold it. A log line, a fetched page or a
+  search result can carry a stranger's words (a request path in an access
+  log, a page's text), so a read taints its case unless its template in
+  `reads.json` says `"outside": false`: the owner vouches that what it
+  prints is the machine's own, as `free` or `docker ps` is. The host
+  taints the case when it lets the read run, before its output reaches
+  the bot. Every read tainting would hold back nearly every incident's
+  lessons, and no read tainting would let a fetched page write live
+  memory; the owner chose the reads, so the owner marks which are safe;
 - the same checks hold for the bot's other words that come back: case
   titles, summaries, handoff notes;
 - every change is a commit in the bots repo, made by the host, so a
@@ -348,15 +358,15 @@ The `reads.json` behind Sentinel in
 
 ```json
 [
-  { "id": "docker-ps",   "argv": ["ssh", "{host}", "docker", "ps", "-a"] },
+  { "id": "docker-ps",   "argv": ["ssh", "{host}", "docker", "ps", "-a"], "outside": false },
   { "id": "docker-logs", "argv": ["ssh", "{host}", "docker", "logs", "--tail", "{lines}", "{container}"] },
   { "id": "kernel-oom",  "argv": ["ssh", "{host}", "journalctl", "-k", "-n", "{lines}", "--grep", "oom"] },
-  { "id": "free",        "argv": ["ssh", "{host}", "free", "-m"] },
-  { "id": "df",          "argv": ["ssh", "{host}", "df", "-h"] },
+  { "id": "free",        "argv": ["ssh", "{host}", "free", "-m"], "outside": false },
+  { "id": "df",          "argv": ["ssh", "{host}", "df", "-h"], "outside": false },
   { "id": "http-get",    "argv": ["curl", "-q", "-sS", "--max-time", "10", "--proto", "=https", "{url}"] },
   { "id": "search",      "argv": ["rg", "-n", "--", "{pattern}", "{path}"] },
   { "id": "journal",     "argv": ["ssh", "{host}", "journalctl", "-u", "{unit}", "-n", "{lines}", "--no-pager"] },
-  { "id": "apt-upgradable", "argv": ["ssh", "{host}", "apt", "list", "--upgradable"] }
+  { "id": "apt-upgradable", "argv": ["ssh", "{host}", "apt", "list", "--upgradable"], "outside": false }
 ]
 ```
 
