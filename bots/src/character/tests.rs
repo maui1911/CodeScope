@@ -500,6 +500,12 @@ async fn no_choice_of_ticks_and_no_season_wakes_it_more_than_it_may() {
                         "watches": [hourly("b", 0), hourly("c", 30)] });
     let said = propose(&host, case, wants).await.unwrap_err();
     assert!(said.contains("48 times on one day"), "{said}");
+    // What it gives up does make room.
+    let daily = |id: &str| json!({ "id": id, "cron": "0 7 * * *", "tz": "UTC", "prompt": "Look." });
+    let wants = json!({ "summary": "Less.", "watches": [daily("a"), daily("b")] });
+    propose(&host, case, wants).await.unwrap();
+    let ask = asked(&host).await["id"].as_str().unwrap().to_string();
+    host.post(&format!("/v1/asks/{ask}/answer"), json!({ "option": "B" })).await;
     let wants = json!({ "summary": "Summer.", "drop": ["watch:a"],
                         "watches": [july("b", 0), july("c", 30)] });
     let said = propose(&host, case, wants).await.unwrap_err();
