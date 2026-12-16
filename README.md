@@ -132,7 +132,7 @@ Every asset has a matching `.sha256` file, and `sha256.sum` lists them all. `Cod
 Only needed if you want to contribute or hack on CodeScope itself.
 
 ```pwsh
-# Prerequisites: stable Rust toolchain (1.85+, edition 2024), git
+# Prerequisites: stable Rust toolchain (1.100+, edition 2024), git
 cargo build --workspace
 cargo run --bin codescope
 ```

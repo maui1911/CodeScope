@@ -16,6 +16,7 @@ windows = "0.61"
 name = "codescope"
 version = "0.10.0"
 edition = "2024"
+rust-version = "1.100"
 publish = false
 description = "CodeScope: gpui shell that orchestrates parallel AI coding agent CLI sessions with Git worktree isolation."
 repository = "https://github.com/maui1911/CodeScope"

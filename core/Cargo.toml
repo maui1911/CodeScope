@@ -2,6 +2,7 @@
 name = "codescope-core"
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.100"
 publish = false
 description = "Shared models for CodeScope: settings, themes, env-aware paths. UI-free so it can be used from CLI tools and tests."
 

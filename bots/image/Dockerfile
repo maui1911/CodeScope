@@ -3,7 +3,7 @@
 # Both images of a bot host, from one build of it: `host`, and `sandbox`, which a wake runs in.
 # bots/compose.yaml builds and starts them.
 
-FROM rust:1.95-bookworm AS build
+FROM rust:1.100-bookworm AS build
 WORKDIR /src
 COPY Cargo.lock ./
 COPY bots/image/workspace.toml Cargo.toml
