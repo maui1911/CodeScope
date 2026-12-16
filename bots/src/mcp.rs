@@ -19,10 +19,11 @@ pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-2
 pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Serves MCP over `input` and `output`, one JSON-RPC message per line, until `input` ends;
-/// `call` runs a tool by name with its arguments.
+/// `call` runs a tool by name with its arguments. `tools` is what `tools/list` gives.
 pub fn serve(
     mut input: impl BufRead,
     mut output: impl Write,
+    tools: &Value,
     mut call: impl FnMut(&str, Value) -> ToolResult,
 ) -> Result<()> {
     loop {
@@ -40,7 +41,7 @@ pub fn serve(
         if text.trim().is_empty() {
             continue;
         }
-        if let Some(response) = respond(text.trim_end(), &mut call) {
+        if let Some(response) = respond(text.trim_end(), tools, &mut call) {
             serde_json::to_writer(&mut output, &response)?;
             output.write_all(b"\n")?;
             output.flush()?;
@@ -48,11 +49,12 @@ pub fn serve(
     }
 }
 
-/// The server as the binary runs it: on stdio, asking the door at `socket`.
-pub fn run(socket: &Path) -> Result<()> {
+/// The server as the binary runs it: on stdio, asking the door at `socket`, with `tools`.
+pub fn run(socket: &Path, tools: &Value) -> Result<()> {
     serve(
         std::io::stdin().lock(),
         std::io::stdout().lock(),
+        tools,
         |name, arguments| {
             let question = Question::HostTool {
                 name: name.to_string(),
@@ -68,7 +70,11 @@ pub fn run(socket: &Path) -> Result<()> {
     )
 }
 
-fn respond(line: &str, call: &mut impl FnMut(&str, Value) -> ToolResult) -> Option<Value> {
+fn respond(
+    line: &str,
+    tools: &Value,
+    call: &mut impl FnMut(&str, Value) -> ToolResult,
+) -> Option<Value> {
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return Some(error(Value::Null, -32700, "Parse error"));
     };
@@ -95,7 +101,7 @@ fn respond(line: &str, call: &mut impl FnMut(&str, Value) -> ToolResult) -> Opti
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": crate::tools::catalog() }),
+        "tools/list" => json!({ "tools": tools }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(error(id, -32602, "Invalid params: tools/call needs a name"));
@@ -129,7 +135,7 @@ mod tests {
     fn session(lines: &[Value], mut call: impl FnMut(&str, Value) -> ToolResult) -> Vec<Value> {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, &mut call).unwrap();
+        serve(input.as_bytes(), &mut output, &crate::tools::catalog(), &mut call).unwrap();
         String::from_utf8(output)
             .unwrap()
             .lines()
@@ -246,7 +252,7 @@ mod tests {
         ]
         .join("\n");
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, no_calls).unwrap();
+        serve(input.as_bytes(), &mut output, &json!([]), no_calls).unwrap();
         let codes: Vec<i64> = String::from_utf8(output)
             .unwrap()
             .lines()

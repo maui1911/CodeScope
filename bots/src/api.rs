@@ -29,6 +29,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::actions::Effect;
 use crate::cases::{self, Answer};
 use crate::config::Repo;
+use crate::connection::working::{self, Tried};
 use crate::connectors::{Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device, Kind};
@@ -91,6 +92,17 @@ pub struct Shared {
     phone: std::sync::OnceLock<PhoneUrl>,
     /// Held while a draft's copy goes into Drafts or a sent draft's copies come out.
     drafts: tokio::sync::Mutex<()>,
+    /// The keys given for a connection that did not work yet, by its row in `workings`.
+    keys: std::sync::Mutex<std::collections::HashMap<i64, HeldKey>>,
+}
+
+/// A key that waits for its connection to be mended; it is in no file yet.
+struct HeldKey {
+    /// Where it may go.
+    url: String,
+    key: Option<String>,
+    /// Whether the service did not take it, or did not answer.
+    failed: bool,
 }
 
 impl AppState {
@@ -112,6 +124,7 @@ impl AppState {
             secrets: std::sync::OnceLock::new(),
             phone: std::sync::OnceLock::new(),
             drafts: tokio::sync::Mutex::new(()),
+            keys: std::sync::Mutex::default(),
         }))
     }
 
@@ -1219,6 +1232,9 @@ enum Answering {
     NotShown,
     Pin(devices::Pin),
     Expired(String),
+    Connect(Box<Connecting>),
+    /// A key came for what takes none.
+    NoKey,
     Unready(String, String),
     /// The host is committing what the bot proposed to be.
     Applying,
@@ -1228,6 +1244,17 @@ enum Answering {
     OtherRight(String),
     /// The owner approved who the bot is; the host commits that next.
     Become(Box<Becoming>),
+}
+
+/// An approval of a form that connects a service, with the key that was typed.
+struct Connecting {
+    ask: i64,
+    proposal: proposals::Open,
+    body: serde_json::Value,
+    key: Option<String>,
+    answer: Answer,
+    channel: &'static str,
+    via: String,
 }
 
 /// An approval of who a bot is, on its way into the bots repo.
@@ -1615,6 +1642,7 @@ async fn give_answer(
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
     let rights = request.rights;
+    let typed_key = request.key.map(|typed| typed.0);
     let (pin, device_id) = (request.pin, device.id.clone());
     let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
     // What cannot be taken back is not answered over a page the internet reaches.
@@ -1711,6 +1739,21 @@ async fn give_answer(
                             via,
                         })));
                     }
+                    if body["action"] == working::ACTION && rights.is_none() {
+                        proposals::start_applying(tx, proposal.id)?;
+                        return Ok(Answering::Connect(Box::new(Connecting {
+                            ask: id,
+                            proposal,
+                            body,
+                            key: typed_key,
+                            answer,
+                            channel,
+                            via,
+                        })));
+                    }
+                    if typed_key.is_some() {
+                        return Ok(Answering::NoKey);
+                    }
                     if let Some(rights) = &rights {
                         let named = rights.first().cloned().unwrap_or_default();
                         return Ok(Answering::OtherRight(named));
@@ -1758,15 +1801,21 @@ async fn give_answer(
                     return Ok(Answering::Done);
                 }
             }
+            if typed_key.is_some() {
+                return Ok(Answering::NoKey);
+            }
             cases::answer_ask(tx, id, &answer, &via, now)?;
             Ok(Answering::Done)
         })
         .await?;
     match outcome {
         Answering::Done => {
+            state.drop_keys().await?;
             state.sync_now();
             Ok(StatusCode::NO_CONTENT)
         }
+        Answering::Connect(connecting) => connect_it(state, *connecting).await,
+        Answering::NoKey => Err(Failure::bad("That answer takes no key; nothing was changed.")),
         Answering::Become(becoming) => become_it(state, *becoming).await,
         Answering::Applying => Err(Failure::conflict(
             "proposal_applying",
@@ -1858,16 +1907,211 @@ async fn become_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
                 proposals::expire(tx, &it.proposal, now)?;
                 json!({ "outdated": name })
             };
-            // The case can have been closed meanwhile, which withdrew the ask.
-            let open = cases::ask_state(tx, it.ask)?.is_some_and(|a| a.status == AskStatus::Open);
-            if open {
-                cases::answer_ask_noting(tx, it.ask, &it.answer, Some(note), &it.via, now)?;
-            }
-            Ok(())
+            answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)
         })
         .await?;
     made?.map_err(Failure::refused)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+impl AppState {
+    /// The key to try on the connection in row `id` of `workings`: the one `typed`, or else the
+    /// one given for it before, when it goes to the same place. Beside it, whether that very key
+    /// failed there before.
+    fn key_to_try(
+        &self,
+        id: i64,
+        connection: &crate::connection::Connection,
+        typed: Option<&str>,
+    ) -> Result<(Option<String>, bool), String> {
+        let origin = |url: &str| reqwest::Url::parse(url).ok().map(|url| url.origin());
+        let keys = self.0.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = keys.get(&id).filter(|held| origin(&held.url) == origin(&connection.url));
+        let key = match (&connection.sign_in, typed, held) {
+            (None, None, _) => None,
+            (None, Some(_), _) => return Err("This service takes no key.".into()),
+            (Some(_), Some(typed), _) => Some(working::checked_key(typed)?),
+            (Some(_), None, Some(HeldKey { key: Some(key), .. })) => Some(key.clone()),
+            (Some(_), None, _) => return Err("The form needs the key of this service.".into()),
+        };
+        let before = held.is_some_and(|held| held.failed && held.key == key);
+        Ok((key, before))
+    }
+
+    fn hold_key(&self, id: i64, held: Option<HeldKey>) {
+        let mut keys = self.0.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        match held {
+            Some(held) => keys.insert(id, held),
+            None => keys.remove(&id),
+        };
+    }
+
+    /// Forgets the keys of what is no longer worked out.
+    async fn drop_keys(&self) -> Answered<()> {
+        if self.0.keys.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            return Ok(());
+        }
+        let open = self.db.read(working::open).await?;
+        let mut keys = self.0.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.retain(|id, _| open.contains(id));
+        Ok(())
+    }
+}
+
+/// Connects the service of an approved form: tries its reads with the key, and only when they
+/// work keeps the key, commits the connection and answers the ask. A key the service does not
+/// take, or no answer, leaves the form open; a request that is wrong goes back to be mended.
+async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
+    let (ask, proposal) = (it.ask, it.proposal.id);
+    let connection = working::connection_of(&it.body)?;
+    let id = state.db.read(move |conn| working::of_ask(conn, ask)).await?.map(|it| it.id);
+    let to_try = match id {
+        Some(id) => state.key_to_try(id, &connection, it.key.as_deref()).map(|key| (id, key)),
+        None => Err("The host no longer works this out.".into()),
+    };
+    let (id, (key, failed_before)) = match to_try {
+        Ok(found) => found,
+        Err(why) => {
+            state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+            return Err(Failure::bad(why));
+        }
+    };
+    let held = |failed| HeldKey { url: connection.url.clone(), key: key.clone(), failed };
+    let (code, why) = match working::try_reads(&it.body, &connection, key.as_deref()).await {
+        Tried::Works(tried) => return keep_it(state, it, id, &connection, key, tried).await,
+        Tried::Wrong(reads) => {
+            state.hold_key(id, Some(held(false)));
+            return mend_it(state, it, reads).await;
+        }
+        Tried::KeyRefused(why) => ("key_refused", why),
+        Tried::Silent(why) => ("no_answer", why),
+    };
+    if failed_before {
+        // The same key twice: the owner is sure of it, so it is the connection that is wrong.
+        state.hold_key(id, Some(held(false)));
+        return mend_it(state, it, json!({ "all": why })).await;
+    }
+    state.hold_key(id, Some(held(true)));
+    state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+    Err(Failure::conflict(
+        code,
+        format!(
+            "{why}. Nothing is connected yet. Check the key and try again. When the same key \
+             fails once more, the host looks again at how this service works."
+        ),
+    ))
+}
+
+/// Keeps `key` and commits the connection of `it`, whose reads work.
+async fn keep_it(
+    state: AppState,
+    it: Connecting,
+    id: i64,
+    connection: &crate::connection::Connection,
+    key: Option<String>,
+    tried: usize,
+) -> Answered<StatusCode> {
+    let _turn = state.bots.lock().await;
+    let name = proposals::proposal_ref(it.proposal.id);
+    let proposal = it.proposal.id;
+    let kept = match (working::secret_of(connection), &key) {
+        (Some(secret), Some(key)) => keep_key(&state, &secret, key),
+        _ => Ok(None),
+    };
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(why) => {
+            state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+            let why = format!("{why}. Nothing is connected.");
+            return Err(Failure::conflict("key_not_kept", why));
+        }
+    };
+    let made = state.change_repo(working::change(it.body.clone(), &name, &it.via)).await;
+    let outdated = matches!(&made, Ok(Err(refused)) if refused.code == character::OUTDATED);
+    let (done, now) = (matches!(&made, Ok(Ok(_))), state.now());
+    if let Some(file) = kept.filter(|_| !done) {
+        let _ = std::fs::remove_file(file);
+    }
+    state
+        .db
+        .write(move |tx| {
+            if !done {
+                proposals::stop_applying(tx, it.proposal.id)?;
+            }
+            if !done && !outdated {
+                return Ok(());
+            }
+            let note = if done {
+                proposals::approve(tx, &it.proposal, it.channel, &it.via, now)?;
+                working::connected(tx, it.ask, now)?;
+                working::told(&it.body, &name, tried)
+            } else {
+                proposals::expire(tx, &it.proposal, now)?;
+                json!({ "outdated": name })
+            };
+            answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)
+        })
+        .await?;
+    if done || outdated {
+        state.hold_key(id, None);
+    }
+    made?.map_err(Failure::refused)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Writes `key` to the secret store as `name`; gives the file, unless the same key was there.
+fn keep_key(
+    state: &AppState,
+    name: &str,
+    key: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let file = state.secrets_dir().ok_or("The host has no secret store")?.join(name);
+    match std::fs::read_to_string(&file) {
+        Ok(there) if there.trim() == key => return Ok(None),
+        Ok(_) => return Err(format!("The secret store has another {name} by now")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("The host can't read its secret store: {error}")),
+    }
+    crate::ctl::keep(&file, &format!("{key}\n"))
+        .map_err(|why| format!("The host can't write its secret store: {why:#}"))?;
+    Ok(Some(file))
+}
+
+/// Sends the connection of `it` back to the wake that found it, with what its `reads` came to.
+async fn mend_it(
+    state: AppState,
+    it: Connecting,
+    reads: serde_json::Value,
+) -> Answered<StatusCode> {
+    let now = state.now();
+    state
+        .db
+        .write(move |tx| {
+            proposals::stop_applying(tx, it.proposal.id)?;
+            proposals::expire(tx, &it.proposal, now)?;
+            working::mend(tx, it.ask, &reads, now)?;
+            let note = json!({ "mending": proposals::proposal_ref(it.proposal.id),
+                               "why": "The host tried the reads, and not all of them work yet. \
+                                       It looks again by itself and then asks again here." });
+            answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Answers `ask` with `note`, unless its case was closed meanwhile, which withdrew it.
+fn answer_if_open(
+    tx: &rusqlite::Connection,
+    ask: i64,
+    answer: &Answer,
+    note: serde_json::Value,
+    via: &str,
+    now: Millis,
+) -> anyhow::Result<()> {
+    if cases::ask_state(tx, ask)?.is_some_and(|ask| ask.status == AskStatus::Open) {
+        cases::answer_ask_noting(tx, ask, answer, Some(note), via, now)?;
+    }
+    Ok(())
 }
 
 async fn wake(

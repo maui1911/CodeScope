@@ -423,6 +423,25 @@ CREATE TABLE changes_made (
 ) WITHOUT ROWID;
 CREATE INDEX changes_made_run ON changes_made (run_id);
 "#,
+    // The connections that are worked out. `case_id`: where the wakes that do it are; `chat`:
+    // where the bot asked for it; `ask_id`: its form there; `fields`: what was handed in last.
+    r#"
+CREATE TABLE workings (
+    id      INTEGER PRIMARY KEY,
+    case_id INTEGER NOT NULL UNIQUE REFERENCES cases (id),
+    chat    INTEGER NOT NULL REFERENCES cases (id),
+    bot     TEXT NOT NULL,
+    service TEXT NOT NULL,
+    wants   TEXT NOT NULL,
+    address TEXT,
+    status  TEXT NOT NULL,
+    ask_id  INTEGER REFERENCES asks (id),
+    fields  TEXT,
+    sources TEXT NOT NULL DEFAULT '',
+    at      INTEGER NOT NULL
+);
+CREATE INDEX workings_chat ON workings (chat);
+"#,
 ];
 
 /// The host's open database.

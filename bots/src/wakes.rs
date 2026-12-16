@@ -276,14 +276,17 @@ fn may_start(
     if is_held(conn, wake)? {
         return Ok(false);
     }
+    let works_out = crate::connection::working::of_case(conn, wake.case)?.is_some();
     let bot_running: i64 = conn.query_row(
-        // The owner's attached session holds back its own case only.
+        // The owner's attached session holds back its own case only, and so does a connection
+        // that is worked out: that takes minutes, and its chat goes on meanwhile.
         "SELECT COUNT(*) FROM wakes
-         WHERE bot = ?1 AND status = 'running' AND purpose IS NOT 'attach'",
+         WHERE bot = ?1 AND status = 'running' AND purpose IS NOT 'attach'
+           AND case_id NOT IN (SELECT case_id FROM workings)",
         [&wake.bot],
         |r| r.get(0),
     )?;
-    if bot_running as usize >= bot.config.budgets.parallel_wakes {
+    if !works_out && bot_running as usize >= bot.config.budgets.parallel_wakes {
         return Ok(false);
     }
     if wake.priority < Priority::Urgent {
@@ -481,6 +484,9 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
             },
             now,
         )?;
+    }
+    if status == "finished" {
+        crate::connection::working::ended(conn, row.case, now)?;
     }
     queue_left_over(conn, row.case, &row.bot, now)
 }

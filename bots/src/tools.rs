@@ -14,6 +14,7 @@ use crate::board::follow;
 use crate::board::issues::{Found, Listing};
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
 use crate::config::Repo;
+use crate::connection::{page, working};
 use crate::evidence;
 use crate::git::Git;
 use crate::memory::{self, Outcome};
@@ -30,7 +31,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 14] = [
+pub const NAMES: [&str; 15] = [
     "reply",
     "case_update",
     "ask",
@@ -45,6 +46,7 @@ pub const NAMES: [&str; 14] = [
     "follow_issue",
     crate::connection::call::TOOL,
     crate::character::TOOL,
+    working::CONNECT,
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -299,7 +301,8 @@ pub fn catalog() -> Value {
         crate::board::issues::tool(),
         crate::board::issues::follow_tool(),
         crate::connection::call::tool(),
-        crate::character::tool()
+        crate::character::tool(),
+        working::connect_tool()
     ])
 }
 
@@ -328,6 +331,11 @@ pub fn run(
             }
             "overview" => overview(conn, arguments, now)?,
             crate::character::TOOL => propose_self(conn, repo, caller, arguments, now)?,
+            working::CONNECT => {
+                let wanted = checked!(parse(working::CONNECT, arguments));
+                let case = checked!(held_case(conn, caller, false)?);
+                said(working::start(conn, caller, &case, &wanted, now)?)
+            }
             other => ToolResult::refused(format!(
                 "The host has no tool {:?}. Its tools are {}.",
                 clip(other, 64),
@@ -355,6 +363,50 @@ pub fn issues(
         }
         Ok(ToolResult::done(listing.text))
     })
+}
+
+/// Runs `name`, a tool of the wake that works a connection out, and records the call. `page` is
+/// what the door read for [`page::TOOL`]; `secrets` are the names the secret store holds.
+#[expect(clippy::too_many_arguments)]
+pub fn working_out(
+    conn: &Connection,
+    repo: &Repo,
+    caller: Caller,
+    name: &str,
+    arguments: &Value,
+    call: Option<&str>,
+    page: Option<std::result::Result<page::Page, String>>,
+    secrets: &std::collections::BTreeSet<String>,
+    now: Millis,
+) -> Result<ToolResult> {
+    once(conn, caller, name, arguments, call, now, || {
+        let Some(it) = working::of_case(conn, caller.case)? else {
+            return Ok(refusal("No connection is worked out on this case".into()));
+        };
+        Ok(match (name, page) {
+            (page::TOOL, Some(read)) => {
+                let read = checked!(read.map_err(|why| ToolResult::refused(format!("{why}."))));
+                working::read_from(conn, &it, &read.host)?;
+                ToolResult::done(read.text)
+            }
+            (working::PROPOSE, _) => {
+                said(working::propose(conn, repo, &it, arguments, secrets, now)?)
+            }
+            (working::NONE, _) => said(working::none(conn, &it, arguments, now)?),
+            (other, _) => ToolResult::refused(format!(
+                "You have no tool {:?} here. You have {}.",
+                clip(other, 64),
+                working::TOOLS.join(", ")
+            )),
+        })
+    })
+}
+
+fn said(came: std::result::Result<String, String>) -> ToolResult {
+    match came {
+        Ok(text) => ToolResult::done(text),
+        Err(why) => refusal(why),
+    }
 }
 
 /// Gives the bot its other cases, or how one went, and records the call. Outside text in what it
@@ -1371,7 +1423,7 @@ pub fn record(
     result: &ToolResult,
     now: Millis,
 ) -> Result<()> {
-    let tool = if NAMES.contains(&name) {
+    let tool = if NAMES.contains(&name) || working::TOOLS.contains(&name) {
         name
     } else {
         "(unknown)"

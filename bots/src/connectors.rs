@@ -393,7 +393,7 @@ impl Connector {
         }
     }
 
-    fn secrets(&self) -> Vec<&str> {
+    pub(crate) fn secrets(&self) -> Vec<&str> {
         let mut names = Vec::new();
         let auth = self.auth();
         names.extend(auth.token.map(|t| t.secret.as_str()));
@@ -759,17 +759,27 @@ fn check_freescout(at: &str, freescout: &FreeScout) -> Result<()> {
     Ok(())
 }
 
-fn check_connection(at: &str, connection: &crate::connection::Connection) -> Result<()> {
-    check_url(at, &connection.url)?;
-    let url = reqwest::Url::parse(&connection.url)?;
+/// Checks `connection`, all of it but its key's name; `at` says where it is.
+pub(crate) fn check_connection(
+    at: &str,
+    connection: &crate::connection::Connection,
+) -> Result<()> {
+    check_service_url(at, &connection.url)?;
+    connection.check().map_err(|why| anyhow::anyhow!("{at}: {why}"))
+}
+
+/// Checks that `url` is an address a key may go to.
+pub(crate) fn check_service_url(at: &str, address: &str) -> Result<()> {
+    check_url(at, address)?;
+    let url = reqwest::Url::parse(address)?;
     if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback) {
         bail!(
             "{at}: url {:?} is http: a key goes in the clear only to a service on this machine \
              (localhost, 127.0.0.1 or ::1)",
-            connection.url
+            address
         );
     }
-    connection.check().map_err(|why| anyhow::anyhow!("{at}: {why}"))
+    Ok(())
 }
 
 /// Whether `host` names this machine's loopback.
@@ -801,7 +811,7 @@ fn check_url(at: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     name.len() <= 32
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name

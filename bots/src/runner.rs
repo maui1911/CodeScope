@@ -16,6 +16,7 @@ use crate::api::AppState;
 use crate::cases;
 use crate::claude::{self, BACKEND, Ending, Invocation, Said, Session};
 use crate::config::{Bot, Repo};
+use crate::connection::working;
 use crate::door;
 use crate::egress;
 use crate::governor::{self, Stopped};
@@ -360,6 +361,10 @@ async fn drive(host: &Host, started: &Started) -> Result<Ended> {
     if ready.on_key {
         ended.plan = None;
     }
+    if ready.door.policy.is_working_out() {
+        // It talks to no one; what it says last is for no timeline.
+        ended.message = None;
+    }
     if let Some(shown) = &ready.shown {
         ended = tidy_up(host, &ready.repo, &ready.bot, shown, ended).await?;
     }
@@ -411,14 +416,18 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     let seat = tokio::task::spawn_blocking(move || launcher.seat(case)).await??;
     let events = started.events.clone();
     let bot_id = bot.id.clone();
-    let (facts, known) = host
+    let (facts, known, working) = host
         .state
         .db
         .read(move |conn| {
             let facts = instructions::facts(conn, wake, case, &events)?;
-            Ok((facts, session_of(conn, case, &bot_id)?))
+            Ok((facts, session_of(conn, case, &bot_id)?, working::of_case(conn, case)?))
         })
         .await?;
+    let works_out = working.is_some();
+    if attach && works_out {
+        bail!("the host works a connection out on {}, which is no session to join", case_ref(case));
+    }
     // A tidy-up starts afresh each night: it reads memory, not the case's talk.
     let session = match known {
         Some(id) if !started.tidy => Session::Resume(id),
@@ -427,6 +436,7 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     let nonce = instructions::nonce()?;
     let line = match started.tidy {
         true => nightly::wake_line(wake, case, &nonce),
+        false if works_out => working::wake_line(wake, case, &nonce),
         false => instructions::wake_line(wake, &nonce, &facts),
     };
     let (paths, of_bot) = (host.paths.clone(), bot.clone());
@@ -439,7 +449,13 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     };
     let of_shown = shown.clone();
     let (prepared, seat) = tokio::task::spawn_blocking(move || {
-        let wake = prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, of_shown.as_deref())?;
+        let wake = match working {
+            Some(working) => prepare_working(&paths, &working, &facts, wake, &nonce)?,
+            None => {
+                let shown = of_shown.as_deref();
+                prepare(&paths, &of_repo, &facts, &of_bot, wake, &nonce, shown)?
+            }
+        };
         if attach {
             answer_first_run(&wake.agent)?;
         }
@@ -452,10 +468,16 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     };
     let mut values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
     values.extend(wake_token.clone());
-    let policy = Policy::new(&bot, &repo, &values);
+    let policy = match works_out {
+        true => Policy::works_out(&values),
+        false => Policy::new(&bot, &repo, &values),
+    };
     let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
     let door = open_door(host, &prepared, door_wake.clone())?;
-    let allowed = egress::Allowed::for_bot(&bot.config.reach);
+    // It reads the web through the host, so its sandbox reaches no more than the model.
+    let no_reach = crate::config::BotReach::default();
+    let reach = if works_out { &no_reach } else { &bot.config.reach };
+    let allowed = egress::Allowed::for_bot(reach);
     let egress = open_egress(host, &prepared, allowed)?;
     let gateway = match &wake_token {
         Some(wake_token) => Some(open_gateway(&prepared, wake_token, &token)?),
@@ -465,10 +487,17 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
         Some(wake_token) => claude::Credential::Gateway(wake_token),
         None => claude::Credential::Subscription(&token),
     };
-    let turns = if tidy { TIDY_TURNS } else { bot.config.budgets.turns };
+    let turns = match tidy {
+        true => TIDY_TURNS,
+        false if works_out => working::TURNS,
+        false => bot.config.budgets.turns,
+    };
     let mut invocation = claude::invocation(&session, turns, effort, &line, credential);
     if tidy {
         invocation = claude::without_tools(invocation);
+    }
+    if works_out {
+        invocation = claude::searching(invocation);
     }
     if attach {
         invocation = claude::interactive(invocation);
@@ -755,14 +784,7 @@ fn prepare(
     nonce: &str,
     tidy: Option<&str>,
 ) -> Result<Prepared> {
-    let dir = paths.wake_dir(&wake_ref(wake));
-    match std::fs::remove_dir_all(&dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| format!("clearing {}", dir.display()));
-        }
-        _ => {}
-    }
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dir = fresh_wake_dir(paths, wake)?;
     let git = Git::new(&repo.root);
     let head = git.head()?;
     let home = dir.join("bot");
@@ -792,13 +814,13 @@ fn prepare(
         .reach
         .reads
         .iter()
-        .filter_map(|id| Some((id.clone(), crate::connection::display(repo.look_ups.get(id)?))))
+        .filter_map(|id| Some((id.clone(), crate::connection::told(repo.look_ups.get(id)?))))
         .collect();
     let actions: Vec<(String, String)> = bot
         .config
         .actions
         .iter()
-        .filter_map(|id| Some((id.clone(), repo.actions.get(id)?.summary())))
+        .filter_map(|id| Some((id.clone(), crate::connection::told(repo.actions.get(id)?))))
         .collect();
     let text = if let Some(shown) = tidy {
         nightly::instructions(&git, shown, &bot.id, &bot.config.name, nonce)?
@@ -822,20 +844,62 @@ fn prepare(
         )
     };
     std::fs::write(dir.join("instructions.md"), text)?;
-    std::fs::write(dir.join("mcp.json"), claude::mcp_config())?;
+    std::fs::write(dir.join("mcp.json"), claude::mcp_config(false))?;
     if !bot.config.reach.ssh.is_empty() {
         copy_ssh_files(paths, &dir.join("ssh"))?;
     }
-    let work = paths.work_dir(&case_ref(facts.case.id));
+    seated(paths, dir, home, wake, facts.case.id, &bot.id)
+}
+
+/// [`prepare`] for a wake that works `working` out: an empty home, no memory, no keys, and
+/// instructions of its own. What it reads comes from outside, so nothing of the bot's is there.
+fn prepare_working(
+    paths: &HostPaths,
+    working: &working::Working,
+    facts: &Facts,
+    wake: i64,
+    nonce: &str,
+) -> Result<Prepared> {
+    let dir = fresh_wake_dir(paths, wake)?;
+    let home = dir.join("bot");
+    std::fs::create_dir(&home).with_context(|| format!("creating {}", home.display()))?;
+    std::fs::write(dir.join("instructions.md"), working::instructions(working, facts, nonce))?;
+    std::fs::write(dir.join("mcp.json"), claude::mcp_config(true))?;
+    seated(paths, dir, home, wake, facts.case.id, &working.bot)
+}
+
+/// The empty folder of `wake`.
+fn fresh_wake_dir(paths: &HostPaths, wake: i64) -> Result<PathBuf> {
+    let dir = paths.wake_dir(&wake_ref(wake));
+    match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("clearing {}", dir.display()));
+        }
+        _ => {}
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The folders of `wake`, with those its case keeps from one wake to the next.
+fn seated(
+    paths: &HostPaths,
+    dir: PathBuf,
+    home: PathBuf,
+    wake: i64,
+    case: i64,
+    bot: &str,
+) -> Result<Prepared> {
+    let work = paths.work_dir(&case_ref(case));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     check_work(&work)?;
-    let agent = paths.agent_dir(BACKEND, &bot.id, &case_ref(facts.case.id));
+    let agent = paths.agent_dir(BACKEND, bot, &case_ref(case));
     std::fs::create_dir_all(&agent).with_context(|| format!("creating {}", agent.display()))?;
     check_agent(&agent)?;
     Ok(Prepared {
         wake,
-        case: facts.case.id,
-        bot: bot.id.clone(),
+        case,
+        bot: bot.to_string(),
         dir,
         home,
         work,

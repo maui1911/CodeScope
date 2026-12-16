@@ -283,24 +283,34 @@ pub fn propose(
 }
 
 /// Why the bot may not say who it is on `case`; `None` when it may. Nothing from outside may reach
-/// a soul, so the owner must have started the chat, and no outside text or output of a read
-/// command may be in it.
+/// a soul.
 fn kept_out(conn: &Connection, case: &Case) -> Result<Option<String>> {
+    Ok(not_clean(conn, case)?.map(|why| {
+        format!(
+            "Who you are is proposed only in a chat your owner started that holds nothing from \
+             outside, and {why}. Ask your owner to start a new chat about it"
+        )
+    }))
+}
+
+/// Why `case` is no clean chat: one the owner started, without outside text or the output of a
+/// read in it. `None` when it is one.
+pub(crate) fn not_clean(conn: &Connection, case: &Case) -> Result<Option<&'static str>> {
     let sql = "SELECT e.origin = 'owner' OR (e.connector = 'host' AND e.kind = 'bot.made')
                FROM case_events ce JOIN events e ON e.id = ce.event_id
                WHERE ce.case_id = ?1 ORDER BY e.id LIMIT 1";
     let owners: Option<bool> = conn.query_row(sql, [case.id], |row| row.get(0)).optional()?;
     let read = "SELECT 1 FROM reads WHERE case_id = ?1 LIMIT 1";
     let why = if case.kind != CaseKind::Chat || owners != Some(true) {
-        "Who you are is proposed only in a chat your owner started"
+        "your owner did not start this one"
     } else if case.tainted {
-        "This chat has had outside text, and nothing from outside may reach who you are"
+        "this one has had outside text"
     } else if store::optional_i64(conn, read, [case.id])?.is_some() {
-        "You made a read in this chat, and nothing it returned may reach who you are"
+        "you made a read in this one"
     } else {
         return Ok(None);
     };
-    Ok(Some(format!("{why}. Ask your owner to start a new chat about it")))
+    Ok(Some(why))
 }
 
 /// The bot's files as a commit has them.
@@ -1021,7 +1031,7 @@ fn files(git: &Git, head: &str, body: &Value, ticked: &BTreeSet<String>) -> Resu
 }
 
 /// Adds `name` to the list at `pointer` of `config`, which may not be there yet.
-fn give(config: &mut Value, pointer: &str, name: &Value) {
+pub(crate) fn give(config: &mut Value, pointer: &str, name: &Value) {
     let mut at = config;
     for key in pointer.trim_start_matches('/').split('/') {
         at = &mut at[key];
@@ -1032,7 +1042,7 @@ fn give(config: &mut Value, pointer: &str, name: &Value) {
     }
 }
 
-fn pretty(value: &Value) -> Result<String> {
+pub(crate) fn pretty(value: &Value) -> Result<String> {
     Ok(format!("{}\n", serde_json::to_string_pretty(value)?))
 }
 

@@ -34,6 +34,14 @@ struct Launched {
     ssh_key: Option<(String, u32)>,
     egress: bool,
     gateway: bool,
+    /// What the bot's folder holds, and what its MCP server is.
+    home: Vec<String>,
+    mcp: String,
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).unwrap().flatten();
+    entries.map(|entry| entry.file_name().into_string().unwrap()).collect()
 }
 
 struct Fake {
@@ -60,6 +68,8 @@ impl Launcher for Fake {
             ssh_key,
             egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
             gateway: wake.dir.join(crate::gateway::SOCKET_NAME).exists(),
+            home: names_in(&wake.home),
+            mcp: std::fs::read_to_string(wake.dir.join("mcp.json"))?,
         });
         let (lines_to, lines) = mpsc::channel(16);
         let (exit_to, exit) = oneshot::channel();
@@ -93,6 +103,8 @@ impl Launcher for Fake {
             ssh_key: None,
             egress: wake.dir.join(crate::egress::SOCKET_NAME).exists(),
             gateway: wake.dir.join(crate::gateway::SOCKET_NAME).exists(),
+            home: names_in(&wake.home),
+            mcp: std::fs::read_to_string(wake.dir.join("mcp.json"))?,
         });
         Ok(vec!["fake-join".into(), wake_ref(wake.wake)])
     }
@@ -612,6 +624,43 @@ async fn a_tidy_up_runs_without_tools_and_the_host_commits_its_plan() {
     let sql = "SELECT status FROM cases WHERE id = ?1";
     let status: Vec<String> = f.query(sql, case, |row| row.get(0)).await;
     assert_eq!(status, ["resolved"]);
+}
+
+#[tokio::test]
+async fn a_connection_is_worked_out_by_a_wake_that_has_nothing_of_the_bots() {
+    let f = Fixture::new(
+        says(&[init("{session}", "connected"), result("success", false, "All of it is in.")]),
+        Duration::from_secs(60),
+    );
+    let started = f.started(None).await;
+    let case = started.case;
+    f.host
+        .state
+        .db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO workings (id, case_id, chat, bot, service, wants, status, at)
+                 VALUES (1, ?1, ?1, 'sentinel', 'Example Books', 'Make bookings.', 'asked', 0)",
+                [case],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    run(&f.host, started).await.unwrap();
+    let seen = f.fake.seen.lock().unwrap();
+    let told = &seen[0].instructions;
+    assert!(told.contains("Example Books\n\nMake bookings."), "{told}");
+    let line = seen[0].invocation.args.last().unwrap();
+    let heading = line.split('"').nth(1).unwrap();
+    assert!(told.starts_with(&format!("{heading}\n")), "{line}: {told}");
+    assert!(!told.contains("house rules") && !told.contains("SOUL"), "{told}");
+    let args = seen[0].invocation.args.join(" ");
+    assert!(args.contains("--tools WebSearch") && args.contains("--max-turns 80"), "{args}");
+    assert_eq!(seen[0].home, Vec::<String>::new(), "no soul, no memory, no skill");
+    assert!(seen[0].mcp.contains(crate::claude::WORKING_OUT), "{}", seen[0].mcp);
+    drop(seen);
+    assert!(f.messages(case).await.is_empty(), "what it says last reaches no timeline");
 }
 
 impl Fixture {

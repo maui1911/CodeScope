@@ -600,6 +600,14 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
         out.push_str(watch.prompt.trim_end());
         out.push('\n');
     }
+    out.push_str(&events(facts, wake.nonce));
+    out
+}
+
+/// The events of `facts`, each under its heading with `nonce`.
+pub fn events(facts: &Facts, nonce: &str) -> String {
+    let heading = |what: &str| format!("[host {nonce}: {what}]\n");
+    let mut out = String::new();
     let count = facts.events.len();
     for (at, event) in facts.events.iter().enumerate() {
         let watch = event

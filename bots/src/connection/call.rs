@@ -72,11 +72,54 @@ enum Came {
     /// words.
     Refused { status: Option<u16>, why: String, quotes: bool },
     /// It went out, and whether it took effect is unknown.
-    Unknown { why: String, quotes: bool },
+    /// `status`, when the service answered.
+    Unknown { status: Option<u16>, why: String, quotes: bool },
 }
 
 fn refused(why: String) -> Came {
     Came::Refused { status: None, why, quotes: false }
+}
+
+fn unanswered(why: String) -> Came {
+    Came::Unknown { status: None, why, quotes: false }
+}
+
+/// What a read that was tried says of its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// It works.
+    Works,
+    /// The service does not take the key, or not for this: the status, and what it says.
+    KeyRefused(u16, String),
+    /// No answer came, or one that says to come back later.
+    Silent(String),
+    /// It answered that the request is wrong.
+    Wrong(String),
+}
+
+/// Tries the read `filled` of `connection` with a `key` that is not in the secret store yet.
+pub async fn probe(
+    connection: &Connection,
+    filled: &Filled,
+    key: Option<&str>,
+    patience: Duration,
+) -> Probe {
+    match send(connection, filled, key, patience).await {
+        Came::Done(_, Ok(text)) if text.trim_start().starts_with('<') => Probe::Wrong(format!(
+            "{} answers with a web page, not with data: the address may not be that of its API",
+            connection.title
+        )),
+        Came::Done(_, Ok(_)) => Probe::Works,
+        Came::Done(_, Err(why)) => Probe::Wrong(why),
+        Came::Refused { status: Some(status @ (401 | 403)), why, .. } => {
+            Probe::KeyRefused(status, why)
+        }
+        Came::Refused { status: Some(429), why, .. } => Probe::Silent(why),
+        Came::Refused { status: Some(_), why, .. } => Probe::Wrong(why),
+        Came::Refused { status: None, why, .. }
+        | Came::Unknown { status: None | Some(408 | 502..=504), why, .. } => Probe::Silent(why),
+        Came::Unknown { why, .. } => Probe::Wrong(why),
+    }
 }
 
 /// Whether `url` lies under the address of `connection`, where its key may go.
@@ -254,7 +297,7 @@ async fn made(
         Err(error) => {
             let never_left = error.is_connect() || error.is_builder();
             let why = format!("{title} did not answer: {}", cause(&error.without_url()));
-            return if never_left { refused(why) } else { Came::Unknown { why, quotes: false } };
+            return if never_left { refused(why) } else { unanswered(why) };
         }
     };
     let status = response.status();
@@ -273,12 +316,12 @@ async fn made(
     if status.is_redirection() {
         let why =
             format!("{title} answers {status} and points elsewhere, where the host does not go");
-        return Came::Unknown { why, quotes: false };
+        return Came::Unknown { status: Some(code), why, quotes: false };
     }
     let why = format!("{title} answers {status}{}", quote(&said));
     // Only a 4xx says that nothing was done, and a 408 not even that.
     if !status.is_client_error() || code == 408 {
-        return Came::Unknown { why, quotes };
+        return Came::Unknown { status: Some(code), why, quotes };
     }
     Came::Refused { status: Some(code), why, quotes }
 }
@@ -420,7 +463,7 @@ pub async fn read(
         Came::Done(_, Err(why)) => {
             (format!("{} answered, but {why}", connection.title), true, false)
         }
-        Came::Refused { why, quotes, .. } | Came::Unknown { why, quotes } => {
+        Came::Refused { why, quotes, .. } | Came::Unknown { why, quotes, .. } => {
             (policy.redact(&why), true, quotes)
         }
     };
