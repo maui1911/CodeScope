@@ -377,9 +377,9 @@ commit's choosing.
 
 `connectors.json` keys each connector by its name, which starts the
 subjects of its events and the path its service posts to
-(`/hooks/<name>`), with its `type`: `kuma`, `webhook` or `repo-push`
-([connectors.md §5](connectors.md#5-generic-webhook) and
-[§6](connectors.md#6-uptime-kuma)). A name takes lowercase letters,
+(`/hooks/<name>`), with its `type`: `kuma`, `webhook`, `repo-push`,
+`mail`, `freescout`, `board`, or `api` for any service with an HTTP API
+([connectors.md](connectors.md)). A name takes lowercase letters,
 digits and `-`, and is not `host` or `codescope`.
 
 ```json
@@ -698,6 +698,7 @@ The bot works with two kinds of tools:
 | `overview` | read what stands open on the host: every bot's open cases (a tainted case's title withheld), the asks waiting on the owner, the wakes of the last day and week with what they cost, and the plan |
 | `issues` | read the open issues, number and title, of a repository `board.file` files in, before filing a bug; only for a bot with `board.file`, and it taints the case ([connectors.md §13](connectors.md#13-the-board)) |
 | `follow_issue` | have this case follow an issue that is on the board already, so its comments, pull requests and close reach this case too; only for a bot with `board.file` |
+| `look_up` | make one of this bot's reads of a connected service; the host adds the key, and the answer taints the case unless the owner said it can't hold outside text ([connectors.md §14](connectors.md#14-a-service-with-an-http-api)) |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `propose_self` | put who this bot is, or a change of it, to the owner: its soul, its skills, when it wakes and the rights it asks for, each with a tick of its own; only in a chat the owner started, without outside text ([new-bot.md](new-bot.md)) |
 | `act` | run one of this bot's actions whose policy lets it run straight away |

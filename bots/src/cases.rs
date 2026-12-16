@@ -644,6 +644,18 @@ pub fn open_host_ask(conn: &Connection, case: i64, purpose: HostPurpose) -> Resu
     )
 }
 
+/// The run an open question of the host is about, among those on whether run `run` took effect
+/// and those about any run on `case`; the one about `run` first.
+pub fn asks_outcome(conn: &Connection, run: i64, case: i64) -> Result<Option<i64>> {
+    let purpose = HostPurpose::UnknownOutcome { run: Some(run) };
+    store::optional_i64(
+        conn,
+        "SELECT run_id FROM asks WHERE status = 'open' AND asker = ?1 AND purpose = ?2
+         AND run_id IS NOT NULL AND (run_id = ?3 OR case_id = ?4) ORDER BY run_id != ?3 LIMIT 1",
+        params![HOST, purpose.as_str(), run, case],
+    )
+}
+
 /// An ask's status, `open`, `answered`, `expired` or `withdrawn`; `None` for no such ask.
 pub fn ask_status(conn: &Connection, id: i64) -> Result<Option<String>> {
     Ok(conn
@@ -970,6 +982,10 @@ fn follow_answer(
         Some(HostPurpose::UnknownOutcome { run }) => {
             if let (true, Some(run)) = (answer["option"] == "A", run) {
                 crate::sending::went_out(conn, run)?;
+                crate::connection::call::was_made(conn, run)?;
+            }
+            if let (true, Some(run)) = (answer["option"] == "B", run) {
+                crate::connection::call::not_made(conn, run)?;
             }
             true
         }

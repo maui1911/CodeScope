@@ -19,6 +19,7 @@ pub mod character;
 pub mod cron;
 pub mod claude;
 pub mod config;
+pub mod connection;
 pub mod connectors;
 pub mod ctl;
 pub mod db;

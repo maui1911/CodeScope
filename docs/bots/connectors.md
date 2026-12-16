@@ -901,7 +901,126 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
   `"wake": false`.
   A read that fails is the connector's health, as a reconcile's is.
 
-## 14. Writing a connector
+## 14. A service with an HTTP API
+
+Built in, for a service the host was never written for. It is data: one
+address, a way to sign in, and a list of requests. What is not on the
+list can not be done ([new-bot.md §8](new-bot.md#8-a-connection-made-in-the-conversation)).
+You can write it by hand:
+
+```json
+"books": {
+  "type": "api",
+  "title": "Example Books",
+  "url": "https://api.books.example/v1",
+  "sign_in": { "kind": "bearer", "key": { "secret": "books-key" } },
+  "requests": {
+    "suppliers": {
+      "what": "Suppliers whose name holds a text",
+      "method": "GET", "path": "/suppliers",
+      "query": { "search": "{name}", "per_page": "50" },
+      "input": { "name": "line" },
+      "effect": "read"
+    },
+    "draft-booking": {
+      "what": "Makes a draft booking",
+      "method": "POST", "path": "/bookings",
+      "input": {
+        "supplier": "line", "number": "line", "date": "date", "amount": "number",
+        "note": { "type": "text", "optional": true }
+      },
+      "body": {
+        "status": "draft", "supplier_id": "{supplier}", "reference": "Invoice {number}",
+        "date": "{date}", "lines": [ { "amount": "{amount}", "note": "{note}" } ]
+      },
+      "effect": "change",
+      "same": ["supplier", "number"]
+    }
+  }
+}
+```
+
+Put the key in the secret store with `codescope-bots ctl secret books-key`.
+Then give a bot what it needs in its `bot.json`: a request that reads by
+its name in `reach.reads` (`books.suppliers`), one that changes in
+`actions` (`books.draft-booking`). A bot can also ask for them itself
+with `propose_self`.
+
+**The address and the key**
+
+- `url` is `https`, or `http` on this machine's loopback. Every request
+  goes under it. The host follows no redirect, and sends plain `http`
+  through no proxy, so the key goes nowhere else.
+- `sign_in` says where the key goes. Leave it out for an API that asks
+  for none.
+
+| `kind` | Where the key goes |
+|---|---|
+| `bearer` | `Authorization: Bearer <key>` |
+| `header` | the header `name`, with `prefix` before the key |
+| `basic` | the password of `user`; without a `user`, the secret holds `user:password` |
+| `query` | the parameter `name` of the address |
+
+- `headers` go with every request, such as the version an API asks for.
+  They are no place for a key: a proposal shows them.
+- The host takes the key out of every answer before a bot reads it, also
+  encoded as it was sent or as JSON writes it. A service that refuses the key (401), or a key the store lacks, shows as
+  the connector's problem on `calls`.
+
+**A request**
+
+- `effect` is `read`, `change`, `outward` or `irreversible`. A request
+  that reads is a `GET` without a body.
+- `{name}` in the path, the query or the body is the input of that name.
+  Write a brace itself twice. A body's text that is exactly one `{name}`
+  takes the input's own kind, so a number goes out as a number; a
+  form holds only texts. What
+  holds an input that was left out goes with it. Write a fixed number of
+  more than 15 digits as text.
+- `form: true` sends a flat body as a form instead of JSON.
+- An input takes `line`, `text` (several lines), `number` (`1234.56`, 15
+  digits at most), `date` (`2026-12-31`), `yes_no`, or
+  `{ "one_of": [...] }`. `{ "type": "line", "optional": true }` may be
+  left out; `one_of` takes `optional` too.
+- An input in a path can not change the path: the host refuses `..` and
+  slashes in it.
+- A connection can not take the name of one of the host's own actions,
+  such as `mail.send` or `board.file`.
+
+**Reading.** The bot makes a read with `look_up`. The answer taints the
+case, unless the request says `"outside": false`. The bot gets up to 40
+KB of it, and the host takes in up to 4 MB. A read that worked can be
+cited as evidence.
+
+**Changing.** A change is an action like any other, and asks first. With
+`"policy": "auto"` a bot may make it by itself. On a case with outside
+text it then still asks, unless the request says
+`"auto_when_tainted": true`, which only the effect `change` takes. What
+can not be undone always asks.
+
+The proposal shows the whole request with its `headers`, but for the key,
+and the host sends exactly that. When the bots repo changed after you
+approved, nothing is sent. How it ends depends on the service's answer:
+
+| Answer | Outcome |
+|---|---|
+| 2xx | done; the answer goes to the bot |
+| 4xx, but for 408 | refused: nothing was changed, and it may be made again |
+| anything else, or none | unknown: the host asks you whether it was done |
+
+**The same change goes once.** `same` names the inputs that make two
+changes the same one. The host refuses the second, on any case and for
+any bot, and names the run that made the first. An unknown outcome counts
+as made until you answer *It did not*. If you said you would look, the
+host asks again when a bot comes back with the same change, one question
+at a time on a case. To make the same change again
+after you undid it at the service, do it there.
+
+**Not possible yet:** a list of lines whose length the bot chooses, files,
+following the pages of a long list by itself, and signing in with an
+account.
+
+## 15. Writing a connector
 
 An external connector is a program that reads JSON-RPC from stdin and
 writes it to stdout ([§2](#2-the-protocol)). It runs as a user of its

@@ -168,11 +168,16 @@ impl Wake {
         let commits = matches!(name.as_str(), "remember" | "forget");
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
-        let (mut issues, mut found) = (None, None);
+        let (mut issues, mut found, mut looked) = (None, None, None);
         match (&pass, name.as_str()) {
             (Some(_), "issues") => {
                 let read = crate::board::issues::read(state, &bot, &self.policy, &arguments).await;
                 issues = Some(read);
+            }
+            (Some(_), crate::connection::call::TOOL) => {
+                let policy = &self.policy;
+                let read = crate::connection::call::read(state, &bot, policy, &arguments).await;
+                looked = Some(read);
             }
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);
@@ -197,6 +202,9 @@ impl Wake {
                 };
                 if let Some(read) = issues {
                     return tools::issues(tx, caller, &arguments, call.as_deref(), read, now);
+                }
+                if let Some(read) = looked {
+                    return tools::look_up(tx, caller, &arguments, call.as_deref(), read, now);
                 }
                 if let Some(rules) = rules {
                     return tools::history(tx, caller, &arguments, call.as_deref(), &rules, now);

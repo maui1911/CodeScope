@@ -238,7 +238,8 @@ inputs, in letters, digits and `-`; the descriptions are for you.
   moves it; the bot names it.
 
 It ends up in the bots repo as any other connector and its actions, so
-you can read it and take it back in git. Another bot can use it once you
+you can read it and take it back in git
+([connectors.md §14](connectors.md#14-a-service-with-an-http-api)). Another bot can use it once you
 tick it there.
 
 ### 8.3 What can be connected
@@ -273,7 +274,7 @@ host with.
 | 1, built | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
 | 2, built | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
 | 3, built | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
-| 4 | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
+| 4, built | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
 | 5 | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
 | 6 | Attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
 | 7 | The phone: all of the above | walked through in a browser |

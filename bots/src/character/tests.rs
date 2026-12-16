@@ -204,6 +204,29 @@ async fn a_bot_becomes_what_its_owner_approved_with_the_rights_they_ticked_and_n
 }
 
 #[tokio::test]
+async fn a_bot_asks_for_a_connected_service_request_by_request() {
+    let (host, case) = herald().await;
+    let books = crate::connection::tests::books("https://api.books.example/v1");
+    push(&host, &[("connectors.json", Some(&json!({ "books": books }).to_string()))]).await;
+    let wants = first(json!({ "reads": ["books.suppliers", "books.bookings"],
+                              "actions": ["books.draft-booking"] }));
+    propose(&host, case, wants).await.unwrap();
+    let proposal = asked(&host).await["proposal"].clone();
+    let all = ["read:books.suppliers", "read:books.bookings", "action:books.draft-booking"];
+    assert_eq!(keys(&proposal), all);
+    let says = proposal["rights"][1]["says"].as_str().unwrap();
+    assert!(says.contains("GET https://api.books.example/v1/suppliers/{supplier}/bookings"));
+    let change = &proposal["rights"][2];
+    assert_eq!((&change["effect"], &change["policy"]), (&json!("change"), &json!("ask")));
+
+    let given = ["read:books.suppliers", "action:books.draft-booking"];
+    assert_eq!(approve(&host, &given).await.0, StatusCode::NO_CONTENT);
+    let config = host.state.repo().bots["herald"].config.clone();
+    assert_eq!(config.reach.reads, ["books.suppliers"]);
+    assert_eq!(config.actions, ["books.draft-booking"]);
+}
+
+#[tokio::test]
 async fn a_bot_without_a_right_can_only_talk_and_not_yet_changes_nothing() {
     let (host, case) = herald().await;
     let wants = first(json!({ "reads": ["docker-ps"],
@@ -256,7 +279,7 @@ async fn the_ghostwriter_gets_no_soul_proposed_from_outside_a_read_or_a_machine(
     )
     .await
     .unwrap();
-    refused(case, "ran a read command").await;
+    refused(case, "made a read").await;
     change("DELETE FROM reads WHERE case_id = ?1").await.unwrap();
 
     assert_eq!(host.get("/v1/asks").await["asks"], json!([]));
@@ -288,7 +311,7 @@ async fn the_climber_cannot_give_itself_what_only_its_owner_may() {
     };
     let cases = [
         (json!({ "summary": "Me." }), "no soul yet"),
-        (first(json!({ "reads": ["other"] })), "reads.json has no \"other\"; it has docker-ps"),
+        (first(json!({ "reads": ["other"] })), "The host has no \"other\"; it has docker-ps"),
         (first(json!({ "actions": ["other"] })), "actions.json has no \"other\"; it has restart"),
         (first(json!({ "servers": ["web-1; rm"] })), "not a host's name"),
         (first(json!({ "web": ["https://example.com/"] })), "not a host's name"),

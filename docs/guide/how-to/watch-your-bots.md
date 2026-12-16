@@ -81,6 +81,8 @@ ask's options. The card then shows the proposal under the options:
   any copies (*cc*, *bcc*), or an internal note the customer never sees, and its whole text;
 - for an issue on the board (`board.file`), the *Repo* it goes in, its *Title* and its whole
   text; the host adds the line that says which bot filed it from which case;
+- for a change at a service you connected, the whole request: the service, the address, its
+  headers, and all that goes along. Your key goes with it and is never shown;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.

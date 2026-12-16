@@ -38,5 +38,5 @@ you may reach, and says yes or not yet. Give it:
 - `not_possible`: what your owner wants and the list below has no way for, a line each.
 
 Write all of it in your owner's language, but for names and ids. When the answer is not yet, ask
-what should be different and propose again. Do not run a read command before: the host takes no
-proposal in a chat where you did.
+what should be different and propose again. Make no read before, as a command or of a service: the
+host takes no proposal in a chat where you did.

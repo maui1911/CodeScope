@@ -113,12 +113,14 @@ pub fn tool() -> Value {
                     },
                     "required": ["id", "prompt"], "additionalProperties": false
                 }, "description": "New times or events that wake you, and ones to replace." },
-                "reads": names("Read commands you would like, by their ids in reads.json."),
+                "reads": names("Reads you would like, by their ids: read commands, and reads of \
+                                a connected service. A change may need a read to go before it, \
+                                such as one that finds an id."),
                 "servers": names("Servers your read commands may go to over SSH, by name; * may \
                                   stand in the first label."),
                 "web": names("Web hosts your read commands may ask, by name; * may stand in the \
                               first label."),
-                "actions": names("Actions you would like, by their ids in actions.json."),
+                "actions": names("Actions you would like, by their ids."),
                 "drop": names("What you give up: read:<id>, server:<name>, web:<name>, \
                                action:<id>, watch:<id> or skill:<name>."),
                 "not_possible": { "type": "array", "maxItems": NOT_POSSIBLE_MAX,
@@ -294,7 +296,7 @@ fn kept_out(conn: &Connection, case: &Case) -> Result<Option<String>> {
     } else if case.tainted {
         "This chat has had outside text, and nothing from outside may reach who you are"
     } else if store::optional_i64(conn, read, [case.id])?.is_some() {
-        "You ran a read command in this chat, and nothing it returned may reach who you are"
+        "You made a read in this chat, and nothing it returned may reach who you are"
     } else {
         return Ok(None);
     };
@@ -564,10 +566,14 @@ fn right(repo: &Repo, kind: &Kind, name: &str) -> std::result::Result<Value, Str
     let mut right = json!({ "kind": kind.kind, "name": name });
     match kind.kind {
         "read" => {
-            let Some(read) = repo.reads.get(name) else {
-                return Err(lacks("reads.json", repo.reads.keys().collect()));
+            right["says"] = match (repo.reads.get(name), repo.look_ups.get(name)) {
+                (Some(read), _) => json!(read.display()),
+                (None, Some(read)) => json!(crate::connection::display(read)),
+                (None, None) => {
+                    let all = repo.reads.keys().chain(repo.look_ups.keys()).collect();
+                    return Err(lacks("The host", all));
+                }
             };
-            right["says"] = json!(read.display());
         }
         "action" => {
             let Some(action) = repo.actions.get(name) else {

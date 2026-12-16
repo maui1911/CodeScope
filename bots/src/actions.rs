@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::BotConfig;
+use crate::connection::{self, Connection, Filled};
 use crate::connectors::Connector;
 use crate::reads::{self, Slot};
 use crate::time::{Millis, parse_duration};
@@ -87,6 +88,14 @@ pub enum Input {
     Text,
     /// One line of free text, such as a title; as `Text`, only for the host's own actions.
     Line,
+    /// A number, `1234.56`, of 15 digits at most, so it stays itself as JSON.
+    Number,
+    /// A day, `2026-12-31`.
+    Date,
+    /// `yes` or `no`.
+    YesNo,
+    /// One of these, which may be left out.
+    Optional(Box<Input>),
 }
 
 /// Checks `value` as free text of several lines, as a draft's; `Err` says why it does not fit.
@@ -97,8 +106,24 @@ pub fn check_text(value: &str) -> std::result::Result<(), String> {
 impl Input {
     /// Checks `value` against the input's type; `Err` says why it does not fit.
     fn check(&self, value: &str, hosts: &[String]) -> std::result::Result<(), String> {
+        if let Input::Optional(of) = self {
+            return of.check(value, hosts).map_err(|why| format!("{why}; it may be left out"));
+        }
         if value.trim().is_empty() {
             return Err("is empty".into());
+        }
+        match self {
+            Input::Number if !is_number(value) => {
+                return Err("is no number like 1234.56, of 15 digits at most".into());
+            }
+            Input::Date if value.len() != 10 || value.parse::<jiff::civil::Date>().is_err() => {
+                return Err("is no day like 2026-12-31".into());
+            }
+            Input::YesNo if !matches!(value, "yes" | "no") => {
+                return Err("is not yes or no".into());
+            }
+            Input::Number | Input::Date | Input::YesNo => return Ok(()),
+            _ => {}
         }
         if *self == Input::Text {
             if value.len() > TEXT_MAX {
@@ -141,7 +166,12 @@ impl Input {
             Input::Container => Slot::Container.check(value, &none),
             Input::Unit => Slot::Unit.check(value, &none),
             // Checked above, before the rules for a word of a command.
-            Input::Text | Input::Line => Ok(()),
+            Input::Text
+            | Input::Line
+            | Input::Number
+            | Input::Date
+            | Input::YesNo
+            | Input::Optional(_) => Ok(()),
             Input::OneOf(words) => {
                 if words.iter().any(|word| word == value) {
                     Ok(())
@@ -151,6 +181,16 @@ impl Input {
             }
         }
     }
+}
+
+fn is_number(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
+    let all = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    all(whole)
+        && all(part)
+        && (whole == "0" || !whole.starts_with('0'))
+        && value.bytes().filter(u8::is_ascii_digit).count() <= 15
 }
 
 /// One word of a runner's template: the same text every time, or an input's value.
@@ -196,6 +236,15 @@ pub enum Runner {
     },
     /// The host's own board: an issue filed in a repository of `connectors.json`'s board.
     Board,
+    /// A request of a connection, a service with an HTTP API.
+    Api {
+        /// The connection's name in `connectors.json`.
+        connector: String,
+        /// The connection.
+        connection: Box<Connection>,
+        /// The request.
+        request: Box<connection::Request>,
+    },
 }
 
 /// What the mail runner does.
@@ -225,6 +274,7 @@ impl Runner {
             Runner::Mail { .. } => "mail",
             Runner::FreeScout { .. } => "freescout",
             Runner::Board => "board",
+            Runner::Api { .. } => "api",
         }
     }
 }
@@ -292,6 +342,9 @@ pub struct Resolved {
     pub host: Option<String>,
     /// The command the runner executes, the program first.
     pub argv: Vec<String>,
+    /// The request, for a connection's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Filled>,
 }
 
 /// Whether a bot may run an action, and why.
@@ -328,7 +381,8 @@ impl Action {
                 })?;
             values.insert(name.clone(), text.to_string());
         }
-        if let Some(missing) = self.input.keys().find(|name| !values.contains_key(*name)) {
+        let needed = self.input.iter().filter(|(_, kind)| !matches!(kind, Input::Optional(_)));
+        if let Some((missing, _)) = needed.into_iter().find(|(n, _)| !values.contains_key(*n)) {
             return Err(format!(
                 "{} needs input {missing}; it takes {}",
                 self.id,
@@ -346,13 +400,34 @@ impl Action {
                 argv.extend(args.iter().map(fill));
                 (None, argv)
             }
-            Runner::Mail { .. } | Runner::FreeScout { .. } | Runner::Board => (None, Vec::new()),
+            Runner::Mail { .. }
+            | Runner::FreeScout { .. }
+            | Runner::Board
+            | Runner::Api { .. } => (None, Vec::new()),
+        };
+        let request = match &self.runner {
+            Runner::Api { connection, request, .. } => {
+                let odd = values.iter().find(|(_, text)| {
+                    text.chars().any(codescope_bots_proto::hides)
+                });
+                if let Some((name, _)) = odd {
+                    return Err(format!(
+                        "{}'s input {name} holds a character that draws nothing or turns the \
+                         text around it, so its owner can't see what goes out",
+                        self.id
+                    ));
+                }
+                let filled = request.fill(connection, &values);
+                Some(filled.map_err(|why| format!("{}: {why}", self.id))?)
+            }
+            _ => None,
         };
         Ok(Resolved {
             action: self.id.clone(),
             input: values,
             host,
             argv,
+            request,
         })
     }
 
@@ -367,21 +442,8 @@ impl Action {
         line.push_str(&format!(
             "(effect {}; input {}",
             effect.as_str().unwrap_or_default(),
-            self.input_names()
+            self.takes()
         ));
-        if !self.hosts.is_empty() {
-            line.push_str(&format!("; host one of {}", self.hosts.join(", ")));
-        }
-        for (name, kind) in &self.input {
-            match kind {
-                Input::OneOf(words) => {
-                    line.push_str(&format!("; {name} one of {}", words.join(", ")));
-                }
-                Input::Text => line.push_str(&format!("; {name} free text")),
-                Input::Line => line.push_str(&format!("; {name} one line")),
-                _ => {}
-            }
-        }
         line.push_str(&format!("; policy {}", self.default.name()));
         if self.default == Policy::Auto && self.auto_when_tainted {
             line.push_str(", on a case with outside text too");
@@ -390,6 +452,31 @@ impl Action {
             line.push_str(", narrower for some inputs");
         }
         line.push(')');
+        line
+    }
+
+    /// Its inputs, and what each takes where its name does not say.
+    pub fn takes(&self) -> String {
+        let mut line = self.input_names();
+        if !self.hosts.is_empty() {
+            line.push_str(&format!("; host one of {}", self.hosts.join(", ")));
+        }
+        for (name, kind) in &self.input {
+            let (kind, optional) = match kind {
+                Input::Optional(kind) => (&**kind, ", or left out"),
+                kind => (kind, ""),
+            };
+            let takes = match kind {
+                Input::OneOf(words) => format!("one of {}", words.join(", ")),
+                Input::Text => "free text".to_string(),
+                Input::Line => "one line".to_string(),
+                Input::Number => "a number like 1234.56".to_string(),
+                Input::Date => "a day like 2026-12-31".to_string(),
+                Input::YesNo => "yes or no".to_string(),
+                _ => continue,
+            };
+            line.push_str(&format!("; {name} {takes}{optional}"));
+        }
         line
     }
 
@@ -552,13 +639,21 @@ pub fn load(
         }
     }
     for action in builtin {
-        actions.insert(action.id.clone(), action);
+        let id = action.id.clone();
+        // Each of these names is read as the host's own action wherever a proposal is shown.
+        let own = [MAIL_DRAFT, MAIL_SEND, TICKET_NOTE, TICKET_REPLY, BOARD_FILE];
+        if matches!(action.runner, Runner::Api { .. }) && own.contains(&id.as_str()) {
+            bail!("connectors.json: {id} is the host's own action; give the connection or its \
+                   request another name");
+        }
+        actions.insert(id, action);
     }
     Ok(actions)
 }
 
 /// The actions the host's own connectors bring: `mail.draft` and `mail.send` when
-/// `connectors.json` has a mailbox, `ticket.note` and `ticket.reply` when it has a FreeScout.
+/// `connectors.json` has a mailbox, `ticket.note` and `ticket.reply` when it has a FreeScout,
+/// and each request of a connection that changes something.
 pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
     let mut actions = Vec::new();
     if connectors.values().any(|c| matches!(c, Connector::Mail(_))) {
@@ -567,6 +662,7 @@ pub fn builtin(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
     if connectors.values().any(|c| matches!(c, Connector::FreeScout(_))) {
         actions.extend(ticket_actions());
     }
+    actions.extend(connection::changes(connectors));
     let boards = connectors.values().filter_map(|c| match c {
         Connector::Board(board) => Some(board),
         _ => None,
@@ -680,7 +776,8 @@ fn is_action_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
 }
 
-fn is_input_name(name: &str) -> bool {
+/// Whether `name` names an input: lowercase letters, digits and `_`, starting with a letter.
+pub(crate) fn is_input_name(name: &str) -> bool {
     name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && name.len() <= 32
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -832,7 +929,10 @@ fn check(
             std::iter::once(host).chain(argv).filter_map(input_of).collect()
         }
         Runner::Ansible { args, .. } => args.iter().filter_map(input_of).collect(),
-        Runner::Mail { .. } | Runner::FreeScout { .. } | Runner::Board => Vec::new(),
+        Runner::Mail { .. }
+        | Runner::FreeScout { .. }
+        | Runner::Board
+        | Runner::Api { .. } => Vec::new(),
     };
     if let Some(unused) = input.keys().find(|name| !used.contains(name)) {
         return Err(format!("input {unused} is never used by the runner"));

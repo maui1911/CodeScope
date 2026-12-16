@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use codescope_bots_proto::hides;
 use serde_json::{Map, Value};
 
 use crate::bot_self::{self, SelfView};
@@ -173,9 +174,69 @@ impl IssueView {
     }
 }
 
+/// The most of a request's body a card draws; the host's own limits stay below it.
+const BODY_MAX: usize = 400_000;
+
+/// What a connection's change sends, as its ask shows it: the whole request but for the key,
+/// which the host adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestView {
+    /// What the owner calls the service.
+    pub service: String,
+    /// The method and the address: `POST https://api.books.example/v1/bookings`.
+    pub line: String,
+    /// The headers that go along because the connection has them, each `name: value`.
+    pub headers: Vec<String>,
+    /// The body, a field on each line; none for a request without one.
+    pub body: Option<String>,
+    /// The body goes as a form instead of JSON.
+    pub form: bool,
+}
+
+impl RequestView {
+    /// `None` when it holds what this does not know, or text that hides or turns around: the
+    /// card could show something else than what goes out.
+    fn read(data: &Value) -> Option<RequestView> {
+        let fields = data.as_object()?;
+        let known = ["title", "method", "url", "headers", "body", "form"];
+        let field = |key: &str| {
+            fields.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+        };
+        let form = match fields.get("form") {
+            None => false,
+            Some(form) => form.as_bool()?,
+        };
+        let body = match fields.get("body") {
+            None => None,
+            Some(body) => Some(serde_json::to_string_pretty(body).ok()?),
+        };
+        let headers = match fields.get("headers") {
+            None => Vec::new(),
+            Some(headers) => headers
+                .as_object()?
+                .iter()
+                .map(|(name, value)| Some(format!("{name}: {}", value.as_str()?)))
+                .collect::<Option<Vec<_>>>()?,
+        };
+        let view = RequestView {
+            headers,
+            service: field("title")?.to_string(),
+            line: format!("{} {}", field("method")?, field("url")?),
+            body,
+            form,
+        };
+        let plain = |text: &str| !text.chars().any(hides);
+        let whole = view.body.as_deref().is_none_or(|body| body.len() <= BODY_MAX && plain(body));
+        let all = fields.keys().all(|key| known.contains(&key.as_str()));
+        let clear =
+            view.headers.iter().chain([&view.service, &view.line]).all(|text| plain(text));
+        (all && whole && clear).then_some(view)
+    }
+}
+
 const ADDRESSES_SHOWN: usize = 20;
 
-const PROPOSAL_KEYS: [&str; 16] = [
+const PROPOSAL_KEYS: [&str; 17] = [
     "id",
     "hash",
     "status",
@@ -192,6 +253,7 @@ const PROPOSAL_KEYS: [&str; 16] = [
     "check_first",
     "mail",
     "ticket",
+    "request",
 ];
 
 /// A proposal, read for drawing.
@@ -224,6 +286,8 @@ pub(crate) struct ProposalView {
     pub ticket: Option<TicketView>,
     /// The issue it files, for a `board.file`.
     pub issue: Option<IssueView>,
+    /// What it sends to a connected service.
+    pub request: Option<RequestView>,
     /// Who a bot proposes to be, for a `~self`.
     pub itself: Option<Arc<SelfView>>,
     /// It sends a message or posts a text CodeScope cannot read, holds what CodeScope does not
@@ -277,8 +341,11 @@ impl ProposalView {
         let posts = data.get("ticket").is_some();
         // The host's own board.file runs no command; an action of the owner's that carries the
         // name on a host without a board does, and its card shows the command.
-        let files = text(data, "action") == "board.file" && argv.is_empty();
+        let files = text(data, "action") == "board.file"
+            && argv.is_empty()
+            && data.get("request").is_none();
         let issue = data.get("input").filter(|_| files).and_then(IssueView::read);
+        let request = data.get("request").and_then(RequestView::read);
         let becomes = text(data, "action") == bot_self::ACTION;
         let itself = SelfView::read(data).filter(|_| becomes).map(Arc::new);
         let check_cut = output.is_some_and(|output| {
@@ -305,7 +372,12 @@ impl ProposalView {
                 (sends && mail.is_none())
                     || (posts && ticket.is_none())
                     || (files && issue.is_none())
-                    || (argv.is_empty() && mail.is_none() && ticket.is_none() && issue.is_none())
+                    || (data.get("request").is_some() && (request.is_none() || !argv.is_empty()))
+                    || (argv.is_empty()
+                        && mail.is_none()
+                        && ticket.is_none()
+                        && issue.is_none()
+                        && request.is_none())
                     || data.as_object().is_some_and(|keys| {
                         keys.keys().any(|key| !PROPOSAL_KEYS.contains(&key.as_str()))
                     })
@@ -314,6 +386,7 @@ impl ProposalView {
             mail,
             ticket,
             issue,
+            request,
         })
     }
 
@@ -322,10 +395,11 @@ impl ProposalView {
         self.standing == Standing::Open && !self.hash.is_empty() && !self.unreadable
     }
 
-    /// Whether its ask shows the command: it neither sends a message nor posts a text.
+    /// Whether its ask shows the command: it neither sends a message or a request nor posts a
+    /// text.
     pub fn command_shown(&self) -> bool {
         let none = self.mail.is_none() && self.ticket.is_none() && self.issue.is_none();
-        none && self.itself.is_none() && !self.unreadable
+        none && self.request.is_none() && self.itself.is_none() && !self.unreadable
     }
 
     /// Whether the owner can still edit it.
@@ -468,6 +542,40 @@ mod tests {
             r"dropdb 'production database' '' 'it'\''s'"
         );
         assert_eq!(command_line(&["echo", "$HOME;rm"]), "echo '$HOME;rm'");
+    }
+
+    #[test]
+    fn a_request_to_a_service_is_shown_whole_and_one_that_hides_something_is_not_approved() {
+        let data = json!({
+            "option": "A", "action": "books.draft-booking", "effect": "change", "argv": [],
+            "input": { "supplier": "s-7", "amount": "121.50" },
+            "request": { "title": "Example Books", "method": "POST",
+                         "url": "https://api.books.example/v1/bookings",
+                         "headers": { "X-Tenant": "main" }, "body": { "amount": 121.5 } },
+            "commits": { "bots": "abc" }, "id": "p_3", "hash": "sha256:ab", "status": "open" });
+        let read = ProposalView::read(&data).unwrap();
+        let request = read.request.as_ref().unwrap();
+        assert_eq!(request.line, "POST https://api.books.example/v1/bookings");
+        assert_eq!(request.headers, ["X-Tenant: main"]);
+        assert_eq!(request.body.as_deref(), Some("{\n  \"amount\": 121.5\n}"));
+        assert!(read.approvable() && !read.command_shown() && !request.form, "{read:?}");
+        assert!(matches!(read.edit(), Some(Edit::Fields(fields)) if fields.len() == 2));
+        let refused = |change: &dyn Fn(&mut Value)| {
+            let mut data = data.clone();
+            change(&mut data);
+            let read = ProposalView::read(&data).unwrap();
+            assert!(read.unreadable && !read.approvable() && !read.command_shown(), "{data}");
+        };
+        refused(&|data| data["request"] = json!(null));
+        refused(&|data| data["request"]["url"] = json!(""));
+        refused(&|data| data["request"]["also"] = json!(1));
+        refused(&|data| data["request"]["form"] = json!("yes"));
+        refused(&|data| data["request"]["headers"] = json!({ "X-Tenant": 1 }));
+        refused(&|data| data["request"]["headers"] = json!(["X-Tenant"]));
+        refused(&|data| data["request"]["title"] = json!("a\u{200b}b"));
+        refused(&|data| data["request"]["body"]["note"] = json!("b\u{202e}c"));
+        refused(&|data| data["request"]["body"]["note"] = json!("x".repeat(BODY_MAX)));
+        refused(&|data| data["argv"] = json!(["ls"]));
     }
 
     #[test]

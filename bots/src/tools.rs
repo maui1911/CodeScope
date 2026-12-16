@@ -30,7 +30,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 14] = [
     "reply",
     "case_update",
     "ask",
@@ -43,6 +43,7 @@ pub const NAMES: [&str; 13] = [
     "history",
     "issues",
     "follow_issue",
+    crate::connection::call::TOOL,
     crate::character::TOOL,
 ];
 
@@ -297,6 +298,7 @@ pub fn catalog() -> Value {
         crate::history::tool(),
         crate::board::issues::tool(),
         crate::board::issues::follow_tool(),
+        crate::connection::call::tool(),
         crate::character::tool()
     ])
 }
@@ -377,6 +379,36 @@ pub fn history(
             cases::taint(conn, case.id, now)?;
         }
         Ok(ToolResult::done(read.text))
+    })
+}
+
+/// Gives the bot what the door read for `look_up`, and records the call. What a service answers
+/// taints the case before the bot reads it, and a read that worked is evidence as a command is.
+pub fn look_up(
+    conn: &Connection,
+    caller: Caller,
+    arguments: &Value,
+    call: Option<&str>,
+    read: std::result::Result<crate::connection::call::Looked, String>,
+    now: Millis,
+) -> Result<ToolResult> {
+    let name = crate::connection::call::TOOL;
+    once(conn, caller, name, arguments, call, now, || {
+        let looked = checked!(read.map_err(refusal));
+        checked!(held_case(conn, caller, true)?);
+        if looked.outside {
+            cases::taint(conn, caller.case, now)?;
+        }
+        if looked.failed {
+            return Ok(refusal(looked.text));
+        }
+        let mut text = looked.text;
+        if let (Some(call), Some(command)) = (call, &looked.command) {
+            let Caller { wake, case, .. } = caller;
+            crate::evidence::ran(conn, wake, case, call, &looked.read, command, now)?;
+            text.push_str(&format!("\n[a reply cites this read as: {command}]"));
+        }
+        Ok(ToolResult::done(text))
     })
 }
 
@@ -897,6 +929,8 @@ fn propose(
     if decision.policy == Policy::Never {
         return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
     }
+    let made = crate::connection::call::made_before(conn, action, &resolved, caller.case, now)?;
+    checked!(made.map_err(refusal));
     let mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
     let ticket =
         checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
@@ -955,6 +989,8 @@ fn act(
         }
         Policy::Never => return Ok(refusal(format!("{}, so it never runs", decision.why))),
     }
+    let made = crate::connection::call::made_before(conn, action, &resolved, caller.case, now)?;
+    checked!(made.map_err(refusal));
     let ticket =
         checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
     let mut body = serde_json::to_value(&resolved)?;

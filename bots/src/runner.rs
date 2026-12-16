@@ -787,6 +787,13 @@ fn prepare(
         .iter()
         .filter_map(|id| Some((id.clone(), repo.reads.get(id)?.display())))
         .collect();
+    let look_ups: Vec<(String, String)> = bot
+        .config
+        .reach
+        .reads
+        .iter()
+        .filter_map(|id| Some((id.clone(), crate::connection::display(repo.look_ups.get(id)?))))
+        .collect();
     let actions: Vec<(String, String)> = bot
         .config
         .actions
@@ -806,6 +813,7 @@ fn prepare(
                 memory: &memory,
                 watches: &bot.watches,
                 reads: &reads,
+                look_ups: &look_ups,
                 reach: &bot.config.reach,
                 skills: &skills,
                 actions: &actions,

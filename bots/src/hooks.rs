@@ -161,7 +161,7 @@ async fn receive(
                 Err(why) => Err(why),
             }
         }
-        Connector::Mail(_) | Connector::Board(_) => {
+        Connector::Mail(_) | Connector::Board(_) | Connector::Api(_) => {
             return Err(Failure::not_found("hook of that name"));
         }
         Connector::FreeScout(service) => {
@@ -295,6 +295,13 @@ pub async fn check(hooks: &Hooks) {
     for (name, connector) in repo.connectors.iter().filter(|(_, c)| c.has_hook()) {
         let problem = keys(&hooks.secrets, connector.auth()).err();
         health(&hooks.state, name, Part::Hook, problem).await;
+    }
+    for (name, connector) in &repo.connectors {
+        let Connector::Api(connection) = connector else { continue };
+        // A key that is there says nothing yet: its next request does.
+        if let Err(why) = crate::connection::call::key_of(&hooks.secrets, connection) {
+            health(&hooks.state, name, Part::Calls, Some(why)).await;
+        }
     }
 }
 

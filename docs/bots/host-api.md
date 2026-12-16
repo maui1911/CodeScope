@@ -135,7 +135,7 @@ POST /v1/pair
 | `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and `pin` for `irreversible`: 403 `pin` for a device paired without one, `pin_wrong` (saying how many tries are left) and `pin_locked`, and the ask stays open. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. A proposal still checked answers 409 `proposal_checking`, one whose check failed 409 `proposal_check_failed`. For an option on which a bot proposes itself, `rights` names the `key` of each right the owner ticked, and `[]` gives none; without it, or with one the proposal does not ask for, 400. The answer comes when the bots repo's remote has the commit, and the codes below say when it was not made |
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of the newest proposal on an open ask, such as another container name; or, for a `mail.send`, `{text}`: the draft it sends, which the host keeps as the case's next draft, to the address and thread the one before went to, and puts in the mailbox's Drafts in place of the one before, as `mail.draft` does (a copy that fails leaves the draft saved, and the host's log says why). Not both; `{text}` for any other action is 400, as is a `mail.send` without it, one whose draft the bot has replaced since the proposal (the edit would answer whoever the newer one does), and one whose send is on its way or has an unknown outcome not settled as unsent. A refused edit changes no draft. The input is checked and resolved as the bot's was, and the action's policy for it on this case must not be `never` (400 with why otherwise). The host makes it a new proposal on the same option, with its own hash and hour, checked first again for an `ansible` action; the old one becomes `revised`, so only the new hash approves. Answers 200 `{proposal}`, as the ask shows it. 409 `ask_closed`, `no_proposal`, `proposal_settled` (approved, expired, closed or revised) or `action_gone` |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
-| `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook`, `reconcile`, or `intake` for a mailbox), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
+| `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook`, `reconcile`, `intake` for a mailbox, or `calls` for a connected service), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
 | `GET /v1/schedules` | read | every watch with a schedule, by bot: `cron`, `tz`, `paused`, the `precheck`'s kind, when it comes due next (`next_due`), and the latest occurrence the host settled (`last_due`) with how (`last_outcome`: `woke`, `skipped` when its precheck found nothing wrong, or `missed` when the host was down past its grace) |
 | `GET /v1/usage` | read | the governor's view: `five_hour` and `seven_day` (`percent`, `resets_at`), when they were read (`read_at`), whether that reading is `fresh`, why the last read failed (`unread`), `limit_until` and `signed_out`; whether `host.json` lets background work run without a reading (`background_without_reading`) and until when a wake's warning holds it (`warned_until`); each bot's estimated share of both windows (`bots`); and the queued wakes it holds back (`held`: `wake`, `case`, `bot`, `priority`, `why`: `no_reading`, `ceiling`, `plan_limit`, `signed_out` or `warned`) |
 | `GET /v1/phones` | read | the phones that are signed in: `id`, `name`, `platform`, `paired_at`, `last_used_at` ([phone.md §3](phone.md#3-pairing-a-phone)) |
@@ -342,10 +342,15 @@ as it goes out ([connectors.md §7](connectors.md#7-mail)). A
 `ticket.note` or `ticket.reply` proposal has `ticket`: the `connector`,
 the `conversation` id, its `number` and `subject`, `to`, `cc` and `bcc`
 for a reply, `kind` (`note` or `reply`) and `text`
-([connectors.md §8.1](connectors.md#81-freescout)). CodeScope approves
-only a proposal it reads whole: one that holds a key it does not know,
-or runs no command and has neither `mail` nor `ticket`, it shows as
-unreadable. An `ansible`
+([connectors.md §8.1](connectors.md#81-freescout)). A change of a
+connected service has `request`: the `title` of the service, the
+`method`, the whole `url`, the connection's `headers` if it has any, the
+`body` if it sends one, and `form` when
+that goes as a form; never the key
+([connectors.md §14](connectors.md#14-a-service-with-an-http-api)).
+CodeScope approves only a proposal it reads whole: one that holds a key
+it does not know, or runs no command and has no `mail`, `ticket` or
+`request`, it shows as unreadable. An `ansible`
 action's proposal has `repo` (`name`, `url`, `branch`), `check_first`,
 the commit its check run pinned under `commits`, and `check`: the
 check's `output`, secrets out and cut at 16 000 characters, `clipped`,

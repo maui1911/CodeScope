@@ -316,6 +316,8 @@ pub struct Hands {
     pub freescout: crate::tickets::TicketHands,
     /// `board`, the board's own action.
     pub board: crate::board::BoardHands,
+    /// `api`, the changes of a connection.
+    pub api: crate::connection::call::ApiHands,
 }
 
 impl Runner for Hands {
@@ -325,6 +327,7 @@ impl Runner for Hands {
             "mail" => self.mail.run(started),
             "freescout" => self.freescout.run(started),
             "board" => self.board.run(started),
+            "api" => self.api.run(started),
             _ => self.ssh.run(started),
         }
     }
