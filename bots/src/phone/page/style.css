@@ -69,7 +69,8 @@ pre { margin: 0; font: 13.5px/1.55 var(--mono); white-space: pre-wrap; overflow-
 dl { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; font-size: 14px; }
 dt { color: var(--faint); }
 dd { margin: 0; overflow-wrap: anywhere; }
-.mail, .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* What someone accepts or approves shows its spaces as they are. */
+dd, .card p, .facts li, .mail, .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .acts { display: grid; gap: 8px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -104,7 +105,7 @@ details pre { color: var(--mute); }
 .say.me { justify-self: end; background: #0b3a5c; }
 .say.me .note { color: #a9cbe4; }
 .when { justify-self: center; text-align: center; color: var(--faint); font-size: 13px; }
-.seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--up); border-radius: 14px; padding: 4px; }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: var(--up); border-radius: 14px; padding: 4px; }
 .seg button { min-height: 44px; text-align: center; border-radius: 11px; color: var(--mute); font-weight: 550; }
 .seg [aria-pressed=true] { background: var(--up2); color: var(--ink); }
 
@@ -118,6 +119,29 @@ textarea, input { flex: 1; resize: none; background: var(--up2); border: 0; bord
 .full .btn { max-width: 300px; }
 .pair { display: grid; gap: 12px; width: 100%; max-width: 300px; }
 .pair input { text-align: center; font: 600 20px/1.4 var(--mono); letter-spacing: .04em; width: 100%; }
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--up); border-radius: 16px; padding: 8px 8px 8px 16px; }
+.bar .btn { width: auto; min-height: 44px; }
+.card { background: var(--up); border-radius: 18px; padding: 14px 16px; display: grid; gap: 10px; overflow-wrap: anywhere; }
+section > .card, section > .card + .two, section > details { margin-top: 10px; }
+section > .facts { margin-top: 6px; }
+.facts { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; overflow-wrap: anywhere; }
+.facts small, summary small, .row .bad { display: block; font-size: 13px; color: var(--faint); }
+.row .bad, .sub.bad { color: var(--warn); }
+.sub.wait { color: var(--wait); }
+details .btn { margin-top: 10px; }
+.gauge { margin: 4px 0 14px; }
+.gauge small { color: var(--mute); }
+.track { height: 6px; border-radius: 3px; background: var(--up2); margin-top: 8px; overflow: hidden; }
+.track i { display: block; height: 100%; border-radius: 3px; background: var(--blue); }
+.gauge.high .track i { background: var(--wait); }
+.dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--ok); }
+.dot.wait { background: var(--wait); }
+.kind { font: 600 13.5px/1.5 var(--mono); }
+.line dl { margin-top: 4px; font-size: 13px; }
+.link { text-decoration: underline; text-underline-offset: 3px; padding: 6px 12px 6px 0; margin: -6px 0; }
+.fields { display: grid; gap: 16px; }
+.fields label { display: grid; gap: 6px; font-size: 14px; color: var(--mute); }
+.fields :is(input, textarea) { width: 100%; color: var(--ink); border-radius: 16px; }
 .empty { color: var(--mute); padding: 40px 0; text-align: center; }
 /* At the top: below are the buttons of the next question. */
 /* Over everything, while the page asks whether it is still open. */

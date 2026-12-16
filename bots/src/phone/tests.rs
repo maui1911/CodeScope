@@ -44,10 +44,16 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        Host::with(|_| {})
+    }
+
+    /// A host whose bots repo `more` adds to.
+    fn with(more: impl FnOnce(&std::path::Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
         write_repo(&root);
+        more(&root);
         let db = Db::open(&dir.path().join("host.db")).unwrap();
         let clock = Arc::new(AtomicI64::new(10 * DAY));
         let reading = clock.clone();
@@ -684,11 +690,101 @@ async fn the_page_can_be_closed_before_its_half_hour_is_over() {
 
 /// A host with something to show, on `http://localhost:7443` for ten minutes, for a browser with
 /// a fingerprint reader or a virtual one:
+/// A bots repo with something in every part of the cockpit: an action Sentinel may propose, what
+/// it remembers, and a connector.
+fn a_full_repo(root: &std::path::Path) {
+    let write = |file: &str, text: String| std::fs::write(root.join(file), text).unwrap();
+    let catalog = json!([{ "id": "docker.restart",
+        "description": "Restart one container on a web server.",
+        "runner": { "kind": "ssh-exec", "host": "{host}",
+                    "argv": ["docker", "restart", "{container}"] },
+        "input": { "host": "host", "container": "container" },
+        "hosts": ["web-*"], "effect": "change", "policy": { "default": "ask" } }]);
+    write("actions.json", catalog.to_string());
+    let bot = std::fs::read_to_string(root.join("bots/sentinel/bot.json")).unwrap();
+    let may = bot.replace(r#""actions": []"#, r#""actions": ["docker.restart"]"#);
+    write("bots/sentinel/bot.json", may);
+    let facts = "# Memory\n\n- web-1 runs the shop · 2026-12-11 · from: c_1\n- Keep it short\n";
+    write("bots/sentinel/MEMORY.md", facts.into());
+    let kuma = json!({ "uptime": { "type": "kuma", "url": "http://kuma.example.com:3001",
+                                   "token": { "secret": "kuma-hook" },
+                                   "metrics_key": { "secret": "kuma-metrics" } } });
+    write("connectors.json", kuma.to_string());
+    crate::git::tests::commit_all(root);
+}
+
+/// Has Sentinel remember one thing, and hold two more for the owner.
+async fn remembers(host: &Host) {
+    let (root, now) = (host.state.repo().root.clone(), host.state.now());
+    let kept = host.state.db.write(move |tx| {
+        let (case, wake) = crate::tools::tests::case_and_wake(tx);
+        let git = crate::git::Git::new(&root);
+        for (fact, tainted) in [
+            ("api needs 1 GB", false),
+            ("The backup runs at 02:00", true),
+            ("Ann answers for the shop", true),
+        ] {
+            let by = crate::memory::Writer {
+                bot: "sentinel",
+                name: "Sentinel",
+                case,
+                wake,
+                tainted,
+                call: None,
+                owner: None,
+            };
+            crate::memory::remember(tx, &git, &by, None, fact, now)?;
+        }
+        Ok(())
+    });
+    kept.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_phone_settles_memory_and_edits_a_proposal_with_a_fingerprint_for_each() {
+    let host = Host::with(a_full_repo);
+    remembers(&host).await;
+    let (ask, before) = ask_with(&host, Some("change")).await;
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    let at = "/v1/bots/sentinel/memory";
+    let (_, memory) = host.get(at, &phone).await;
+    let facts: Vec<&str> = memory["files"][0]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fact| fact["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(facts, ["web-1 runs the shop", "Keep it short", "api needs 1 GB"]);
+    assert_eq!(memory["pending"].as_array().unwrap().len(), 2, "{memory}");
+
+    let one = json!({ "pending": [memory["pending"][0]["id"]] });
+    let (_, accepted) = host.sealed(&format!("{at}/accept"), &phone, &finger, one).await;
+    assert_eq!(accepted["results"][0]["outcome"], "committed", "{accepted}");
+    let commit = json!({ "commit": accepted["results"][0]["commit"] });
+    let (status, undone) = host.sealed(&format!("{at}/revert"), &phone, &finger, commit).await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    let (_, history) = host.get(&format!("{at}/history"), &phone).await;
+    assert!(history["commits"][0]["by"].as_str().unwrap().starts_with("phone:"), "{history}");
+
+    let edit = json!({ "input": { "host": "web-1", "container": "web" } });
+    let path = format!("/v1/asks/{ask}/revise");
+    let (status, made) = host.sealed(&path, &phone, &finger, edit).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let path = format!("/v1/asks/{ask}/answer");
+    let approve = |hash: &Value| json!({ "option": "A", "hash": hash });
+    let (status, _) = host.sealed(&path, &phone, &finger, approve(&json!(before))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the one before the edit");
+    let (status, body) =
+        host.sealed(&path, &phone, &finger, approve(&made["proposal"]["hash"])).await;
+    assert!(status.is_success(), "{body}");
+}
+
 /// `cargo test -p codescope-bots --lib a_host_for_a_browser -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "serves a page to look at"]
 async fn a_host_for_a_browser() {
-    let mut host = Host::new();
+    let mut host = Host::with(a_full_repo);
     let url = PhoneUrl::parse("http://localhost:7443").unwrap();
     host.phones = Phones::new(host.state.clone(), url.clone());
     let real = || crate::time::now();
@@ -705,9 +801,18 @@ async fn a_host_for_a_browser() {
         let read = json!({ "read": "docker-ps", "command": "ssh web-1 docker ps",
                            "output": "api   Restarting (137)   web-1", "clipped": false });
         cases::timeline(tx, case, "evidence", read, now)?;
+        let window = |percent, hours| json!({ "percent": percent,
+                                              "resets_at": now + hours * crate::time::HOUR });
+        let plan = json!({ "reading": { "five_hour": window(88.0, 2), "seven_day": window(31.0, 80),
+                                        "at": now } });
+        tx.execute(
+            "INSERT OR REPLACE INTO host_meta (key, value) VALUES ('governor', ?1)",
+            [plan.to_string()],
+        )?;
         Ok(())
     });
     seed.await.unwrap();
+    remembers(&host).await;
     ask_with(&host, Some("change")).await;
     ask_with(&host, Some("irreversible")).await;
     ask_with(&host, None).await;
@@ -1029,4 +1134,7 @@ fn a_checked_proposal_touches_the_ask_it_is_on_and_odd_names_touch_nothing() {
         json!({ "cases": ["c_4"], "asks": ["a_2"], "bots": ["host", "sentinel"] })
     );
     assert!(Touched::by(store.conn(), &entries[3..]).unwrap().is_empty());
+    let plan = LogEntry { seq: 2, at: 0, kind: "usage.updated".into(), data: json!({}) };
+    let touched = Touched::by(store.conn(), &[plan]).unwrap();
+    assert_eq!(serde_json::to_value(&touched).unwrap(), json!({ "host": true }));
 }

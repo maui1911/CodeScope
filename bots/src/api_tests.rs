@@ -581,6 +581,30 @@ async fn the_owner_resolves_reopens_and_pauses() {
 }
 
 #[tokio::test]
+async fn the_log_pages_newest_first_too() {
+    let api = Api::new();
+    let token = api.token("read").await;
+    let seqs = |page: &Value| {
+        let entries = page["entries"].as_array().unwrap().iter();
+        entries.map(|e| e["seq"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    let (_, all) = api.get("/v1/log", &token).await;
+    let mut expected = seqs(&all);
+    expected.reverse();
+    let mut read = Vec::new();
+    let mut page = api.get("/v1/log?order=newest&limit=1", &token).await.1;
+    while let Some(next) = page["next"].as_i64() {
+        read.extend(seqs(&page));
+        page = api.get(&format!("/v1/log?order=newest&limit=1&before={next}"), &token).await.1;
+    }
+    assert_eq!(read, expected);
+    for mixed in ["before=3", "order=newest&after=1", "order=oldest"] {
+        let (status, _) = api.get(&format!("/v1/log?{mixed}"), &token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{mixed}");
+    }
+}
+
+#[tokio::test]
 async fn the_log_pages_oldest_first() {
     let api = Api::new();
     let token = api.token("read").await;

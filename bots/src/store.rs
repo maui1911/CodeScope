@@ -537,16 +537,27 @@ pub fn last_seq(conn: &Connection) -> Result<i64> {
 pub fn log_after(conn: &Connection, seq: i64, limit: usize) -> Result<Vec<LogEntry>> {
     let mut stmt =
         conn.prepare("SELECT seq, at, type, data FROM log WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
-    let rows = stmt.query_map(params![seq, limit as i64], |row| {
-        let data: String = row.get(3)?;
-        Ok(LogEntry {
-            seq: row.get(0)?,
-            at: row.get(1)?,
-            kind: row.get(2)?,
-            data: serde_json::from_str(&data).unwrap_or(Value::Null),
-        })
-    })?;
+    let rows = stmt.query_map(params![seq, limit as i64], log_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The log's newest entries, those before `before` when it is given, newest first.
+pub fn log_newest(conn: &Connection, before: Option<i64>, limit: usize) -> Result<Vec<LogEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, at, type, data FROM log WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![before.unwrap_or(i64::MAX), limit as i64], log_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn log_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
+    let data: String = row.get(3)?;
+    Ok(LogEntry {
+        seq: row.get(0)?,
+        at: row.get(1)?,
+        kind: row.get(2)?,
+        data: serde_json::from_str(&data).unwrap_or(Value::Null),
+    })
 }
 
 /// The name a case has outside the database: `c_41`.

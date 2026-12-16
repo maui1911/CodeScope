@@ -1,6 +1,7 @@
 // The phone page (docs/bots/phone.md). What it shows is always what the host last said: the stream
 // names what changed, and the page reads that again. Every text goes into the page as text.
 
+import { change, commitRow, connector, editOf, edited, factSource, fileTitle, logJoined, plan, settled, waits } from './cockpit.js';
 import { ago, diffLines, inOrder, joined, lines, proposal } from './read.js';
 
 const app = document.getElementById('app');
@@ -72,8 +73,15 @@ const state = {
   /** How often the draft in each box was sent: a box is drawn anew, empty, when that changes. */
   sent: new Map(),
   shown: new Set(),
-  /** The hash of the proposal someone reads, by its ask. */
+  /** The proposal someone reads, by its ask: its id and its hash. */
   seen: new Map(),
+  /** The edit of a proposal, by its ask, from *Edit it* until it is saved or dropped. */
+  edits: new Map(),
+  /** The memory of the bot on show, and its history. */
+  memory: null,
+  usage: null,
+  connectors: [],
+  log: null,
   toast: '',
   problem: '',
   busy: false,
@@ -213,8 +221,8 @@ async function pair(typed) {
 let signedOut = false;
 /** Drops all that the host said and all that was typed: the next pairing starts empty. */
 function forget() {
-  Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null });
-  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen']) state[kept].clear();
+  Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null, memory: null, usage: null, connectors: [], log: null });
+  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'edits']) state[kept].clear();
   if (!pairing()) history.replaceState(null, '', '/');
 }
 
@@ -243,14 +251,17 @@ function explain(error) {
   return 'That didn’t work. Try again.';
 }
 
+const hold = (held) => {
+  for (const box of app.querySelectorAll('textarea, input')) box.readOnly = held;
+};
+
 /** Runs what a tap does, one at a time. */
 async function act(work) {
   if (state.busy) return;
   state.busy = true;
   app.setAttribute('aria-busy', 'true');
   // What is sent is what is in the box: typing on waits until it went.
-  const box = document.getElementById('write');
-  if (box) box.readOnly = true;
+  hold(true);
   try {
     await work();
   } catch (error) {
@@ -259,7 +270,7 @@ async function act(work) {
   } finally {
     state.busy = false;
     app.removeAttribute('aria-busy');
-    if (box) box.readOnly = false;
+    hold(false);
   }
   await refresh();
 }
@@ -312,6 +323,18 @@ async function readView() {
     const on = chosen ?? newest;
     if (on !== 'new') await readDetail(on);
     state.botCases = { bot: id, cases: page.cases.map((one) => one.id), on };
+    if (state.botTab.get(id) === 'Memory') {
+      const of = `/v1/bots/${encodeURIComponent(id)}/memory`;
+      const [view, history] = await Promise.all([ask('GET', of), ask('GET', `${of}/history`)]);
+      state.memory = { bot: id, ...view, commits: history.commits };
+    }
+  } else if (kind === 'host') {
+    const [usage, list] = await Promise.all([ask('GET', '/v1/usage'), ask('GET', '/v1/connectors')]);
+    state.usage = usage;
+    state.connectors = list.connectors;
+  } else if (kind === 'log') {
+    const page = await ask('GET', '/v1/log?order=newest&limit=60');
+    state.log = logJoined(state.log, page);
   }
 }
 
@@ -340,7 +363,7 @@ async function readAll(turn) {
   // Their case says how urgent they are, and that can change.
   if (asks.length) keep(await readPages('/v1/cases?status=needs_you&limit=200', 'cases'));
   state.asks = inOrder(asks, priorityOf);
-  for (const id of state.seen.keys()) if (!askById(id)) state.seen.delete(id);
+  for (const kept of [state.seen, state.edits]) for (const id of kept.keys()) if (!askById(id)) kept.delete(id);
   // Open from here: a view that cannot be read says why, and the rest works.
   state.at = 'open';
   await readView();
@@ -561,6 +584,10 @@ function proposalCard(view) {
     view.refusal && el('p', { class: 'refusal' }, view.refusal));
 }
 
+const markOf = ({ id, hash: hashed }) => ({ id, hash: hashed });
+/** Whether `view` is another proposal than the one marked. One being checked has no hash yet. */
+const isOther = (mark, view) => mark.id !== view.id || (mark.hash !== '' && mark.hash !== view.hash);
+
 function askScreen(id) {
   const one = askById(id);
   if (!one) {
@@ -568,9 +595,12 @@ function askScreen(id) {
   }
   const view = proposal(one.proposal);
   const key = `ask/${id}`;
-  if (view?.hash && !state.seen.has(id)) state.seen.set(id, view.hash);
+  if (view && !state.seen.has(id)) state.seen.set(id, markOf(view));
   // It became another one under the reader's eyes: nobody approves that with the same tap.
-  const changed = Boolean(view?.hash) && state.seen.get(id) !== view.hash;
+  const changed = Boolean(view) && isOther(state.seen.get(id), view);
+  if (view && !changed) state.seen.set(id, markOf(view));
+  const edit = state.edits.get(id);
+  if (edit) return editScreen(one, view, edit);
   const own = state.shown.has(`own/${id}`);
   const choose = (option) => {
     const approves = view?.option === option.key;
@@ -589,7 +619,11 @@ function askScreen(id) {
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view),
       changed && button('', 'I read the change', () => {
-        state.seen.set(id, view.hash);
+        state.seen.set(id, markOf(view));
+        draw();
+      }),
+      !changed && editOf(one.proposal ?? {}, view) && button('', 'Edit it', () => {
+        state.edits.set(id, editOf(one.proposal, view));
         draw();
       }),
       el('div', { class: 'two' },
@@ -608,6 +642,57 @@ function askScreen(id) {
           if (said) answer(one, { text: said }, false);
         })
         : el('div', { class: 'acts' }, one.options.map(choose))),
+  ];
+}
+
+/** The proposal's fields to type in. What is saved is a new proposal, which then asks for its own approval. */
+function editScreen(one, view, edit) {
+  const key = `edit/${one.id}`;
+  const gone = !view || !editOf(one.proposal, view);
+  const other = !gone && isOther(edit, view);
+  const drop = () => {
+    state.edits.delete(one.id);
+    draw();
+  };
+  const box = (field) => {
+    const node = el(field.long ? 'textarea' : 'input', {
+      rows: field.long && 14, autocomplete: 'off', autocapitalize: field.long ? 'sentences' : 'off', spellcheck: field.long ? 'true' : 'false',
+      oninput: () => {
+        field.text = node.value;
+      },
+    });
+    node.value = field.text;
+    node.readOnly = state.busy;
+    return el('label', {}, el('span', {}, field.name, field.kind !== 'text' && el('small', {}, ` ${field.kind}`)), node);
+  };
+  const save = () => {
+    const { body, error } = edited(edit);
+    if (error) {
+      toast(error);
+      draw();
+      return;
+    }
+    act(async () => {
+      const { proposal: made } = await call('POST', `/v1/asks/${one.id}/revise`, body);
+      state.edits.delete(one.id);
+      // On show at once, so the edit is not saved twice; who wrote it need not hear it changed.
+      state.asks = state.asks.map((asked) => (asked.id === one.id ? { ...asked, proposal: made } : asked));
+      state.seen.set(one.id, markOf(made));
+      toast('Saved. Approve it when it reads right.');
+      draw();
+    });
+  };
+  const blocked = gone ? 'This proposal can no longer be edited.' : other ? 'This proposal changed while you edited it.' : '';
+  const keep = button('main', 'Save', save, true);
+  keep.disabled = blocked !== '';
+  return [
+    header(botName(one.asker), 'needs'),
+    el('main', { 'data-key': `${key}/${edit.id}/${blocked}` },
+      el('h1', { class: 'asks' }, `Edit ${view?.action ?? 'it'}`),
+      blocked ? el('p', { class: 'refusal' }, blocked) : el('p', { class: 'sub' }, 'Your version takes the place of this one. Nothing runs until you approve it.'),
+      el('div', { class: 'fields' }, edit.fields.map(box))),
+    el('footer', { 'data-key': `${key}/${edit.id}/${blocked}/save` },
+      el('div', { class: 'two' }, button('', other ? 'Show the new one' : 'Drop the edit', drop), keep)),
   ];
 }
 
@@ -708,17 +793,28 @@ function botScreen(id) {
   const list = state.botCases?.bot === id && state.botCases;
   if (!bot || !list) return wait(botName(id), 'bots');
   const tab = state.botTab.get(id) ?? 'Chat';
-  const pick = el('div', { class: 'seg' }, ['Chat', 'Cases'].map((name) =>
-    el('button', { type: 'button', 'aria-pressed': String(name === tab), onclick: () => {
-      state.botTab.set(id, name);
-      state.bottom = name === 'Chat';
-      draw();
-    } }, name)));
+  const turn = (what, done) => act(async () => {
+    await call('POST', `/v1/bots/${encodeURIComponent(id)}/${what}`);
+    toast(done);
+  });
+  const pick = [
+    el('div', { class: 'seg' }, ['Chat', 'Cases', 'Memory'].map((name) =>
+      el('button', { type: 'button', 'aria-pressed': String(name === tab), onclick: () => {
+        state.botTab.set(id, name);
+        state.bottom = name === 'Chat';
+        draw();
+        refresh();
+      } }, name))),
+    bot.paused && el('div', { class: 'bar' }, el('span', {}, 'Paused. What comes in waits.'),
+      button('', 'Resume', () => turn('resume', `${bot.name} goes on.`))),
+  ];
   if (tab === 'Cases') {
     return [header(bot.name, 'bots'),
-      el('main', {}, pick, el('div', { class: 'rows' }, list.cases.map(caseRow)), !list.cases.length && el('p', { class: 'empty' }, 'No cases yet.')),
+      el('main', {}, pick, el('div', { class: 'rows' }, list.cases.map(caseRow)), !list.cases.length && el('p', { class: 'empty' }, 'No cases yet.'),
+        !bot.paused && button('text', `Pause ${bot.name}`, () => turn('pause', `${bot.name} is paused. What runs now still finishes.`))),
       tabs('bots')];
   }
+  if (tab === 'Memory') return [header(bot.name, 'bots'), el('main', {}, pick, memory(id)), tabs('bots')];
   const { on } = list;
   const detail = on !== 'new' && state.details.get(on);
   const fresh = () => {
@@ -740,10 +836,94 @@ function botScreen(id) {
   ];
 }
 
+/** What a bot remembers, what waits for the owner, and how it came to be. */
+function memory(id) {
+  const kept = state.memory?.bot === id && state.memory;
+  if (!kept) return el('p', { class: 'empty' }, 'Reading…');
+  const at = `/v1/bots/${encodeURIComponent(id)}/memory`;
+  const settle = (accept, ids) => act(async () => {
+    const { results } = await call('POST', `${at}/${accept ? 'accept' : 'reject'}`, { pending: ids });
+    toast(settled(accept, results));
+  });
+  const both = (ids, all = '') => el('div', { class: 'two' },
+    button('', `Reject${all}`, () => settle(false, ids), true), button('', `Accept${all}`, () => settle(true, ids), true));
+  // The host takes fifty at a time, so no more are on show.
+  const pending = kept.pending.slice(0, 50);
+  const more = kept.pending.length - pending.length;
+  const undo = (commit) => act(async () => {
+    const { commit: done } = await call('POST', `${at}/revert`, { commit });
+    toast(done ? 'Undone.' : 'That was undone already.');
+  });
+  return [
+    kept.pending.length > 0 && el('section', {}, el('h2', {}, 'Waiting for you'),
+      el('p', { class: 'sub' }, 'A case with text from outside taught these. None counts until you accept it.'),
+      pending.map((one) => {
+        const { what, from } = waits(one, now());
+        return el('div', { class: 'card' }, el('p', {}, what), el('p', { class: 'note' }, from), both([one.id]));
+      }),
+      pending.length > 1 && both(pending.map((one) => one.id), more ? ' these 50' : ' all'),
+      more > 0 && el('p', { class: 'sub' }, `${more} more ${more === 1 ? 'waits' : 'wait'} after these.`)),
+    kept.files.map((file) => el('section', {}, el('h2', {}, fileTitle(file)),
+      file.facts.length ? el('ul', { class: 'facts' }, file.facts.map((fact) => el('li', {}, fact.text, el('small', {}, factSource(fact))))) : el('p', { class: 'sub' }, 'Nothing yet.'))),
+    kept.commits.length > 0 && el('section', {}, el('h2', {}, 'How it came to be'),
+      kept.commits.map((commit) => {
+        const row = commitRow(commit, now(), state.me.device);
+        return folded(`m/${commit.commit}`, [row.title, el('small', {}, row.undone ? `${row.from} · undone` : row.from)],
+          [output(row.diff), row.undoable && button('', 'Undo this', () => undo(commit.commit), true)], 'plain');
+      })),
+  ];
+}
+
+function planCard() {
+  if (!state.usage) return null;
+  const { windows, lines: said } = plan(state.usage, now(), botName);
+  return el('section', {}, el('h2', {}, 'The plan'),
+    windows.map((one) => {
+      const bar = el('i', {});
+      bar.style.width = `${Math.min(one.percent, 100)}%`;
+      return el('div', { class: `gauge ${one.full ? 'high' : ''}` },
+        el('div', { class: 'head' }, el('b', {}, one.name), el('small', {}, [`${one.percent}%`, one.resets].filter(Boolean).join(' · '))),
+        el('div', { class: 'track' }, bar));
+    }),
+    said.map((line) => el('p', { class: `sub ${line.tone}` }, line.text)));
+}
+
+function logScreen() {
+  if (!state.log) return wait('Log', 'host');
+  let last = '';
+  return [
+    header('Log', 'host'),
+    el('main', {}, el('h1', {}, 'Log'),
+      el('section', { class: 'log', 'aria-label': 'Log' }, state.log.entries.map((entry) => {
+        const one = change(entry);
+        const first = day(one.at) !== last && el('div', { class: 'when' }, last = day(one.at));
+        return [first, el('div', { class: 'line' }, el('time', {}, clock(one.at)),
+          el('div', {}, el('b', { class: 'kind' }, one.type),
+            one.said.length > 0 && el('dl', {}, one.said.map(([key, value]) => [el('dt', {}, key),
+              el('dd', {}, key === 'case' && one.case ? el('button', { class: 'link', type: 'button', onclick: () => go(`case/${one.case}`) }, one.case) : value)]))))];
+      })),
+      state.log.next !== undefined && button('text', 'Show older', () => act(async () => {
+        const from = state.log.next;
+        const page = await ask('GET', `/v1/log?order=newest&limit=60&before=${from}`);
+        // What came in meanwhile may have started the list anew.
+        if (state.log.next === from) state.log = { entries: [...state.log.entries, ...page.entries], next: page.next };
+      }))),
+    tabs('host'),
+  ];
+}
+
 function hostScreen() {
   return [
     header(),
     el('main', {}, el('h1', {}, state.me.host),
+      planCard(),
+      state.connectors.length > 0 && el('section', {}, el('h2', {}, 'Connectors'),
+        el('div', { class: 'rows' }, state.connectors.map((one) => {
+          const { name, ok, about, problems } = connector(one, now());
+          return el('div', { class: 'row' }, el('span', { class: `dot ${ok ? 'ok' : 'wait'}` }),
+            el('span', { class: 'grow' }, el('b', {}, name), el('small', {}, about), problems.map((why) => el('small', { class: 'bad' }, why))));
+        }))),
+      button('', 'Show the log', () => go('log')),
       el('section', {}, el('h2', {}, 'This phone'),
         el('p', { class: 'sub' }, `Paired as ${state.me.name}. The page closes by itself 30 minutes after your fingerprint.`)),
       el('div', { class: 'acts' },
@@ -794,7 +974,7 @@ function screen() {
   if (kind === 'ask' && id) return askScreen(id);
   if (kind === 'case' && id) return caseScreen(id);
   if (kind === 'bot' && id) return botScreen(id);
-  return ({ cases, bots, host: hostScreen }[kind] ?? needs)();
+  return ({ cases, bots, host: hostScreen, log: logScreen }[kind] ?? needs)();
 }
 
 let drawn = '';
@@ -804,22 +984,28 @@ function draw() {
   // Between a finger's down and up nothing moves, or the tap would miss its button.
   owed = pressed;
   if (pressed) return;
-  const reads = askById(hash().replace(/^ask\//, ''))?.proposal?.hash ?? '';
-  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}`;
+  const read = askById(hash().replace(/^ask\//, ''))?.proposal;
+  // A check that came in is read from the top too.
+  const edits = state.edits.has(hash().slice(4));
+  const reads = read && !edits ? `${read.id}/${read.hash}/${read.status}` : '';
+  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}/${edits}`;
   const before = app.querySelector('main');
   const same = place === drawn;
   const top = same && before ? before.scrollTop : 0;
   const atEnd = same && before && before.scrollHeight - before.scrollTop - before.clientHeight < 60;
   const next = state.at === 'open' && !pairing() ? screen() : covers();
   // A box someone types in stays the very same one while nothing about it changed.
-  const footer = app.querySelector('footer');
-  const last = next.length - 1;
-  const keeps = same && footer && footer.dataset.key === next[last]?.dataset?.key;
+  const stays = new Map(same ? [...app.children].filter((node) => node.dataset.key).map((node) => [node.dataset.key, node]) : []);
+  const nodes = next.map((node) => stays.get(node.dataset.key) ?? node);
   // A code half typed stays too.
   if (same && state.at !== 'away' && document.activeElement?.id === 'code') return;
-  for (const node of [...app.children]) if (!(keeps && node === footer)) node.remove();
-  if (keeps) footer.before(...next.slice(0, last));
-  else app.append(...next);
+  for (const node of [...app.children]) if (!nodes.includes(node)) node.remove();
+  // Those that stay are not moved, which would take the keyboard away.
+  let after = app.firstChild;
+  for (const node of nodes) {
+    if (node === after) after = node.nextSibling;
+    else app.insertBefore(node, after);
+  }
   if (state.toast) app.append(el('div', { class: 'toast', role: 'status' }, state.toast));
   const main = app.querySelector('main');
   if (main) {
@@ -870,7 +1056,7 @@ if ('serviceWorker' in navigator) {
   // nothing typed would be lost.
   if (navigator.serviceWorker.controller) {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      const load = () => (state.busy || [...state.drafts.values()].some((draft) => draft.text ?? draft)
+      const load = () => (state.busy || state.edits.size || [...state.drafts.values()].some((draft) => draft.text ?? draft)
         ? setTimeout(load, 3000)
         : location.reload());
       load();

@@ -735,6 +735,9 @@ struct Touched {
     asks: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     bots: BTreeSet<String>,
+    /// Whether the plan's usage or a connector changed, which the page shows of the host.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    host: bool,
 }
 
 impl Touched {
@@ -745,7 +748,8 @@ impl Touched {
             let name = data[field].as_str()?;
             parse_ref(prefix, name).map(|_| name.to_string())
         };
-        for LogEntry { data, .. } in entries {
+        for LogEntry { kind, data, .. } in entries {
+            touched.host |= kind.starts_with("usage.") || kind.starts_with("connector.");
             touched.cases.extend(named(data, "case", "c"));
             touched.asks.extend(named(data, "ask", "a"));
             let bot = data["bot"].as_str().filter(|b| *b == config::HOST || config::is_bot_id(b));
@@ -760,7 +764,7 @@ impl Touched {
     }
 
     fn is_empty(&self) -> bool {
-        self.cases.is_empty() && self.asks.is_empty() && self.bots.is_empty()
+        self.cases.is_empty() && self.asks.is_empty() && self.bots.is_empty() && !self.host
     }
 }
 

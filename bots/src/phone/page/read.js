@@ -96,6 +96,7 @@ export function proposal(data) {
     checkCut: data.check?.clipped === true,
     validUntil: text(data.valid_until),
     refusal,
+    readable,
   };
 }
 
