@@ -66,6 +66,9 @@ const WATCH_KEYS: [&str; 11] = [
     "wake",
     "reopen_within",
 ];
+/// What it knows in a right.
+const RIGHT_KEYS: [&str; 8] =
+    ["key", "kind", "name", "says", "effect", "policy", "rules", "event"];
 /// Past this many pairs of lines two texts are not compared, and the new one is shown whole.
 const COMPARED_MAX: usize = 400_000;
 /// The lines around a change that its comparison shows.
@@ -229,6 +232,9 @@ fn optional(value: &Value) -> Option<Option<String>> {
 }
 
 fn right(data: &Value) -> Option<RightView> {
+    if data.as_object()?.keys().any(|key| !RIGHT_KEYS.contains(&key.as_str())) {
+        return None;
+    }
     let text = |key: &str| data[key].as_str().filter(|text| !text.is_empty());
     let name = text("name")?;
     let (title, says) = match text("kind")? {
@@ -237,18 +243,41 @@ fn right(data: &Value) -> Option<RightView> {
         "web" => (format!("web address: {name}"), text("says")?.to_string()),
         "event" => ("be woken".to_string(), text("says")?.to_string()),
         "action" => {
-            let first = match text("policy")? {
-                "ask" => "It asks you first, each time",
-                "auto" => "It runs without asking you",
-                "never" => "The host runs it never",
-                _ => return None,
-            };
             let says = text("says")?.trim_end_matches('.');
-            (format!("action: {name}"), format!("{says}. {first}."))
+            (format!("action: {name}"), format!("{says}. {}.", policy_text(data)?))
         }
         _ => return None,
     };
     Some(RightView { key: text("key")?.to_string(), title, says })
+}
+
+/// When an action asks the owner, with each rule that differs; `None` for a policy or a rule that
+/// CodeScope cannot read.
+fn policy_text(data: &Value) -> Option<String> {
+    let does = |policy: &Value| match policy.as_str()? {
+        "ask" => Some("it asks you first"),
+        "auto" => Some("it runs without asking you"),
+        "never" => Some("it never runs"),
+        _ => None,
+    };
+    let default = does(&data["policy"])?;
+    let rules = each(&data["rules"])?;
+    if rules.is_empty() {
+        let each_time = if data["policy"] == "ask" { ", each time" } else { "" };
+        return Some(format!("{}{each_time}", default.replacen("it", "It", 1)));
+    }
+    let mut said = Vec::new();
+    for rule in rules {
+        if rule.as_object()?.keys().any(|key| key != "when" && key != "policy") {
+            return None;
+        }
+        let when = rule["when"].as_object()?.iter().map(|(input, values)| {
+            Some(format!("{input} {}", lines(values)?.join(" or ")))
+        });
+        let when = when.collect::<Option<Vec<_>>>()?.join(" and ");
+        said.push(format!("with {when} {}", does(&rule["policy"])?));
+    }
+    Some(format!("{}; otherwise {default}", said.join("; ").replacen("with", "With", 1)))
 }
 
 /// When `watch` wakes its bot, in words; `None` for one that CodeScope cannot read.
@@ -680,11 +709,33 @@ mod tests {
         refused(&|data| data["rights"][0]["kind"] = json!("root"));
         refused(&|data| data["rights"][1]["policy"] = json!("sometimes"));
         refused(&|data| data["rights"][1]["key"] = json!("read:docker-ps"));
+        refused(&|data| data["rights"][1]["as"] = json!("root"));
+        refused(&|data| data["rights"][1]["rules"] = json!([{ "policy": "auto" }]));
+        refused(&|data| {
+            data["rights"][1]["rules"] = json!([{ "when": {}, "policy": "auto", "on": "web-1" }])
+        });
         refused(&|data| data["rights"] = json!([]));
         refused(&|data| data["watches"][0]["watch"]["schedule"] = json!(null));
         refused(&|data| data["watches"][0]["watch"]["as"] = json!("root"));
         refused(&|data| data["soul"] = json!(["x"]));
         refused(&|data| data["not_possible"] = json!([1]));
+    }
+
+    #[test]
+    fn an_action_says_when_it_does_not_ask() {
+        let says = |policy: &str, rules: Value| {
+            policy_text(&json!({ "policy": policy, "rules": rules })).unwrap()
+        };
+        assert_eq!(says("ask", json!([])), "It asks you first, each time");
+        assert_eq!(says("auto", json!([])), "It runs without asking you");
+        let rules = json!([{ "when": { "container": ["api"] }, "policy": "auto" },
+                           { "when": { "container": ["kuma", "db"], "host": ["web-1"] },
+                             "policy": "never" }]);
+        assert_eq!(
+            says("ask", rules),
+            "With container api it runs without asking you; with container kuma or db and host \
+             web-1 it never runs; otherwise it asks you first"
+        );
     }
 
     #[test]

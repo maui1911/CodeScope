@@ -15,12 +15,12 @@ Without either, *New bot* and *Remove…* don't show.
    or click one of the sentences to begin with. It only opens the conversation, and you can leave
    it empty.
 3. Click *Make it*, or press `Enter`. The host commits the bot to the bots repo first, so this can
-   take some seconds. When it fails, the dialog says why and keeps what you typed; trying again
-   makes no second bot.
+   take some seconds. When it fails, the dialog says why and keeps what you typed, also when you
+   closed it and open it again. Trying again without a change makes no second bot.
 
 The bot's page opens on its chat, where the bot speaks first. Answer its questions as in any
-[chat](chat-with-a-bot.md#chat). Until it has proposed itself and you said yes, the sidebar and its
-page say *not finished*. It can reach nothing, and only you can wake it, so you can leave the
+[chat](chat-with-a-bot.md#chat). Until it has proposed itself and you said yes, the sidebar says
+*not finished*, and so does its page while it isn't working or waiting for your answer. It can reach nothing, and only you can wake it, so you can leave the
 conversation and go on with it another day.
 
 ## Read what it proposes
@@ -39,7 +39,7 @@ Once it knows enough, the bot puts itself to you on an ask, in its chat and in t
 | *NOT POSSIBLE YET* | What you asked for that this host can't give it. |
 
 Nothing is ticked beforehand. Tick what you want it to have; what you leave empty it doesn't get,
-and it can ask for it again later. An action says whether it runs without asking you. A time marked
+and it can ask for it again later. An action says when it asks you first and when it runs without asking. A time marked
 *only with its tick below* comes only with that right. The last line counts what it gets.
 
 *Start* makes the bot exactly what you read, with the rights you ticked. *Not yet* changes nothing

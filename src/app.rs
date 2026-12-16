@@ -1244,6 +1244,8 @@ pub struct AppShell {
     pub(crate) proposal_dialog: Option<crate::dialogs::proposal::ProposalDialogState>,
     /// The name of a bot to make, and what it is for.
     pub(crate) new_bot_dialog: Option<crate::dialogs::new_bot::NewBotDialogState>,
+    /// The bot that the last try didn't make, or gave no answer about.
+    pub(crate) new_bot_again: Option<crate::dialogs::new_bot::NewBotTry>,
     pub(crate) project_settings_dialog:
         Option<crate::dialogs::project_settings::ProjectSettingsDialogState>,
     pub(crate) decide_dialog: Option<crate::dialogs::decide::DecideDialogState>,
@@ -1968,6 +1970,7 @@ impl AppShell {
             phones_dialogs: 0,
             proposal_dialog: None,
             new_bot_dialog: None,
+            new_bot_again: None,
             project_settings_dialog: None,
             decide_dialog: None,
             pick_project_dialog: None,

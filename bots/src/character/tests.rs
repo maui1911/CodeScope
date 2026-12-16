@@ -23,7 +23,8 @@ const ACTIONS: &str = r#"[
                 "argv": ["docker", "restart", "{container}"] },
     "input": { "host": "host", "container": "container" }, "hosts": ["web-1"],
     "effect": "change",
-    "policy": { "default": "ask" } }
+    "policy": { "default": "ask",
+                "rules": [{ "when": { "container": "api" }, "policy": "auto" }] } }
 ]"#;
 
 /// A host with connectors and an action, and Herald, which is new, in its first chat.
@@ -154,6 +155,8 @@ async fn a_bot_becomes_what_its_owner_approved_with_the_rights_they_ticked_and_n
     assert_eq!(proposal["rights"][1]["says"], "its read commands on web-1, over SSH");
     assert_eq!(proposal["rights"][2]["says"], "its read commands on *.example.com, over HTTP");
     assert_eq!(proposal["rights"][3]["policy"], "ask");
+    let rules = json!([{ "when": { "container": ["api"] }, "policy": "auto" }]);
+    assert_eq!(proposal["rights"][3]["rules"], rules, "when it does not ask");
     assert_eq!(proposal["rights"][5]["says"], "every event of jobs (webhook)");
     assert!((20..=23).contains(&proposal["watches"][0]["a_month"].as_u64().unwrap()));
     let before = host.pushed();
@@ -478,7 +481,9 @@ async fn each_way_an_event_can_wake_it_more_is_a_right_of_its_own() {
 async fn a_changed_time_does_not_leave_the_old_one_in_the_soul() {
     let host = Host::new().await;
     let watches = r#"[{ "id": "morning", "schedule": { "cron": "0 7,19 * * *", "tz": "UTC" },
-                        "prompt": "Look." }]"#;
+                        "prompt": "Look." },
+                      { "id": "off", "schedule": { "cron": "0 7,19 * * *", "tz": "UTC" },
+                        "paused": true, "prompt": "Never." }]"#;
     let opened = json!({ "bot": "sentinel", "text": "Look later." });
     let (_, opened) = host.post("/v1/cases", opened).await;
     let case = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();

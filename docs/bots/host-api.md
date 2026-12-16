@@ -384,8 +384,10 @@ is on option `A` of its ask, with the `action` `~self`:
 ```
 
 `rights` are those it does not have yet: `kind` is `read`, `server`,
-`web`, `action` (with its `effect` and `policy`) or `event`, and `says`
-is what it lets the bot do. A `watch` with a `right` comes only with
+`web`, `action` (with its `effect`, its `policy`, and the `rules` that
+differ from it, each `{when: {<input>: [values]}, policy}`, of which the
+first that fits counts) or `event`, and `says` is what it lets the bot
+do. A `watch` with a `right` comes only with
 that right. `purpose`, `soul` and `skills` hold what changes, and `was`
 what those were; `watches` is every watch the bot will have, with the
 one it replaces as `was`, and `a_month` how often its schedule comes due

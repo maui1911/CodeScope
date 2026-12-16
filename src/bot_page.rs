@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codescope_bots_proto::api::{CaseDetail, CaseView, MESSAGE_MAX, TimelineEntry};
+use codescope_bots_proto::api::{BotView, CaseDetail, CaseView, MESSAGE_MAX, TimelineEntry};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus};
 use codescope_core::bot_hosts::{self, CaseMove, HostError};
 use gpui::{AppContext as _, Context, FocusHandle, ScrollHandle, Window};
@@ -723,6 +723,19 @@ fn event_line(data: &Value, device: &str) -> Line {
     }
 }
 
+/// What became of a removal that failed with `why`: the host finishes one whose answer got lost,
+/// so `bots`, read after it, may no longer have the bot.
+fn removed_after_all(
+    why: HostError,
+    bot: &str,
+    bots: Option<&[BotView]>,
+) -> Result<(), HostError> {
+    match bots {
+        Some(bots) if bots.iter().all(|known| known.id != bot) => Ok(()),
+        _ => Err(why),
+    }
+}
+
 /// A fresh id for a message, so the host takes it once however often it is sent.
 fn client_id() -> String {
     format!("m_{}", uuid::Uuid::new_v4().simple())
@@ -1085,7 +1098,13 @@ impl AppShell {
             }
             let _ = this.update(cx, |this, cx| this.set_removing(generation, true, cx));
             let removed = cx
-                .background_spawn(async move { bot_hosts::remove_bot(&host, VERSION, &bot) })
+                .background_spawn(async move {
+                    let removed = bot_hosts::remove_bot(&host, VERSION, &bot);
+                    removed.or_else(|why| {
+                        let bots = bot_hosts::lists(&host, VERSION).ok().map(|lists| lists.bots);
+                        removed_after_all(why, &bot, bots.as_deref())
+                    })
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.set_removing(generation, false, cx);
@@ -1097,7 +1116,10 @@ impl AppShell {
                         this.push_toast(ToastKind::Ok, format!("{name} is removed"), None, cx);
                     }
                     Err(why) => {
-                        let title = format!("{name} wasn't removed");
+                        let title = match &why {
+                            HostError::Unreachable(_) => format!("No word that {name} was removed"),
+                            _ => format!("{name} wasn't removed"),
+                        };
                         let why = clip(&why.to_string(), NOTE_MAX);
                         this.push_toast(ToastKind::Err, title, Some(why.into()), cx);
                     }
@@ -1585,6 +1607,19 @@ mod tests {
         assert_eq!(title, "r_5 checks ansible.site from infra");
         assert_eq!((*chip, *tone), ("UNKNOWN", Tone::Bad));
         assert!(why.as_deref().unwrap().contains("unknown"), "{why:?}");
+    }
+
+    #[test]
+    fn a_removal_without_an_answer_counts_once_the_bot_is_gone() {
+        let bots: Vec<BotView> = serde_json::from_value(json!([
+            { "id": "penny-2", "name": "Penny", "purpose": "", "paused": false,
+              "open_cases": 0, "needs_you": 0 }
+        ]))
+        .unwrap();
+        let lost = || HostError::Unreachable("timed out".into());
+        assert_eq!(removed_after_all(lost(), "herald", Some(&bots)), Ok(()));
+        assert_eq!(removed_after_all(lost(), "penny-2", Some(&bots)), Err(lost()));
+        assert_eq!(removed_after_all(lost(), "herald", None), Err(lost()), "nobody knows");
     }
 
     #[test]

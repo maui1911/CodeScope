@@ -576,6 +576,9 @@ fn right(repo: &Repo, kind: &Kind, name: &str) -> std::result::Result<Value, Str
             right["says"] = json!(action.summary());
             right["effect"] = json!(action.effect);
             right["policy"] = json!(action.default);
+            let rules = action.rules.iter();
+            right["rules"] =
+                rules.map(|rule| json!({ "when": rule.when, "policy": rule.policy })).collect();
         }
         _ if !is_host_pattern(name) => {
             return Err(format!(
@@ -890,8 +893,12 @@ fn old_time(text: &str, now_is: &Now, watches: &Value) -> Option<String> {
     })
 }
 
-/// The times of day, as `07:00`, of a schedule that names its minute and its hours.
+/// The times of day, as `07:00`, of a schedule that names its minute and its hours; none while it
+/// is paused.
 fn times(watch: &Value) -> Vec<String> {
+    if schedule(watch).is_none() {
+        return Vec::new();
+    }
     let cron = watch["schedule"]["cron"].as_str().unwrap_or_default();
     let mut fields = cron.split_whitespace();
     let (minute, hours) = (fields.next().unwrap_or_default(), fields.next().unwrap_or_default());

@@ -52,6 +52,16 @@ pub struct NewBotDialogState {
     client_id: String,
 }
 
+/// What a try to make a bot sent. The same again finishes that one, where the host got halfway or
+/// its answer got lost, and makes no second bot.
+#[derive(Debug, Clone)]
+pub struct NewBotTry {
+    device: String,
+    name: String,
+    note: String,
+    client_id: String,
+}
+
 fn client_id() -> String {
     format!("b_{}", uuid::Uuid::new_v4().simple())
 }
@@ -75,16 +85,21 @@ impl AppShell {
         focus_handle.focus(window);
         // gpui hands the focus to the root's `track_focus` on the click that opened this.
         window.prevent_default();
+        let again = self.new_bot_again.clone().filter(|again| again.device == device);
+        let (name, note, client_id) = match again {
+            Some(again) => (again.name, again.note, again.client_id),
+            None => (String::new(), String::new(), client_id()),
+        };
         self.new_bot_dialog = Some(NewBotDialogState {
             focus_handle,
             device,
             host_name,
-            name: TextField::new(),
-            note: TextArea::with_rows(NOTE_ROWS, ""),
+            name: TextField::with_text(name),
+            note: TextArea::with_rows(NOTE_ROWS, note),
             focused: NewBotField::Name,
             error: None,
             making: None,
-            client_id: client_id(),
+            client_id,
         });
         cx.notify();
     }
@@ -126,6 +141,12 @@ impl AppShell {
         let note = Some(state.note.text().trim().to_string()).filter(|note| !note.is_empty());
         let making = NEXT_MAKING.fetch_add(1, Ordering::Relaxed);
         let request = state.client_id.clone();
+        let tried = NewBotTry {
+            device: device.clone(),
+            name: state.name.text().to_string(),
+            note: state.note.text().to_string(),
+            client_id: request.clone(),
+        };
         state.making = Some(making);
         state.error = None;
         cx.notify();
@@ -139,7 +160,7 @@ impl AppShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.read_lists(follow, cx);
-                this.finish_new_bot(making, device, name, made, cx);
+                this.finish_new_bot(making, tried, made, cx);
             });
         })
         .detach();
@@ -148,11 +169,18 @@ impl AppShell {
     fn finish_new_bot(
         &mut self,
         making: u64,
-        device: String,
-        name: String,
+        tried: NewBotTry,
         made: Result<BotMade, HostError>,
         cx: &mut Context<Self>,
     ) {
+        let (device, name) = (tried.device.clone(), tried.name.trim().to_string());
+        match &made {
+            Err(_) => self.new_bot_again = Some(tried),
+            // Another one may have failed since.
+            Ok(_) => {
+                self.new_bot_again.take_if(|again| again.client_id == tried.client_id);
+            }
+        }
         let open = self.new_bot_dialog.as_mut().filter(|state| state.making == Some(making));
         match (made, open) {
             (Ok(made), Some(_)) => {
@@ -169,8 +197,9 @@ impl AppShell {
                 state.error = Some(why.to_string());
             }
             (Err(why), None) => {
-                let title = format!("{name} wasn't made");
-                self.push_toast(ToastKind::Err, title, Some(why.to_string().into()), cx);
+                let title = format!("No word that {name} was made");
+                let detail = format!("{why} Open New bot to try again: that makes no second one.");
+                self.push_toast(ToastKind::Err, title, Some(detail.into()), cx);
             }
         }
         cx.notify();
