@@ -4,7 +4,6 @@
 //! its rounds. See `docs/bots/new-bot.md` §7.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::oneshot;
@@ -15,10 +14,7 @@ use crate::remote::Access;
 use crate::sync::{Upstream, redact};
 use crate::time::Millis;
 
-/// How long a change may take; a fetch or push alone gives up after a minute.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(240);
-
-/// Why a change was not made. Nothing of it is in the bots repo then.
+/// Why a change was not made, or is not served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     /// The API's error code.
@@ -31,6 +27,15 @@ impl Refused {
     /// `code` with its sentence.
     pub fn new(code: &'static str, why: impl Into<String>) -> Self {
         Refused { code, why: why.into() }
+    }
+
+    /// For a change that the remote took and the host does not serve.
+    pub fn not_served() -> Self {
+        Refused::new(
+            "not_served",
+            "The bots repo has the change, and the host does not serve it: a later commit undid \
+             it, or the host could not read the repo again. Its log says which.",
+        )
     }
 }
 

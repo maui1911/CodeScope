@@ -2,10 +2,12 @@
 //! and no `SOUL.md`; as long as it has none, a chat with its owner is its interview. See
 //! `docs/bots/new-bot.md`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Result;
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::claude::BACKEND;
@@ -122,9 +124,10 @@ pub fn remove(id: &str, name: &str, device: &str) -> Change {
     }
 }
 
-/// Holds `id`'s wakes back before it goes; returns whether they were held back already. Refused
-/// while one runs, since what that wake still does would be in the name of a bot that is gone.
-pub fn hold(conn: &Connection, id: &str, now: Millis) -> Result<Result<bool, Refused>> {
+/// Writes down that `by` removes the bot `id`, and holds its wakes back until that is settled.
+/// Refused while one runs, since what that wake still does would be in the name of a bot that is
+/// gone. It has nothing to do with the pause the owner sets.
+pub fn hold(conn: &Connection, id: &str, by: &str) -> Result<Result<(), Refused>> {
     let running = "SELECT 1 FROM wakes WHERE bot = ?1 AND status = 'running' LIMIT 1";
     if store::optional_i64(conn, running, [id])?.is_some() {
         return Ok(Err(Refused::new(
@@ -132,9 +135,69 @@ pub fn hold(conn: &Connection, id: &str, now: Millis) -> Result<Result<bool, Ref
             "The bot is working now. Try again when it is done.",
         )));
     }
-    let paused = wakes::is_paused(conn, id)?;
-    wakes::set_paused(conn, id, true, now)?;
-    Ok(Ok(paused))
+    mark(conn, id, &Leaving { by: by.to_string(), held: true })?;
+    Ok(Ok(()))
+}
+
+/// Lets the bot's wakes start again after a removal that failed. The mark stays until the sync
+/// knows that the remote did not take it after all.
+pub fn let_go(conn: &Connection, id: &str) -> Result<()> {
+    match leaving(conn)?.remove(id) {
+        Some(left) => mark(conn, id, &Leaving { held: false, ..left }),
+        None => Ok(()),
+    }
+}
+
+/// Whether the bot `id` is being removed, so that no wake of it may start.
+pub fn is_held(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(leaving(conn)?.get(id).is_some_and(|left| left.held))
+}
+
+/// Finishes the removals that a stop or a failed push left open: closes the cases of a bot that
+/// `repo` no longer has. `newest` says that `repo` is what the remote has now; a bot it still has
+/// then stays.
+pub fn settle(conn: &Connection, repo: &Repo, newest: bool, now: Millis) -> Result<()> {
+    for (id, left) in leaving(conn)? {
+        if !repo.bots.contains_key(&id) {
+            gone(conn, &id, &left.by, now)?;
+        } else if newest {
+            unmark(conn, &id)?;
+        }
+    }
+    Ok(())
+}
+
+/// A removal that is not settled, under `leaving/<bot>` in `host_meta`.
+#[derive(Serialize, Deserialize)]
+struct Leaving {
+    by: String,
+    held: bool,
+}
+
+const LEAVING: &str = "leaving/";
+
+fn leaving(conn: &Connection) -> Result<BTreeMap<String, Leaving>> {
+    let mut stmt = conn.prepare("SELECT key, value FROM host_meta WHERE key GLOB 'leaving/*'")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    rows.map(|row| {
+        let (key, value) = row?;
+        Ok((key.trim_start_matches(LEAVING).to_string(), serde_json::from_str(&value)?))
+    })
+    .collect()
+}
+
+fn mark(conn: &Connection, id: &str, left: &Leaving) -> Result<()> {
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [format!("{LEAVING}{id}"), serde_json::to_string(left)?],
+    )?;
+    Ok(())
+}
+
+fn unmark(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("DELETE FROM host_meta WHERE key = ?1", [format!("{LEAVING}{id}")])?;
+    Ok(())
 }
 
 /// Closes what the removed bot `id` left open. Its cases stay, to be read.
@@ -148,8 +211,9 @@ pub fn gone(conn: &Connection, id: &str, by: &str, now: Millis) -> Result<()> {
     for case in open {
         cases::resolve(conn, case, by, now)?;
     }
+    wakes::set_paused(conn, id, false, now)?;
     store::log(conn, now, "bot.removed", json!({ "bot": id, "by": by }))?;
-    Ok(())
+    unmark(conn, id)
 }
 
 /// What a bot without a soul is told in a chat with its owner: how to find out what it is for,

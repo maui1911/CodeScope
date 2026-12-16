@@ -205,7 +205,11 @@ async fn a_new_bot_is_a_commit_at_the_remote_and_speaks_first_in_its_chat() {
 #[tokio::test]
 async fn what_the_owner_wants_is_their_first_message() {
     let host = Host::new().await;
-    let (_, made) = host.make(json!({ "name": "Herald", "note": "The news, daily." })).await;
+    // The same client_id as a message's is another thing.
+    let chat = json!({ "bot": "sentinel", "text": "Hi.", "client_id": "1" });
+    host.post("/v1/cases", chat).await;
+    let asked = json!({ "name": "Herald", "note": "The news, daily.", "client_id": "1" });
+    let (_, made) = host.make(asked).await;
     let case = parse_ref("c", made["case"].as_str().unwrap()).unwrap();
     let events = host
         .state
@@ -221,7 +225,8 @@ async fn what_the_owner_wants_is_their_first_message() {
         .unwrap();
     let said = |origin: &str, body: &str| (origin.to_string(), body.to_string());
     assert_eq!(events, [said("machine", ""), said("owner", "The news, daily.")]);
-    assert_eq!(host.count("SELECT COUNT(*) FROM wakes").await, 1, "one wake for both");
+    let wakes = "SELECT COUNT(*) FROM wakes WHERE bot = 'herald'";
+    assert_eq!(host.count(wakes).await, 1, "one wake for both");
 }
 
 #[tokio::test]
@@ -317,6 +322,8 @@ async fn a_clone_without_a_remote_takes_the_change_itself() {
     assert_eq!(status, StatusCode::CREATED, "{made}");
     let head = host.clone.head().unwrap();
     assert!(host.clone.read(&head, "bots/herald/bot.json").unwrap().is_some());
+    let said = "SELECT COUNT(*) FROM events WHERE external_id LIKE 'repo/policy/%'";
+    assert_eq!(host.count(said).await, 1);
 }
 
 #[tokio::test]
@@ -359,6 +366,136 @@ async fn a_removed_bot_leaves_its_cases_to_read_and_its_id_to_no_one() {
     let (_, again) = host.make(json!({ "name": "Herald" })).await;
     assert_eq!(again["bot"], "herald-2", "the first one's cases are not its past");
     assert_eq!(host.state.repo().bots["herald-2"].config.name, "Herald");
+}
+
+#[tokio::test]
+async fn requests_at_the_same_time_make_one_bot_each_and_share_no_past() {
+    let host = Host::new().await;
+    let asked = |name: &str| host.make(json!({ "name": name, "client_id": "x" }));
+    let (one, two) = tokio::join!(asked("Herald"), asked("Scout"));
+    assert_eq!(one, two, "one request, however it was repeated");
+    assert_eq!(host.state.repo().bots.len(), 2);
+
+    let id = one.1["bot"].as_str().unwrap().to_string();
+    let name = host.state.repo().bots[&id].config.name.clone();
+    let (gone, again) = tokio::join!(host.remove(&id), host.make(json!({ "name": name })));
+    let again = again.1;
+    match gone.0 {
+        StatusCode::NO_CONTENT if again["bot"].is_string() => {
+            assert_eq!(again["bot"], format!("{id}-2"));
+        }
+        _ => assert_eq!(code(&again), "bot_exists", "{again}"),
+    }
+}
+
+#[tokio::test]
+async fn no_wake_starts_on_a_bot_that_goes_and_its_pause_is_the_owners() {
+    let host = Host::new().await;
+    host.make(json!({ "name": "Herald" })).await;
+    let repo = host.state.repo();
+    host.state
+        .db
+        .write(move |tx| {
+            let start = |tx: &Connection| {
+                wakes::start_next(tx, &repo, &|_| true, NOW).unwrap().map(|wake| wake.bot)
+            };
+            hold(tx, "herald", "me")?.unwrap();
+            assert_eq!(start(tx), None);
+            let attach = wakes::start_attach(tx, &repo, "herald", None, NOW).unwrap_err();
+            assert_eq!(attach.to_string(), "herald is being removed");
+            wakes::set_paused(tx, "herald", true, NOW)?;
+            let_go(tx, "herald")?;
+            assert!(wakes::is_paused(tx, "herald")?, "the owner paused it meanwhile");
+            wakes::set_paused(tx, "herald", false, NOW)?;
+            assert_eq!(start(tx).as_deref(), Some("herald"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_removal_that_was_cut_short_is_finished_once_the_bot_is_gone() {
+    let host = Host::new().await;
+    host.make(json!({ "name": "Herald" })).await;
+    host.make(json!({ "name": "Scout" })).await;
+    // As after a push whose answer never came.
+    host.state
+        .db
+        .write(|tx| {
+            for id in ["herald", "scout"] {
+                hold(tx, id, "me")?.unwrap();
+            }
+            let_go(tx, "herald")
+        })
+        .await
+        .unwrap();
+    let parent = host.owner.fetch("origin", "main", &[]).unwrap();
+    let commit = owner_commit(&host.owner, &parent, &[("bots/herald/bot.json", None)]);
+    host.owner.push("origin", "main", &commit, &[]).unwrap();
+    let left = "SELECT COUNT(*) FROM host_meta WHERE key GLOB 'leaving/*'";
+    for _ in 0..200 {
+        host.state.sync_now();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if host.count(left).await == 0 {
+            break;
+        }
+    }
+    assert_eq!(host.count(left).await, 0);
+    let open = "SELECT COUNT(*) FROM cases WHERE status != 'resolved' AND bot = ";
+    let of = |bot: &str| -> &'static str { format!("{open}'{bot}'").leak() };
+    assert_eq!(host.count(of("herald")).await, 0);
+    assert_eq!(host.count(of("scout")).await, 1, "this one was never removed");
+}
+
+#[tokio::test]
+async fn memory_kept_while_a_bot_is_removed_does_not_bring_its_folder_back() {
+    let host = Host::new().await;
+    host.make(json!({ "name": "Herald" })).await;
+    let removal = remove("herald", "Herald", "me");
+    let (clone, build, ran) = (host.clone.clone(), removal.build.clone(), AtomicBool::new(false));
+    let change = Change {
+        build: Arc::new(move |git: &Git, head: &str| {
+            let files = build(git, head);
+            if !ran.swap(true, Ordering::SeqCst) {
+                let memory = GitChange {
+                    parent: head,
+                    path: "bots/herald/memory/news.md",
+                    content: "- a fact\n",
+                    author: Author { name: "Herald", email: "herald@codescope-bots.invalid" },
+                    message: "memory(herald): remember in memory/news.md\n",
+                    at: NOW,
+                };
+                clone.commit(&memory).unwrap();
+            }
+            files
+        }),
+        ..removal
+    };
+    host.state.change_repo(change).await.unwrap().unwrap();
+    assert!(host.remote.files(&host.pushed(), "bots/herald").unwrap().is_empty());
+    assert_eq!(host.clone.head().unwrap(), host.pushed());
+}
+
+#[tokio::test]
+async fn a_bot_the_owner_undid_at_once_gets_no_chat() {
+    let host = Host::new().await;
+    // The remote answers the host's push with a commit that takes it back.
+    let hook = host.dir.path().join("remote/hooks/post-update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = "#!/bin/sh\n\
+        export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x\n\
+        undone=$(git commit-tree 'main~1^{tree}' -p main -m undo)\n\
+        git update-ref refs/heads/main $undone\n";
+    std::fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (status, body) = host.make(json!({ "name": "Herald" })).await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_served"), "{body}");
+    assert_eq!(host.count("SELECT COUNT(*) FROM cases WHERE bot = 'herald'").await, 0);
 }
 
 #[test]

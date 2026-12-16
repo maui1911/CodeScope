@@ -258,6 +258,9 @@ fn may_start(
     if is_paused(conn, &wake.bot)? || !allows(wake.priority) {
         return Ok(false);
     }
+    if crate::newborn::is_held(conn, &wake.bot)? {
+        return Ok(false);
+    }
     let resolved = cases::get(conn, wake.case)?.is_none_or(|c| c.status == CaseStatus::Resolved);
     if resolved {
         return Ok(false);
@@ -664,6 +667,9 @@ pub fn start_attach(
 ) -> Result<Started> {
     if !repo.bots.contains_key(bot) {
         bail!("there is no bot {bot} in the bots repo");
+    }
+    if crate::newborn::is_held(conn, bot)? {
+        bail!("{bot} is being removed");
     }
     let case = match case {
         Some(id) => {

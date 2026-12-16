@@ -17,6 +17,7 @@ use crate::api::AppState;
 use crate::cases::{self, Asker, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::git::{Author, COMMITTER_EMAIL, Change, CommitInfo, Git, Merged};
+use crate::newborn;
 use crate::publish::{self, Refused, Tried};
 use crate::remote::{self, Access, Env};
 use crate::router;
@@ -276,6 +277,11 @@ fn rebase(
     let mut tip = onto.to_string();
     let mut rebased = 0;
     for Own { commit, path, info } in own {
+        // Memory of a bot that the remote no longer has would bring its folder back.
+        let bot = path.split('/').nth(1).unwrap_or_default();
+        if git.read(onto, &format!("bots/{bot}/bot.json"))?.is_none() {
+            continue;
+        }
         let Some(mine) = git.read(commit, path)? else {
             return Ok(Err((commit.clone(), format!("it removes {path}"))));
         };
@@ -781,6 +787,9 @@ pub async fn run(
         if let Err(error) = syncing.reload(&state, &git, &places).await {
             eprintln!("codescope-bots: reading the bots repo: {error:#}");
         }
+        if let Err(error) = syncing.settle(&state, &git).await {
+            eprintln!("codescope-bots: settling a bot's removal: {error:#}");
+        }
         // The round before brought in what the remote has, so a change goes on top of that.
         while let Some(asked) = changes.as_mut().and_then(|changes| changes.try_recv().ok()) {
             let made = syncing.change(&state, &git, &places, asked.change).await;
@@ -794,12 +803,37 @@ pub async fn run(
     }
 }
 
+/// Describes the commits a clone without a remote got since `from`, as a round does for what
+/// arrives.
+async fn describe_own(state: &AppState, git: &Git, places: &Places, from: String) -> Result<()> {
+    let described = state.db.read(described).await?;
+    let (git, places, now) = (git.clone(), places.clone(), state.now());
+    let (round, events) = tokio::task::spawn_blocking(move || {
+        let head = git.head()?;
+        let since = described.unwrap_or_else(|| from.clone());
+        let events = describe(&git, &since, &head, &places.secrets()?, now);
+        anyhow::Ok((Round { from, head, ..Round::default() }, events))
+    })
+    .await??;
+    state.db.write(move |tx| record(tx, &round, &events, now)).await
+}
+
 struct Syncing {
     failed: Option<String>,
     refused: Option<String>,
 }
 
 impl Syncing {
+    /// Finishes removals of bots that were left open, unless one goes on now.
+    async fn settle(&self, state: &AppState, git: &Git) -> Result<()> {
+        let Some(_turn) = state.bots_turn_now() else {
+            return Ok(());
+        };
+        let newest = self.refused.is_none() && (self.failed.is_none() || !git.has_remote()?);
+        let (repo, now) = (state.repo(), state.now());
+        state.db.write(move |tx| newborn::settle(tx, &repo, newest, now)).await
+    }
+
     /// Makes `change` and serves the configuration with it; returns its commit.
     async fn change(
         &mut self,
@@ -826,15 +860,15 @@ impl Syncing {
             let why = match tried {
                 Tried::Refused(refused) => return Ok(Err(refused)),
                 Tried::Done(commit) => {
-                    self.round(state, git, places).await?;
+                    if git.has_remote()? {
+                        self.round(state, git, places).await?;
+                    } else {
+                        describe_own(state, git, places, before).await?;
+                    }
                     self.reload(state, git, places).await?;
                     let serving = state.repo().commit.clone().unwrap_or_default();
                     if !git.is_ancestor(&commit, &serving)? {
-                        return Ok(Err(Refused::new(
-                            "not_served",
-                            "The bots repo has the change, and the host does not serve it yet. \
-                             The host's log says why.",
-                        )));
+                        return Ok(Err(Refused::not_served()));
                     }
                     return Ok(Ok(commit));
                 }

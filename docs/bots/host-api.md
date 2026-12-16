@@ -147,9 +147,10 @@ Making or removing a bot is a commit, which counts once the bots repo's
 remote has it. When it was not made, the answer is a 409:
 `repo_refused` (the repo would not load with it), `not_pushed` (the
 remote did not take it), `sync_stopped` (an ask on the host case waits).
-Two more mean that it may still come: `not_served` (it was pushed, and
-the host does not serve it yet) and `no_answer` (the host is stopping,
-or the remote is slow). A message on a case whose bot was removed, or
+Two more mean that it may have been made: `not_served` (it was pushed,
+and the host does not serve it, as when a later commit undid it) and
+`stopping` (the host stops now). A removal that a stop cut short is
+finished after the next start. A message on a case whose bot was removed, or
 reopening it, is a 409 `bot_gone`.
 
 A message's `client_id` is the client's own ID for it: sending the same

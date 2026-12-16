@@ -79,6 +79,8 @@ pub struct Shared {
     /// Changes of the bots repo the owner asked for, until the sync takes them.
     changes: mpsc::UnboundedSender<publish::Asked>,
     changes_asked: std::sync::Mutex<Option<mpsc::UnboundedReceiver<publish::Asked>>>,
+    /// Held while a bot is made or removed, from the look at what is there to the last write.
+    bots: tokio::sync::Mutex<()>,
     plan: Notify,
     /// The connectors' health.
     pub connectors: Health,
@@ -103,6 +105,7 @@ impl AppState {
             sync: Notify::new(),
             changes,
             changes_asked: std::sync::Mutex::new(Some(asked)),
+            bots: tokio::sync::Mutex::new(()),
             plan: Notify::new(),
             connectors: Health::default(),
             secrets: std::sync::OnceLock::new(),
@@ -157,14 +160,18 @@ impl AppState {
         let (answer, made) = oneshot::channel();
         let asked = self.0.changes.send(publish::Asked { change, answer });
         self.sync_now();
-        match (asked, tokio::time::timeout(publish::PATIENCE, made).await) {
-            (Ok(()), Ok(Ok(made))) => made,
+        match (asked, made.await) {
+            (Ok(()), Ok(made)) => made,
             _ => Ok(Err(publish::Refused::new(
-                "no_answer",
-                "The host is stopping, or its bots repo does not answer. Look again in a minute \
-                 whether the change was made.",
+                "stopping",
+                "The host is stopping. Look again when it is back whether the change was made.",
             ))),
         }
+    }
+
+    /// The turn to make or remove a bot; `None` while another has it.
+    pub(crate) fn bots_turn_now(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.0.bots.try_lock().ok()
     }
 
     pub(crate) fn take_changes(&self) -> Option<mpsc::UnboundedReceiver<publish::Asked>> {
@@ -754,6 +761,7 @@ async fn make_bot(
     note: Option<String>,
     request: String,
 ) -> Answered<(StatusCode, Json<BotMade>)> {
+    let _turn = state.bots.lock().await;
     let (repo, made, called) = (state.repo(), router::made_id(&request), name.clone());
     let (before, id) = state
         .db
@@ -767,9 +775,13 @@ async fn make_bot(
     let change = newborn::make(&id, &name, &by(&device), &request);
     state.change_repo(change).await?.map_err(Failure::refused)?;
     let (repo, now) = (state.repo(), state.now());
-    let subject = format!("codescope:chat/{request}");
+    if !repo.bots.contains_key(&id) {
+        return Err(Failure::refused(publish::Refused::not_served()));
+    }
+    let made = router::made_id(&request);
+    let subject = format!("codescope:{made}");
     let first = note.map(|note| {
-        owner_message(&device, request.clone(), subject.clone(), Some(id.clone()), note, now)
+        owner_message(&device, made, subject.clone(), Some(id.clone()), note, now)
     });
     let made = state
         .db
@@ -795,6 +807,7 @@ async fn remove_bot(
 }
 
 async fn take_away(device: Device, state: AppState, id: String) -> Answered<StatusCode> {
+    let _turn = state.bots.lock().await;
     let repo = state.repo();
     let Some(bot) = repo.bots.get(&id) else {
         return Err(Failure::not_found(&format!("bot {id}")));
@@ -808,26 +821,29 @@ async fn take_away(device: Device, state: AppState, id: String) -> Answered<Stat
             ),
         ));
     }
-    let (now, held) = (state.now(), id.clone());
-    let paused = state
-        .db
-        .write(move |tx| newborn::hold(tx, &held, now))
-        .await?
-        .map_err(Failure::refused)?;
     let by = by(&device);
-    let removed = state.change_repo(newborn::remove(&id, &bot.config.name, &by)).await;
-    let now = state.now();
-    let done = matches!(removed, Ok(Ok(_)));
+    let (held, whose) = (id.clone(), by.clone());
     state
         .db
-        .write(move |tx| {
-            if done {
-                newborn::gone(tx, &id, &by, now)?;
-            }
-            wakes::set_paused(tx, &id, paused && !done, now)
+        .write(move |tx| newborn::hold(tx, &held, &whose))
+        .await?
+        .map_err(Failure::refused)?;
+    let removed = state.change_repo(newborn::remove(&id, &bot.config.name, &by)).await;
+    let (now, there) = (state.now(), state.repo().bots.contains_key(&id));
+    // Whether a push that failed came through, the sync finds out.
+    let stays = there && !matches!(&removed, Ok(Err(refused)) if refused.code == "not_served");
+    state
+        .db
+        .write(move |tx| match (there, stays) {
+            (false, _) => newborn::gone(tx, &id, &by, now),
+            (true, true) => newborn::let_go(tx, &id),
+            (true, false) => Ok(()),
         })
         .await?;
     removed?.map_err(Failure::refused)?;
+    if there {
+        return Err(Failure::refused(publish::Refused::not_served()));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
