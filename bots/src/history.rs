@@ -27,6 +27,8 @@ const ENTRY_MAX: usize = 1_500;
 /// The most bytes a case's entries take in the host's answer, which holds
 /// [`crate::wire::MAX_ANSWER`] with the rest.
 const TEXT_MAX: usize = 40 << 10;
+/// The most entries of a case it looks through for those.
+const ENTRIES: usize = 2_000;
 /// The days a listing counts cases of the same subject over.
 const LATELY: Millis = 30 * DAY;
 
@@ -71,23 +73,28 @@ pub fn tool() -> Value {
     })
 }
 
+/// Takes the host's secrets out of a text. It goes over each text as it was written: once cut or
+/// escaped, a secret may no longer read as one.
+type Redact<'a> = &'a dyn Fn(&str) -> String;
+
 /// Reads what `asked` names for `case`; `Err` says why not, in the host's own words.
 pub fn read(
     conn: &Connection,
     case: &Case,
     asked: &Asked,
+    redact: Redact,
     now: Millis,
 ) -> Result<std::result::Result<Read, String>> {
     let kin = Kin::of(conn, case)?;
     match (&asked.case, &asked.words) {
         (Some(_), Some(_)) => Ok(Err("history takes a case or words, not both".into())),
-        (Some(named), None) => one(conn, case, &kin, named),
+        (Some(named), None) => one(conn, case, &kin, named, redact),
         (None, words) => {
             let words = words.as_deref().unwrap_or_default();
             if words.chars().count() > WORDS_MAX {
                 return Ok(Err(format!("history takes {WORDS_MAX} characters of words at most")));
             }
-            Ok(Ok(list(conn, case, &kin, words, now)?))
+            Ok(Ok(list(conn, case, &kin, words, redact, now)?))
         }
     }
 }
@@ -119,7 +126,7 @@ impl Kin {
         let actors: Vec<Option<String>> =
             stmt.query_map([case.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
         let sender = match the_one(&actors) {
-            Some(person) => written_by(conn, &person)?,
+            Some(person) => written_by(conn, &case.bot, &person)?,
             None => BTreeSet::new(),
         };
         Ok(Kin { subject, sender, only: !actors.is_empty() })
@@ -186,14 +193,16 @@ fn the_one(actors: &[Option<String>]) -> Option<String> {
     found
 }
 
-/// The cases `person` wrote on.
-fn written_by(conn: &Connection, person: &str) -> Result<BTreeSet<i64>> {
+/// The cases of `bot` that `person` wrote on.
+fn written_by(conn: &Connection, bot: &str, person: &str) -> Result<BTreeSet<i64>> {
     let mut stmt = conn.prepare(
-        "SELECT ce.case_id, e.actor FROM case_events ce JOIN events e ON e.id = ce.event_id
-         WHERE e.origin = 'outsider'
-           AND ?1 IN (json_extract(e.actor, '$.email'), json_extract(e.actor, '$.freescout'))",
+        "SELECT c.id, e.actor FROM cases c JOIN case_events ce ON ce.case_id = c.id
+         JOIN events e ON e.id = ce.event_id
+         WHERE c.bot = ?1 AND e.origin = 'outsider' AND CASE WHEN json_valid(e.actor)
+           THEN ?2 IN (json_extract(e.actor, '$.email'), json_extract(e.actor, '$.freescout'))
+           ELSE 0 END",
     )?;
-    let rows = stmt.query_map([person], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = stmt.query_map([bot, person], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let rows: Vec<(i64, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
     let theirs = rows.into_iter().filter(|(_, actor)| {
         sender(actor.as_deref()) == Sender::Person(person.to_string())
@@ -234,7 +243,14 @@ fn others(conn: &Connection, case: &Case) -> Result<Vec<Row>> {
 }
 
 /// The bot's other cases that `case` may read and that hold `words`, its kin first.
-fn list(conn: &Connection, case: &Case, kin: &Kin, words: &str, now: Millis) -> Result<Read> {
+fn list(
+    conn: &Connection,
+    case: &Case,
+    kin: &Kin,
+    words: &str,
+    redact: Redact,
+    now: Millis,
+) -> Result<Read> {
     let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
     let mut rows = others(conn, case)?;
     rows.retain(|row| kin.may_read(row.id));
@@ -275,7 +291,7 @@ fn list(conn: &Connection, case: &Case, kin: &Kin, words: &str, now: Millis) -> 
         let title = if row.tainted && !case.tainted {
             "(its title may come from outside and is withheld)".to_string()
         } else {
-            format!("{:?}", clip(row.title.trim(), 120))
+            format!("{:?}", clip(redact(&row.title).trim(), 120))
         };
         let related = kin.says(row.id).map(|how| format!("{how}, ")).unwrap_or_default();
         let lasted = match row.resolved_at.filter(|_| row.status == "resolved") {
@@ -339,6 +355,7 @@ fn one(
     case: &Case,
     kin: &Kin,
     named: &str,
+    redact: Redact,
 ) -> Result<std::result::Result<Read, String>> {
     let id = parse_ref("c", named.trim());
     if id == Some(case.id) {
@@ -367,13 +384,13 @@ fn one(
         [found.id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut about = format!("Title: {}\n", found.title);
+    let mut about = format!("Title: {}\n", redact(&found.title));
     if !summary.trim().is_empty() {
-        writeln!(about, "Summary: {}", summary.trim_end())?;
+        writeln!(about, "Summary: {}", redact(summary.trim_end()))?;
     }
-    let (entries, left_out) = entries(conn, found.id)?;
-    if left_out > 0 {
-        writeln!(about, "\n({left_out} earlier entries are left out)")?;
+    let (entries, left_out) = entries(conn, found.id, redact)?;
+    if left_out {
+        writeln!(about, "\n(What came before is left out.)")?;
     }
     for entry in entries {
         writeln!(about, "\n{entry}")?;
@@ -393,24 +410,28 @@ fn one(
     Ok(Ok(Read { text, outside: found.tainted }))
 }
 
-/// The newest entries of case `id` that fit, oldest first, and how many before them do not.
-fn entries(conn: &Connection, id: i64) -> Result<(Vec<String>, usize)> {
+/// The newest entries of case `id` that fit, oldest first, and whether any before them do not.
+fn entries(conn: &Connection, id: i64, redact: Redact) -> Result<(Vec<String>, bool)> {
     let mut stmt =
         conn.prepare("SELECT at, kind, data FROM timeline WHERE case_id = ?1 ORDER BY id DESC")?;
     let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-    let (mut kept, mut left_out, mut taken) = (Vec::new(), 0, 0);
-    for row in rows {
+    let (mut kept, mut left_out, mut taken) = (Vec::new(), false, 0);
+    for (n, row) in rows.enumerate() {
+        if n == ENTRIES {
+            left_out = true;
+            break;
+        }
         let (at, kind, data): (Millis, String, String) = row?;
         let data: Value = serde_json::from_str(&data)?;
         let Some(said) = entry(conn, &kind, &data)? else { continue };
-        let line = format!("{} {}", rfc3339(at), clip(said.trim_end(), ENTRY_MAX));
+        let line = format!("{} {}", rfc3339(at), clip(redact(&said).trim_end(), ENTRY_MAX));
         // As the answer carries it, escaped.
         taken += Value::from(line.as_str()).to_string().len();
-        if left_out > 0 || taken > TEXT_MAX {
-            left_out += 1;
-        } else {
-            kept.push(line);
+        if taken > TEXT_MAX {
+            left_out = true;
+            break;
         }
+        kept.push(line);
     }
     kept.reverse();
     Ok((kept, left_out))

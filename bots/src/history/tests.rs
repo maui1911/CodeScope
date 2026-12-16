@@ -9,6 +9,9 @@ const NOON: Millis = 1_797_163_200_000;
 
 const NOBODY: [i64; 0] = [];
 
+/// One that reads otherwise once it is escaped.
+const SECRET: &str = "abcd\"efgh\\1234";
+
 struct Past {
     store: Store,
 }
@@ -69,7 +72,9 @@ impl Past {
 
     fn ask(&self, case: i64, asked: Value) -> std::result::Result<Read, String> {
         let case = cases::get(self.conn(), case).unwrap().unwrap();
-        read(self.conn(), &case, &serde_json::from_value(asked).unwrap(), NOON).unwrap()
+        let asked = serde_json::from_value(asked).unwrap();
+        let redact = |text: &str| text.replace(SECRET, "[secret]");
+        read(self.conn(), &case, &asked, &redact, NOON).unwrap()
     }
 
     fn list(&self, case: i64) -> String {
@@ -209,6 +214,50 @@ fn who_writes_from_outside_gets_the_bot_to_read_of_nobody_else() {
 }
 
 #[test]
+fn a_thread_reaches_its_earlier_case_whoever_writes() {
+    let past = Past::new();
+    past.mail("parcel", ann(), "Where is it?", NOON - DAY);
+    past.mail("other", ann(), "An invoice.", NOON - DAY);
+    cases::resolve(past.conn(), 1, "owner", NOON - DAY).unwrap();
+    let now = past.mail("parcel", bob(), "I have it for her.", NOON);
+    assert_eq!(past.reaches(now), [1], "the thread's, and not Ann's other one");
+    let found = past.ask(now, json!({ "words": "parcel" })).unwrap().text;
+    assert!(found.contains("- c_1: same subject, "), "{found}");
+}
+
+#[test]
+fn an_actor_that_does_not_read_is_nobody_and_stops_no_one() {
+    let past = Past::new();
+    past.mail("ann-1", ann(), "Hi.", NOON - DAY);
+    let odd = past.mail("odd", ann(), "Hi.", NOON - DAY);
+    let sql = "UPDATE events SET actor = '{\"email\": ' WHERE id = 2";
+    past.conn().execute(sql, []).unwrap();
+    let now = past.mail("ann-2", ann(), "Hi.", NOON);
+    assert_eq!(past.reaches(now), [1]);
+    assert_eq!(past.reaches(odd), NOBODY);
+}
+
+#[test]
+fn a_secret_is_out_before_a_text_is_cut_or_escaped() {
+    let past = Past::new();
+    let title = format!("It said {SECRET}");
+    let earlier = past.incident(&title, "kuma:monitor/28", NOON - DAY);
+    let sql = "UPDATE cases SET summary = ?1 WHERE id = 1";
+    past.conn().execute(sql, [format!("Seen: {SECRET}")]).unwrap();
+    // The last entry would be cut in the middle of it.
+    for before in [0, ENTRY_MAX - 5 - "sentinel to the owner: ".len()] {
+        let text = format!("{}{SECRET}", "x".repeat(before));
+        let data = json!({ "from": "sentinel", "text": text });
+        cases::timeline(past.conn(), earlier, "message", data, NOON).unwrap();
+    }
+    let now = past.case("sentinel", CaseKind::Incident, "down", "kuma:monitor/28", NOON);
+    let read = past.ask(now, json!({ "case": "c_1" })).unwrap().text;
+    for text in [past.list(now), read] {
+        assert!(text.contains("[secret]") && !text.contains("abcd"), "{text}");
+    }
+}
+
+#[test]
 fn a_customer_of_the_help_desk_is_one_person_there_alone() {
     let past = Past::new();
     let who = |id: &str| json!({ "freescout": id });
@@ -310,7 +359,7 @@ fn a_long_case_gives_its_newest_entries_and_fits_the_answer() {
     let now = past.case("sentinel", CaseKind::Incident, "down", "kuma:monitor/28", NOON);
     let read = past.ask(now, json!({ "case": case_ref(earlier) })).unwrap().text;
     assert!(read.contains("number 199 ") && !read.contains("number 0 "));
-    assert!(read.contains("earlier entries are left out)"), "it says so");
+    assert!(read.contains("(What came before is left out.)"), "it says so");
     let list = past.list(now);
     assert!(list.contains("And 11 more; look for words."), "{list}");
     for text in [read, list] {

@@ -367,11 +367,13 @@ pub fn history(
         let arguments = if arguments.is_null() { &json!({}) } else { arguments };
         let asked = checked!(parse("history", arguments));
         let case = checked!(held_case(conn, caller, true)?);
-        let read = checked!(crate::history::read(conn, &case, &asked, now)?.map_err(refusal));
+        let redact = |text: &str| rules.redact(text);
+        let read = crate::history::read(conn, &case, &asked, &redact, now)?;
+        let read = checked!(read.map_err(refusal));
         if read.outside {
             cases::taint(conn, case.id, now)?;
         }
-        Ok(ToolResult::done(rules.redact(&read.text)))
+        Ok(ToolResult::done(read.text))
     })
 }
 
