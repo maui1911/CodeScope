@@ -382,6 +382,5 @@ The file holds your secrets, so keep it as one.
   server or Kuma behind a private one needs a public certificate.
 - `host.json`'s `repos`, for Ansible, go over SSH only.
 - The example's Sentinel has no actions; step 8 gives a bot one.
-- Concierge reads what its case holds: the thread or conversation, and an earlier case this
-  one follows. It cannot search a customer's older cases yet; the `history` tool has no
-  phase.
+- Concierge finds a customer's older cases by the address the mail server vouches for, or by the
+  customer in FreeScout. Two addresses of one customer are two people to it.

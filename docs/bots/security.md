@@ -105,6 +105,18 @@ Every event that reaches a bot is fenced and headed by the host:
   message a backend starts with is a fixed line of the host's.
 - An outsider's message is an event on a case, never a message to the
   bot: it cannot change the bot's job, start an action or answer an ask.
+- An earlier case is outside text too when it had any. `history` gives
+  it fenced, in the host's answer to the call, and taints the case that
+  reads it; a listing withholds such a case's title from a case without
+  outside text.
+- **Nobody outside gets a bot to read of someone else.** Once someone
+  outside wrote on a case, `history` gives that case only the bot's cases
+  of the same subject or sender, and refuses another as it refuses one
+  that is not there. The sender is a mail address that DMARC or an
+  aligned DKIM signature vouches for, or a FreeScout customer, and counts
+  only while one person outside writes on the case: with a second one, or
+  one nobody vouches for, an answer could reach them. An issue on the
+  board that two customers' cases follow makes them no kin.
 - Lines a host heading uses (`[host: …]`, and `[host <word>: …]` with a
   word of four or more hex digits) are refused in anything a bot
   writes that comes back into its context — memory, case titles and
