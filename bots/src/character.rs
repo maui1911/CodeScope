@@ -564,10 +564,14 @@ fn right(repo: &Repo, kind: &Kind, name: &str) -> std::result::Result<Value, Str
     let mut right = json!({ "kind": kind.kind, "name": name });
     match kind.kind {
         "read" => {
-            let Some(read) = repo.reads.get(name) else {
-                return Err(lacks("reads.json", repo.reads.keys().collect()));
+            right["says"] = match (repo.reads.get(name), repo.look_ups.get(name)) {
+                (Some(read), _) => json!(read.display()),
+                (None, Some(read)) => json!(crate::connection::display(read)),
+                (None, None) => {
+                    let all = repo.reads.keys().chain(repo.look_ups.keys()).collect();
+                    return Err(lacks("The host", all));
+                }
             };
-            right["says"] = json!(read.display());
         }
         "action" => {
             let Some(action) = repo.actions.get(name) else {

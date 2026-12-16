@@ -43,6 +43,8 @@ pub enum Connector {
     FreeScout(FreeScout),
     /// The board: issues filed on GitHub or Gitea with an account of the host's own.
     Board(Board),
+    /// A connection: a service with an HTTP API, described by its requests.
+    Api(crate::connection::Connection),
 }
 
 /// The board's settings: the Git hosts the host files issues on, and the repositories
@@ -340,7 +342,7 @@ impl Connector {
                 signature: push.signature.as_ref(),
                 freescout: None,
             },
-            Connector::Mail(_) | Connector::Board(_) => Auth {
+            Connector::Mail(_) | Connector::Board(_) | Connector::Api(_) => Auth {
                 token: None,
                 signature: None,
                 freescout: None,
@@ -359,10 +361,10 @@ impl Connector {
         matches!(self, Connector::Kuma(_) | Connector::FreeScout(_) | Connector::Board(_))
     }
 
-    /// Whether it is heard on a hook; a mailbox is read, never posted to, and the board is only
-    /// written to.
+    /// Whether it is heard on a hook; a mailbox is read, never posted to, the board is only
+    /// written to, and a connection is only asked.
     pub fn has_hook(&self) -> bool {
-        !matches!(self, Connector::Mail(_) | Connector::Board(_))
+        !matches!(self, Connector::Mail(_) | Connector::Board(_) | Connector::Api(_))
     }
 
     /// The events it can report; `None` for a webhook, whose sender names them.
@@ -372,7 +374,8 @@ impl Connector {
             Connector::Mail(_) => Some(&["mail.received"]),
             Connector::FreeScout(_) => Some(&crate::freescout::EVENTS),
             // A push only has the bots repo synced, and an issue reaches the cases that follow it.
-            Connector::RepoPush(_) | Connector::Board(_) => Some(&[]),
+            // A connection only answers.
+            Connector::RepoPush(_) | Connector::Board(_) | Connector::Api(_) => Some(&[]),
             Connector::Webhook(_) => None,
         }
     }
@@ -386,6 +389,7 @@ impl Connector {
             Connector::Mail(_) => "mail",
             Connector::FreeScout(_) => "freescout",
             Connector::Board(_) => "board",
+            Connector::Api(_) => "api",
         }
     }
 
@@ -401,6 +405,9 @@ impl Connector {
             Connector::FreeScout(freescout) => names.push(&freescout.api_key.secret),
             Connector::Board(board) => {
                 names.extend(board.hosts.values().map(|host| host.token.secret.as_str()));
+            }
+            Connector::Api(connection) => {
+                names.extend(connection.sign_in.iter().map(|how| how.key().secret.as_str()));
             }
             _ => {}
         }
@@ -419,6 +426,8 @@ pub enum Part {
     Monitors,
     /// Reading a mailbox.
     Intake,
+    /// Making a connection's requests.
+    Calls,
 }
 
 impl Part {
@@ -429,6 +438,7 @@ impl Part {
             Part::Reconcile => "reconcile",
             Part::Monitors => "monitors",
             Part::Intake => "intake",
+            Part::Calls => "calls",
         }
     }
 }
@@ -491,6 +501,9 @@ impl Health {
                 if !matches!(connector, Connector::Mail(_)) {
                     status.problems.remove(&Part::Intake);
                 }
+                if !matches!(connector, Connector::Api(_)) {
+                    status.problems.remove(&Part::Calls);
+                }
                 if !connector.has_hook() {
                     status.problems.remove(&Part::Hook);
                 }
@@ -551,6 +564,7 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
             Connector::Mail(mailbox) => check_mailbox(&at, mailbox)?,
             Connector::FreeScout(freescout) => check_freescout(&at, freescout)?,
             Connector::Board(board) => check_board(&at, board)?,
+            Connector::Api(connection) => check_connection(&at, connection)?,
         }
         let auth = connector.auth();
         let unsigned = auth.token.is_none() && auth.signature.is_none() && auth.freescout.is_none();
@@ -745,6 +759,19 @@ fn check_freescout(at: &str, freescout: &FreeScout) -> Result<()> {
     Ok(())
 }
 
+fn check_connection(at: &str, connection: &crate::connection::Connection) -> Result<()> {
+    check_url(at, &connection.url)?;
+    let url = reqwest::Url::parse(&connection.url)?;
+    if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback) {
+        bail!(
+            "{at}: url {:?} is http: a key goes in the clear only to a service on this machine \
+             (localhost, 127.0.0.1 or ::1)",
+            connection.url
+        );
+    }
+    connection.check().map_err(|why| anyhow::anyhow!("{at}: {why}"))
+}
+
 /// Whether `host` names this machine's loopback.
 pub fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -792,7 +819,7 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
-fn is_header_name(name: &str) -> bool {
+pub(crate) fn is_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

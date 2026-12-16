@@ -239,6 +239,11 @@ instructions-shaped input on a later wake (the lab's F-41). So:
   the bot. Every read tainting would hold back nearly every incident's
   lessons, and no read tainting would let a fetched page write live
   memory; the owner chose the reads, so the owner marks which are safe;
+- a connected service's answer taints the case in the same way, to a
+  read and to a change, unless its request says `"outside": false`
+  ([connectors.md §14](connectors.md#14-a-service-with-an-http-api)).
+  The host makes the request, so the bot never holds the key, and the
+  host takes the key out of the answer;
 - the same checks hold for the bot's other words that come back: case
   titles, summaries, handoff notes;
 - every change is a commit in the bots repo, made by the host, so a

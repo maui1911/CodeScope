@@ -278,6 +278,8 @@ pub struct Wake<'a> {
     pub watches: &'a [Watch],
     /// The read commands its reach names, each with its template as the owner wrote it.
     pub reads: &'a [(String, String)],
+    /// The reads of a connected service its reach names, each with what it asks and takes.
+    pub look_ups: &'a [(String, String)],
     /// Its reach: where `{host}` and `{url}` may point.
     pub reach: &'a BotReach,
     /// Its skills: each folder's name and what its `SKILL.md` says it is for.
@@ -468,6 +470,16 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
         "your read commands, from reads.json: run one with Bash, word for word, filling its slots",
     ));
     out.push_str(&reads_section(wake));
+    if !wake.look_ups.is_empty() {
+        out.push('\n');
+        out.push_str(&heading(
+            "your reads of connected services: make one with look_up, by its name",
+        ));
+        for (id, line) in wake.look_ups {
+            let line = one_line(line, DESCRIPTION_MAX * 2);
+            out.push_str(&format!("- {}: {line}\n", one_line(id, NAME_MAX)));
+        }
+    }
     if !wake.actions.is_empty() {
         out.push('\n');
         out.push_str(&heading(
@@ -858,6 +870,7 @@ mod tests {
             memory,
             watches: &[],
             reads: &[],
+            look_ups: &[],
             reach: &NO_REACH,
             skills: &[],
             actions: &[],

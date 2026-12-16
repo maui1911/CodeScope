@@ -54,6 +54,9 @@ pub fn draft(
     if let Some(host) = &resolved.host {
         body["host"] = json!(host);
     }
+    if let Some(request) = &resolved.request {
+        body["request"] = json!(request);
+    }
     Draft {
         hash: hash(&body),
         body,

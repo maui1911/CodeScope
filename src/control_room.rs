@@ -19,7 +19,9 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
-use crate::proposal::{Effect, IssueView, MailView, ProposalView, Standing, TicketView};
+use crate::proposal::{
+    Effect, IssueView, MailView, ProposalView, RequestView, Standing, TicketView,
+};
 use crate::dialogs::settings::SettingsSection;
 use crate::theme;
 
@@ -604,6 +606,7 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
         (None, Some(ticket)) if ticket.reply => "reply",
         (None, Some(_)) => "note",
         (None, None) if proposal.issue.is_some() => "issue",
+        (None, None) if proposal.request.is_some() => "request",
         (None, None) => "command",
     };
     let standing = match (&proposal.standing, left) {
@@ -654,6 +657,7 @@ fn proposal_block(proposal: &ProposalView, now: f64, theme: &Arc<Theme>) -> gpui
         .when_some(proposal.mail.as_ref(), |s, mail| s.child(mail_block(mail, theme)))
         .when_some(proposal.ticket.as_ref(), |s, ticket| s.child(ticket_block(ticket, theme)))
         .when_some(proposal.issue.as_ref(), |s, issue| s.child(issue_block(issue, theme)))
+        .when_some(proposal.request.as_ref(), |s, request| s.child(request_block(request, theme)))
         .when_some(proposal.check.clone(), |s, check| {
             s.child(quiet_line("What its check says it would change:", theme::ink_dim(theme)))
                 .child(
@@ -776,6 +780,34 @@ fn issue_block(issue: &IssueView, theme: &Arc<Theme>) -> gpui::Div {
                 .text_color(theme::ink(theme))
                 .child(SharedString::from(issue.text.clone())),
         )
+}
+
+/// What a connection's change sends: the service, the address, and the whole body.
+fn request_block(request: &RequestView, theme: &Arc<Theme>) -> gpui::Div {
+    let boxed = |text: String| {
+        div()
+            .p(px(8.0))
+            .rounded(px(4.0))
+            .bg(theme::canvas(theme))
+            .text_size(px(12.0))
+            .font(theme::font_mono())
+            .text_color(theme::ink(theme))
+            .child(SharedString::from(text))
+    };
+    let how = match (&request.body, request.form) {
+        (None, _) => "It sends nothing along.",
+        (Some(_), false) => "It sends this along:",
+        (Some(_), true) => "It sends this along, as a form:",
+    };
+    let dim = theme::ink_dim(theme);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(quiet_line(format!("Asks {}, with your key:", request.service), dim))
+        .child(boxed(request.line.clone()))
+        .child(quiet_line(how, dim))
+        .children(request.body.clone().map(boxed))
 }
 
 fn case_card(

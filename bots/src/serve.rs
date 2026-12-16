@@ -176,6 +176,10 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             state: state.clone(),
             secrets: paths.secrets_dir(),
         },
+        api: crate::connection::call::ApiHands {
+            state: state.clone(),
+            secrets: paths.secrets_dir(),
+        },
     });
     let usage_url = match (&paths.dev_slot, std::env::var("CODESCOPE_BOTS_USAGE_URL")) {
         (Some(_), Ok(url)) => url,

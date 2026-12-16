@@ -57,6 +57,21 @@ test('a mail, a ticket and an issue are shown with their whole text', () => {
   assert.deepEqual([issue.body, issue.refusal], ['It fails.', '']);
 });
 
+test('a request to a service is shown whole, and one that hides something is not approved', () => {
+  const { host, ...rest } = command;
+  const asks = (request, more = {}) => proposal({ ...rest, argv: [], action: 'books.draft-booking', request, ...more });
+  const request = { title: 'Example Books', method: 'POST', url: 'https://api.books.example/v1/bookings', body: { amount: 121.5, note: 'Paid\nby bank ✔️' } };
+  const shown = asks(request);
+  assert.equal(shown.refusal, '');
+  assert.deepEqual(shown.rows, [['Service', 'Example Books'], ['Asks', 'POST https://api.books.example/v1/bookings'], ['Sends', 'this']]);
+  assert.equal(shown.body, '{\n  "amount": 121.5,\n  "note": "Paid\\nby bank ✔️"\n}');
+  assert.equal(asks({ ...request, body: undefined }).refusal, '');
+  for (const odd of [null, { ...request, url: '' }, { ...request, also: 1 }, { ...request, title: 'a\u200bb' }, { ...request, body: { a: 'b\u202ec' } }]) {
+    assert.match(asks(odd).refusal, /CodeScope/);
+  }
+  assert.match(asks(request, { argv: ['ls'] }).refusal, /CodeScope/);
+});
+
 test('a timeline says who did what', () => {
   const mine = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_1' }, body: 'Hi' });
   assert.deepEqual([mine.kind, mine.who, mine.mine, mine.text], ['said', 'You', true, 'Hi']);

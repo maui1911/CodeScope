@@ -410,6 +410,18 @@ CREATE TABLE pushes (
     problem   TEXT
 );
 "#,
+    // Which run made a change of a connection, by what makes it the same one, so none is made
+    // twice.
+    r#"
+CREATE TABLE changes_made (
+    action TEXT NOT NULL,
+    same   TEXT NOT NULL,
+    run_id INTEGER NOT NULL REFERENCES runs (id),
+    at     INTEGER NOT NULL,
+    PRIMARY KEY (action, same)
+) WITHOUT ROWID;
+CREATE INDEX changes_made_run ON changes_made (run_id);
+"#,
 ];
 
 /// The host's open database.

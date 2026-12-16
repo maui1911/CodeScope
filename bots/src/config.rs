@@ -500,6 +500,9 @@ pub struct Repo {
     pub bots: BTreeMap<String, Bot>,
     /// `reads.json`: the read commands, by id; a bot runs those its `reach.reads` names.
     pub reads: BTreeMap<String, ReadTemplate>,
+    /// The requests of the connections in `connectors.json` that read, by id; a bot makes those
+    /// its `reach.reads` names.
+    pub look_ups: BTreeMap<String, Action>,
     /// `connectors.json`: the connectors, by name.
     pub connectors: BTreeMap<String, Connector>,
     /// `actions.json`: the action catalog, by id; a bot runs those its `actions` names.
@@ -535,6 +538,10 @@ impl Repo {
         let backends: Vec<&str> = host.backends.keys().map(String::as_str).collect();
         let reads = reads::load(root)?;
         let connectors = connectors::load(root)?;
+        let look_ups = crate::connection::reads(&connectors);
+        if let Some(twice) = look_ups.keys().find(|id| reads.contains_key(*id)) {
+            bail!("reads.json: {twice:?} is a read of a connection in connectors.json already");
+        }
         let actions = actions::load(root, &connectors)?;
         for action in actions.values() {
             if let actions::Runner::Ansible { repo, .. } = &action.runner
@@ -564,10 +571,11 @@ impl Repo {
                     .reach
                     .reads
                     .iter()
-                    .find(|r| !reads.contains_key(*r))
+                    .find(|r| !reads.contains_key(*r) && !look_ups.contains_key(*r))
                 {
                     bail!(
-                        "bots/{id}/bot.json: reach.reads names {missing:?}, which reads.json lacks"
+                        "bots/{id}/bot.json: reach.reads names {missing:?}, which reads.json \
+                         lacks, and no connection has"
                     );
                 }
                 if let Some(missing) = bot
@@ -604,6 +612,7 @@ impl Repo {
             owner,
             bots,
             reads,
+            look_ups,
             connectors,
             actions,
         })

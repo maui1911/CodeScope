@@ -27,7 +27,18 @@ export function commandLine(argv) {
 const KNOWN = new Set([
   'id', 'hash', 'status', 'option', 'action', 'effect', 'input', 'argv', 'commits', 'valid_until',
   'host', 'repo', 'check', 'check_first', 'mail', 'ticket',
+  'request',
 ]);
+
+const REQUEST = new Set(['title', 'method', 'url', 'body', 'form']);
+// What draws nothing or turns the text around it, as `hides` of bots-proto has it: a page that
+// shows it shows something else than what goes out.
+const HIDES = new RegExp(
+  '[\\p{Cc}\\u{ad}\\u{34f}\\u{61c}\\u{115f}\\u{1160}\\u{17b4}\\u{17b5}\\u{180b}-\\u{180f}\\u{200b}-\\u{200f}'
+  + '\\u{2028}-\\u{202e}\\u{2060}-\\u{206f}\\u{2800}\\u{3164}\\u{feff}\\u{ffa0}\\u{fff9}-\\u{fffb}'
+  + '\\u{1bca0}-\\u{1bca3}\\u{1d173}-\\u{1d17a}\\u{e0000}-\\u{e0fff}]',
+  'u',
+);
 
 const EFFECTS = {
   read: 'Only reads',
@@ -68,6 +79,14 @@ export function proposal(data) {
     body = text(issue.text);
     readable &&= body !== '' && text(issue.repo) !== '' && text(issue.title) !== '';
     rows.push(['Board', text(issue.repo)], ['Title', text(issue.title)]);
+  } else if (data.request !== undefined) {
+    const request = data.request ?? {};
+    const all = [text(request.title), text(request.method), text(request.url)];
+    body = request.body === undefined ? '' : JSON.stringify(request.body, null, 2);
+    readable &&= command === '' && !all.includes('') && Object.keys(request).every((key) => REQUEST.has(key))
+      && !HIDES.test(all.join('')) && !HIDES.test(body.replaceAll('\n', ''));
+    rows.push(['Service', all[0]], ['Asks', `${all[1]} ${all[2]}`]);
+    if (body) rows.push(['Sends', request.form ? 'this, as a form' : 'this']);
   } else {
     readable &&= command !== '';
   }

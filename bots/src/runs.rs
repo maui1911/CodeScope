@@ -204,6 +204,9 @@ fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
             entry["to"] = json!(to);
         }
     }
+    if let Some(request) = body.get("request") {
+        entry["service"] = request["title"].clone();
+    }
     if kind == "check" {
         entry["check"] = json!(true);
     }
@@ -463,6 +466,21 @@ fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
         .unwrap_or_default();
     let place = body["host"].as_str().map(|h| format!(" on {h}")).unwrap_or_default();
     let question = match (body.get("mail"), body.get("ticket")) {
+        _ if body.get("request").is_some() => {
+            let why: Option<String> =
+                conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let of = |name: &str| body["request"][name].as_str().unwrap_or_default().to_string();
+            format!(
+                "Whether {} took {}, {} ({} {}), is unknown: {}. Look for it there. The host does \
+                 not send it again by itself. Was it done?",
+                of("title"),
+                run_ref(id),
+                body["action"].as_str().unwrap_or_default(),
+                of("method"),
+                clip(&of("url"), 300),
+                clip(why.as_deref().unwrap_or("it did not finish"), 300),
+            )
+        }
         _ if body["action"].as_str() == Some(crate::actions::BOARD_FILE) => {
             let why: Option<String> =
                 conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
