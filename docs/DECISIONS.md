@@ -2341,8 +2341,11 @@ and the host commits what the owner approves
   trusted in every later wake, so a mail must never get a line into it.
 * **The host builds the files** from the fields the bot gives, and pushes
   the commit before it counts.
-* **Ready-made bots** bring a soul and skills for a common job, and say
-  what needs connecting, which CodeScope then does with a form.
+* **A connection is made in the conversation too.** It is data: one
+  address, a way to sign in, and the requests that may be made. A separate
+  wake works it out from the service's documentation, and the owner types
+  the key in a form. No connector has to be written for a service first.
+* **No finished bots.** *New bot* shows sentences to begin with.
 
 **Alternatives:**
 
@@ -2351,11 +2354,17 @@ and the host commits what the owner approves
 * **One helper that makes all bots**: the owner would not talk to the bot
   they get. Chief does point to a bot or propose a new one, and the new
   bot does its own interview.
-* **Templates only**: they fit nobody exactly, and adjusting one is the
-  same work by hand. They stay, as a start for the interview.
+* **Ready-made bots** for common jobs, such as a bookkeeper: they fit
+  nobody exactly, and each needs its own connector written and kept up to
+  date. Not chosen.
+* **A bot that writes connector code**: it could reach anything, and the
+  owner would have to judge a program. Not chosen.
 
 **Consequences:**
 
 * The host writes policy files to the bots repo, which only a person did
   before. Its token or key could already push.
 * A bot can ask for more than it needs. The owner reads the list.
+* A service without an HTTP API, mail or SSH stays out of reach.
+* Documentation can be wrong or hostile, so a connection has one address,
+  which the owner sees, and each change it makes asks first.

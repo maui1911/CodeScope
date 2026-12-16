@@ -4,7 +4,7 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Nothing here is built yet; [§9](#9-the-parts) gives the order. Why a
+Nothing here is built yet; [§10](#10-the-parts) gives the order. Why a
 conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
@@ -44,9 +44,9 @@ The bot wants to know five things:
 - It skips what you already told it or Chief, and stops when it knows
   enough. *"Just fill it in"* makes it propose at once.
 - It knows what your host has: which connectors, read commands, servers
-  and actions there are. It does not promise what is not there. When you
-  want the backups watched and the host cannot see them, it says so, and
-  the proposal lists it under *not possible yet*.
+  and actions there are. When something is missing, it offers to make the
+  connection in the same chat ([§8](#8-a-connection-made-in-the-conversation)).
+  What can not be connected it lists under *not possible yet*.
 
 The host gives a bot these instructions as long as it has no `SOUL.md`
 and only in a chat with you. There is no other mark of a new bot, and
@@ -71,9 +71,6 @@ NOT POSSIBLE YET  the updates of your NAS: the host has no way to see them
 
 [ Start ]   [ Not yet ]
 ```
-
-Where the host can connect what is missing, there is a button for it
-([§8.1](#81-connecting-what-it-needs)).
 
 - **Every right has a tick of its own, and none is ticked beforehand.**
   Without any, the bot starts and can only talk.
@@ -170,88 +167,104 @@ came on stays tainted when it moves, and `propose_bot` refuses there.
 | `DELETE /v1/bots/{bot}` | approve | remove a bot; 409 while a wake of it runs, and for the `default_bot` |
 | `POST /v1/asks/{ask}/answer` | approve | gains `rights`: those you ticked, for an ask that proposes a bot or a change to one |
 
-## 8. Ready-made bots
+## 8. A connection, made in the conversation
 
-A bot for a common job should not start from nothing. *New bot* offers
-a few beside the empty one: a bookkeeper, a front desk, a watch on your
-servers, a morning briefing. A ready-made bot brings:
+You say *"get the invoices out of my mail and put them in my
+bookkeeping"*. The bot asks which package you use, works out how to talk
+to it, and asks you for the key. Nobody writes a connector for that
+package first, and you edit no file.
 
-- a soul and skills that know the job;
-- a list of **what it needs connected**;
-- the questions only you can answer, which are all its interview asks.
-
-They come with the host, and grow from `bots/example-repo`, where
-Sentinel, Concierge and Herald are now. The copy in your bots repo is
-yours; an update of the host does not change it.
-
-### 8.1 Connecting what it needs
-
-Today a service is connected by editing `connectors.json` and placing a
-secret on the server. For a ready-made bot that is too much to ask. So
-the ask of §3 gets a button at each thing that is missing:
+That works because a connection is **data and not code**: an address, a
+way to sign in, and a list of the requests that may be made. The host has
+one program that carries out such a list, for any service with an HTTP
+API.
 
 ```
-I NEED
-  [x] a mailbox            administration@…   connected
-  [ ] your bookkeeping     [ Connect ]
+A CONNECTION WITH  Example Books    api.books.example
+
+IT READS                               IT CHANGES
+  suppliers                              make a draft booking    [asks me v]
+  bookings of a supplier                 add a file to a booking [asks me v]
+
+KEY  [ ••••••••••••••• ]   made under Settings > API in Example Books
+
+[ Connect ]   [ Not yet ]
 ```
 
-- *Connect* opens a form with the few fields the service needs. The host
-  tries it, and says what it found before anything is saved.
-- A password or key goes from that form to the host's secret store. No
-  bot, case or log sees it, and no request gives it back.
-- Changing the address of a service asks for its secret again, so a key
-  can not be sent on to another server.
-- The host commits `connectors.json` and the service's actions, as it
-  does a new bot. Connecting gives no bot anything: that is still a tick.
+### 8.1 How the bot gets there
 
-### 8.2 The bookkeeper
+1. The bot tells the host which service it needs and what it wants to do
+   there.
+2. The host starts **a separate wake to work it out**. It searches and
+   reads the service's own documentation, through the host, and can reach
+   nothing else. Its answer is the connection as fields, and no prose.
+3. The host checks the fields and shows them to you as above. You type
+   the key in that form. It goes to the host's secret store; no bot,
+   case or log sees it, and no request gives it back.
+4. The separate wake tries the reads, and mends what is wrong. The chat
+   hears only that it works, or what you have to do.
 
-It takes the invoices out of your mail and gets them into your
-bookkeeping.
+The wake is separate because documentation is text from outside. In the
+chat it would end the bot's right to propose its soul (§5). Of what the
+wake found, the bot in the chat gets the names of the requests and their
+inputs, in letters, digits and `-`; the descriptions are for you.
 
-1. A mail with an invoice comes in. The host puts its attachments in the
-   wake's folder, and the bot reads the supplier, number, date, amounts,
-   VAT and due date from the PDF.
-2. It looks in your bookkeeping for the supplier, how you booked them
-   before, and whether this invoice is in already.
-3. It makes the booking as a **draft**, with the PDF attached. A package
-   that takes no drafts over its API, or has none, gets the PDF at its
-   mail-in address, if it has one.
-4. Once a day you get one list: what it booked and on which account,
-   and what it is not sure of. You approve the list, or the lines you
-   tick, and the host makes those final.
+### 8.2 What a connection holds
 
-What it remembers is how you book: *hosting goes on 4500*.
+- **One address**, `https`, and the key goes there only. Another address
+  is another connection, with its key typed again.
+- **The requests**: for each a method, a path, typed inputs, and whether
+  it reads or changes. What is not on the list can not be done. Without
+  a request that pays, no bot can pay.
+- **Every change asks first** at the start. You can let one go without
+  asking, such as making a draft, on this form or later. A request that
+  can not be undone always asks.
+- **What makes a change the same one**, such as supplier and invoice
+  number: the host refuses to do it twice.
+- **Files**: an attachment of a mail can go into a request. The host
+  moves it; the bot names it.
 
-An invoice is a text from a stranger, and some are fraud. So:
+It ends up in the bots repo as any other connector and its actions, so
+you can read it and take it back in git. Another bot can use it once you
+tick it there.
 
-- It **never pays**, and has no action that could.
-- A draft is the most it makes without you. Final is always yours.
-- A bank account that differs from the one known for that supplier, a
-  supplier not seen before, and amounts that do not add up are put on top
-  of the list, as a question. The host compares the bank account, not the
-  bot.
-- One invoice is booked once: the host refuses a second with the same
-  supplier and number.
+### 8.3 What can be connected
 
-For this the host lacks four things: attachments of a mail in a wake; a
-connector for a bookkeeping package, one to begin with; an approval of
-several proposals at once; and §8.1. An invoice that is only a link to a
-supplier's portal comes later: the bot tells you it is there.
+| Kind | Needs |
+|---|---|
+| a mailbox | its address and password; the host knows most providers' servers |
+| a service with an HTTP API | a key, or signing in with your account at the service |
+| a service that calls you (webhook) | the host gives an address and a token to fill in there |
+| a server | one command to run there, which the bot gives you |
+| a service that takes mail, such as a package's mail-in address | a mailbox, and that address as the only one it may send to |
 
-## 9. The parts
+Where there is none of these, the bot says so, and what does work.
+
+## 9. Examples
+
+*New bot* shows a few sentences to begin with, and no finished bots:
+
+- *Watch something, and tell me when it is wrong.*
+- *Take in what arrives, and sort it out.*
+- *Tell me regularly how things are.*
+- *Do a chore I keep putting off.*
+
+A sentence only opens the conversation. Sentinel, Concierge and Herald
+in `bots/example-repo` stay what they are: files to read, and to test the
+host with.
+
+## 10. The parts
 
 | Part | What | Done when |
 |---|---|---|
 | 1 | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
 | 2 | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
-| 3 | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, and a real model makes Herald |
-| 4 | Connecting a service from CodeScope (§8.1), and ready-made bots | a mailbox is connected without a shell on the server |
-| 5 | The bookkeeper: attachments, the first package, the daily list | invoices of a test administration are booked as drafts |
-| 6 | The phone: *New bot*, and the asks of parts 2 to 5 | walked through in a browser |
-| 7 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
+| 3 | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
+| 4 | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
+| 5 | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
+| 6 | Attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
+| 7 | The phone: all of the above | walked through in a browser |
+| 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
 
-Whether the questions of the interview are the right ones shows only
-with a real model in part 3, so the later parts wait for what that
-teaches.
+The trial of the whole is one conversation: *"do my bookkeeping"*, said
+to an empty bot, with nothing in the host that knows what bookkeeping is.
