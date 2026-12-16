@@ -317,7 +317,8 @@ pub fn approve(
     now: Millis,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE proposals SET status = 'approved' WHERE id = ?1 AND status = 'open'",
+        "UPDATE proposals SET status = 'approved'
+         WHERE id = ?1 AND status IN ('open', 'applying')",
         [proposal.id],
     )?;
     conn.execute(
@@ -384,10 +385,15 @@ pub fn start_applying(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Opens the bot's proposal `id` again, as its commit was not made.
+/// What a proposal goes back to once nothing carries it out: `open`, or `closed` when its ask
+/// closed meanwhile.
+const AS_ITS_ASK: &str = "UPDATE proposals SET status = iif(
+    (SELECT status FROM asks WHERE id = proposals.ask_id) = 'open', 'open', 'closed')
+    WHERE status = 'applying'";
+
+/// Lets the bot's proposal `id` go, as the host is done with its commit.
 pub fn stop_applying(conn: &Connection, id: i64) -> Result<()> {
-    let sql = "UPDATE proposals SET status = 'open' WHERE id = ?1 AND status = 'applying'";
-    conn.execute(sql, [id])?;
+    conn.execute(&format!("{AS_ITS_ASK} AND id = ?1"), [id])?;
     Ok(())
 }
 
@@ -400,7 +406,7 @@ pub fn is_applying(conn: &Connection, ask: i64) -> Result<bool> {
 /// After a start: opens every proposal whose commit the last stop cut short. When it was made
 /// after all, approving it again finds that.
 pub fn recover(conn: &Connection) -> Result<()> {
-    conn.execute("UPDATE proposals SET status = 'open' WHERE status = 'applying'", [])?;
+    conn.execute(AS_ITS_ASK, [])?;
     Ok(())
 }
 

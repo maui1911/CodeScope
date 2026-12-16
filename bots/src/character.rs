@@ -47,8 +47,10 @@ const WATCHES_MAX: usize = 10;
 const PROMPT_MAX: usize = 1_000;
 const RIGHTS_MAX: usize = 30;
 const NOT_POSSIBLE_MAX: usize = 5;
-/// The most wakes all of a bot's schedules may come to in 30 days: one an hour.
-const WAKES_A_MONTH: usize = 30 * 24;
+/// The most wakes all of a bot's schedules may come to on any one day.
+const WAKES_A_DAY: usize = 24;
+/// Where counting a schedule's runs in 30 days stops: one every ten minutes.
+const MONTH_MAX: usize = 30 * 24 * 6;
 /// The files the host's catalogs are in, with the kinds of right that rest on each.
 const CATALOGS: [(&str, &str); 3] =
     [("reads.json", "read"), ("actions.json", "action"), ("connectors.json", "event")];
@@ -376,7 +378,7 @@ fn draw_up(
     if let Some(purpose) = body.get("purpose") {
         config["purpose"] = purpose.clone();
     }
-    let dropped = drops(&asked.drop, now_is, &mut config)?;
+    let dropped = drops(&bot.id, &asked.drop, now_is, &mut config)?;
     body["skills"] = skills(&asked.skills, now_is, &dropped, &mut body)?;
     body["drop_files"] = json!(dropped.files);
     let mut rights = Vec::new();
@@ -425,6 +427,7 @@ struct Dropped {
 }
 
 fn drops(
+    bot: &str,
     asked: &[String],
     now_is: &Now,
     config: &mut Value,
@@ -444,8 +447,8 @@ fn drops(
         } else if kind == "watch" {
             now_is.watches.iter().any(|watch| watch["id"] == name)
         } else if kind == "skill" && now_is.skills.contains_key(name) {
-            let folder = format!("/skills/{name}/");
-            files.extend(now_is.files.iter().filter(|path| path.contains(&folder)).cloned());
+            let folder = format!("bots/{bot}/skills/{name}/");
+            files.extend(now_is.files.iter().filter(|path| path.starts_with(&folder)).cloned());
             true
         } else {
             false
@@ -603,18 +606,26 @@ fn watches(
     if all.len() > WATCHES_MAX.max(before) {
         return Err(format!("A bot has {WATCHES_MAX} watches at most"));
     }
-    let held: usize = now_is.watches.iter().map(|watch| a_month(watch, now)).sum();
-    let mut total = 0;
+    if let Some((gone, freed)) = freed(repo, &now_is.watches, &all) {
+        return Err(format!(
+            "The watch {gone:?} holds back events that {freed:?} would then wake you with, so only \
+             your owner changes it, in the bots repo"
+        ));
+    }
+    let held: usize = now_is.watches.iter().map(a_day).sum();
+    let mut most = 0;
     for one in &mut all {
         if one["watch"].get("schedule").is_some() {
-            let count = a_month(&one["watch"], now);
-            one["a_month"] = json!(count);
-            total += count;
+            one["a_month"] = json!(a_month(&one["watch"], now));
         }
+        // Without its right the watch stays as it was, which can be a schedule.
+        let refused = if one["right"].is_null() { 0 } else { a_day(&one["was"]) };
+        most += a_day(&one["watch"]).max(refused);
     }
-    if total > WAKES_A_MONTH.max(held) {
+    if most > WAKES_A_DAY.max(held) {
         return Err(format!(
-            "Your schedules together wake you more than once an hour ({total} times in 30 days)"
+            "Your schedules together could wake you {most} times on one day, and {WAKES_A_DAY} is \
+             the most"
         ));
     }
     Ok(json!(all))
@@ -628,6 +639,16 @@ fn merged(
     wanted: &WatchAsked,
     was: Option<&Value>,
 ) -> std::result::Result<Value, String> {
+    // Another kind of trigger makes another watch of it, but for what the owner set on either.
+    let fresh = |kind: CaseKind| {
+        let mut watch = json!({ "id": wanted.id, "kind": kind });
+        for key in ["paused", "priority"] {
+            if let Some(set) = was.and_then(|was| was.get(key)) {
+                watch[key] = set.clone();
+            }
+        }
+        watch
+    };
     let same_kind = |key: &str| was.filter(|was| was.get(key).is_some_and(|on| !on.is_null()));
     let (key, value, mut watch) = match (&wanted.cron, &wanted.connector) {
         (Some(cron), None) => {
@@ -652,8 +673,8 @@ fn merged(
             if let Some(grace) = old.and_then(|was| was["schedule"].get("grace")) {
                 schedule["grace"] = grace.clone();
             }
-            let fresh = json!({ "id": wanted.id, "kind": CaseKind::Chat });
-            ("schedule", schedule, old.cloned().unwrap_or(fresh))
+            let watch = old.cloned().unwrap_or_else(|| fresh(CaseKind::Chat));
+            ("schedule", schedule, watch)
         }
         (None, Some(connector)) => {
             if wanted.tz.is_some() {
@@ -665,8 +686,7 @@ fn merged(
                 Some("mail" | "freescout") => CaseKind::Support,
                 _ => CaseKind::Incident,
             };
-            let fresh = json!({ "id": wanted.id, "kind": kind });
-            let mut watch = same_kind("on").cloned().unwrap_or(fresh);
+            let mut watch = same_kind("on").cloned().unwrap_or_else(|| fresh(kind));
             watch["case"] = json!(case);
             ("on", on, watch)
         }
@@ -674,7 +694,8 @@ fn merged(
     };
     if watch.get(key) != Some(&value) {
         // What wakes it is new, so it gets no more than a bot may give itself.
-        let priority = watch.get("priority").cloned().unwrap_or(json!(bot.config.priority));
+        let own = watch.get("priority").filter(|own| !own.is_null());
+        let priority = own.cloned().unwrap_or(json!(bot.config.priority));
         if priority == json!(Priority::Urgent) {
             watch["priority"] = json!(Priority::Normal);
         }
@@ -719,52 +740,110 @@ fn trigger(
     Ok(json!({ "connector": connector, "kind": event }))
 }
 
+fn joins(watch: &Value) -> bool {
+    watch["case"] == json!("attach")
+}
+
+/// What `watch` does with event `kind` of `connector`: 0 nothing, 1 puts it on an open case, 2
+/// wakes the bot on an open case, 3 opens one for it. `kind` is `None` for any no watch names.
+fn strength(watch: &Value, connector: &str, kind: Option<&str>) -> u8 {
+    let on = &watch["on"];
+    let named = on["kind"].as_str();
+    let other = on["connector"] != connector || named.is_some_and(|named| Some(named) != kind);
+    if other || watch["paused"] == json!(true) {
+        return 0;
+    }
+    if watch["wake"] == json!(false) { 1 } else if joins(watch) { 2 } else { 3 }
+}
+
+/// The events of `connector` that `watches` can tell apart.
+fn kinds<'a>(
+    repo: &Repo,
+    watches: impl IntoIterator<Item = &'a Value>,
+    connector: &str,
+) -> BTreeSet<Option<&'a str>> {
+    let known = repo.connectors.get(connector).and_then(|there| there.events());
+    let named = watches.into_iter().filter(|watch| watch["on"]["connector"] == connector);
+    let named = named.filter_map(|watch| watch["on"]["kind"].as_str());
+    named.chain(known.into_iter().flatten().copied()).map(Some).chain([None]).collect()
+}
+
+/// The first of `watches` that event `kind` of `connector` reaches, with what it does: as in the
+/// router, one after it does not see the event.
+fn first<'a>(watches: &'a [Value], connector: &str, kind: Option<&str>) -> Option<(usize, u8)> {
+    let mut each = watches.iter().map(|watch| strength(watch, connector, kind)).enumerate();
+    each.find(|(_, strength)| *strength > 0)
+}
+
+/// A watch of `held` that `all` drops or turns to other events, and the one after it that would
+/// then do more with an event than the bot has now.
+fn freed(repo: &Repo, held: &[Value], all: &[Value]) -> Option<(String, String)> {
+    for (at, old) in held.iter().enumerate() {
+        let Some(connector) = old["on"]["connector"].as_str() else { continue };
+        let new = all.iter().find(|one| one["watch"]["id"] == old["id"]);
+        for kind in kinds(repo, held, connector) {
+            let Some((_, does)) = first(held, connector, kind).filter(|(first, _)| *first == at)
+            else {
+                continue;
+            };
+            if new.is_some_and(|new| strength(&new["watch"], connector, kind) > 0) {
+                continue;
+            }
+            let mut after = held[at + 1..].iter();
+            if let Some(freed) = after.find(|one| strength(one, connector, kind) > does) {
+                let id = |watch: &Value| watch["id"].as_str().unwrap_or_default().to_string();
+                return Some((id(old), id(freed)));
+            }
+        }
+    }
+    None
+}
+
 /// The right `watch` needs to be woken by its events; `None` for a schedule, a paused watch, or
-/// events that wake the bot already.
+/// events that wake the bot as much already.
 fn event_right(repo: &Repo, held: &[Value], watch: &Value) -> Option<Value> {
-    let paused = |watch: &Value| watch["paused"] == json!(true);
-    let joins = |watch: &Value| watch["case"] == json!("attach");
-    let on = watch.get("on").filter(|on| !on.is_null())?;
-    if paused(watch) {
-        return None;
-    }
-    let covers = |old: &Value| {
-        !paused(old)
-            && old["wake"] != json!(false)
-            && (!joins(old) || joins(watch))
-            && old["on"]["connector"] == on["connector"]
-            && (old["on"]["kind"].is_null() || old["on"]["kind"] == on["kind"])
+    let connector = watch["on"]["connector"].as_str()?;
+    let event = watch["on"]["kind"].as_str();
+    let gains = |kind: &Option<&str>| {
+        let before = first(held, connector, *kind).map_or(0, |(_, does)| does);
+        strength(watch, connector, *kind) > before
     };
-    if held.iter().any(covers) {
+    if !kinds(repo, held.iter().chain([watch]), connector).iter().any(gains) {
         return None;
     }
-    let connector = on["connector"].as_str()?;
-    let event = on["kind"].as_str();
+    // The kind of a webhook's event is free text, so what a watch does with it goes in front.
+    let right = if joins(watch) { "open-case-event" } else { "event" };
     let (key, mut says) = match event {
-        Some(event) => (format!("event:{connector}/{event}"), format!("every {event}")),
-        None => (format!("event:{connector}"), "every event".to_string()),
+        Some(event) => (format!("{right}:{connector}/{event}"), format!("every {event}")),
+        None => (format!("{right}:{connector}"), "every event".to_string()),
     };
     says.push_str(&format!(" of {connector} ({})", repo.connectors.get(connector)?.kind()));
     if joins(watch) {
         says.push_str(", on a case that is open already");
     }
-    let key = if joins(watch) { format!("{key}/open-cases") } else { key };
     Some(json!({ "key": key, "kind": "event", "name": connector, "event": event, "says": says }))
 }
 
-/// How often `watch` wakes its bot in the 30 days after `now`, counted to a little over the most
-/// it may.
-fn a_month(watch: &Value, now: Millis) -> usize {
+/// The schedule of `watch`; `None` for one that is paused or has none.
+fn schedule(watch: &Value) -> Option<When> {
     let field = |key: &str| watch["schedule"][key].as_str().unwrap_or_default();
-    if watch["paused"] == json!(true) {
-        return 0;
-    }
-    let Ok(when) = When::parse(field("cron"), field("tz")) else {
+    let paused = watch["paused"] == json!(true);
+    When::parse(field("cron"), field("tz")).ok().filter(|_| !paused)
+}
+
+/// The most times `watch` wakes its bot on one day by its schedule, in any season.
+fn a_day(watch: &Value) -> usize {
+    schedule(watch).map_or(0, |when| when.most_a_day())
+}
+
+/// How often `watch` wakes its bot in the 30 days after `now`.
+fn a_month(watch: &Value, now: Millis) -> usize {
+    let Some(when) = schedule(watch) else {
         return 0;
     };
     std::iter::successors(when.next_after(now), |at| when.next_after(*at))
         .take_while(|at| *at <= now + 30 * DAY)
-        .take(WAKES_A_MONTH + 1)
+        .take(MONTH_MAX)
         .count()
 }
 

@@ -1597,6 +1597,16 @@ async fn answer(
     Body(request): Body<AnswerRequest>,
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
+    // All of it: between holding a proposal and carrying it out, no one else would let it go.
+    to_the_end(give_answer(device, state, text, request)).await
+}
+
+async fn give_answer(
+    device: Device,
+    state: AppState,
+    text: String,
+    request: AnswerRequest,
+) -> Answered<StatusCode> {
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
     let rights = request.rights;
@@ -1752,7 +1762,7 @@ async fn answer(
             state.sync_now();
             Ok(StatusCode::NO_CONTENT)
         }
-        Answering::Become(becoming) => to_the_end(become_it(state, *becoming)).await,
+        Answering::Become(becoming) => become_it(state, *becoming).await,
         Answering::Applying => Err(Failure::conflict(
             "proposal_applying",
             format!("The host is carrying out the answer to ask {text} already."),
@@ -1829,7 +1839,9 @@ async fn become_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
     state
         .db
         .write(move |tx| {
-            proposals::stop_applying(tx, it.proposal.id)?;
+            if !done {
+                proposals::stop_applying(tx, it.proposal.id)?;
+            }
             if !done && !outdated {
                 return Ok(());
             }

@@ -85,6 +85,19 @@ async fn asked(host: &Host) -> Value {
     host.get("/v1/asks").await["asks"][0].clone()
 }
 
+/// A host whose Sentinel has `watches`, with a chat its owner started.
+async fn sentinel(watches: Value) -> (Host, i64) {
+    let host = Host::new().await;
+    push(&host, &[
+        ("connectors.json", Some(CONNECTORS)),
+        ("bots/sentinel/SOUL.md", Some("I watch.\n")),
+        ("bots/sentinel/watches.json", Some(&watches.to_string())),
+    ])
+    .await;
+    let (_, opened) = host.post("/v1/cases", json!({ "bot": "sentinel", "text": "Hi." })).await;
+    (host, parse_ref("c", opened["case"].as_str().unwrap()).unwrap())
+}
+
 async fn approve(host: &Host, rights: &[&str]) -> (StatusCode, Value) {
     let ask = asked(host).await;
     let body = json!({ "option": "A", "hash": ask["proposal"]["hash"], "rights": rights });
@@ -285,7 +298,7 @@ async fn the_climber_cannot_give_itself_what_only_its_owner_may() {
         (cron("0 25 * * *"), "outside 0 to 23"),
         (watch(json!({ "cron": "0 7 * * *" })), "needs its tz"),
         (watch(json!({ "cron": "0 7 * * *", "tz": "Mars/Base" })), "Mars/Base"),
-        (hourly(2), "more than once an hour"),
+        (hourly(2), "48 times on one day"),
         (hourly(11), "10 watches at most"),
         // What only the owner sets has no field.
         (first(json!({ "backend": { "agent": "claude-api" } })), "unknown field `backend`"),
@@ -414,6 +427,141 @@ async fn an_unticked_event_leaves_the_watch_it_would_replace_and_a_paused_one_st
     let is: Vec<(&str, &str, bool)> =
         now_is.iter().map(|w| (w.id.as_str(), w.prompt.as_str(), w.paused)).collect();
     assert_eq!(is, [("a", "A.", false), ("b", "Still.", true), ("q", "Q.", false)]);
+}
+
+#[tokio::test]
+async fn each_way_an_event_can_wake_it_more_is_a_right_of_its_own() {
+    // The first watch that matches takes an event, so the last one here hears nothing of `failed`.
+    let (host, case) = sentinel(json!([
+        { "id": "quiet", "on": { "connector": "jobs" }, "case": "attach", "prompt": "Q." },
+        { "id": "shadow", "on": { "connector": "jobs", "kind": "failed" }, "prompt": "S." }
+    ]))
+    .await;
+    let change = |more: Value| {
+        let mut asked = json!({ "summary": "More." });
+        asked.as_object_mut().unwrap().append(&mut more.as_object().unwrap().clone());
+        asked
+    };
+    let loud = json!({ "id": "loud", "connector": "jobs", "event": "failed", "prompt": "L." });
+    for freeing in [
+        json!({ "drop": ["watch:quiet"], "watches": [loud] }),
+        json!({ "watches": [{ "id": "quiet", "connector": "kuma", "prompt": "Q." }] }),
+        json!({ "watches": [{ "id": "quiet", "cron": "0 7 * * *", "tz": "UTC", "prompt": "Q." }] }),
+    ] {
+        let said = propose(&host, case, change(freeing)).await.unwrap_err();
+        assert!(said.contains("\"quiet\" holds back events that \"shadow\""), "{said}");
+    }
+    // An event may be called anything, also what a watch does with it.
+    let named = json!({ "id": "named",
+                        "connector": "jobs", "event": "open-cases", "prompt": "N." });
+    let joins = json!({ "id": "joins",
+                        "connector": "kuma", "open_cases_only": true, "prompt": "J." });
+    let wants = json!({ "watches": [named, loud, joins] });
+    propose(&host, case, change(wants)).await.unwrap();
+    let proposal = asked(&host).await["proposal"].clone();
+    let each = ["event:jobs/open-cases", "event:jobs/failed", "open-case-event:kuma"];
+    assert_eq!(keys(&proposal), each);
+}
+
+#[tokio::test]
+async fn no_choice_of_ticks_and_no_season_wakes_it_more_than_it_may() {
+    let hourly = |id: &str, minute: u8| {
+        json!({ "id": id, "cron": format!("{minute} * * * *"), "tz": "UTC", "prompt": "Look." })
+    };
+    let (host, case) = sentinel(json!([
+        { "id": "a", "schedule": { "cron": "0 * * * *", "tz": "UTC" }, "prompt": "A." }
+    ]))
+    .await;
+    // Without the event's tick `a` stays the schedule it is.
+    let swapped = json!({ "id": "a", "connector": "kuma", "prompt": "A." });
+    let wants = json!({ "summary": "Swap.", "watches": [swapped, hourly("b", 30)] });
+    let said = propose(&host, case, wants).await.unwrap_err();
+    assert!(said.contains("48 times on one day"), "{said}");
+    let july = |id: &str, minute: u8| {
+        json!({ "id": id, "cron": format!("{minute} * * 7 *"), "tz": "UTC", "prompt": "Look." })
+    };
+    let wants = json!({ "summary": "Summer.", "drop": ["watch:a"],
+                        "watches": [july("b", 0), july("c", 30)] });
+    let said = propose(&host, case, wants).await.unwrap_err();
+    assert!(said.contains("48 times on one day"), "{said}");
+}
+
+#[tokio::test]
+async fn what_the_owner_set_on_a_watch_stays_when_something_else_wakes_it() {
+    let (host, case) = sentinel(json!([
+        { "id": "p", "on": { "connector": "kuma" }, "paused": true, "prompt": "P." },
+        { "id": "n", "schedule": { "cron": "0 7 * * *", "tz": "UTC" }, "priority": null,
+          "prompt": "N." }
+    ]))
+    .await;
+    assert_eq!(json_at(&host, "bots/sentinel/bot.json")["priority"], "urgent");
+    let wants = json!({ "summary": "Change.", "watches": [
+        { "id": "p", "cron": "0 8 * * *", "tz": "UTC", "prompt": "P." },
+        { "id": "n", "cron": "0 9 * * *", "tz": "UTC", "prompt": "N." }
+    ]});
+    propose(&host, case, wants).await.unwrap();
+    assert_eq!(approve(&host, &[]).await.0, StatusCode::NO_CONTENT);
+    let watches = json_at(&host, "bots/sentinel/watches.json");
+    assert_eq!((&watches[0]["paused"], &watches[0]["schedule"]["cron"]),
+               (&json!(true), &json!("0 8 * * *")));
+    assert_eq!(watches[1]["priority"], "normal", "the bot's own is urgent");
+}
+
+#[tokio::test]
+async fn a_dropped_skill_takes_only_its_own_folder() {
+    let (host, case) = sentinel(json!([])).await;
+    let inside = "bots/sentinel/skills/archive/examples/skills/report/example.md";
+    push(&host, &[
+        ("bots/sentinel/skills/report/SKILL.md", Some("# When\n")),
+        ("bots/sentinel/skills/archive/SKILL.md", Some("# When\n")),
+        (inside, Some("Example.\n")),
+    ])
+    .await;
+    let wants = json!({ "summary": "Less.", "drop": ["skill:report"] });
+    propose(&host, case, wants).await.unwrap();
+    assert_eq!(approve(&host, &[]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(host.at_remote("bots/sentinel/skills/report/SKILL.md"), None);
+    assert!(host.at_remote(inside).is_some());
+}
+
+#[tokio::test]
+async fn a_case_that_closes_while_the_proposal_is_made_takes_the_proposal_along() {
+    let (host, case) = herald().await;
+    propose(&host, case, first(json!({}))).await.unwrap();
+    let turn = host.state.bots_turn_now().unwrap();
+    let status = "SELECT COUNT(*) FROM proposals WHERE status = 'applying'";
+    // The app hangs up once the host holds the proposal, and the host goes on by itself.
+    tokio::select! {
+        answered = approve(&host, &[]) => panic!("{answered:?}"),
+        () = host.until(status, 1) => {}
+    }
+    let repo = host.state.repo();
+    let said = host
+        .state
+        .db
+        .write(move |tx| {
+            let wake = tx.query_row("SELECT MIN(id) FROM wakes", [], |row| row.get(0))?;
+            let caller = Caller { wake, case, bot: "herald" };
+            tools::run(tx, &repo, caller, "withdraw", &json!({ "ask": "a_1" }), None, NOW)
+        })
+        .await
+        .unwrap();
+    assert!(said.is_error && said.text.contains("approved a_1"), "{}", said.text);
+    // A stop now, with the case closed meanwhile.
+    host.state
+        .db
+        .write(|tx| {
+            tx.execute("UPDATE asks SET status = 'withdrawn' WHERE id = 1", [])?;
+            proposals::recover(tx)?;
+            assert_eq!(proposals::newest(tx, 1)?.unwrap().3, "closed");
+            Ok(tx.execute("UPDATE proposals SET status = 'applying'", [])?)
+        })
+        .await
+        .unwrap();
+    drop(turn);
+    host.until("SELECT COUNT(*) FROM proposals WHERE status = 'approved'", 1).await;
+    assert_eq!(host.at_remote("bots/herald/SOUL.md").as_deref(), Some(SOUL));
+    assert_eq!(host.count("SELECT COUNT(*) FROM asks WHERE answer IS NOT NULL").await, 0);
 }
 
 #[tokio::test]

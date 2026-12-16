@@ -1241,6 +1241,9 @@ fn withdraw(
         )));
     }
     checked!(held_case(conn, caller, false)?);
+    if proposals::is_applying(conn, id)? {
+        return Ok(refusal(format!("Your owner approved {}; it is being made now", ask_ref(id))));
+    }
     cases::withdraw_ask(conn, id, caller.bot, now)?;
     Ok(ToolResult::done(format!("Withdrew {}.", ask_ref(id))))
 }
