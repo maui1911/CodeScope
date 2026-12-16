@@ -1061,6 +1061,7 @@ dependencies = [
  "mail-parser",
  "nix 0.31.2",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

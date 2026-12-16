@@ -1,9 +1,10 @@
 //! The phone page's address: a list of routes of its own, behind a TLS proxy on the same machine,
-//! for phones paired with a code of their own. See `docs/bots/phone.md` §2 and §3.
+//! for phones paired with a code of their own, and the fingerprint that guards them. See
+//! `docs/bots/phone.md` §2 to §4.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -16,19 +17,21 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use codescope_bots_proto::api::PairRequest;
+use codescope_bots_proto::api::{PairRequest, pairing_code};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::api::{AppState, Body, Failure};
+use crate::api::{self, AppState, Body, Failure, OnPhone};
 use crate::config::{self, HostConfig};
-use crate::devices::{self, Device};
+use crate::devices::{self, Device, Lock};
 use crate::listener::{self, Limits, Off};
+use crate::passkey::{self, Made, Signed, Site};
 use crate::store::{self, LogEntry, ask_ref, parse_ref};
 use crate::stream::REVOKED;
-use crate::time::MINUTE;
+use crate::time::{MINUTE, Millis, rfc3339};
 
 /// The cookie a phone's session is in. With this prefix a browser takes it only over TLS, for
 /// this name alone, and from no page but ours.
@@ -39,6 +42,21 @@ const COOKIE_AGE: u32 = 400 * 24 * 60 * 60;
 
 /// The largest body the address takes, in bytes.
 pub const MAX_BODY: usize = 64 * 1024;
+
+/// How long a fingerprint keeps the page open.
+pub const OPEN_FOR: Millis = 30 * MINUTE;
+
+/// How long a challenge can be answered, once.
+pub const CHALLENGE_FOR: Millis = 2 * MINUTE;
+
+/// The header a fingerprint for one request comes in: what the passkey signed, as JSON.
+pub const FINGERPRINT: &str = "codescope-fingerprint";
+
+/// The close code of a stream whose page closed, 30 minutes after the fingerprint.
+pub const CLOSED: u16 = 4403;
+
+/// The most challenges a phone has open; one more takes the place of its oldest.
+const CHALLENGES: usize = 4;
 
 const STREAMS: usize = 32;
 const BATCH: usize = 500;
@@ -59,6 +77,7 @@ pub struct PhoneUrl {
     host: String,
     /// The same with the port its scheme has anyway, which a proxy may write out.
     host_with_port: String,
+    name: String,
 }
 
 impl PhoneUrl {
@@ -89,7 +108,8 @@ impl PhoneUrl {
         }
         let host_with_port = format!("{name}:{port}");
         let host = if port == usual { name.to_string() } else { host_with_port.clone() };
-        Ok(PhoneUrl { origin: format!("{scheme}://{host}"), host, host_with_port })
+        let origin = format!("{scheme}://{host}");
+        Ok(PhoneUrl { origin, host, host_with_port, name: name.to_string() })
     }
 
     /// As a browser names it in `Origin`.
@@ -101,6 +121,10 @@ impl PhoneUrl {
     /// so the code reaches no proxy's log.
     pub fn pairing_link(&self, code: &str) -> String {
         format!("{}/#pair={code}", self.origin)
+    }
+
+    fn site(&self) -> Site<'_> {
+        Site { origin: &self.origin, name: &self.name }
     }
 
     fn is_host(&self, host: &str) -> bool {
@@ -168,18 +192,123 @@ pub fn served(conn: &Connection) -> Result<Option<PhoneUrl>> {
     url.map(|url| PhoneUrl::parse(&url)).transpose()
 }
 
+/// What a phone was asked to sign.
+struct Challenge {
+    bytes: [u8; 32],
+    asked_for: For,
+    until: Millis,
+}
+
+/// What a signature is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum For {
+    /// Opening the page.
+    Opening,
+    /// The one request with this method, path and body.
+    Change([u8; 32]),
+}
+
+impl For {
+    fn change(method: &str, path: &str, body: &[u8]) -> Self {
+        let mut hash = Sha256::new();
+        for part in [method.as_bytes(), path.as_bytes(), body] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        For::Change(hash.finalize().into())
+    }
+}
+
 /// What the address needs: the host's state and the one name it answers to.
 #[derive(Clone)]
 pub struct Phones {
     state: AppState,
     url: Arc<PhoneUrl>,
     streams: Arc<Semaphore>,
+    /// The challenges not answered yet, by phone, oldest first. A restart forgets them, and the
+    /// page asks for another.
+    challenges: Arc<Mutex<HashMap<String, Vec<Challenge>>>>,
 }
 
 impl Phones {
     /// The page of the host `state` is of, at `url`.
     pub fn new(state: AppState, url: PhoneUrl) -> Self {
-        Phones { state, url: Arc::new(url), streams: Arc::new(Semaphore::new(STREAMS)) }
+        Phones {
+            state,
+            url: Arc::new(url),
+            streams: Arc::new(Semaphore::new(STREAMS)),
+            challenges: Arc::default(),
+        }
+    }
+
+    fn challenge(&self, phone: &str, asked_for: For) -> Result<[u8; 32]> {
+        let now = self.state.now();
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(&devices::random_bytes(32)?);
+        let mut all = self.challenges.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, open| {
+            open.retain(|challenge| now < challenge.until);
+            !open.is_empty()
+        });
+        let open = all.entry(phone.to_string()).or_default();
+        if open.len() >= CHALLENGES {
+            open.remove(0);
+        }
+        open.push(Challenge { bytes, asked_for, until: now + CHALLENGE_FOR });
+        Ok(bytes)
+    }
+
+    /// Takes the challenge `signed` answers, so it is good once, whatever comes of it.
+    fn take(&self, phone: &str, signed: &Signed, asked_for: For) -> Option<[u8; 32]> {
+        let bytes = passkey::challenge_of(signed)?;
+        let mut all = self.challenges.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = all.get_mut(phone)?;
+        let at = open.iter().position(|challenge| challenge.bytes[..] == bytes[..])?;
+        let found = open.remove(at);
+        let good = self.state.now() < found.until && found.asked_for == asked_for;
+        good.then_some(found.bytes)
+    }
+
+    /// Checks that phone `id` signed for `asked_for`, and opens the page when that is what it
+    /// was for. The reason it does not do goes to the log; the page asks again.
+    async fn fingerprint(
+        &self,
+        id: &str,
+        signed: Signed,
+        asked_for: For,
+    ) -> Result<Option<Millis>, Failure> {
+        let (challenge, url) = (self.take(id, &signed, asked_for), self.url.clone());
+        let (id, now) = (id.to_string(), self.state.now());
+        let checked = self
+            .state
+            .db
+            .write(move |tx| {
+                let Some(Lock { passkey: Some(passkey), .. }) = devices::lock(tx, &id)? else {
+                    return Ok(Err("this phone has no passkey"));
+                };
+                let checked = challenge
+                    .ok_or("it answers no challenge that is open for this")
+                    .and_then(|bytes| passkey::check(&signed, &passkey, &bytes, url.site()));
+                let count = match checked {
+                    Ok(count) => count,
+                    Err(why) => {
+                        let what = json!({ "device": id, "why": why });
+                        store::log(tx, now, "phone.refused", what)?;
+                        return Ok(Err(why));
+                    }
+                };
+                devices::count_passkey(tx, &id, count)?;
+                let until = (asked_for == For::Opening).then_some(now + OPEN_FOR);
+                if let Some(until) = until {
+                    devices::open_phone(tx, &id, until, now)?;
+                }
+                Ok(Ok(until))
+            })
+            .await?;
+        checked.map_err(|why| {
+            eprintln!("codescope-bots: a fingerprint was refused: {why}");
+            Failure::fingerprint()
+        })
     }
 
     /// Why a request is not for this page: another name, as a page of a stranger's has that
@@ -219,13 +348,25 @@ fn only(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     value.to_str().ok()
 }
 
-/// Every route a phone reaches. One that is not here is 404, whatever the API has.
+/// Every route a phone reaches: its own, and those of the API marked for it. Any other is 404,
+/// whatever the API has.
 pub fn router(phones: Phones) -> Router {
-    Router::new()
+    let mut cockpit = Router::new();
+    for (path, how, on_phone) in api::routes() {
+        if on_phone != OnPhone::Never {
+            let gate = middleware::from_fn_with_state((phones.clone(), on_phone), gate);
+            cockpit = cockpit.route(path, how.layer(gate));
+        }
+    }
+    let own = Router::new()
         .route("/v1/phone", get(me))
         .route("/v1/phone/pair", post(pair))
+        .route("/v1/phone/challenge", post(challenge))
+        .route("/v1/phone/unlock", post(unlock))
         .route("/v1/phone/sign-out", post(sign_out))
-        .route("/v1/phone/stream", get(stream))
+        .route("/v1/phone/stream", get(stream));
+    own.with_state(phones.clone())
+        .merge(cockpit.with_state(phones.state.clone()))
         .method_not_allowed_fallback(|| async {
             Failure::new(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -235,8 +376,42 @@ pub fn router(phones: Phones) -> Router {
         })
         .fallback(|| async { Failure::not_found("that path") })
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(middleware::from_fn_with_state(phones.clone(), guard))
-        .with_state(phones)
+        .layer(middleware::from_fn_with_state(phones, guard))
+}
+
+/// Lets a request through to the API's own handler, as the phone it is from: when the page is
+/// open, and with a fingerprint where the route takes one. One that brings a fingerprint has it
+/// checked, whatever the route takes, and the handler is told.
+async fn gate(
+    State((phones, on_phone)): State<(Phones, OnPhone)>,
+    request: Request,
+    next: Next,
+) -> Result<Response, Failure> {
+    let (mut parts, body) = request.into_parts();
+    let Open(mut phone) = Open::from_request_parts(&mut parts, &phones).await?;
+    let mut body = body;
+    if parts.headers.contains_key(FINGERPRINT) {
+        let name = header::HeaderName::from_static(FINGERPRINT);
+        let signed: Signed = only(&parts.headers, name)
+            .and_then(|text| serde_json::from_str(text).ok())
+            .ok_or_else(Failure::fingerprint)?;
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+            return Err(Failure::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "That is more than the phone page takes.",
+            ));
+        };
+        let path = parts.uri.path_and_query().map_or("", |path| path.as_str());
+        let asked_for = For::change(parts.method.as_str(), path, &bytes);
+        phones.fingerprint(&phone.id, signed, asked_for).await?;
+        phone.fingerprint = true;
+        body = bytes.into();
+    } else if on_phone == OnPhone::Fingerprint {
+        return Err(Failure::fingerprint());
+    }
+    parts.extensions.insert(phone);
+    Ok(next.run(Request::from_parts(parts, body)).await)
 }
 
 async fn guard(State(phones): State<Phones>, request: Request, next: Next) -> Response {
@@ -293,8 +468,27 @@ fn cookie(session: &str, age: u32) -> String {
     format!("{COOKIE}={session}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Strict")
 }
 
-/// A paired phone, by the session in its cookie.
-struct Session(Device);
+/// A paired phone, by the session in its cookie, and its lock.
+struct Session(Device, Lock);
+
+/// A paired phone whose page is open.
+struct Open(Device);
+
+impl FromRequestParts<Phones> for Open {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, phones: &Phones) -> Result<Self, Failure> {
+        let Session(device, lock) = Session::from_request_parts(parts, phones).await?;
+        if !lock.is_open(phones.state.now()) {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                "closed",
+                "Open the page with your fingerprint or screen lock.",
+            ));
+        }
+        Ok(Open(device))
+    }
+}
 
 impl FromRequestParts<Phones> for Session {
     type Rejection = Failure;
@@ -309,48 +503,135 @@ impl FromRequestParts<Phones> for Session {
         };
         let session = session(&parts.headers).ok_or_else(unpaired)?;
         let state = &phones.state;
-        let device = state
+        let (device, lock) = state
             .db
-            .read(move |conn| devices::by_session(conn, &session))
+            .read(move |conn| {
+                let device = devices::by_session(conn, &session)?;
+                let lock = match &device {
+                    Some(device) => devices::lock(conn, &device.id)?,
+                    None => None,
+                };
+                Ok(device.map(|device| (device, lock)))
+            })
             .await?
             .ok_or_else(unpaired)?;
-        if device.revoked {
+        let Some(lock) = lock.filter(|_| !device.revoked) else {
             return Err(Failure::new(
                 StatusCode::UNAUTHORIZED,
                 "revoked",
                 "The host signed this phone out. Pair it again.",
             ));
-        }
+        };
         let now = state.now();
         if device.last_used_at.is_none_or(|at| now - at >= MINUTE) {
             let id = device.id.clone();
             state.db.write(move |tx| devices::touch(tx, &id, now)).await?;
         }
-        Ok(Session(device))
+        Ok(Session(device, lock))
     }
 }
 
-/// Whose page it is, and which phone asks.
+/// Whose page it is, which phone asks, and until when it is open.
 #[derive(Serialize)]
 struct Me {
     host: String,
     device: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_until: Option<String>,
 }
 
-async fn me(Session(device): Session, State(phones): State<Phones>) -> Json<Me> {
+async fn me(Session(device, lock): Session, State(phones): State<Phones>) -> Json<Me> {
+    let now = phones.state.now();
     Json(Me {
         host: phones.state.repo().host.name.clone(),
         device: device.id,
         name: device.name,
+        open_until: lock.open_until.filter(|until| now < *until).map(rfc3339),
     })
+}
+
+/// What a fingerprint is asked for: opening the page, or the one request `change` is.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChallengeRequest {
+    #[serde(default)]
+    change: Option<Change>,
+}
+
+/// A request as the page is about to send it, to the byte.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: String,
+}
+
+async fn challenge(
+    Session(device, lock): Session,
+    State(phones): State<Phones>,
+    Body(request): Body<ChallengeRequest>,
+) -> Result<Json<Value>, Failure> {
+    let Some(passkey) = lock.passkey else {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "no_passkey",
+            "This phone was paired without a passkey. Pair it again.",
+        ));
+    };
+    let asked_for = match request.change {
+        Some(Change { method, path, body }) => For::change(&method, &path, body.as_bytes()),
+        None => For::Opening,
+    };
+    let bytes = phones.challenge(&device.id, asked_for)?;
+    Ok(Json(json!({ "challenge": passkey::encode(&bytes), "passkey": passkey.id })))
+}
+
+async fn unlock(
+    Session(device, _): Session,
+    State(phones): State<Phones>,
+    Body(signed): Body<Signed>,
+) -> Result<Json<Value>, Failure> {
+    let until = phones.fingerprint(&device.id, signed, For::Opening).await?;
+    Ok(Json(json!({ "open_until": until.map(rfc3339) })))
+}
+
+/// What a phone pairs with: the code of its link, and the passkey it made over that code.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairPhone {
+    code: String,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    platform: String,
+    passkey: Made,
+}
+
+/// What a passkey signs while it is made. The code is what vouches for the phone, so that is
+/// what its passkey is bound to.
+fn pairing_challenge(code: &str) -> Vec<u8> {
+    format!("codescope-bots pair {}", pairing_code(code).unwrap_or_default()).into_bytes()
 }
 
 async fn pair(
     State(phones): State<Phones>,
     headers: HeaderMap,
-    Body(request): Body<PairRequest>,
+    Body(request): Body<PairPhone>,
 ) -> Result<Response, Failure> {
+    // Before the code is looked at: a browser that cannot make a passkey does not use it up, and
+    // whether a code is right stays unsaid.
+    let over = pairing_challenge(&request.code);
+    let passkey = passkey::register(&request.passkey, &over, phones.url.site())
+        .map_err(|why| Failure::bad(format!("That passkey does not do: {why}.")))?;
+    let request = PairRequest {
+        code: request.code,
+        device: request.device,
+        platform: request.platform,
+        app_version: String::new(),
+    };
     let state = &phones.state;
     let (now, host) = (state.now(), state.repo().host.name.clone());
     let before = session(&headers);
@@ -369,6 +650,9 @@ async fn pair(
             if let Some(before) = before {
                 devices::revoke(tx, &before.id, now)?;
             }
+            devices::keep_passkey(tx, &paired.device_id, &passkey)?;
+            // Making the passkey took the fingerprint just now.
+            devices::open_phone(tx, &paired.device_id, now + OPEN_FOR, now)?;
             Ok(Some(paired))
         })
         .await?;
@@ -384,7 +668,7 @@ async fn pair(
 }
 
 async fn sign_out(
-    Session(device): Session,
+    Session(device, _): Session,
     State(phones): State<Phones>,
 ) -> Result<Response, Failure> {
     let now = phones.state.now();
@@ -393,7 +677,7 @@ async fn sign_out(
 }
 
 async fn stream(
-    Session(device): Session,
+    Open(device): Open,
     State(phones): State<Phones>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, Failure> {
@@ -467,29 +751,19 @@ impl Touched {
 type Closing = Option<(u16, &'static str)>;
 
 const SIGNED_OUT: Closing = Some((REVOKED, "the host signed this phone out"));
+const PAGE_CLOSED: Closing = Some((CLOSED, "the page closed"));
 const STOPPING: Closing = Some((1001, "the host is stopping"));
 
 async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<Closing> {
     let mut changes = state.db.changes();
     changes.borrow_and_update();
     let mut stopping = state.stopping();
-    let id = phone.to_string();
-    let (mut cursor, revoked) = state
-        .db
-        .read(move |conn| {
-            // The cursor first: a sign-out after it is in the log the loop reads.
-            let last = store::last_seq(conn)?;
-            let revoked = store::optional_i64(
-                conn,
-                "SELECT 1 FROM devices WHERE id = ?1 AND revoked_at IS NOT NULL",
-                [&id],
-            )?;
-            Ok((last, revoked.is_some()))
-        })
-        .await?;
-    if revoked {
-        return Ok(SIGNED_OUT);
-    }
+    // The cursor first: a sign-out after it is in the log the loop reads.
+    let mut cursor = state.db.read(store::last_seq).await?;
+    let mut until = match open_until(state, phone).await? {
+        Ok(until) => until,
+        Err(closing) => return Ok(closing),
+    };
     // What changed before this is in what the page reads once it has this.
     if !send(socket, &json!({ "ready": true })).await {
         return Ok(None);
@@ -515,12 +789,21 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
         if revoked {
             return Ok(SIGNED_OUT);
         }
+        // By the host's clock, as for a request: a timer stands still while the machine sleeps.
+        // The page may also have been opened again for longer.
+        if state.now() >= until {
+            until = match open_until(state, phone).await? {
+                Ok(until) => until,
+                Err(closing) => return Ok(closing),
+            };
+        }
         if !touched.is_empty() && !send(socket, &touched).await {
             return Ok(None);
         }
         if full {
             continue;
         }
+        let left = Duration::from_millis(u64::try_from(until - state.now()).unwrap_or_default());
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
@@ -528,6 +811,7 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
                 }
             }
             () = async { let _ = stopping.wait_for(|stop| *stop).await; } => return Ok(STOPPING),
+            _ = tokio::time::sleep(left) => {}
             _ = ping.tick() => {
                 let gone = heard.elapsed() > SILENT;
                 if gone || socket.send(Message::Ping(Default::default())).await.is_err() {
@@ -542,6 +826,15 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
             }
         }
     }
+}
+
+/// Until when the page on `phone` is open, or how its stream closes.
+async fn open_until(state: &AppState, phone: &str) -> Result<Result<Millis, Closing>> {
+    let (id, now) = (phone.to_string(), state.now());
+    let Some(lock) = state.db.read(move |conn| devices::lock(conn, &id)).await? else {
+        return Ok(Err(SIGNED_OUT));
+    };
+    Ok(lock.open_until.filter(|until| now < *until).ok_or(PAGE_CLOSED))
 }
 
 async fn send(socket: &mut WebSocket, what: &impl Serialize) -> bool {

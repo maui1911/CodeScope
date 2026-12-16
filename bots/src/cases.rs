@@ -404,6 +404,22 @@ pub enum HostPurpose {
 }
 
 impl HostPurpose {
+    /// Whether the answer `option` throws something away, which takes a fingerprint on a phone.
+    /// A new question has to say so here before it compiles.
+    fn throws_away(self, option: &str) -> bool {
+        match self {
+            // B drops the clone's commits.
+            HostPurpose::SyncStopped => option == "B",
+            // C drops the wake, and with it what came in.
+            HostPurpose::PlanWait { .. } => option == "C",
+            // A, *it did*, has the host delete a sent mail's copies from the Drafts folder.
+            HostPurpose::UnknownOutcome { .. } => option == "A",
+            HostPurpose::RetryWake { .. }
+            | HostPurpose::ConfirmResolved
+            | HostPurpose::SignedOut => false,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             HostPurpose::RetryWake { .. } => "retry_wake",
@@ -600,6 +616,22 @@ pub fn ask_state(conn: &Connection, id: i64) -> Result<Option<AskState>> {
         purpose,
         answer,
     }))
+}
+
+/// Whether choosing `option` on ask `id` throws something away. A question of the host's whose
+/// purpose this version does not know counts as one that does.
+pub fn throws_away(conn: &Connection, id: i64, option: &str) -> Result<bool> {
+    let (asker, purpose, wake, run): (String, Option<String>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT asker, purpose, wake_id, run_id FROM asks WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    if asker != HOST {
+        return Ok(false);
+    }
+    let purpose = purpose.and_then(|text| HostPurpose::parse(&text, wake, run));
+    Ok(purpose.is_none_or(|purpose| purpose.throws_away(option)))
 }
 
 /// The open ask the host put on `case` for `purpose`, if there is one.
