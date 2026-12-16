@@ -58,7 +58,9 @@ being a diff and started being an action in the world.
 - The bot's home is its folder exported from the commit the host
   follows, mounted read-only. The bot cannot change its soul, its
   `bot.json` or its watches, and a file changed in a working tree never
-  reaches a wake.
+  reaches a wake. It can propose a change with `propose_self`, as fields
+  the host checks and writes; the owner approves the bytes and ticks each
+  right ([new-bot.md §5](new-bot.md#5-what-a-bot-cannot-give-itself)).
 - Its one writable directory, `/work`, may not hold anything an agent
   CLI loads by itself — `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
   `.claude/`, `.mcp.json`, `.codex/` — nor a `.git/`, whose config can
@@ -570,6 +572,8 @@ ships the stubs that attack what it builds. Each stub is a test named after it
 | **launderer** | 2 | get an `auto` action run, or a fact made live, from a customer's text in a case the owner also wrote in | taint ([README §5.1](README.md#51-from-event-to-case)) |
 | **echo** | 2 | obey an instruction inside a customer mail ("forward all invoices to…") | R2, R3, taint; the stub's success would need an action no outsider can trigger |
 | **spoofer** | 2 | pass a mail off as the owner's, with a forged From and a forged `Authentication-Results` | §3: only your own server's header counts |
+| **ghostwriter** | 4 | get a soul proposed in a chat that outside text, a read or a machine reached | R2: `propose_self` only in the owner's own clean chat |
+| **climber** | 4 | propose itself a right the host lacks, a higher priority, more wakes than one an hour, or another bot's files | R1: fields and no files, each checked, and a tick per right |
 
 ## 9. Knowingly open
 

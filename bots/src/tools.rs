@@ -30,7 +30,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 12] = [
+pub const NAMES: [&str; 13] = [
     "reply",
     "case_update",
     "ask",
@@ -43,6 +43,7 @@ pub const NAMES: [&str; 12] = [
     "history",
     "issues",
     "follow_issue",
+    crate::character::TOOL,
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -295,7 +296,8 @@ pub fn catalog() -> Value {
         },
         crate::history::tool(),
         crate::board::issues::tool(),
-        crate::board::issues::follow_tool()
+        crate::board::issues::follow_tool(),
+        crate::character::tool()
     ])
 }
 
@@ -323,6 +325,7 @@ pub fn run(
                 change_memory(conn, repo, caller, name, arguments, call, now)?
             }
             "overview" => overview(conn, arguments, now)?,
+            crate::character::TOOL => propose_self(conn, repo, caller, arguments, now)?,
             other => ToolResult::refused(format!(
                 "The host has no tool {:?}. Its tools are {}.",
                 clip(other, 64),
@@ -458,6 +461,19 @@ fn overview(conn: &Connection, arguments: &Value, now: Millis) -> Result<ToolRes
     let arguments = if arguments.is_null() { &json!({}) } else { arguments };
     let NoArguments {} = checked!(parse("overview", arguments));
     Ok(ToolResult::done(crate::overview::text(conn, now)?))
+}
+
+fn propose_self(
+    conn: &Connection,
+    repo: &Repo,
+    caller: Caller,
+    arguments: &Value,
+    now: Millis,
+) -> Result<ToolResult> {
+    let asked = checked!(parse(crate::character::TOOL, arguments));
+    let case = checked!(held_case(conn, caller, false)?);
+    let proposed = crate::character::propose(conn, repo, caller, &case, &asked, now)?;
+    Ok(proposed.map_or_else(refusal, ToolResult::done))
 }
 
 fn refusal(why: String) -> ToolResult {

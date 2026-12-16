@@ -15,6 +15,7 @@ pub mod ansible;
 pub mod api;
 pub mod attach;
 pub mod cases;
+pub mod character;
 pub mod cron;
 pub mod claude;
 pub mod config;

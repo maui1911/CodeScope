@@ -20,22 +20,22 @@ use crate::sync::{self, Places};
 const NOW: Millis = 1_800_000_000_000;
 
 /// A host that syncs its clone with a remote, as `serve` runs it.
-struct Host {
-    dir: TempDir,
-    remote: Git,
-    owner: Git,
-    clone: Git,
-    state: AppState,
+pub(crate) struct Host {
+    pub dir: TempDir,
+    pub remote: Git,
+    pub owner: Git,
+    pub clone: Git,
+    pub state: AppState,
     token: String,
     _stop: watch::Sender<bool>,
 }
 
 impl Host {
-    async fn new() -> Self {
+    pub async fn new() -> Self {
         Host::with_remote(true).await
     }
 
-    async fn with_remote(kept: bool) -> Self {
+    pub async fn with_remote(kept: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| {
             let path = dir.path().join(name);
@@ -75,7 +75,7 @@ impl Host {
         host
     }
 
-    async fn pair(&self, scopes: &'static str) -> String {
+    pub async fn pair(&self, scopes: &'static str) -> String {
         let code = self
             .state
             .db
@@ -88,7 +88,7 @@ impl Host {
         paired["token"].as_str().unwrap().to_string()
     }
 
-    async fn call(
+    pub async fn call(
         &self,
         method: Method,
         path: &str,
@@ -108,32 +108,32 @@ impl Host {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    async fn make(&self, body: Value) -> (StatusCode, Value) {
+    pub async fn make(&self, body: Value) -> (StatusCode, Value) {
         self.call(Method::POST, "/v1/bots", &self.token, Some(body)).await
     }
 
-    async fn remove(&self, id: &str) -> (StatusCode, Value) {
+    pub async fn remove(&self, id: &str) -> (StatusCode, Value) {
         self.call(Method::DELETE, &format!("/v1/bots/{id}"), &self.token, None).await
     }
 
-    async fn get(&self, path: &str) -> Value {
+    pub async fn get(&self, path: &str) -> Value {
         self.call(Method::GET, path, &self.token, None).await.1
     }
 
-    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+    pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
         self.call(Method::POST, path, &self.token, Some(body)).await
     }
 
-    fn pushed(&self) -> String {
+    pub fn pushed(&self) -> String {
         self.remote.head().unwrap()
     }
 
-    fn at_remote(&self, path: &str) -> Option<String> {
+    pub fn at_remote(&self, path: &str) -> Option<String> {
         self.remote.read(&self.pushed(), path).unwrap()
     }
 
     /// How many rows `sql` counts.
-    async fn count(&self, sql: &'static str) -> i64 {
+    pub async fn count(&self, sql: &'static str) -> i64 {
         self.state
             .db
             .read(move |conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
@@ -142,7 +142,7 @@ impl Host {
     }
 
     /// Syncs until `sql` counts `rows`.
-    async fn until(&self, sql: &'static str, rows: i64) {
+    pub async fn until(&self, sql: &'static str, rows: i64) {
         for _ in 0..200 {
             self.state.sync_now();
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -154,7 +154,7 @@ impl Host {
     }
 }
 
-fn code(body: &Value) -> &str {
+pub(crate) fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 

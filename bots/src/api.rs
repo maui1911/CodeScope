@@ -40,12 +40,12 @@ use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
 use crate::time::{MINUTE, Millis, rfc3339};
 use crate::views::{self, AskFilter, CaseFilter};
-use crate::{newborn, publish, stream, wakes};
+use crate::{character, newborn, publish, stream, wakes};
 
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = codescope_bots_proto::api::MESSAGE_MAX;
 
-const FEATURES: [&str; 11] = [
+const FEATURES: [&str; 12] = [
     "bots",
     "cases",
     "asks",
@@ -57,6 +57,7 @@ const FEATURES: [&str; 11] = [
     "usage",
     "schedules",
     "new-bots",
+    "bot-proposals",
 ];
 
 /// The wall clock, or a test's.
@@ -1219,6 +1220,25 @@ enum Answering {
     Pin(devices::Pin),
     Expired(String),
     Unready(String, String),
+    /// The host is committing what the bot proposed to be.
+    Applying,
+    /// The approval says nothing of the rights the bot asks for.
+    Unticked,
+    /// It names a right that the proposal does not ask for, or the option takes none.
+    OtherRight(String),
+    /// The owner approved who the bot is; the host commits that next.
+    Become(Box<Becoming>),
+}
+
+/// An approval of who a bot is, on its way into the bots repo.
+struct Becoming {
+    ask: i64,
+    proposal: proposals::Open,
+    body: serde_json::Value,
+    ticked: std::collections::BTreeSet<String>,
+    answer: Answer,
+    channel: &'static str,
+    via: String,
 }
 
 enum Revising {
@@ -1579,6 +1599,7 @@ async fn answer(
     allow(&device, Scope::Chat)?;
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
+    let rights = request.rights;
     let (pin, device_id) = (request.pin, device.id.clone());
     let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
     // What cannot be taken back is not answered over a page the internet reaches.
@@ -1606,6 +1627,9 @@ async fn answer(
             };
             if status != AskStatus::Open.as_str() {
                 return Ok(Answering::Closed(status));
+            }
+            if proposals::is_applying(tx, id)? {
+                return Ok(Answering::Applying);
             }
             if let Answer::Option(key) = &answer {
                 let options: Vec<codescope_bots_proto::AskOption> = serde_json::from_str(&options)?;
@@ -1652,8 +1676,31 @@ async fn answer(
                         cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
                         return Ok(Answering::Expired(name));
                     }
-                    proposals::approve(tx, &proposal, channel, &via, now)?;
                     let body = proposals::body(tx, proposal.id)?;
+                    if body["action"] == character::ACTION {
+                        let Some(rights) = &rights else {
+                            return Ok(Answering::Unticked);
+                        };
+                        let ticked = match character::ticked(&body, rights) {
+                            Ok(ticked) => ticked,
+                            Err(other) => return Ok(Answering::OtherRight(other)),
+                        };
+                        proposals::start_applying(tx, proposal.id)?;
+                        return Ok(Answering::Become(Box::new(Becoming {
+                            ask: id,
+                            proposal,
+                            body,
+                            ticked,
+                            answer,
+                            channel,
+                            via,
+                        })));
+                    }
+                    if let Some(rights) = &rights {
+                        let named = rights.first().cloned().unwrap_or_default();
+                        return Ok(Answering::OtherRight(named));
+                    }
+                    proposals::approve(tx, &proposal, channel, &via, now)?;
                     let action = body["action"].as_str().and_then(|id| repo.actions.get(id));
                     let (runner, idempotent) =
                         action.map_or(("unknown", false), |a| (a.runner.kind(), a.idempotent));
@@ -1705,6 +1752,18 @@ async fn answer(
             state.sync_now();
             Ok(StatusCode::NO_CONTENT)
         }
+        Answering::Become(becoming) => to_the_end(become_it(state, *becoming)).await,
+        Answering::Applying => Err(Failure::conflict(
+            "proposal_applying",
+            format!("The host is carrying out the answer to ask {text} already."),
+        )),
+        Answering::Unticked => Err(Failure::bad(
+            "That option gives a bot rights, so the answer says which in rights: an empty list \
+             gives none.",
+        )),
+        Answering::OtherRight(right) => Err(Failure::bad(format!(
+            "The proposal on ask {text} does not ask for the right {right:?}."
+        ))),
         Answering::Missing => Err(Failure::not_found(&format!("ask {text}"))),
         Answering::Unready(name, status) if status == "checking" => Err(Failure::conflict(
             "proposal_checking",
@@ -1755,6 +1814,43 @@ async fn answer(
             ))
         }
     }
+}
+
+/// Commits who the bot is, as the owner approved it, and answers its ask once the remote has the
+/// commit. When that fails the ask stays open; when the bot's files changed since it asked, the
+/// bot is told and looks again.
+async fn become_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
+    let _turn = state.bots.lock().await;
+    let name = proposals::proposal_ref(it.proposal.id);
+    let change = character::change(it.body.clone(), it.ticked.clone(), &name, &it.via);
+    let made = state.change_repo(change).await;
+    let outdated = matches!(&made, Ok(Err(refused)) if refused.code == character::OUTDATED);
+    let (done, now) = (matches!(&made, Ok(Ok(_))), state.now());
+    state
+        .db
+        .write(move |tx| {
+            proposals::stop_applying(tx, it.proposal.id)?;
+            if !done && !outdated {
+                return Ok(());
+            }
+            let note = if done {
+                proposals::approve(tx, &it.proposal, it.channel, &it.via, now)?;
+                json!({ "approved": name, "rights": it.ticked,
+                        "not_given": character::not_given(&it.body, &it.ticked) })
+            } else {
+                proposals::expire(tx, &it.proposal, now)?;
+                json!({ "outdated": name })
+            };
+            // The case can have been closed meanwhile, which withdrew the ask.
+            let open = cases::ask_state(tx, it.ask)?.is_some_and(|a| a.status == AskStatus::Open);
+            if open {
+                cases::answer_ask_noting(tx, it.ask, &it.answer, Some(note), &it.via, now)?;
+            }
+            Ok(())
+        })
+        .await?;
+    made?.map_err(Failure::refused)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn wake(

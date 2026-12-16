@@ -280,7 +280,9 @@ Changing what a bot is — its soul, a skill, a watch, an action's policy
 — is a commit, so it is reviewable, revertible and can go through a pull
 request like anything else. The bots repo is an ordinary repository: add
 it to CodeScope as a project and you can have a coding agent improve a
-skill through your board.
+skill through your board. A bot can propose such a commit about itself,
+in a chat with you, and you tick the rights it gets
+([new-bot.md](new-bot.md)).
 
 The control plane is never in git and never in the bot's reach. A wake
 sees its bot's folder read-only, exported from the commit the host
@@ -697,6 +699,7 @@ The bot works with two kinds of tools:
 | `issues` | read the open issues, number and title, of a repository `board.file` files in, before filing a bug; only for a bot with `board.file`, and it taints the case ([connectors.md §13](connectors.md#13-the-board)) |
 | `follow_issue` | have this case follow an issue that is on the board already, so its comments, pull requests and close reach this case too; only for a bot with `board.file` |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
+| `propose_self` | put who this bot is, or a change of it, to the owner: its soul, its skills, when it wakes and the rights it asks for, each with a tick of its own; only in a chat the owner started, without outside text ([new-bot.md](new-bot.md)) |
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |
 | `remember` / `forget` | the only way to change memory; checked at the call, with provenance |

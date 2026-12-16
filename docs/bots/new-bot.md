@@ -4,8 +4,9 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Of the parts in [§10](#10-the-parts), the first is built: the host makes
-and removes a bot, and the bot interviews you. Why a
+Of the parts in [§10](#10-the-parts), the first two are built: the host
+makes and removes a bot, the bot interviews you, and it proposes itself
+over the API. CodeScope does not show such a proposal yet. Why a
 conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
@@ -81,15 +82,20 @@ NOT POSSIBLE YET  the updates of your NAS: the host has no way to see them
 - *Not yet* keeps the chat open. Say what should be different, and the
   bot makes a new proposal.
 - What you approve is what the host commits, byte for byte, less the
-  rights you did not tick. When one of those files changed in git in the
-  meantime, the host refuses the approval and has the bot look again.
+  rights you did not tick. A watch whose event you did not tick is left
+  out, or stays as it was. When one of the bot's files changed in git in
+  the meantime, or the list a right comes from, the host refuses the
+  approval and has the bot look again.
+- The bot hears which rights it got and which it did not.
 
 ## 4. Changing it later
 
 Say it in a chat: *"keep it shorter"*, *"look at the backups too"*. The
 bot proposes the change in the same kind of ask, with the lines that
 change, and ticks only for rights it does not have yet. Giving up a
-right takes no tick.
+right takes no tick. What only you can set on a watch, such as a pause,
+a precheck or a priority, stays when the bot changes it; one that is
+woken by something else from then on drops from *urgent* to *normal*.
 
 What it is and how it works goes in the soul. A fact it learned stays in
 memory ([README §5.7](README.md#57-memory)), as now.
@@ -111,16 +117,17 @@ enforces that, whatever the bot writes:
   `actions.json`. An action keeps the policy it has there: one that asks
   first still asks first.
 - **Some things it cannot propose:** its backend, its sandbox, its
-  budgets, its priority above *normal*, a schedule of more than once an
-  hour, a precheck that runs a program, and anything of another bot.
+  budgets, its priority above *normal*, schedules that together wake it
+  more than once an hour, a precheck, and anything of another bot.
 - **Nobody outside writes a soul.** The tool works only in a chat you
-  started, on which no outside text has come. Once the bot read a mail,
-  a log or a web page there, the host refuses the proposal and the bot
-  asks you to start a new chat about it. An instruction hidden in a mail
-  can then not become part of who the bot is.
+  started, on which no outside text has come. Once the bot ran any read
+  command there, such as one that shows a log, or read a mail, the host
+  refuses the proposal and the bot asks you to start a new chat about
+  it. An instruction hidden in a mail can then not become part of who
+  the bot is.
 - A soul or a skill holds no host heading and no secret-shaped string,
-  the checks memory has, and is limited in size: 200 lines for a soul,
-  ten skills of 200 lines.
+  the checks a reply has, and is limited in size: 200 lines for a soul,
+  ten skills of 200 lines, and ten watches.
 - Approving takes what approving an action takes: a device with the
   `approve` scope, and on the phone your fingerprint.
 
@@ -167,7 +174,7 @@ came on stays tainted when it moves, and `propose_bot` refuses there.
 | Method and path | Scope | What |
 |---|---|---|
 | `POST /v1/bots`, `DELETE /v1/bots/{bot}` | approve | make a bot and open its first chat, or remove one ([host-api.md §3](host-api.md#3-requests)) |
-| `POST /v1/asks/{ask}/answer` | approve | gains `rights`: those you ticked, for an ask that proposes a bot or a change to one |
+| `POST /v1/asks/{ask}/answer` | approve | `rights`: those you ticked, for an ask that proposes a bot or a change to one ([host-api.md §5](host-api.md#5-shapes)) |
 
 ## 8. A connection, made in the conversation
 
@@ -260,7 +267,7 @@ host with.
 | Part | What | Done when |
 |---|---|---|
 | 1, built | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
-| 2 | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
+| 2, built | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
 | 3 | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
 | 4 | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
 | 5 | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |

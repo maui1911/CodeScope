@@ -439,7 +439,7 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
     );
     if !wake.soul.trim().is_empty() {
         out.push('\n');
-        out.push_str(&heading("your soul, SOUL.md, as your owner wrote it"));
+        out.push_str(&heading("your soul, SOUL.md, as your owner approved it"));
         out.push_str(wake.soul.trim_end());
         out.push('\n');
     } else if facts.case.kind == CaseKind::Chat && !wake.interview.is_empty() {

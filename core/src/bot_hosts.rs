@@ -386,6 +386,7 @@ pub fn answer(
         option: Some(key.to_string()),
         text: None,
         hash: approval.map(|approval| approval.hash.clone()),
+        rights: None,
         pin: approval.and_then(|approval| approval.pin.clone()),
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
