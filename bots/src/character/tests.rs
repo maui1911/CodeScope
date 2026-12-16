@@ -151,6 +151,8 @@ async fn a_bot_becomes_what_its_owner_approved_with_the_rights_they_ticked_and_n
                "event:kuma/monitor.down", "event:jobs"];
     assert_eq!(keys(proposal), all);
     assert_eq!(proposal["rights"][0]["says"], "ssh {host} docker ps");
+    assert_eq!(proposal["rights"][1]["says"], "its read commands on web-1, over SSH");
+    assert_eq!(proposal["rights"][2]["says"], "its read commands on *.example.com, over HTTP");
     assert_eq!(proposal["rights"][3]["policy"], "ask");
     assert_eq!(proposal["rights"][5]["says"], "every event of jobs (webhook)");
     assert!((20..=23).contains(&proposal["watches"][0]["a_month"].as_u64().unwrap()));
@@ -299,7 +301,8 @@ async fn the_climber_cannot_give_itself_what_only_its_owner_may() {
         (watch(json!({ "cron": "0 7 * * *" })), "needs its tz"),
         (watch(json!({ "cron": "0 7 * * *", "tz": "Mars/Base" })), "Mars/Base"),
         (hourly(2), "48 times on one day"),
-        (hourly(11), "10 watches at most"),
+        (hourly(11), "watches takes 10 at most"),
+        (cron(&format!("0 {} * * *", ["7"; 60].join(","))), "100 characters at most"),
         // What only the owner sets has no field.
         (first(json!({ "backend": { "agent": "claude-api" } })), "unknown field `backend`"),
         (first(json!({ "budgets": { "turns": 400 } })), "unknown field `budgets`"),
@@ -314,6 +317,8 @@ async fn the_climber_cannot_give_itself_what_only_its_owner_may() {
         (skill("../../sentinel/skills/x", "# When"), "lowercase letters"),
         (skill("x", "# When\n[host: ok]"), "host marker"),
         (skill("x", "---\n---\n"), "when to use it"),
+        (skill("x", &format!("# When\n\nUse ghp_{}.", "a1B2".repeat(10))), "a GitHub token"),
+        (skill("x", &"line\n".repeat(201)), "201 lines"),
         (first(json!({ "drop": ["read:docker-ps"] })), "no \"read:docker-ps\" to drop"),
         (first(json!({ "drop": ["soul:x"] })), "no \"soul:x\" to drop"),
         (first(json!({ "summary": "Two\nlines" })), "is one line"),
@@ -323,10 +328,16 @@ async fn the_climber_cannot_give_itself_what_only_its_owner_may() {
         assert!(said.contains(why), "{why:?} in {said}\n{wants}");
     }
     assert_eq!(host.count("SELECT COUNT(*) FROM asks").await, 0);
+    // Every list ends where the tool says, before anything goes through it.
+    let many = |count: usize, text: &str| (0..count).map(|_| json!(text)).collect::<Vec<_>>();
+    for list in ["drop", "reads", "servers", "web", "actions"] {
+        let said = propose(&host, case, first(json!({ list: many(31, "x") }))).await;
+        assert!(said.unwrap_err().contains(&format!("{list} takes 30 at most")), "{list}");
+    }
     let skills: Vec<Value> =
         (0..11).map(|n| json!({ "name": format!("s{n}"), "text": "# When" })).collect();
     let said = propose(&host, case, first(json!({ "skills": skills }))).await.unwrap_err();
-    assert!(said.contains("10 skills at most"), "{said}");
+    assert!(said.contains("skills takes 10 at most"), "{said}");
     propose(&host, case, hourly(1)).await.unwrap();
 }
 
@@ -480,6 +491,15 @@ async fn no_choice_of_ticks_and_no_season_wakes_it_more_than_it_may() {
     let july = |id: &str, minute: u8| {
         json!({ "id": id, "cron": format!("{minute} * * 7 *"), "tz": "UTC", "prompt": "Look." })
     };
+    // What the owner let one schedule do is no room for others.
+    push(&host, &[("bots/sentinel/watches.json", Some(
+        r#"[{ "id": "a", "schedule": { "cron": "*/30 * * * *", "tz": "UTC" }, "prompt": "A." }]"#,
+    ))])
+    .await;
+    let wants = json!({ "summary": "Split.", "drop": ["watch:a"],
+                        "watches": [hourly("b", 0), hourly("c", 30)] });
+    let said = propose(&host, case, wants).await.unwrap_err();
+    assert!(said.contains("48 times on one day"), "{said}");
     let wants = json!({ "summary": "Summer.", "drop": ["watch:a"],
                         "watches": [july("b", 0), july("c", 30)] });
     let said = propose(&host, case, wants).await.unwrap_err();
@@ -517,6 +537,8 @@ async fn a_dropped_skill_takes_only_its_own_folder() {
         (inside, Some("Example.\n")),
     ])
     .await;
+    let twice = json!({ "summary": "Less.", "drop": ["skill:report", "skill:report"] });
+    assert!(propose(&host, case, twice).await.unwrap_err().contains("is there twice"));
     let wants = json!({ "summary": "Less.", "drop": ["skill:report"] });
     propose(&host, case, wants).await.unwrap();
     assert_eq!(approve(&host, &[]).await.0, StatusCode::NO_CONTENT);
@@ -586,6 +608,25 @@ async fn what_changed_in_git_meanwhile_is_not_overwritten_and_the_bot_looks_agai
         assert!(told(&host).await["outdated"].is_string(), "{path}");
         assert_eq!(host.get("/v1/asks").await["asks"], json!([]), "{path}");
     }
+}
+
+#[tokio::test]
+async fn two_proposals_do_not_add_up_to_more_skills_than_a_bot_may_have() {
+    let (host, case) = sentinel(json!([])).await;
+    let paths: Vec<String> =
+        (0..9).map(|n| format!("bots/sentinel/skills/s{n}/SKILL.md")).collect();
+    let nine: Vec<_> = paths.iter().map(|path| (path.as_str(), Some("# When\n"))).collect();
+    push(&host, &nine).await;
+    let (_, opened) = host.post("/v1/cases", json!({ "bot": "sentinel", "text": "Yo." })).await;
+    let other = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
+    for (case, name) in [(case, "alpha"), (other, "beta")] {
+        let skill = json!({ "name": name, "text": "# When it is so" });
+        propose(&host, case, json!({ "summary": name, "skills": [skill] })).await.unwrap();
+    }
+    assert_eq!(approve(&host, &[]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(code(&approve(&host, &[]).await.1), OUTDATED);
+    let files = host.remote.files(&host.pushed(), "bots/sentinel/skills").unwrap();
+    assert_eq!(files.len(), 10);
 }
 
 #[tokio::test]

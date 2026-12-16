@@ -123,6 +123,14 @@ impl Git {
             .map(Some)
     }
 
+    /// The id of what is at `path` in `commit`, a file or a folder with all in it; `None` when
+    /// that commit has nothing there.
+    pub fn object(&self, commit: &str, path: &str) -> Result<Option<String>> {
+        let listed = self.run(&["ls-tree", "-z", commit, "--", path], None, &[])?;
+        let entry = listed.split('\0').find_map(|entry| entry.split_once('\t'));
+        Ok(entry.and_then(|(meta, _)| meta.split(' ').nth(2)).map(str::to_string))
+    }
+
     /// The files under `folder` in `commit`, every folder down, as paths from the repo's root.
     pub fn files(&self, commit: &str, folder: &str) -> Result<Vec<String>> {
         let listed =

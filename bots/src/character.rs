@@ -45,6 +45,7 @@ const SKILLS_MAX: usize = 10;
 const SKILLS_TEXT: usize = 40_000;
 const WATCHES_MAX: usize = 10;
 const PROMPT_MAX: usize = 1_000;
+const CRON_MAX: usize = 100;
 const RIGHTS_MAX: usize = 30;
 const NOT_POSSIBLE_MAX: usize = 5;
 /// The most wakes all of a bot's schedules may come to on any one day.
@@ -340,6 +341,25 @@ fn watches_at(git: &Git, commit: &str, bot: &str) -> Result<Vec<Value>> {
     Ok(watches.map(|text| serde_json::from_str(&text)).transpose()?.unwrap_or_default())
 }
 
+/// Refuses a list longer than the tool says it may be, before anything goes through it.
+fn within(asked: &Asked) -> std::result::Result<(), String> {
+    for (what, count, most) in [
+        ("skills", asked.skills.len(), SKILLS_MAX),
+        ("watches", asked.watches.len(), WATCHES_MAX),
+        ("reads", asked.reads.len(), RIGHTS_MAX),
+        ("servers", asked.servers.len(), RIGHTS_MAX),
+        ("web", asked.web.len(), RIGHTS_MAX),
+        ("actions", asked.actions.len(), RIGHTS_MAX),
+        ("drop", asked.drop.len(), RIGHTS_MAX),
+        ("not_possible", asked.not_possible.len(), NOT_POSSIBLE_MAX),
+    ] {
+        if count > most {
+            return Err(format!("{what} takes {most} at most in one proposal, not {count}"));
+        }
+    }
+    Ok(())
+}
+
 /// The proposal's body, all but its `base`: what its ask shows, and what approving it writes.
 fn draw_up(
     repo: &Repo,
@@ -348,12 +368,10 @@ fn draw_up(
     asked: &Asked,
     now: Millis,
 ) -> std::result::Result<Value, String> {
+    within(asked)?;
     written::line(&asked.summary, "The summary", SUMMARY_MAX)?;
     if !bot.soul && (asked.soul.is_none() || asked.purpose.is_none()) {
         return Err("You have no soul yet, so a proposal gives your soul and your purpose".into());
-    }
-    if asked.not_possible.len() > NOT_POSSIBLE_MAX {
-        return Err(format!("not_possible takes {NOT_POSSIBLE_MAX} lines at most"));
     }
     for line in &asked.not_possible {
         written::line(line, "A line of not_possible", SUMMARY_MAX)?;
@@ -432,8 +450,11 @@ fn drops(
     now_is: &Now,
     config: &mut Value,
 ) -> std::result::Result<Dropped, String> {
-    let mut files = Vec::new();
+    let (mut keys, mut files) = (BTreeSet::new(), Vec::new());
     for key in asked {
+        if !keys.insert(key.clone()) {
+            return Err(format!("{:?} is there twice", clip(key, 80)));
+        }
         let (kind, name) = key.split_once(':').unwrap_or((key, ""));
         let there = if let Some(kind) = KINDS.iter().find(|known| known.kind == kind) {
             match config.pointer_mut(kind.list).and_then(Value::as_array_mut) {
@@ -461,7 +482,7 @@ fn drops(
             ));
         }
     }
-    Ok(Dropped { keys: asked.iter().cloned().collect(), files })
+    Ok(Dropped { keys, files })
 }
 
 /// The skills as the ask shows them: those it adds or replaces, whole.
@@ -551,7 +572,8 @@ fn right(repo: &Repo, kind: &Kind, name: &str) -> std::result::Result<Value, Str
                 clip(name, 100)
             ));
         }
-        _ => {}
+        "server" => right["says"] = json!(format!("its read commands on {name}, over SSH")),
+        _ => right["says"] = json!(format!("its read commands on {name}, over HTTP")),
     }
     Ok(right)
 }
@@ -612,17 +634,19 @@ fn watches(
              your owner changes it, in the bots repo"
         ));
     }
-    let held: usize = now_is.watches.iter().map(a_day).sum();
-    let mut most = 0;
+    // `kept` is what the owner's own schedules come to, those that stay as they are.
+    let (mut most, mut kept) = (0, 0);
     for one in &mut all {
         if one["watch"].get("schedule").is_some() {
             one["a_month"] = json!(a_month(&one["watch"], now));
         }
         // Without its right the watch stays as it was, which can be a schedule.
-        let refused = if one["right"].is_null() { 0 } else { a_day(&one["was"]) };
-        most += a_day(&one["watch"]).max(refused);
+        let stays = !one["right"].is_null() || one["watch"]["schedule"] == one["was"]["schedule"];
+        let was = if stays { a_day(&one["was"]) } else { 0 };
+        most += a_day(&one["watch"]).max(was);
+        kept += was;
     }
-    if most > WAKES_A_DAY.max(held) {
+    if most > WAKES_A_DAY.max(kept) {
         return Err(format!(
             "Your schedules together could wake you {most} times on one day, and {WAKES_A_DAY} is \
              the most"
@@ -655,19 +679,23 @@ fn merged(
             if wanted.event.is_some() || wanted.open_cases_only {
                 return Err("event and open_cases_only go with a connector".into());
             }
-            let minute = cron.split_whitespace().next().unwrap_or_default();
+            let cron = cron.split_whitespace().collect::<Vec<_>>().join(" ");
+            if cron.len() > CRON_MAX {
+                return Err(format!("a cron takes {CRON_MAX} characters at most"));
+            }
+            let minute = cron.split(' ').next().unwrap_or_default();
             if minute.parse::<u32>().is_err() {
                 return Err(format!(
                     "the cron {:?} needs one number as its minute: a bot wakes itself once an \
                      hour at most",
-                    clip(cron, 60)
+                    clip(&cron, 60)
                 ));
             }
             let quiet = repo.owner.reach.quiet.as_ref().and_then(|quiet| quiet.tz.clone());
             let Some(tz) = wanted.tz.clone().or(quiet) else {
                 return Err("a cron needs its tz, such as Europe/Amsterdam".into());
             };
-            When::parse(cron, &tz).map_err(|error| clip(&format!("{error:#}"), 300))?;
+            When::parse(&cron, &tz).map_err(|error| clip(&format!("{error:#}"), 300))?;
             let mut schedule = json!({ "cron": cron, "tz": tz });
             let old = same_kind("schedule");
             if let Some(grace) = old.and_then(|was| was["schedule"].get("grace")) {
@@ -867,32 +895,23 @@ pub fn not_given(body: &Value, ticked: &BTreeSet<String>) -> Vec<String> {
     all_rights(body).difference(ticked).cloned().collect()
 }
 
-/// What a proposal rests on, by file: the digest of what it holds, or null when it is not there.
-/// The bot's own files as `head` has them, the host's catalogs as it serves them, at `served`.
+/// What a proposal rests on, by path: git's id of what is there, or null when nothing is. The
+/// bot's own files and all its skills as `head` has them, the host's catalogs as it serves them,
+/// at `served`.
 fn base(git: &Git, head: &str, served: Option<&str>, body: &Value) -> Result<Value> {
     let bot = body["bot"].as_str().unwrap_or_default();
-    let own = ["bot.json", "watches.json", "SOUL.md"];
-    let mut paths = own.map(|file| format!("bots/{bot}/{file}")).to_vec();
-    for skill in body["skills"].as_array().into_iter().flatten() {
-        paths.push(skill_path(bot, skill));
-    }
-    let files = body["drop_files"].as_array().into_iter().flatten();
-    paths.extend(files.filter_map(Value::as_str).map(str::to_string));
     let mut base = json!({});
-    for path in paths {
-        base[&path] = json!(digest(git, head, &path)?);
+    for own in ["bot.json", "watches.json", "SOUL.md", "skills"] {
+        let path = format!("bots/{bot}/{own}");
+        base[&path] = json!(git.object(head, &path)?);
     }
     for (file, kind) in CATALOGS {
         let asks = body["rights"].as_array().into_iter().flatten().any(|r| r["kind"] == kind);
         if asks {
-            base[file] = json!(digest(git, served.unwrap_or(head), file)?);
+            base[file] = json!(git.object(served.unwrap_or(head), file)?);
         }
     }
     Ok(base)
-}
-
-fn digest(git: &Git, commit: &str, path: &str) -> Result<Option<String>> {
-    Ok(git.read(commit, path)?.map(|text| proposals::digest(&text)))
 }
 
 fn skill_path(bot: &str, skill: &Value) -> String {
@@ -984,7 +1003,7 @@ pub fn change(body: Value, ticked: BTreeSet<String>, name: &str, device: &str) -
         let files = files(git, head, &body, &ticked)?;
         if !files.is_empty() {
             for (path, was) in body["base"].as_object().into_iter().flatten() {
-                if json!(digest(git, head, path)?) != *was {
+                if json!(git.object(head, path)?) != *was {
                     return Ok(Err(outdated()));
                 }
             }
