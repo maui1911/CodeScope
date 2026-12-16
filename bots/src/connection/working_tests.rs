@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::newborn::tests::{Host, code};
 use crate::store::parse_ref;
+use crate::connection::keys;
+use crate::git::tests::owner_commit;
 use crate::{tools, wakes};
 
 const NOW: Millis = 1_800_000_000_000;
@@ -14,7 +16,10 @@ const KEY: &str = "k-9f2e7c-typed";
 
 /// A made-up bookkeeping package: it takes [`KEY`], and has suppliers.
 #[derive(Clone, Default)]
-struct Books(Arc<Mutex<Vec<Heard>>>);
+struct Books(Arc<Mutex<Vec<Heard>>>, Arc<Mutex<Option<Closes>>>);
+
+/// The case that is closed while the service answers.
+type Closes = (crate::api::AppState, i64);
 
 /// A request's address, and the `Authorization` it came with.
 type Heard = (String, Option<String>);
@@ -27,6 +32,10 @@ async fn answer(
     let key = headers.get("authorization").map(|key| key.to_str().unwrap().to_string());
     let right = key.as_deref() == Some(&format!("Bearer {KEY}"));
     books.0.lock().unwrap().push((uri.to_string(), key));
+    let closes = books.1.lock().unwrap().take();
+    if let Some((state, case)) = closes {
+        state.db.write(move |tx| cases::resolve(tx, case, "owner", NOW)).await.unwrap();
+    }
     match uri.path() {
         _ if !right => (StatusCode::UNAUTHORIZED, "{\"error\":\"Unauthorized\"}"),
         "/v1/suppliers" => (StatusCode::OK, "[{\"id\":7}]"),
@@ -420,6 +429,155 @@ async fn not_yet_or_a_closed_chat_stops_it() {
     assert_eq!(trial.row().await.status, "stopped");
     let on = trial.write(move |tx| Ok(cases::get(tx, case)?.unwrap())).await;
     assert_eq!(on.status, codescope_bots_proto::CaseStatus::Resolved);
+}
+
+#[tokio::test]
+async fn every_read_that_can_be_tried_is_tried() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    let mut found = trial.found();
+    let requests = found["connection"]["requests"].as_object_mut().unwrap();
+    let read = json!({ "what": "Suppliers", "method": "GET", "path": "/suppliers",
+                       "effect": "read" });
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        requests.insert(name.into(), read.clone());
+    }
+    // The last of them, after more than go out at once.
+    requests.insert("z".into(), json!({ "what": "Gone", "method": "GET", "path": "/gone",
+                                        "effect": "read" }));
+    trial.call(case, PROPOSE, found).await.unwrap();
+    let (status, said) = trial.approve(Some(KEY)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+    let (_, told) = trial.events(case).await.last().cloned().unwrap();
+    assert_eq!(told["tried"].as_object().unwrap().keys().collect::<Vec<_>>(), ["z"]);
+    assert!(trial.kept().is_empty());
+}
+
+#[tokio::test]
+async fn a_key_goes_to_no_other_connector_that_names_its_secret() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    trial.call(case, PROPOSE, trial.found()).await.unwrap();
+    let other = json!({ "other": { "type": "api", "title": "Other", "url": "https://other.example",
+        "sign_in": { "kind": "bearer", "key": { "secret": "books-key" } },
+        "requests": { "all": { "what": "All", "method": "GET", "path": "/all",
+                               "effect": "read" } } } });
+    let owner = &trial.host.owner;
+    let parent = owner.fetch("origin", "main", &[]).unwrap();
+    let files = [("connectors.json", Some(other.to_string()))];
+    let files = files.each_ref().map(|(path, text)| (*path, text.as_deref()));
+    let commit = owner_commit(owner, &parent, &files);
+    owner.push("origin", "main", &commit, &[]).unwrap();
+    let (status, said) = trial.approve(Some(KEY)).await;
+    assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "proposal_outdated"), "{said}");
+    assert!(trial.kept().is_empty(), "{:?}", trial.kept());
+}
+
+#[tokio::test]
+async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    trial.call(case, PROPOSE, trial.found()).await.unwrap();
+    let ask = parse_ref("a", trial.form().await["id"].as_str().unwrap()).unwrap();
+    let body = trial
+        .write(move |tx| proposals::body(tx, proposals::on_option(tx, ask, YES)?.unwrap().id))
+        .await;
+    let connection = connection_of(&body).unwrap();
+    let aside = || keys::set_aside(&trial.secrets, "books", &connection, KEY, NOW).unwrap();
+
+    // Approving it again after a stop halfway finds it there.
+    let change = || trial.host.state.change_repo(change(body.clone(), "p_1", "here"));
+    let made = change().await.unwrap().unwrap();
+    assert_eq!(change().await.unwrap().unwrap().commit, made.commit);
+    let repo = trial.host.state.repo();
+    assert!(repo.connectors.contains_key("books"));
+    let mut repo = Repo::clone(&repo);
+    repo.connectors.clear();
+
+    // The host stopped before the commit: nothing reads it, and it goes after a day.
+    aside();
+    keys::settle(&trial.secrets, &repo, NOW + 1);
+    assert_eq!(trial.kept(), [".books-key.waiting"]);
+    keys::settle(&trial.secrets, &repo, NOW + 2 * DAY);
+    assert!(trial.kept().is_empty());
+
+    // It stopped after the commit: the connection gets it, and another address does not.
+    aside();
+    let mut moved = connection.clone();
+    moved.url = "https://elsewhere.example/v1".into();
+    for (there, kept) in [(moved, ".books-key.waiting"), (connection.clone(), "books-key")] {
+        let mut repo = Repo::clone(&repo);
+        repo.connectors.insert("books".into(), Connector::Api(there));
+        keys::settle(&trial.secrets, &repo, NOW + 1);
+        assert_eq!(trial.kept(), [kept]);
+    }
+}
+
+#[tokio::test]
+async fn a_chat_closed_while_the_reads_are_tried_connects_and_mends_nothing() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    trial.call(case, PROPOSE, trial.found()).await.unwrap();
+    let ask = parse_ref("a", trial.form().await["id"].as_str().unwrap()).unwrap();
+    let hash = trial.form().await["proposal"]["hash"].clone();
+    // The chat is closed as the service answers, as its owner may meanwhile.
+    *trial.books.1.lock().unwrap() = Some((trial.host.state.clone(), trial.chat));
+    let body = json!({ "option": "A", "hash": hash, "key": KEY });
+    let (status, said) = trial.host.post(&format!("/v1/asks/{}/answer", ask_ref(ask)), body).await;
+    assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "ask_closed"), "{said}");
+    assert_eq!(trial.row().await.status, "stopped");
+    assert!(trial.kept().is_empty() && trial.host.state.repo().connectors.is_empty());
+    trial.write(move |tx| mend(tx, ask, &json!({}), NOW)).await;
+    assert_eq!(trial.row().await.status, "stopped", "a late answer wakes nothing up");
+}
+
+#[tokio::test]
+async fn a_wake_the_owner_gives_up_on_stops_it() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    let wake = trial
+        .write(move |tx| {
+            let wake = tx.query_row(
+                "SELECT id FROM wakes WHERE case_id = ?1 AND status = 'queued'",
+                [case],
+                |row| row.get::<_, i64>(0),
+            )?;
+            // *I'll look myself*, on the ask about the plan.
+            crate::governor::answered(tx, wake, &json!({ "option": "C" }), NOW)?;
+            Ok(wake)
+        })
+        .await;
+    assert!(wake > 0);
+    assert_eq!(trial.row().await.status, "stopped");
+
+    // And *Leave it*, after one that failed twice.
+    let case = trial.connect().await;
+    for _ in 0..2 {
+        trial
+            .write(move |tx| {
+                let wake = "SELECT id FROM wakes WHERE case_id = ?1 AND status = 'queued'";
+                let wake = tx.query_row(wake, [case], |row| row.get(0))?;
+                tx.execute("UPDATE wakes SET status = 'running' WHERE id = ?1", [wake])?;
+                tx.execute("UPDATE case_events SET wake_id = ?1 WHERE case_id = ?2", [wake, case])?;
+                wakes::finish(tx, wake, &wakes::Outcome::Failed("It broke".into()), NOW)
+            })
+            .await;
+    }
+    assert_eq!(trial.row().await.status, "working", "the owner may wake it again");
+    let asks = trial.host.get("/v1/asks").await;
+    let on = case_ref(case);
+    let ask = asks["asks"].as_array().unwrap().iter().find(|ask| ask["case"] == json!(on));
+    let to = format!("/v1/asks/{}/answer", ask.unwrap()["id"].as_str().unwrap());
+    let (status, said) = trial.host.post(&to, json!({ "option": "B" })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+    assert_eq!(trial.row().await.status, "stopped");
+    trial.connect().await;
+}
+
+#[test]
+fn a_query_reads_as_what_goes_out() {
+    assert_eq!(in_query("public&include=private"), "public%26include%3Dprivate");
+    assert_eq!(in_query("{name}"), "{name}");
 }
 
 #[tokio::test]

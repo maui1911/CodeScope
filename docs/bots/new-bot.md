@@ -219,9 +219,10 @@ KEY         Authorization: Bearer <key>      made under Settings > API
    asks for the key. No bot, case or log sees it, and no request gives it
    back.
 4. The host tries the reads with the key: those that need no input, and
-   those the wake gave an input for. Only when they work does it put the
-   key in its secret store and commit the connection, with all of its
-   requests for this bot.
+   those the wake gave an input for. Only when they work does it commit
+   the connection, with all of its requests for this bot. The key waits
+   in the secret store under a name nothing reads, and gets its own once
+   the host serves the connection. Without one it goes after a day.
 5. When a read does not work, the separate wake hears what came back and
    mends the connection, and you get the form again. The host holds your
    key in memory meanwhile, for that address only, so you can leave the

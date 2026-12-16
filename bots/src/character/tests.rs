@@ -168,6 +168,8 @@ async fn a_bot_becomes_what_its_owner_approved_with_the_rights_they_ticked_and_n
     assert_eq!(host.post(&path, silent).await.0, StatusCode::BAD_REQUEST);
     let other = json!({ "option": "A", "hash": hash, "rights": ["read:other"] });
     assert_eq!(host.post(&path, other).await.0, StatusCode::BAD_REQUEST);
+    let key = json!({ "option": "A", "hash": hash, "rights": all, "key": "k-1" });
+    assert_eq!(host.post(&path, key).await.0, StatusCode::BAD_REQUEST, "it takes no key");
     let unseen = json!({ "option": "A", "hash": "sha256:0", "rights": [] });
     assert_eq!(code(&host.post(&path, unseen).await.1), "proposal_changed");
     let chat = host.pair("read,chat").await;

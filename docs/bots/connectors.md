@@ -990,8 +990,8 @@ with `propose_self`.
   such as `mail.send` or `board.file`.
 - `"worked_out": true` is on a connection that was worked out from the
   service's pages. A bot then reads only the names of its requests and
-  inputs, not `what` or the paths, and the words of a `one_of` are
-  letters, digits, `.`, `_` and `-`. Take it out once you have read the
+  inputs, not `what` or the paths, and a `one_of` has 12 words at most,
+  of letters, digits, `.`, `_` and `-`. Take it out once you have read the
   connection and want your bots to read the rest.
 
 **Reading.** The bot makes a read with `look_up`. The answer taints the

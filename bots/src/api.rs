@@ -29,6 +29,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::actions::Effect;
 use crate::cases::{self, Answer};
 use crate::config::Repo;
+use crate::connection::keys;
 use crate::connection::working::{self, Tried};
 use crate::connectors::{Health, Part};
 use crate::db::Db;
@@ -1720,6 +1721,9 @@ async fn give_answer(
                         return Ok(Answering::Expired(name));
                     }
                     let body = proposals::body(tx, proposal.id)?;
+                    if typed_key.is_some() && body["action"] != working::ACTION {
+                        return Ok(Answering::NoKey);
+                    }
                     if body["action"] == character::ACTION {
                         let Some(rights) = &rights else {
                             return Ok(Answering::Unticked);
@@ -1750,9 +1754,6 @@ async fn give_answer(
                             channel,
                             via,
                         })));
-                    }
-                    if typed_key.is_some() {
-                        return Ok(Answering::NoKey);
                     }
                     if let Some(rights) = &rights {
                         let named = rights.first().cloned().unwrap_or_default();
@@ -1947,7 +1948,7 @@ impl AppState {
     }
 
     /// Forgets the keys of what is no longer worked out.
-    async fn drop_keys(&self) -> Answered<()> {
+    async fn drop_keys(&self) -> anyhow::Result<()> {
         if self.0.keys.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
             return Ok(());
         }
@@ -1955,6 +1956,14 @@ impl AppState {
         let mut keys = self.0.keys.lock().unwrap_or_else(PoisonError::into_inner);
         keys.retain(|id, _| open.contains(id));
         Ok(())
+    }
+
+    /// Gives each key its name once its connection is there, and forgets those of what stopped.
+    pub(crate) async fn settle_keys(&self) -> anyhow::Result<()> {
+        if let Some(store) = self.secrets_dir() {
+            keys::settle(&store, &self.repo(), self.now());
+        }
+        self.drop_keys().await
     }
 }
 
@@ -1982,7 +1991,7 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
         Tried::Works(tried) => return keep_it(state, it, id, &connection, key, tried).await,
         Tried::Wrong(reads) => {
             state.hold_key(id, Some(held(false)));
-            return mend_it(state, it, reads).await;
+            return mend_it(state, it, id, reads).await;
         }
         Tried::KeyRefused(why) => {
             ("key_refused", format!("{title} does not take this key. Check it and try again."), why)
@@ -1994,7 +2003,7 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
     if failed_before {
         // The same key twice: the owner is sure of it, so it is the connection that is wrong.
         state.hold_key(id, Some(held(false)));
-        return mend_it(state, it, json!({ "all": why })).await;
+        return mend_it(state, it, id, json!({ "all": why })).await;
     }
     state.hold_key(id, Some(held(true)));
     state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
@@ -2018,25 +2027,32 @@ async fn keep_it(
 ) -> Answered<StatusCode> {
     let _turn = state.bots.lock().await;
     let name = proposals::proposal_ref(it.proposal.id);
-    let proposal = it.proposal.id;
-    let kept = match (working::secret_of(connection), &key) {
-        (Some(secret), Some(key)) => keep_key(&state, &secret, key),
-        _ => Ok(None),
-    };
-    let kept = match kept {
-        Ok(kept) => kept,
-        Err(why) => {
-            state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
-            let why = format!("{why}. Nothing is connected.");
-            return Err(Failure::conflict("key_not_kept", why));
+    let (ask, proposal) = (it.ask, it.proposal.id);
+    if !state.db.read(move |conn| working::is_asked(conn, ask)).await? {
+        return stopped(&state, proposal, id).await;
+    }
+    let store = state.secrets_dir();
+    let connector = it.body["name"].as_str().unwrap_or_default();
+    let aside = match (&key, &store) {
+        (None, _) => Ok(()),
+        (Some(_), None) => Err("The host has no secret store".into()),
+        (Some(key), Some(store)) => {
+            keys::set_aside(store, connector, connection, key, state.now())
         }
     };
+    if let Err(why) = aside {
+        state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+        let why = format!("{why}. Nothing is connected.");
+        return Err(Failure::conflict("key_not_kept", why));
+    }
     let made = state.change_repo(working::change(it.body.clone(), &name, &it.via)).await;
     let outdated = matches!(&made, Ok(Err(refused)) if refused.code == character::OUTDATED);
     let (done, now) = (matches!(&made, Ok(Ok(_))), state.now());
-    if let Some(file) = kept.filter(|_| !done) {
-        let _ = std::fs::remove_file(file);
+    // After any other failure the remote may have the commit: then the key waits for it.
+    if let Some(store) = store.filter(|_| outdated) {
+        keys::drop(&store, connection);
     }
+    state.settle_keys().await?;
     state
         .db
         .write(move |tx| {
@@ -2064,44 +2080,39 @@ async fn keep_it(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Writes `key` to the secret store as `name`; gives the file, unless the same key was there.
-fn keep_key(
-    state: &AppState,
-    name: &str,
-    key: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let file = state.secrets_dir().ok_or("The host has no secret store")?.join(name);
-    match std::fs::read_to_string(&file) {
-        Ok(there) if there.trim() == key => return Ok(None),
-        Ok(_) => return Err(format!("The secret store has another {name} by now")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("The host can't read its secret store: {error}")),
-    }
-    crate::ctl::keep(&file, &format!("{key}\n"))
-        .map_err(|why| format!("The host can't write its secret store: {why:#}"))?;
-    Ok(Some(file))
+/// The answer when the chat was closed while the host tried the reads: nothing is connected.
+async fn stopped(state: &AppState, proposal: i64, id: i64) -> Answered<StatusCode> {
+    state.hold_key(id, None);
+    state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+    let why = "It was closed while the host tried the reads, so nothing is connected.";
+    Err(Failure::conflict("ask_closed", why))
 }
 
 /// Sends the connection of `it` back to the wake that found it, with what its `reads` came to.
 async fn mend_it(
     state: AppState,
     it: Connecting,
+    id: i64,
     reads: serde_json::Value,
 ) -> Answered<StatusCode> {
-    let now = state.now();
-    state
+    let (ask, proposal, now) = (it.ask, it.proposal.id, state.now());
+    let mends = state
         .db
         .write(move |tx| {
+            if !working::is_asked(tx, ask)? {
+                return Ok(false);
+            }
             proposals::stop_applying(tx, it.proposal.id)?;
             proposals::expire(tx, &it.proposal, now)?;
             working::mend(tx, it.ask, &reads, now)?;
             let note = json!({ "mending": proposals::proposal_ref(it.proposal.id),
                                "why": "The host tried the reads, and not all of them work yet. \
                                        It looks again by itself and then asks again here." });
-            answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)
+            answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)?;
+            Ok(true)
         })
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    if mends { Ok(StatusCode::NO_CONTENT) } else { stopped(&state, proposal, id).await }
 }
 
 /// Answers `ask` with `note`, unless its case was closed meanwhile, which withdrew it.

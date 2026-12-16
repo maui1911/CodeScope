@@ -976,6 +976,8 @@ fn follow_answer(
             let again = answer["option"] == "A";
             if again {
                 wakes::retry_failed(conn, wake, now)?;
+            } else {
+                crate::connection::working::ended(conn, case.id, now)?;
             }
             again
         }

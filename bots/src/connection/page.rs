@@ -77,7 +77,15 @@ pub async fn read(arguments: &Value, named: Option<&str>) -> Result<Page, String
     let got = tokio::time::timeout(WITHIN, get(url, named.as_ref())).await;
     let (url, kind, bytes) =
         got.map_err(|_| format!("It did not come within {} seconds", WITHIN.as_secs()))??;
-    let raw = String::from_utf8_lossy(&bytes);
+    // A page can be made to take long to read, so it holds up nothing else.
+    tokio::task::spawn_blocking(move || show(&asked, &url, &kind, &bytes))
+        .await
+        .map_err(|_| "The host can't read that page".to_string())?
+}
+
+/// What the wake gets of `bytes`, which `url` answered.
+fn show(asked: &Asked, url: &Url, kind: &str, bytes: &[u8]) -> Result<Page, String> {
+    let raw = String::from_utf8_lossy(bytes);
     let html = kind.contains("html") || (kind.is_empty() && is_html(&raw));
     if !html && raw.chars().take(2_000).any(|c| c == '\0') {
         return Err("That is no text".into());
@@ -89,7 +97,7 @@ pub async fn read(arguments: &Value, named: Option<&str>) -> Result<Page, String
         None => part(&text, asked.from),
     };
     if html && asked.find.is_none() && asked.from == 0 {
-        let links = links(&raw, &url);
+        let links = links(&raw, url);
         if !links.is_empty() {
             shown.push_str(&format!("\n\nIts links:\n{}", links.join("\n")));
         }
@@ -189,14 +197,15 @@ fn is_html(text: &str) -> bool {
 fn plain(html: &str) -> String {
     let mut kept = String::with_capacity(html.len());
     let mut rest = html;
-    // Same length as `rest` at every step, as only ASCII letters change.
+    // As long as `html`, as only ASCII letters change.
+    let lower = html.to_ascii_lowercase();
     while let Some((at, name)) = first_of(rest, &["<script", "<style", "<svg", "<noscript"]) {
         kept.push_str(&rest[..at]);
         let close = format!("</{}", &name[1..]);
-        let after = &rest[at..];
-        match after.to_ascii_lowercase().find(&close) {
+        let from = html.len() - rest.len() + at;
+        match lower[from..].find(&close) {
             Some(end) => {
-                let after = &after[end..];
+                let after = &html[from + end..];
                 rest = after.find('>').map_or("", |end| &after[end + 1..]);
             }
             None => rest = "",
@@ -228,6 +237,7 @@ fn first_of<'a>(text: &str, words: &[&'a str]) -> Option<(usize, &'a str)> {
 /// Where the page's links go, each once, the site's own first.
 fn links(html: &str, base: &Url) -> Vec<String> {
     let mut all: Vec<(bool, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for piece in html.split("href=").skip(1) {
         let Some(quote) = piece.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
             continue;
@@ -240,7 +250,7 @@ fn links(html: &str, base: &Url) -> Vec<String> {
         let to = (to.host_str() != base.host_str(), to);
         if to.1.scheme() == "https" && !dull && to.1.as_str().len() <= 300 {
             let to = (to.0, to.1.to_string());
-            if !all.contains(&to) {
+            if seen.insert(to.1.clone()) {
                 all.push(to);
             }
         }
@@ -350,6 +360,18 @@ mod tests {
         let base = Url::parse("https://docs.example/start").unwrap();
         let wanted = ["https://docs.example/docs/a?x=1&y=2", "https://else.example/"];
         assert_eq!(links(html, &base), wanted);
+    }
+
+    #[test]
+    fn a_page_made_to_take_long_does_not() {
+        let many = "<script></script><a href=\"/a\">".repeat(200_000);
+        let links_only: String =
+            (0..100_000).map(|n| format!("<a href=\"/p{n}\">x</a>")).collect();
+        let base = Url::parse("https://docs.books.example/").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(plain(&many), "");
+        assert_eq!(links(&links_only, &base).len(), LINKS_MAX);
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     }
 
     #[test]

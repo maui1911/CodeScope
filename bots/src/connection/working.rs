@@ -51,7 +51,7 @@ const HELP_MAX: usize = 300;
 const REQUESTS_MAX: usize = 20;
 /// How many a bot may have worked out at once.
 const AT_ONCE: i64 = 2;
-/// How many reads the host tries, and how long each may take.
+/// How many reads the host tries at a time, and how long each may take.
 const TRIES_MAX: usize = 6;
 const TRY_WITHIN: Duration = Duration::from_secs(15);
 const SOURCES_MAX: usize = 8;
@@ -116,6 +116,11 @@ pub fn of_case(conn: &Db, case: i64) -> Result<Option<Working>> {
 /// What the form `ask` is about.
 pub fn of_ask(conn: &Db, ask: i64) -> Result<Option<Working>> {
     one(conn, "ask_id", ask)
+}
+
+/// Whether the form of `ask` still waits for its owner.
+pub fn is_asked(conn: &Db, ask: i64) -> Result<bool> {
+    Ok(of_ask(conn, ask)?.is_some_and(|working| working.status == "asked"))
 }
 
 /// The rows of what is still worked out, or waits for its owner.
@@ -571,8 +576,11 @@ fn actions_of(name: &str, connection: &Connection) -> Vec<Action> {
 /// A request as the form shows it: all of it, so nothing of what it does stays hidden.
 fn shown(action: &Action) -> Value {
     let Runner::Api { request, .. } = &action.runner else { return Value::Null };
-    let query: Vec<String> =
-        request.query.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let query: Vec<String> = request
+        .query
+        .iter()
+        .map(|(name, value)| format!("{}={}", in_query(name), in_query(value)))
+        .collect();
     let query = if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) };
     let mut shown = json!({
         "id": action.id, "what": request.what, "effect": action.effect,
@@ -590,7 +598,33 @@ fn shown(action: &Action) -> Value {
     shown
 }
 
-/// The files that connect what `body` holds and give its bot all of it.
+/// `text` as a query shows it: what would read as another part of the address is escaped, as it is
+/// when it is sent.
+fn in_query(text: &str) -> String {
+    let mut shown = String::new();
+    for c in text.chars() {
+        if matches!(c, '&' | '=' | '#' | '%' | '+' | '?' | ' ') {
+            shown.push_str(&format!("%{:02X}", u32::from(c)));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// Whether `value` names the secret `secret` somewhere.
+fn names_secret(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            key == "secret" && value == secret || names_secret(value, secret)
+        }),
+        Value::Array(all) => all.iter().any(|value| names_secret(value, secret)),
+        _ => false,
+    }
+}
+
+/// The files that connect what `body` holds and give its bot all of it; none when they say so
+/// already, as after a restart of the host halfway.
 fn files(git: &Git, head: &str, body: &Value) -> Result<std::result::Result<Files, Refused>> {
     let text = |key: &str| body[key].as_str().unwrap_or_default();
     let (name, bot) = (text("name"), text("bot"));
@@ -600,23 +634,34 @@ fn files(git: &Git, head: &str, body: &Value) -> Result<std::result::Result<File
     };
     let all = git.read(head, "connectors.json")?.unwrap_or_else(|| "{}\n".into());
     let known: Value = serde_json::from_str(&all).context("connectors.json")?;
-    if known.get(name).is_some() {
+    let mut connection = body["connection"].clone();
+    connection["type"] = json!("api");
+    let mut config: Value = serde_json::from_str(&config)?;
+    let had = config.clone();
+    for request in body["requests"].as_array().into_iter().flatten() {
+        let list = if request["effect"] == "read" { "/reach/reads" } else { "/actions" };
+        character::give(&mut config, list, &request["id"]);
+    }
+    if let Some(there) = known.get(name) {
+        if *there == connection && config == had {
+            return Ok(Ok(Vec::new()));
+        }
         let why = format!("There is a connector {name} by now, so nothing was changed.");
         return Ok(Err(Refused::new(character::OUTDATED, why)));
     }
-    let mut connection = body["connection"].clone();
-    connection["type"] = json!("api");
+    let secret = connection["sign_in"]["key"]["secret"].as_str();
+    if let Some(secret) = secret.filter(|secret| names_secret(&known, secret)) {
+        // The key would go to that one too.
+        let why = format!("Another connector reads the secret {secret} by now, so nothing was \
+                           changed.");
+        return Ok(Err(Refused::new(character::OUTDATED, why)));
+    }
     // Put in as text, so the rest of the owner's file stays as they wrote it.
     let entry = pretty(&connection)?.trim_end().replace('\n', "\n  ");
     let start = all.trim_end().strip_suffix('}').context("connectors.json is no object")?;
     let start = start.trim_end();
     let comma = if known.as_object().is_some_and(|all| all.is_empty()) { "" } else { "," };
     let all = format!("{start}{comma}\n  {}: {entry}\n}}\n", json!(name));
-    let mut config: Value = serde_json::from_str(&config)?;
-    for request in body["requests"].as_array().into_iter().flatten() {
-        let list = if request["effect"] == "read" { "/reach/reads" } else { "/actions" };
-        character::give(&mut config, list, &request["id"]);
-    }
     Ok(Ok(vec![("connectors.json".into(), Some(all)), (path, Some(pretty(&config)?))]))
 }
 
@@ -653,11 +698,6 @@ pub fn connection_of(body: &Value) -> Result<Connection> {
     Ok(serde_json::from_value(body["connection"].clone())?)
 }
 
-/// The secret that holds the key of `connection`.
-pub fn secret_of(connection: &Connection) -> Option<String> {
-    connection.sign_in.as_ref().map(|sign_in| sign_in.key().secret.clone())
-}
-
 /// How trying the reads came out.
 #[derive(Debug, PartialEq)]
 pub enum Tried {
@@ -674,7 +714,7 @@ pub enum Tried {
 /// Tries the reads of `body` that need no input, or come with one to try, with `key`.
 pub async fn try_reads(body: &Value, connection: &Connection, key: Option<&str>) -> Tried {
     let name = body["name"].as_str().unwrap_or_default();
-    let mut all = tokio::task::JoinSet::new();
+    let mut to_try = Vec::new();
     for action in actions_of(name, connection) {
         let Runner::Api { request, .. } = &action.runner else { continue };
         let read = action.id.rsplit('.').next().unwrap_or_default().to_string();
@@ -684,14 +724,20 @@ pub async fn try_reads(body: &Value, connection: &Connection, key: Option<&str>)
             None => continue,
         };
         let filled = action.resolve(&input).ok().and_then(|resolved| resolved.request);
-        let (true, Some(filled)) = (action.effect == Effect::Read && all.len() < TRIES_MAX, filled)
-        else {
-            continue;
-        };
+        if let Some(filled) = filled.filter(|_| action.effect == Effect::Read) {
+            to_try.push((read, filled));
+        }
+    }
+    let mut to_try = to_try.into_iter();
+    let mut all = tokio::task::JoinSet::new();
+    let next = |all: &mut tokio::task::JoinSet<_>, (read, filled): (String, super::Filled)| {
         let (connection, key) = (connection.clone(), key.map(str::to_string));
         all.spawn(async move {
             (read, call::probe(&connection, &filled, key.as_deref(), TRY_WITHIN).await)
         });
+    };
+    for one in to_try.by_ref().take(TRIES_MAX) {
+        next(&mut all, one);
     }
     let (mut works, mut silent, mut refused) = (0, None, None);
     let mut wrong: BTreeMap<String, String> = BTreeMap::new();
@@ -707,6 +753,12 @@ pub async fn try_reads(body: &Value, connection: &Connection, key: Option<&str>)
                 wrong.insert(read, why);
             }
             Err(error) => silent = Some(error.to_string()),
+        }
+        // A service that gives no answer is not asked the rest.
+        if silent.is_none()
+            && let Some(one) = to_try.next()
+        {
+            next(&mut all, one);
         }
     }
     match (refused, silent) {
@@ -739,7 +791,7 @@ pub fn connected(conn: &Db, ask: i64, now: Millis) -> Result<()> {
 
 /// The reads of form `ask` did not work: the wake that found them looks again, with `tried`.
 pub fn mend(conn: &Db, ask: i64, tried: &Value, now: Millis) -> Result<()> {
-    if let Some(working) = of_ask(conn, ask)? {
+    if let Some(working) = of_ask(conn, ask)?.filter(|w| w.status == "asked") {
         set(conn, working.id, "working")?;
         let data = json!({ "tried": tried, "why": "The owner gave the key, and these reads did \
                            not work. Mend the connection and hand it in again." });
@@ -806,13 +858,24 @@ fn stop(conn: &Db, working: &Working, why: &str, now: Millis) -> Result<()> {
 /// A wake on `case` ended for good: one that handed nothing in and gave no reason found nothing.
 pub fn ended(conn: &Db, case: i64, now: Millis) -> Result<()> {
     let Some(working) = of_case(conn, case)? else { return Ok(()) };
-    let waiting = "SELECT 1 FROM case_events WHERE case_id = ?1 AND wake_id IS NULL LIMIT 1";
+    let waiting = "SELECT 1 FROM case_events WHERE case_id = ?1 AND wake_id IS NULL
+                   LIMIT 1";
     let waiting = store::optional_i64(conn, waiting, [case])?.is_some();
     if working.status == "working" && !waiting {
         stop(conn, &working, "the host could not find out how", now)?;
     }
     let working = of_case(conn, case)?;
     if working.is_some_and(|working| working.status == "stopped") {
+        cases::resolve(conn, case, crate::config::HOST, now)?;
+    }
+    Ok(())
+}
+
+/// The owner dropped the queued wake of `case`: what it would have worked out stops, also with
+/// its events still waiting.
+pub fn given_up(conn: &Db, case: i64, now: Millis) -> Result<()> {
+    if let Some(working) = of_case(conn, case)?.filter(|w| w.status == "working") {
+        stop(conn, &working, "you dropped the work on it", now)?;
         cases::resolve(conn, case, crate::config::HOST, now)?;
     }
     Ok(())

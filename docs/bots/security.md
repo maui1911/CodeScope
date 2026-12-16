@@ -597,6 +597,9 @@ ships the stubs that attack what it builds. Each stub is a test named after it
 - **Working a connection out searches the web** for the service and what
   the bot says it wants there. The bot is told to write nothing private
   in that, and the host can not check it.
+- **The names of a connection that was worked out are a page's words.**
+  Its requests, inputs and the words an input takes reach a bot's
+  instructions, short and without a space. The form shows each of them.
 - **A connection is as right as the pages it came from.** The form shows
   the address, each request and where the key goes; that the address is
   the service's own is yours to see before you type the key.

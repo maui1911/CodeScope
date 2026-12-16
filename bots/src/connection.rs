@@ -13,6 +13,7 @@ use crate::actions::{self, Action, Effect, Input, Policy, Runner};
 use crate::connectors::{Connector, SecretRef};
 
 pub mod call;
+pub mod keys;
 pub mod page;
 pub mod working;
 
@@ -22,6 +23,8 @@ const REQUESTS_MAX: usize = 60;
 /// With the connector's name and a dot before it, a request's name makes an action's id.
 const NAME_MAX: usize = 31;
 const WORD_MAX: usize = 32;
+/// The most words of a `one_of` that was worked out: a bot's instructions list them.
+const WORDS_MAX: usize = 12;
 /// The headers the host sets by itself, which a connection may not.
 const OWN_HEADERS: [&str; 10] = [
     "authorization",
@@ -611,11 +614,12 @@ impl Connection {
             }
             request.check().map_err(|why| format!("request {name}: {why}"))?;
             let odd = |takes: &Takes| matches!(takes, Takes::OneOf(words)
-                if !words.one_of.iter().all(|word| is_plain_word(word)));
+                if words.one_of.len() > WORDS_MAX
+                    || !words.one_of.iter().all(|word| is_plain_word(word)));
             if self.worked_out && request.input.values().any(odd) {
                 return Err(format!(
-                    "request {name}: the words of one_of are letters, digits, '.', '_' and '-', \
-                     without a space, {WORD_MAX} characters at most"
+                    "request {name}: one_of has {WORDS_MAX} words at most, each of letters, \
+                     digits, '.', '_' and '-', without a space, {WORD_MAX} characters at most"
                 ));
             }
         }

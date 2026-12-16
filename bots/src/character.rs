@@ -1037,6 +1037,7 @@ pub(crate) fn give(config: &mut Value, pointer: &str, name: &Value) {
         at = &mut at[key];
     }
     match at.as_array_mut() {
+        Some(list) if list.contains(name) => {}
         Some(list) => list.push(name.clone()),
         None => *at = json!([name]),
     }
