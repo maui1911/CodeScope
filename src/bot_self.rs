@@ -668,7 +668,8 @@ impl AppShell {
             block = block.child(part("NOT POSSIBLE YET").child(words(&lines, ink, theme)));
         }
         let said = standing(proposal, view, live.ticked(ask, &proposal.hash).len(), now_secs());
-        let said = quiet_line(said, dim).pt(px(8.0)).border_t_1().border_color(theme::divider(theme));
+        let divider = theme::divider(theme);
+        let said = quiet_line(said, dim).pt(px(8.0)).border_t_1().border_color(divider);
         block.child(said).into_any_element()
     }
 }
@@ -864,6 +865,7 @@ mod tests {
             data["rights"][1]["rules"] = json!([{ "when": {}, "policy": "auto", "on": "web-1" }])
         });
         refused(&|data| data["rights"] = json!([]));
+        refused(&|data| data["rights"][1] = data["rights"][0].clone());
         refused(&|data| data["watches"][0]["watch"]["schedule"] = json!(null));
         refused(&|data| data["watches"][0]["watch"]["as"] = json!("root"));
         refused(&|data| data["soul"] = json!(["x"]));
@@ -999,6 +1001,14 @@ mod tests {
         );
         assert_eq!(view.skills[0].text, Text::Changed(vec![Change::Gap]));
         assert_eq!((view.wakes.len(), view.wakes_stay), (1, 1));
+        let mut blank = data.clone();
+        blank["was"]["soul"] = json!(null);
+        assert_eq!(SelfView::read(&blank), None, "what its soul was is not there");
+        // One that another watch kept from its events comes with a right, though it stays the same.
+        let mut freed = data.clone();
+        freed["watches"][1]["right"] = json!("event:kuma/monitor.down");
+        let freed = SelfView::read(&freed).unwrap();
+        assert!(freed.wakes_stay == 0 && freed.wakes[1].needs_right);
         assert_eq!(view.wakes[0].was.as_deref(), Some("weekdays at 07:00 (Europe/Amsterdam)"));
         assert_eq!(view.wakes[0].prompt_was, None, "it is told the same");
         assert_eq!(view.purpose_was.as_deref(), Some("It told."));
