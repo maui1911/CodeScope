@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{
-    AnswerRequest, ApiError, AskList, AskView, BotList, BotView, CaseDetail, CasePage, CaseView,
-    ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewChat, NewMessage,
-    PairRequest, Paired, PendingRequest, PendingResult, PendingResults, PhoneCode,
+    AnswerRequest, ApiError, AskList, AskView, BotList, BotMade, BotView, CaseDetail, CasePage,
+    CaseView, ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewBot, NewChat,
+    NewMessage, PairRequest, Paired, PendingRequest, PendingResult, PendingResults, PhoneCode,
     PhoneCodeRequest, PhoneList, PhoneView, Posted, RevertRequest, ReviseRequest, ScheduleList,
     ScheduleView, Scope, Usage,
 };
@@ -27,6 +27,9 @@ use crate::atomic_write::write_atomic_private;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+/// For what the host answers only once its git remote has a commit: each step of that has a
+/// minute there, and a change waits for the one before it.
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The largest answer CodeScope reads from a host, in bytes.
 pub const ANSWER_MAX: u64 = 1024 * 1024;
@@ -365,12 +368,15 @@ pub fn lists(host: &BotHost, app_version: &str) -> Result<HostLists, HostError> 
 
 /// What choosing an option that carries a proposal sends along: the hash shown, so only what
 /// was shown is approved, and for an `irreversible` one the PIN set at pairing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Approval {
     /// The proposal's `hash`, as the ask showed it.
     pub hash: String,
     /// The device's PIN, for an `irreversible` proposal.
     pub pin: Option<String>,
+    /// The rights the owner ticked, for one on which a bot proposes itself; `Some` of none gives
+    /// none.
+    pub rights: Option<Vec<String>>,
 }
 
 /// Answers the ask `ask` with the option `key`, which wakes its bot; `approval` for an option
@@ -386,13 +392,46 @@ pub fn answer(
         option: Some(key.to_string()),
         text: None,
         hash: approval.map(|approval| approval.hash.clone()),
-        rights: None,
+        rights: approval.and_then(|approval| approval.rights.clone()),
         pin: approval.and_then(|approval| approval.pin.clone()),
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
     let endpoint = endpoint(host, &["v1", "asks", ask, "answer"])?;
-    send(signed(client.post(endpoint), host).header(CONTENT_TYPE, "application/json").body(body))?;
+    let mut asked = signed(client.post(endpoint), host);
+    if request.rights.is_some() {
+        asked = asked.timeout(CHANGE_TIMEOUT);
+    }
+    send(asked.header(CONTENT_TYPE, "application/json").body(body))?;
+    Ok(())
+}
+
+/// Makes a bot called `name`, which then speaks first in a chat of its own; `note` is what the
+/// owner wants of it, if they said. The same `client_id` again makes no second one.
+pub fn make_bot(
+    host: &BotHost,
+    app_version: &str,
+    name: &str,
+    note: Option<&str>,
+    client_id: &str,
+) -> Result<BotMade, HostError> {
+    let request = NewBot {
+        name: name.to_string(),
+        note: note.map(str::to_string),
+        client_id: Some(client_id.to_string()),
+    };
+    let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let asked = signed(client.post(endpoint(host, &["v1", "bots"])?), host);
+    let asked = asked.timeout(CHANGE_TIMEOUT).header(CONTENT_TYPE, "application/json");
+    read(&send(asked.body(body))?)
+}
+
+/// Takes bot `bot` out of the host's bots repo.
+pub fn remove_bot(host: &BotHost, app_version: &str, bot: &str) -> Result<(), HostError> {
+    let client = connect(Client::builder(), &host.url, app_version)?;
+    let asked = signed(client.delete(endpoint(host, &["v1", "bots", bot])?), host);
+    send(asked.timeout(CHANGE_TIMEOUT))?;
     Ok(())
 }
 
@@ -1138,11 +1177,55 @@ mod tests {
     #[test]
     fn an_approval_sends_the_hash_shown_and_the_pin() {
         let (url, heard) = answer_once(reply("204 No Content", "", ""));
-        let approval = Approval { hash: "sha256:ab".into(), pin: Some("482913".into()) };
+        let pin = Some("482913".into());
+        let approval = Approval { hash: "sha256:ab".into(), pin, rights: None };
         let host = BotHost { url, ..ops("h_1", "csb_a") };
         answer(&host, "0.9.5", "a_7", "A", Some(&approval)).unwrap();
         let heard = heard.recv().unwrap();
         assert_eq!(heard.body, r#"{"option":"A","hash":"sha256:ab","pin":"482913"}"#);
+    }
+
+    #[test]
+    fn an_approval_of_a_bot_names_the_rights_ticked_and_none_as_an_empty_list() {
+        for (ticked, sent) in [
+            (vec!["read:docker-ps".to_string()], r#"["read:docker-ps"]"#),
+            (Vec::new(), "[]"),
+        ] {
+            let (url, heard) = answer_once(reply("204 No Content", "", ""));
+            let rights = Some(ticked);
+            let approval = Approval { hash: "sha256:ab".into(), pin: None, rights };
+            let host = BotHost { url, ..ops("h_1", "csb_a") };
+            answer(&host, "0.9.5", "a_7", "A", Some(&approval)).unwrap();
+            let body = heard.recv().unwrap().body;
+            assert_eq!(body, format!(r#"{{"option":"A","hash":"sha256:ab","rights":{sent}}}"#));
+        }
+    }
+
+    #[test]
+    fn a_bot_is_made_and_removed_on_its_routes_and_a_refusal_says_why() {
+        let (url, heard) = answer_once(json("201 Created", r#"{"bot":"penny-2","case":"c_4"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        let made = make_bot(&host, "0.9.5", "Penny", None, "b_1").unwrap();
+        assert_eq!((made.bot.as_str(), made.case.as_str()), ("penny-2", "c_4"));
+        let heard = heard.recv().unwrap();
+        assert_eq!(heard.request_line, "POST /v1/bots HTTP/1.1");
+        assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
+        assert_eq!(heard.body, r#"{"name":"Penny","client_id":"b_1"}"#);
+
+        let (url, heard) = answer_once(json("201 Created", r#"{"bot":"penny","case":"c_5"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        make_bot(&host, "0.9.5", "Penny", Some("Do my filing."), "b_2").unwrap();
+        let body = heard.recv().unwrap().body;
+        assert_eq!(body, r#"{"name":"Penny","note":"Do my filing.","client_id":"b_2"}"#);
+
+        let (url, heard) = answer_once(reply("204 No Content", "", ""));
+        remove_bot(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "penny-2").unwrap();
+        assert_eq!(heard.recv().unwrap().request_line, "DELETE /v1/bots/penny-2 HTTP/1.1");
+
+        let why = r#"{"error":{"code":"bot_working","message":"The bot is working now."}}"#;
+        let (url, _) = answer_once(json("409 Conflict", why));
+        let refused = remove_bot(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "penny-2");
+        assert!(refused.unwrap_err().to_string().contains("The bot is working now."));
     }
 
     #[test]

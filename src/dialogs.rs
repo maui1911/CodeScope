@@ -7,6 +7,7 @@ pub mod board_settings;
 pub mod clone_start;
 pub mod confirm;
 pub mod decide;
+pub mod new_bot;
 pub mod new_project;
 pub mod new_worktree;
 pub mod phones;

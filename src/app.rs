@@ -1242,6 +1242,10 @@ pub struct AppShell {
     pub(crate) phones_dialogs: u64,
     /// The PIN of an irreversible approval, or the edit of a proposal.
     pub(crate) proposal_dialog: Option<crate::dialogs::proposal::ProposalDialogState>,
+    /// The name of a bot to make, and what it is for.
+    pub(crate) new_bot_dialog: Option<crate::dialogs::new_bot::NewBotDialogState>,
+    /// The bot that the last try didn't make, or gave no answer about.
+    pub(crate) new_bot_again: Option<crate::dialogs::new_bot::NewBotTry>,
     pub(crate) project_settings_dialog:
         Option<crate::dialogs::project_settings::ProjectSettingsDialogState>,
     pub(crate) decide_dialog: Option<crate::dialogs::decide::DecideDialogState>,
@@ -1515,6 +1519,9 @@ impl AppShell {
                 }
                 SidebarEvent::OpenBot { host, bot } => {
                     this.open_bot_page(host.clone(), bot.clone(), cx);
+                }
+                SidebarEvent::NewBot { host } => {
+                    this.open_new_bot_dialog(host.clone(), window, cx);
                 }
                 SidebarEvent::OpenBoard => {
                     let next = !this.show_board;
@@ -1962,6 +1969,8 @@ impl AppShell {
             phones_dialog: None,
             phones_dialogs: 0,
             proposal_dialog: None,
+            new_bot_dialog: None,
+            new_bot_again: None,
             project_settings_dialog: None,
             decide_dialog: None,
             pick_project_dialog: None,
@@ -2344,6 +2353,7 @@ impl AppShell {
             || self.add_bot_host_dialog.is_some()
             || self.phones_dialog.as_ref().is_some_and(|state| state.takes_text())
             || self.proposal_dialog.is_some()
+            || self.new_bot_dialog.is_some()
             || self.project_settings_dialog.is_some()
             || self.decide_dialog.is_some()
             || self.settings_dialog.is_some()
@@ -9198,6 +9208,7 @@ impl Render for AppShell {
             .children(self.render_add_bot_host_dialog(window, &theme, cx))
             .children(self.render_phones_dialog(window, &theme, cx))
             .children(self.render_proposal_dialog(window, &theme, cx))
+            .children(self.render_new_bot_dialog(window, &theme, cx))
             .children(self.render_project_settings_dialog(window, &theme, cx))
             .children(self.render_decide_dialog(window, &theme, cx))
             .children(self.render_pick_project_dialog(window, &theme, cx))

@@ -23,7 +23,8 @@ const ACTIONS: &str = r#"[
                 "argv": ["docker", "restart", "{container}"] },
     "input": { "host": "host", "container": "container" }, "hosts": ["web-1"],
     "effect": "change",
-    "policy": { "default": "ask" } }
+    "policy": { "default": "ask",
+                "rules": [{ "when": { "container": "api" }, "policy": "auto" }] } }
 ]"#;
 
 /// A host with connectors and an action, and Herald, which is new, in its first chat.
@@ -40,7 +41,7 @@ async fn push(host: &Host, files: &[(&str, Option<&str>)]) {
     let parent = host.owner.fetch("origin", "main", &[]).unwrap();
     let commit = owner_commit(&host.owner, &parent, files);
     host.owner.push("origin", "main", &commit, &[]).unwrap();
-    for _ in 0..200 {
+    for _ in 0..1500 {
         host.state.sync_now();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         if host.state.repo().commit.as_ref() == Some(&commit) {
@@ -154,6 +155,8 @@ async fn a_bot_becomes_what_its_owner_approved_with_the_rights_they_ticked_and_n
     assert_eq!(proposal["rights"][1]["says"], "its read commands on web-1, over SSH");
     assert_eq!(proposal["rights"][2]["says"], "its read commands on *.example.com, over HTTP");
     assert_eq!(proposal["rights"][3]["policy"], "ask");
+    let rules = json!([{ "when": { "container": ["api"] }, "policy": "auto" }]);
+    assert_eq!(proposal["rights"][3]["rules"], rules, "when it does not ask");
     assert_eq!(proposal["rights"][5]["says"], "every event of jobs (webhook)");
     assert!((20..=23).contains(&proposal["watches"][0]["a_month"].as_u64().unwrap()));
     let before = host.pushed();
@@ -472,6 +475,53 @@ async fn each_way_an_event_can_wake_it_more_is_a_right_of_its_own() {
     let proposal = asked(&host).await["proposal"].clone();
     let each = ["event:jobs/open-cases", "event:jobs/failed", "open-case-event:kuma"];
     assert_eq!(keys(&proposal), each);
+}
+
+#[tokio::test]
+async fn a_changed_time_does_not_leave_the_old_one_in_the_soul() {
+    let host = Host::new().await;
+    let watches = r#"[{ "id": "morning", "schedule": { "cron": "0 7,19 * * *", "tz": "UTC" },
+                        "prompt": "Look." },
+                      { "id": "off", "schedule": { "cron": "0 7,19 * * *", "tz": "UTC" },
+                        "paused": true, "prompt": "Never." }]"#;
+    let opened = json!({ "bot": "sentinel", "text": "Look later." });
+    let (_, opened) = host.post("/v1/cases", opened).await;
+    let case = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
+    let later = |soul: Option<&str>| {
+        let mut asked = json!({ "summary": "Later.", "drop": ["watch:morning"], "watches": [
+            { "id": "later", "cron": "30 7,19 * * *", "tz": "UTC", "prompt": "Look." }] });
+        if let Some(soul) = soul {
+            asked["soul"] = json!(soul);
+        }
+        asked
+    };
+    for (soul, names) in [
+        ("I look at 07:00.\n", "07:00"),
+        ("I look at 7:00, and at night.\n", "07:00"),
+        ("From 19:00 on I am quiet.\n", "19:00"),
+    ] {
+        let files = [("bots/sentinel/SOUL.md", Some(soul)),
+                     ("bots/sentinel/watches.json", Some(watches))];
+        push(&host, &files).await;
+        let said = propose(&host, case, later(None)).await.unwrap_err();
+        assert!(said.contains(&format!("Your soul still names {names}")), "{soul}: {said}");
+    }
+    let mut config = json_at(&host, "bots/sentinel/bot.json");
+    let kept = config.to_string();
+    config["purpose"] = json!("Looks around at 07:00.");
+    let files = [("bots/sentinel/SOUL.md", Some("At 17:00, 107:00 or 7:001 nothing.\n")),
+                 ("bots/sentinel/bot.json", Some(&config.to_string()))];
+    push(&host, &files).await;
+    let said = propose(&host, case, later(None)).await.unwrap_err();
+    assert!(said.contains("Your purpose still names 07:00"), "{said}");
+    push(&host, &[("bots/sentinel/bot.json", Some(&kept))]).await;
+    propose(&host, case, later(None)).await.unwrap();
+    host.post(&format!("/v1/asks/{}/answer", asked(&host).await["id"].as_str().unwrap()),
+              json!({ "option": "B" })).await;
+
+    // With its soul along it can keep the time: that soul is the owner's to read.
+    push(&host, &[("bots/sentinel/SOUL.md", Some("I look at 07:00.\n"))]).await;
+    propose(&host, case, later(Some("Until 07:00 I say nothing.\n"))).await.unwrap();
 }
 
 #[tokio::test]

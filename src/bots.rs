@@ -2,7 +2,7 @@
 //! change stream, and each change that touches the lists has them read again. The sidebar and the
 //! Control room show what was read; an ask that appears rings the bell.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codescope_bots_proto::Priority;
@@ -51,6 +51,9 @@ pub(crate) struct LiveHost {
     pub error: Option<HostError>,
     /// By ask id.
     pub answering: HashMap<String, Answering>,
+    /// The rights ticked so far on a bot's proposal of itself, by ask id, with the hash of the
+    /// proposal they were ticked on.
+    pub ticks: HashMap<String, (String, BTreeSet<String>)>,
     /// Tells this host's news from a stopped follower's.
     pub follow: u64,
     /// The host answered a read of its lists since its stream went down.
@@ -84,6 +87,26 @@ impl LiveHost {
         let lists = self.lists.as_ref()?;
         let asked = lists.asks.iter().find(|asked| asked.id == ask)?;
         crate::proposal::ProposalView::read(asked.proposal.as_ref()?)
+    }
+
+    /// The rights ticked on ask `ask`, whose proposal has `hash`; none once another took its place.
+    pub fn ticked(&self, ask: &str, hash: &str) -> BTreeSet<String> {
+        let ticks = self.ticks.get(ask).filter(|(on, _)| on == hash);
+        ticks.map(|(_, ticked)| ticked.clone()).unwrap_or_default()
+    }
+
+    fn tick(&mut self, ask: &str, hash: &str, key: &str) {
+        let mut ticked = self.ticked(ask, hash);
+        if !ticked.remove(key) {
+            ticked.insert(key.to_string());
+        }
+        self.ticks.insert(ask.to_string(), (hash.to_string(), ticked));
+    }
+
+    /// Whether this pairing may make and remove bots on the host.
+    pub fn can_make_bots(&self) -> bool {
+        let offers = |lists: &HostLists| lists.host.features.iter().any(|f| f == "new-bots");
+        self.can_approve() && self.lists.as_ref().is_some_and(offers)
     }
 
     /// The display name of bot `id`; the id itself for `host` and for a bot the lists lack.
@@ -361,6 +384,7 @@ fn sidebar_host(live: &LiveHost) -> SidebarHost {
                 initials: initials(&bot.name),
                 dot: bot_dot(bot, asks),
                 asks,
+                new: bot.new,
             }
         };
         lists.bots.iter().map(bot).collect()
@@ -370,6 +394,7 @@ fn sidebar_host(live: &LiveHost) -> SidebarHost {
         name: live.name().to_string(),
         note: note(live),
         bots: bots.unwrap_or_default(),
+        can_make: live.can_make_bots() && live.link != Link::Down(HostError::SignedOut),
     }
 }
 
@@ -436,6 +461,7 @@ impl AppShell {
                         lists: None,
                         error: None,
                         answering: HashMap::new(),
+                        ticks: HashMap::new(),
                         follow,
                         read_while_down: false,
                         since: now_secs(),
@@ -549,6 +575,7 @@ impl AppShell {
                     })
                     .collect();
                 live.answering.retain(|ask, _| open(ask));
+                live.ticks.retain(|ask, _| open(ask));
                 live.read_while_down = matches!(live.link, Link::Down(_));
                 live.lists = Some(lists);
                 live.error = None;
@@ -638,6 +665,24 @@ impl AppShell {
         .detach();
     }
 
+    /// Ticks right `key` on ask `ask`, or takes its tick away.
+    pub(crate) fn tick_right(
+        &mut self,
+        follow: u64,
+        ask: &str,
+        hash: &str,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.bots.live_mut(follow) else {
+            return;
+        };
+        if !matches!(live.answering.get(ask), Some(Answering::Sending | Answering::Sent)) {
+            live.tick(ask, hash, key);
+            cx.notify();
+        }
+    }
+
     /// Show or hide the Control room; showing it closes the Overview, the board and the diff
     /// viewer, and reads again the lists last read over a minute ago.
     pub(crate) fn set_show_control_room(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -667,6 +712,44 @@ impl AppShell {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_bot_is_made_with_approve_on_a_host_that_can_and_shows_until_it_is_finished() {
+        let with = |scopes: &[&str], features: &[&str]| {
+            let mut lists = lists(vec![bot("penny", false, false)], Vec::new());
+            lists.bots[0].new = true;
+            lists.host.features = features.iter().map(|f| f.to_string()).collect();
+            let mut live = live(Some(lists), Link::Live);
+            live.host.scopes =
+                serde_json::from_value(serde_json::json!(scopes)).unwrap();
+            live
+        };
+        let able = with(&["read", "chat", "approve"], &["new-bots"]);
+        let row = sidebar_host(&able);
+        assert!(row.can_make && row.bots[0].new);
+        assert!(!sidebar_host(&with(&["read", "chat"], &["new-bots"])).can_make);
+        assert!(!sidebar_host(&with(&["read", "chat", "approve"], &[])).can_make);
+        let mut gone = able;
+        gone.link = Link::Down(HostError::SignedOut);
+        assert!(!sidebar_host(&gone).can_make, "signed out");
+        gone.lists.as_mut().unwrap().bots[0].new = false;
+        assert!(!sidebar_host(&gone).bots[0].new);
+    }
+
+    #[test]
+    fn ticks_belong_to_the_proposal_they_were_made_on() {
+        let mut live = live(None, Link::Connecting);
+        assert!(live.ticked("a_1", "sha256:ab").is_empty(), "nothing is ticked beforehand");
+        live.tick("a_1", "sha256:ab", "read:docker-ps");
+        live.tick("a_1", "sha256:ab", "server:*.example");
+        live.tick("a_1", "sha256:ab", "read:docker-ps");
+        let ticked = live.ticked("a_1", "sha256:ab");
+        assert_eq!(ticked.into_iter().collect::<Vec<_>>(), ["server:*.example"]);
+        assert!(live.ticked("a_1", "sha256:cd").is_empty(), "another took its place");
+        assert!(live.ticked("a_2", "sha256:ab").is_empty());
+        live.tick("a_1", "sha256:cd", "read:docker-ps");
+        assert_eq!(live.ticked("a_1", "sha256:cd").len(), 1, "the old tick does not come along");
+    }
 
     fn change(kind: &str) -> Change {
         serde_json::from_value(serde_json::json!({
@@ -722,6 +805,7 @@ mod tests {
             lists,
             error: None,
             answering: HashMap::new(),
+            ticks: HashMap::new(),
             follow: 1,
             read_while_down: false,
             since: 0.0,

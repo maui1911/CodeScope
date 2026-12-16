@@ -366,6 +366,8 @@ pub struct SidebarHost {
     pub note: Option<String>,
     /// In id order; empty until its lists are read.
     pub bots: Vec<SidebarBot>,
+    /// This pairing may make bots there, which *New bot* does.
+    pub can_make: bool,
 }
 
 /// A bot's row in the sidebar.
@@ -381,6 +383,8 @@ pub struct SidebarBot {
     pub dot: BotDot,
     /// The asks it has open.
     pub asks: usize,
+    /// It has no soul yet: its first conversation isn't finished.
+    pub new: bool,
 }
 
 /// A bot's state as its dot shows it, the first that holds in this order.
@@ -480,6 +484,8 @@ pub enum SidebarEvent {
     /// User clicked a bot; the host shows its page. `host` is this device's id on the bot's
     /// host, `bot` the bot's id.
     OpenBot { host: String, bot: String },
+    /// User clicked *New bot* under the host this device is `host` on; the host asks its name.
+    NewBot { host: String },
     /// User clicked the footer "Board" button; the host toggles the board panel.
     OpenBoard,
     /// User clicked the item chip of a worktree a board dispatch made; the host opens the item's
@@ -554,6 +560,7 @@ impl SidebarEvent {
             | Self::OpenOverview
             | Self::ToggleControlRoom
             | Self::OpenBot { .. }
+            | Self::NewBot { .. }
             | Self::OpenBoard
             | Self::OpenBoardItem { .. }
             | Self::OpenDiff { .. }
@@ -7535,6 +7542,9 @@ impl Sidebar {
                 let id = id_hash(&format!("{}/{}", host.key, bot.id));
                 rows.push(self.render_bot(id, &host.key, bot, theme, cx));
             }
+            if host.can_make {
+                rows.push(new_bot_row(&host.key, theme, cx));
+            }
         }
         rows
     }
@@ -7614,8 +7624,40 @@ impl Sidebar {
             .when(paused, |s| {
                 s.child(div().text_size(px(11.0)).text_color(theme::text_faint()).child("paused"))
             })
+            .when(bot.new && !paused, |s| {
+                let said = "not finished";
+                s.child(div().text_size(px(11.0)).text_color(theme::text_faint()).child(said))
+            })
             .into_any_element()
     }
+}
+
+fn new_bot_row(
+    host: &str,
+    theme: &Arc<Theme>,
+    cx: &mut Context<Sidebar>,
+) -> gpui::AnyElement {
+    let (frost_hover, ink_hover) = (theme::frost_10(theme), theme::ink(theme));
+    let key = host.to_string();
+    div()
+        .id(("sidebar-new-bot", id_hash(host)))
+        .h(px(28.0))
+        .px_3()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(12.5))
+        .text_color(theme::text_faint())
+        .cursor_pointer()
+        .hover(move |s| s.bg(frost_hover).text_color(ink_hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::NewBot { host: key.clone() })),
+        )
+        .child(div().w(px(14.0)).flex().justify_center().child("+"))
+        .child("New bot")
+        .into_any_element()
 }
 
 fn count_pill(count: usize, theme: &Arc<Theme>) -> gpui::Div {

@@ -23,7 +23,7 @@ bot.
 | [host-api.md](host-api.md) | the API between CodeScope and the bot host, and the host's data model |
 | [phone.md](phone.md) | the page the host serves to your phone: asks, cases, chat, notifications |
 | [agent-backends.md](agent-backends.md) | how the host runs Claude Code and Codex on a subscription |
-| [new-bot.md](new-bot.md) | making a bot and its connections by talking to it, and Chief (a design, not built) |
+| [new-bot.md](new-bot.md) | making a bot and its connections by talking to it, and Chief (built in parts) |
 | [install-a-host.md](install-a-host.md) | running a host on Linux with Sentinel, from the example bots repo |
 | [`../design/html/CodeScope - Bots.html`](../design/html/CodeScope%20-%20Bots.html) | mockup: one bot, one outage, one decision |
 | [`../design/html/CodeScope - Bots Control Room.html`](../design/html/CodeScope%20-%20Bots%20Control%20Room.html) | mockup: every bot, everything that needs you |

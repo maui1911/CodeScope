@@ -143,6 +143,7 @@ impl AppShell {
             Some(bot) if bot.paused => (theme::text_faint(), "paused"),
             Some(bot) if bot.working => (accent, "working"),
             Some(bot) if bot.needs_you > 0 => (theme::signal_warn(), "needs you"),
+            Some(bot) if bot.new => (theme::text_faint(), "not finished"),
             Some(_) => (theme::signal_ok(), "quiet"),
             None => (theme::text_faint(), "not read yet"),
         };
@@ -196,6 +197,22 @@ impl AppShell {
                     }),
             )
             .child(div().flex_grow())
+            .when(bot.is_some() && live.is_some_and(LiveHost::can_make_bots), |s| {
+                let text = if page.removing { "Removing…" } else { "Remove…" };
+                s.child(
+                    button("bot-page-remove", text, theme)
+                        .text_color(theme::ink_dim(theme))
+                        .when(page.removing, |s| s.opacity(0.45))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                if event.click_count == 1 {
+                                    this.remove_bot(window, cx);
+                                }
+                            }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("bot-page-back")

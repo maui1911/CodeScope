@@ -21,6 +21,10 @@ place of *OPS*. Each bot has a row with its initials, its name and a dot:
 The first that holds wins: a paused bot with an open ask shows red. Click a bot to open its page;
 see [Chat with a bot and follow its cases](chat-with-a-bot.md).
 
+*not finished* after a name marks a bot that doesn't know yet who it is. *+ New bot* under the rows
+makes one; it shows for a pairing with `approve`, on a host that can make bots. See
+[Make a bot](make-a-bot.md).
+
 A line under the heading says when the bots aren't current:
 
 | Line | Means |
@@ -95,6 +99,9 @@ An *irreversible* proposal asks for your PIN first: the six digits `ctl pair --p
 this device (see [Pair with a bot host](pair-a-bot-host.md#a-pin-for-irreversible-actions)). Type
 them and click *Approve*. A wrong PIN leaves the ask open and the card says how many tries are
 left; five wrong in a row, and this device approves nothing irreversible until you pair it again.
+
+A bot can also propose who it is itself, with a tick for each right it asks for; see
+[Read what it proposes](make-a-bot.md#read-what-it-proposes).
 
 ### Edit a proposal
 

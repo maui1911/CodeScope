@@ -5,14 +5,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codescope_bots_proto::api::{CaseDetail, CaseView, MESSAGE_MAX, TimelineEntry};
+use codescope_bots_proto::api::{BotView, CaseDetail, CaseView, MESSAGE_MAX, TimelineEntry};
 use codescope_bots_proto::{AskOption, CaseKind, CaseStatus};
 use codescope_core::bot_hosts::{self, CaseMove, HostError};
-use gpui::{AppContext as _, Context, FocusHandle, ScrollHandle};
+use gpui::{AppContext as _, Context, FocusHandle, ScrollHandle, Window};
 use serde_json::Value;
 
-use crate::app::AppShell;
+use crate::app::{AppShell, ToastKind};
 use crate::bots::clip;
+use crate::dialogs::confirm::ConfirmSpec;
 use crate::text_area::TextArea;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -94,6 +95,8 @@ pub(crate) struct BotPage {
     pub send_error: Option<String>,
     /// A resolve or reopen is on its way.
     pub moving: bool,
+    /// The bot is being taken off its host.
+    pub removing: bool,
     /// The Memory tab.
     pub memory: crate::bot_memory::MemoryPage,
     /// Earlier entries of the timeline on show are on their way.
@@ -397,6 +400,12 @@ pub(crate) fn lines(
                     if let Some(approved) = data.pointer("/answer/approved").and_then(Value::as_str)
                     {
                         said.push_str(&format!(", which approves {approved}"));
+                        said.push_str(&rights_line(&data["answer"]));
+                    }
+                    if data.pointer("/answer/outdated").is_some() {
+                        said.push_str("; its files had changed, so nothing did and it looks again");
+                        entries.push(Entry { at: entry.at.clone(), line: note(said, Tone::Quiet) });
+                        continue;
                     }
                     note(said, Tone::Good)
                 } else if let Some(said) = data.pointer("/answer/text").and_then(Value::as_str) {
@@ -545,6 +554,19 @@ pub(crate) fn lines(
         entries.push(Entry { at: entry.at.clone(), line });
     }
     entries
+}
+
+/// What an answer gave of the rights a bot asked for; empty for one that was about none.
+fn rights_line(answer: &Value) -> String {
+    let each = |key: &str| -> Vec<&str> {
+        answer[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+    };
+    match (each("rights").as_slice(), each("not_given").as_slice()) {
+        ([], []) => String::new(),
+        (given, []) => format!(", with {}", given.join(", ")),
+        ([], not) => format!(", without {}", not.join(", ")),
+        (given, not) => format!(", with {} and without {}", given.join(", "), not.join(", ")),
+    }
 }
 
 fn run_line(data: &Value) -> Line {
@@ -701,6 +723,19 @@ fn event_line(data: &Value, device: &str) -> Line {
     }
 }
 
+/// What became of a removal that failed with `why`: the host finishes one whose answer got lost,
+/// so `bots`, read after it, may no longer have the bot.
+fn removed_after_all(
+    why: HostError,
+    bot: &str,
+    bots: Option<&[BotView]>,
+) -> Result<(), HostError> {
+    match bots {
+        Some(bots) if bots.iter().all(|known| known.id != bot) => Ok(()),
+        _ => Err(why),
+    }
+}
+
 /// A fresh id for a message, so the host takes it once however often it is sent.
 fn client_id() -> String {
     format!("m_{}", uuid::Uuid::new_v4().simple())
@@ -728,6 +763,7 @@ impl AppShell {
                 sending: None,
                 send_error: None,
                 moving: false,
+                removing: false,
                 memory: Default::default(),
                 reading_earlier: false,
                 reading_back: false,
@@ -1034,6 +1070,72 @@ impl AppShell {
             });
         })
         .detach();
+    }
+
+    /// Take the bot of the page on show off its host, after the user confirms.
+    pub(crate) fn remove_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.bot_page_host() else {
+            return;
+        };
+        let Some(page) = self.bot_page.as_ref().filter(|page| !page.removing) else {
+            return;
+        };
+        let (host, follow, generation) = (live.host.clone(), live.follow, page.generation);
+        let (bot, name) = (page.bot.clone(), live.bot_name(&page.bot).to_string());
+        let spec = ConfirmSpec::destructive(
+            format!("Remove {name}?"),
+            format!(
+                "{name} leaves {}: nothing wakes it any more, and its open cases are closed. Its \
+                 soul, skills and memory go out of the bots repo, and stay in git's history.",
+                live.name()
+            ),
+        )
+        .with_confirm_label("Remove");
+        let answer = self.open_confirm_dialog(spec, window, cx);
+        cx.spawn(async move |this, cx| {
+            if !answer.await.unwrap_or(false) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| this.set_removing(generation, true, cx));
+            let removed = cx
+                .background_spawn(async move {
+                    let removed = bot_hosts::remove_bot(&host, VERSION, &bot);
+                    removed.or_else(|why| {
+                        let bots = bot_hosts::lists(&host, VERSION).ok().map(|lists| lists.bots);
+                        removed_after_all(why, &bot, bots.as_deref())
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.set_removing(generation, false, cx);
+                match removed {
+                    Ok(()) => {
+                        if this.bot_page.as_ref().is_some_and(|p| p.generation == generation) {
+                            this.close_bot_page(cx);
+                        }
+                        this.push_toast(ToastKind::Ok, format!("{name} is removed"), None, cx);
+                    }
+                    Err(why) => {
+                        let title = match &why {
+                            HostError::Unreachable(_) => format!("No word that {name} was removed"),
+                            _ => format!("{name} wasn't removed"),
+                        };
+                        let why = clip(&why.to_string(), NOTE_MAX);
+                        this.push_toast(ToastKind::Err, title, Some(why.into()), cx);
+                    }
+                }
+                this.read_lists(follow, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_removing(&mut self, generation: u64, removing: bool, cx: &mut Context<Self>) {
+        let page = self.bot_page.as_mut().filter(|page| page.generation == generation);
+        if let Some(page) = page {
+            page.removing = removing;
+            cx.notify();
+        }
     }
 
     /// Resolve or reopen the case on show.
@@ -1505,6 +1607,48 @@ mod tests {
         assert_eq!(title, "r_5 checks ansible.site from infra");
         assert_eq!((*chip, *tone), ("UNKNOWN", Tone::Bad));
         assert!(why.as_deref().unwrap().contains("unknown"), "{why:?}");
+    }
+
+    #[test]
+    fn a_removal_without_an_answer_counts_once_the_bot_is_gone() {
+        let bots: Vec<BotView> = serde_json::from_value(json!([
+            { "id": "penny-2", "name": "Penny", "purpose": "", "paused": false,
+              "open_cases": 0, "needs_you": 0 }
+        ]))
+        .unwrap();
+        let lost = || HostError::Unreachable("timed out".into());
+        assert_eq!(removed_after_all(lost(), "herald", Some(&bots)), Ok(()));
+        assert_eq!(removed_after_all(lost(), "penny-2", Some(&bots)), Err(lost()));
+        assert_eq!(removed_after_all(lost(), "herald", None), Err(lost()), "nobody knows");
+    }
+
+    #[test]
+    fn an_approval_of_a_bot_says_which_rights_it_got() {
+        let answered = |answer: Value| {
+            let data = json!({ "ask": "a_7", "via": "codescope:d_1", "answer": answer });
+            self::read(&[entry(1, "answer", data)]).remove(0)
+        };
+        let approved = |rights: Value, not_given: Value| {
+            answered(json!({ "option": "A", "approved": "p_1", "rights": rights,
+                "not_given": not_given }))
+        };
+        let given = "You answered A, which approves p_1, with read:docker-ps, server:web-1";
+        let both = approved(json!(["read:docker-ps", "server:web-1"]), json!([]));
+        assert_eq!(both, note(given, Tone::Good));
+        let some = approved(json!(["read:docker-ps"]), json!(["server:web-1"]));
+        let said = "You answered A, which approves p_1, with read:docker-ps and without \
+                    server:web-1";
+        assert_eq!(some, note(said, Tone::Good));
+        let none = approved(json!([]), json!(["server:web-1"]));
+        let said = "You answered A, which approves p_1, without server:web-1";
+        assert_eq!(none, note(said, Tone::Good));
+        assert_eq!(
+            answered(json!({ "option": "A", "outdated": "p_1" })),
+            note(
+                "You answered A; its files had changed, so nothing did and it looks again",
+                Tone::Quiet
+            )
+        );
     }
 
     #[test]
