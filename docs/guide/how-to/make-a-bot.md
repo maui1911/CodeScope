@@ -38,6 +38,8 @@ Once it knows enough, the bot puts itself to you on an ask, in its chat and in t
 | *I WOULD LIKE TO REACH* | A tick for each right it asks for, with what that right lets it do. |
 | *NOT POSSIBLE YET* | What you asked for that this host can't give it. |
 
+What the bot wrote stands in dark boxes. Outside them, the card itself speaks.
+
 Nothing is ticked beforehand. Tick what you want it to have; what you leave empty it doesn't get,
 and it can ask for it again later. An action says when it asks you first and when it runs without asking. A time marked
 *only with its tick below* comes only with that right. The last line counts what it gets.

@@ -1212,6 +1212,12 @@ mod tests {
         assert_eq!(heard.authorization.as_deref(), Some("Bearer csb_a"));
         assert_eq!(heard.body, r#"{"name":"Penny","client_id":"b_1"}"#);
 
+        let (url, heard) = answer_once(json("201 Created", r#"{"bot":"penny","case":"c_5"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        make_bot(&host, "0.9.5", "Penny", Some("Do my filing."), "b_2").unwrap();
+        let body = heard.recv().unwrap().body;
+        assert_eq!(body, r#"{"name":"Penny","note":"Do my filing.","client_id":"b_2"}"#);
+
         let (url, heard) = answer_once(reply("204 No Content", "", ""));
         remove_bot(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "penny-2").unwrap();
         assert_eq!(heard.recv().unwrap().request_line, "DELETE /v1/bots/penny-2 HTTP/1.1");

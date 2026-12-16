@@ -714,6 +714,29 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn a_bot_is_made_with_approve_on_a_host_that_can_and_shows_until_it_is_finished() {
+        let with = |scopes: &[&str], features: &[&str]| {
+            let mut lists = lists(vec![bot("penny", false, false)], Vec::new());
+            lists.bots[0].new = true;
+            lists.host.features = features.iter().map(|f| f.to_string()).collect();
+            let mut live = live(Some(lists), Link::Live);
+            live.host.scopes =
+                serde_json::from_value(serde_json::json!(scopes)).unwrap();
+            live
+        };
+        let able = with(&["read", "chat", "approve"], &["new-bots"]);
+        let row = sidebar_host(&able);
+        assert!(row.can_make && row.bots[0].new);
+        assert!(!sidebar_host(&with(&["read", "chat"], &["new-bots"])).can_make);
+        assert!(!sidebar_host(&with(&["read", "chat", "approve"], &[])).can_make);
+        let mut gone = able;
+        gone.link = Link::Down(HostError::SignedOut);
+        assert!(!sidebar_host(&gone).can_make, "signed out");
+        gone.lists.as_mut().unwrap().bots[0].new = false;
+        assert!(!sidebar_host(&gone).bots[0].new);
+    }
+
+    #[test]
     fn ticks_belong_to_the_proposal_they_were_made_on() {
         let mut live = live(None, Link::Connecting);
         assert!(live.ticked("a_1", "sha256:ab").is_empty(), "nothing is ticked beforehand");
