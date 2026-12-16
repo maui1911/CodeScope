@@ -80,6 +80,9 @@ you revoke it there.
 CodeScope reads `bot_hosts.json` again each time you open the page, so a file you fixed by hand
 shows without a restart, and the sidebar and the Control room follow the host at its new address.
 
+*Phones* shows on the row of a host that serves the phone page: see
+[Pair a phone with a bot host](pair-a-phone.md).
+
 ## Pair again after the host signs you out
 
 `codescope-bots ctl devices revoke <device id>` on the host ends a device at once. Its row then

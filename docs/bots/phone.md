@@ -113,8 +113,8 @@ the phone only when someone adds it and says which lock of §4 it has.
 
 ## 3. Pairing a phone
 
-In CodeScope, *Settings → Bot hosts → Pair a phone* shows a QR code for
-ten minutes. On the phone it opens the page and pairs it. CodeScope asks
+In CodeScope, *Settings → Bot hosts → Phones → Pair a phone* shows a QR
+code for ten minutes ([the steps](../guide/how-to/pair-a-phone.md)). On the phone it opens the page and pairs it. CodeScope asks
 its PIN for that: a phone approves `irreversible` actions with its
 passkey, so pairing one takes what approving one at the desk does, and a
 stolen token alone makes no phone. `ctl pair --phone` prints the same
@@ -293,8 +293,8 @@ One pull request each, on the one before.
    sent until part 6 gives it one.
 6. **Push.** *Built.* The keys, the subscription, the encryption, and
    `phone` as a channel of the reach.
-7. **CodeScope.** *Pair a phone* with its QR code, the list, signing one
-   out, and the guide. Then the *Done when* run with a real phone, over
+7. **CodeScope.** *Built, but for the run.* *Pair a phone* with its QR
+   code, the list, signing one out, and the guide. Then the *Done when* run with a real phone, over
    Tailscale.
 8. **Public.** `"public": true` and Funnel, with the limits of §6, stubs
    that attack the address from outside, and a security review before it

@@ -226,6 +226,9 @@ Follow [Pair with a bot host](../guide/how-to/pair-a-bot-host.md): `codescope-bo
 --scopes read,chat` on the host, and an SSH forward or a reverse proxy with TLS from your
 machine, since the API is on the machine's `127.0.0.1` only. Sentinel shows in the sidebar.
 
+To have it on your phone too, follow [Pair a phone with a bot
+host](../guide/how-to/pair-a-phone.md). That takes `--scopes read,chat,approve --pin`.
+
 ## 8. Give a bot hands
 
 Optional, and only once Sentinel's reads tell you what you would have done by hand. An

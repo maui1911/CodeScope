@@ -822,6 +822,12 @@ async fn a_host_for_a_browser() {
     ask_with(&host, None).await;
     let code = host.phone_code(Some("Browser")).await;
     println!("{}", url.pairing_link(&code));
+    // For a CodeScope next to it.
+    let (code, pin) = host.code().await;
+    println!("CodeScope: http://127.0.0.1:7441, code {code}, PIN {pin}");
+    let api = tokio::net::TcpListener::bind("127.0.0.1:7441").await.unwrap();
+    let router = api::router(host.state.clone());
+    tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let serving = listen(([127, 0, 0, 1], 7443).into(), host.phones.clone());
     let ticking = async {
         for _ in 0..1200 {
