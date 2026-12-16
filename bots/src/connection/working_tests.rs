@@ -512,6 +512,12 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
     // Another form of the same service has a key of its own, and takes nothing along.
     keys::set_aside(&trial.secrets, "p_2", ("books", &moved), "k-other", NOW).unwrap();
     keys::drop(&trial.secrets, "p_2");
+    // Nor does another connector that names the same secret get it.
+    let mut both = Repo::clone(&repo);
+    both.connectors.insert("books".into(), Connector::Api(connection.clone()));
+    both.connectors.insert("other".into(), Connector::Api(moved.clone()));
+    keys::settle(&trial.secrets, &both, NOW + 1);
+    assert_eq!(trial.kept(), [".p_1.waiting"]);
     for (there, kept) in [(moved, ".p_1.waiting"), (connection.clone(), "books-key")] {
         let mut repo = Repo::clone(&repo);
         repo.connectors.insert("books".into(), Connector::Api(there));
@@ -531,6 +537,21 @@ async fn a_closed_case_takes_its_form_along() {
     assert!(trial.form().await.is_null(), "nothing could mend it");
     assert_eq!(trial.row().await.status, "stopped");
     trial.connect().await;
+}
+
+#[tokio::test]
+async fn a_key_held_for_mending_is_forgotten_when_that_stops() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    let mut found = trial.found();
+    found["connection"]["requests"]["suppliers"]["path"] = json!("/vendors");
+    trial.call(case, PROPOSE, found).await.unwrap();
+    trial.approve(Some(KEY)).await;
+    trial.host.state.settle_keys().await.unwrap();
+    assert_eq!(trial.host.state.keys_held(), 1, "it is still being mended");
+    trial.write(move |tx| cases::resolve(tx, case, "owner", NOW)).await;
+    trial.host.state.settle_keys().await.unwrap();
+    assert_eq!(trial.host.state.keys_held(), 0);
 }
 
 #[tokio::test]

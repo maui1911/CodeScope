@@ -1947,6 +1947,12 @@ impl AppState {
         };
     }
 
+    /// How many keys wait in memory for their connection to be mended.
+    #[cfg(test)]
+    pub(crate) fn keys_held(&self) -> usize {
+        self.0.keys.lock().unwrap().len()
+    }
+
     /// Forgets the keys of what is no longer worked out.
     async fn drop_keys(&self) -> anyhow::Result<()> {
         if self.0.keys.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
