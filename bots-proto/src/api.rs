@@ -143,6 +143,9 @@ pub struct BotView {
     /// Whether a wake of it runs now.
     #[serde(default)]
     pub working: bool,
+    /// Whether it has no soul yet: its interview is not finished.
+    #[serde(default)]
+    pub new: bool,
     /// Cases that are open or need you.
     pub open_cases: u32,
     /// Of those, the cases with an open ask.
@@ -154,6 +157,30 @@ pub struct BotView {
 pub struct BotList {
     /// In id order.
     pub bots: Vec<BotView>,
+}
+
+/// `POST /v1/bots`: make a bot, which then speaks first in a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewBot {
+    /// Its name, one line of at most 40 characters.
+    pub name: String,
+    /// What the owner wants of it, if they said; their first message in the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The client's own ID for the request; sending it again with the same one makes no second
+    /// bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+/// A bot that was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMade {
+    /// Its id.
+    pub bot: String,
+    /// Its first chat.
+    pub case: String,
 }
 
 /// `GET /v1/connectors`.

@@ -16,6 +16,8 @@ use crate::api::AppState;
 use crate::cases::{self, Asker, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::git::{Author, COMMITTER_EMAIL, Change, CommitInfo, Git, Merged};
+use crate::newborn;
+use crate::publish::{self, Refused, Tried};
 use crate::remote::{self, Access, Env};
 use crate::router;
 use crate::runner::read_secrets;
@@ -24,6 +26,8 @@ use crate::time::{Millis, rfc3339};
 use crate::written;
 
 const ROUND: Duration = Duration::from_secs(60);
+/// How often a change is put on top of a remote that moved on.
+const TRIES: usize = 3;
 const DIFF_MAX: usize = 64 * 1024;
 const POLICY_FILES: [&str; 5] = [
     "actions.json",
@@ -101,6 +105,11 @@ impl Upstream {
             branch: theirs,
             env,
         }))
+    }
+
+    /// Pushes `commit` to the branch, never by force.
+    pub(crate) fn push(&self, git: &Git, commit: &str) -> Result<()> {
+        git.push(&self.remote, &self.branch, commit, &self.env())
     }
 
     fn env(&self) -> Vec<(&str, &str)> {
@@ -267,6 +276,11 @@ fn rebase(
     let mut tip = onto.to_string();
     let mut rebased = 0;
     for Own { commit, path, info } in own {
+        // Memory of a bot that the remote no longer has would bring its folder back.
+        let bot = path.split('/').nth(1).unwrap_or_default();
+        if git.read(onto, &format!("bots/{bot}/bot.json"))?.is_none() {
+            continue;
+        }
         let Some(mine) = git.read(commit, path)? else {
             return Ok(Err((commit.clone(), format!("it removes {path}"))));
         };
@@ -433,7 +447,7 @@ fn undescribed(
     }
 }
 
-fn redact(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return "[left out: it holds a private key]".into();
     }
@@ -751,7 +765,7 @@ impl Places {
 }
 
 /// Runs a round a minute, and one at once when asked, until `stopping` turns true; reads the
-/// configuration again after each.
+/// configuration again after each. Between them it makes the changes the owner asked for.
 /// `refused` is the commit at `HEAD` the host refused at its start.
 pub async fn run(
     state: AppState,
@@ -764,12 +778,22 @@ pub async fn run(
         failed: None,
         refused,
     };
+    let mut changes = state.take_changes();
     loop {
+        // Before the fetch: one that is marked later may be on the remote already, unseen.
+        let leaving = state.db.read(newborn::open_removals).await.unwrap_or_default();
         if let Err(error) = syncing.round(&state, &git, &places).await {
             eprintln!("codescope-bots: syncing the bots repo: {error:#}");
         }
         if let Err(error) = syncing.reload(&state, &git, &places).await {
             eprintln!("codescope-bots: reading the bots repo: {error:#}");
+        }
+        if let Err(error) = syncing.settle(&state, &git, leaving).await {
+            eprintln!("codescope-bots: settling a bot's removal: {error:#}");
+        }
+        while let Some(asked) = changes.as_mut().and_then(|changes| changes.try_recv().ok()) {
+            let made = syncing.change(&state, &git, &places, asked.change).await;
+            let _ = asked.answer.send(made);
         }
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
@@ -779,12 +803,111 @@ pub async fn run(
     }
 }
 
+/// Describes the commits a clone without a remote got, as a round does for what arrives.
+async fn describe_own(state: &AppState, git: &Git, places: &Places) -> Result<()> {
+    let described = state.db.read(described).await?;
+    let (git, places, now) = (git.clone(), places.clone(), state.now());
+    let (head, events) = tokio::task::spawn_blocking(move || {
+        let head = git.head()?;
+        let events = match described {
+            Some(from) if from != head => describe(&git, &from, &head, &places.secrets()?, now),
+            _ => Vec::new(),
+        };
+        anyhow::Ok((head, events))
+    })
+    .await??;
+    state
+        .db
+        .write(move |tx| {
+            for event in &events {
+                router::record_on_host_case(tx, event, now)?;
+            }
+            set_meta(tx, DESCRIBED, &head)
+        })
+        .await
+}
+
+/// The most characters the log keeps of why a push failed.
+const LOGGED_MAX: usize = 2000;
+
 struct Syncing {
     failed: Option<String>,
     refused: Option<String>,
 }
 
 impl Syncing {
+    /// Finishes removals of bots that were left open, unless one goes on now. `leaving` are those
+    /// that were open before this round.
+    async fn settle(
+        &self,
+        state: &AppState,
+        git: &Git,
+        leaving: BTreeSet<String>,
+    ) -> Result<()> {
+        let Some(_turn) = state.bots_turn_now() else {
+            return Ok(());
+        };
+        let newest = self.refused.is_none() && (self.failed.is_none() || !git.has_remote()?);
+        let stay = if newest { leaving } else { BTreeSet::new() };
+        let (repo, now) = (state.repo(), state.now());
+        state.db.write(move |tx| newborn::settle(tx, &repo, &stay, now)).await
+    }
+
+    /// Makes `change` and serves the configuration with it; returns its commit.
+    async fn change(
+        &mut self,
+        state: &AppState,
+        git: &Git,
+        places: &Places,
+        change: publish::Change,
+    ) -> Result<std::result::Result<publish::Made, Refused>> {
+        // A push finds out that the remote moved on since the last round, but a refusal does not.
+        self.round(state, git, places).await?;
+        self.reload(state, git, places).await?;
+        for left in (0..TRIES).rev() {
+            if state.db.read(held).await? != Hold::Free {
+                return Ok(Err(Refused::new(
+                    "sync_stopped",
+                    "The bots repo does not sync until you answer the question on the host's case.",
+                )));
+            }
+            let before = git.head()?;
+            let (at, now) = ((git.clone(), places.clone(), change.clone()), state.now());
+            let tried = tokio::task::spawn_blocking(move || {
+                let (git, places, change) = at;
+                publish::attempt(&git, &places.access, &places.secrets()?, &change, now)
+            })
+            .await??;
+            let why = match tried {
+                Tried::Refused(refused) => return Ok(Err(refused)),
+                Tried::Done(made) => {
+                    self.round(state, git, places).await?;
+                    self.reload(state, git, places).await?;
+                    let serving = state.repo().commit.clone().unwrap_or_default();
+                    if !git.is_ancestor(&made.commit, &serving)? {
+                        return Ok(Err(Refused::not_served()));
+                    }
+                    return Ok(Ok(made));
+                }
+                Tried::NotPushed(why) => why,
+            };
+            self.round(state, git, places).await?;
+            self.reload(state, git, places).await?;
+            // Only a remote that had moved on is worth another try.
+            if left == 0 || git.head()? == before {
+                eprintln!("codescope-bots: a change of the bots repo was not pushed: {why}");
+                let now = state.now();
+                let why = json!({ "why": clip(&why, LOGGED_MAX) });
+                state.db.write(move |tx| store::log(tx, now, "repo.not_pushed", why)).await?;
+                return Ok(Err(Refused::new(
+                    "not_pushed",
+                    "The host could not push to the bots repo. Its log says why.",
+                )));
+            }
+        }
+        unreachable!("the last try returns")
+    }
+
     async fn round(&mut self, state: &AppState, git: &Git, places: &Places) -> Result<()> {
         let (hold, described) = state
             .db
@@ -792,6 +915,9 @@ impl Syncing {
             .await?;
         if hold == Hold::Waiting {
             return Ok(());
+        }
+        if !git.has_remote()? {
+            describe_own(state, git, places).await?;
         }
         let now = state.now();
         let (git, places) = (git.clone(), places.clone());

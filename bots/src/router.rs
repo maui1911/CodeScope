@@ -390,6 +390,41 @@ pub fn route_schedule(
     deliver(conn, repo, id, &event, Origin::Machine, &target, None, now).map(Some)
 }
 
+/// The id of the event that a bot was made, asked for with `request`.
+pub fn made_id(request: &str) -> String {
+    format!("bot-made/{request}")
+}
+
+/// Opens the first chat of the new bot `bot`, on `subject`, and wakes it there, so that it speaks
+/// first.
+pub fn introduce(
+    conn: &Connection,
+    repo: &Repo,
+    bot: &str,
+    name: &str,
+    request: &str,
+    subject: &str,
+    now: Millis,
+) -> Result<()> {
+    let event = Event {
+        id: made_id(request),
+        connector: HOST_CONNECTOR.to_string(),
+        kind: "bot.made".to_string(),
+        subject: subject.to_string(),
+        actor: None,
+        to: Some(bot.to_string()),
+        occurred_at: crate::time::rfc3339(now),
+        title: format!("Getting to know {name}"),
+        body: String::new(),
+        data: serde_json::json!({}),
+    };
+    let target = Target { bot, watch: None };
+    if let Some(id) = insert_event(conn, &event, Origin::Machine, now)? {
+        deliver(conn, repo, id, &event, Origin::Machine, &target, None, now)?;
+    }
+    Ok(())
+}
+
 /// Stores an event the host makes itself, such as an answer to an ask; returns its id, the same
 /// one again for the same `external_id`.
 pub fn record_host_event(

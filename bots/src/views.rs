@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use codescope_bots_proto::api::{
-    AskList, AskView, BotDetail, BotView, CasePage, CaseSession, CaseView, Change, LogPage,
+    AskList, AskView, BotDetail, BotMade, BotView, CasePage, CaseSession, CaseView, Change, LogPage,
     TimelineEntry, WakeView,
 };
 use codescope_bots_proto::{AskStatus, CaseKind, CaseStatus, Priority};
@@ -44,9 +44,20 @@ fn bot_view(conn: &Connection, bot: &Bot) -> Result<BotView> {
             [&bot.id],
             |row| row.get(0),
         )?,
+        new: !bot.soul,
         open_cases: open,
         needs_you,
     })
+}
+
+/// The bot that the event `made` reports, with its first chat; `None` when there is none yet.
+pub fn made_bot(conn: &Connection, made: &str) -> Result<Option<BotMade>> {
+    let sql = "SELECT ce.bot, ce.case_id FROM events e JOIN case_events ce ON ce.event_id = e.id
+               WHERE e.connector = 'host' AND e.external_id = ?1";
+    let found = conn
+        .query_row(sql, [made], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(found.map(|(bot, case)| BotMade { bot, case: case_ref(case) }))
 }
 
 /// Every watch with a schedule, by bot, and where the host is with it.

@@ -691,6 +691,7 @@ mod tests {
             purpose: String::new(),
             paused,
             working,
+            new: false,
             open_cases: 0,
             needs_you: 0,
         }

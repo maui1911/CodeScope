@@ -4,7 +4,8 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Nothing here is built yet; [§10](#10-the-parts) gives the order. Why a
+Of the parts in [§10](#10-the-parts), the first is built: the host makes
+and removes a bot, and the bot interviews you. Why a
 conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
@@ -152,19 +153,20 @@ came on stays tainted when it moves, and `propose_bot` refuses there.
   host does on a conflict ([README §4.4](README.md#44-the-bots-repo-on-the-host))
   stays as it is. The token or key it has must be able to push, as for
   memory.
+- A host whose clone has no remote makes the commit there.
 - The commit names the bot as its author, and the device that approved
   it in `Accepted-By:`. A changed `bot.json` is an event on the host
   case, as any change of policy is.
 - **Removing a bot** is a commit that takes its folder away. Its cases
-  close and stay readable. A new bot cannot take the ID of one that has
-  cases, as it would get them as its own past.
+  close and stay readable. A new bot does not take the ID of one that has
+  cases, as it would get them as its own past: a second Herald is
+  `herald-2`, and still called Herald.
 - A bot whose interview you left stays in the list as *not finished*,
   with *Continue* and *Remove*. It costs nothing: only you can wake it.
 
 | Method and path | Scope | What |
 |---|---|---|
-| `POST /v1/bots` | approve | `{name, note, client_id}`: make a bot and open its first chat; 201 with `{bot, case}` |
-| `DELETE /v1/bots/{bot}` | approve | remove a bot; 409 while a wake of it runs, and for the `default_bot` |
+| `POST /v1/bots`, `DELETE /v1/bots/{bot}` | approve | make a bot and open its first chat, or remove one ([host-api.md §3](host-api.md#3-requests)) |
 | `POST /v1/asks/{ask}/answer` | approve | gains `rights`: those you ticked, for an ask that proposes a bot or a change to one |
 
 ## 8. A connection, made in the conversation
@@ -257,7 +259,7 @@ host with.
 
 | Part | What | Done when |
 |---|---|---|
-| 1 | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
+| 1, built | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
 | 2 | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
 | 3 | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
 | 4 | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |

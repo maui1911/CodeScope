@@ -57,6 +57,9 @@ pub struct Change<'a> {
     pub at: Millis,
 }
 
+/// Files a commit writes, by path, each with its content; `None` takes the file away.
+pub type Files = Vec<(String, Option<String>)>;
+
 /// A commit's who, when and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitInfo {
@@ -208,15 +211,39 @@ impl Git {
 
     /// Writes `change` as a commit on `change.parent` and returns it; no ref moves.
     pub fn commit_tree(&self, change: &Change) -> Result<String> {
-        let blob = self.run(
-            &["hash-object", "-w", "--stdin"],
-            Some(change.content.as_bytes()),
-            &[],
-        )?;
+        let files = [(change.path.to_string(), Some(change.content.to_string()))];
+        self.commit_files(change.parent, &files, change.author, change.message, change.at)
+    }
+
+    /// Writes all of `files` as one commit on `parent` and returns it; no ref moves.
+    pub fn commit_files(
+        &self,
+        parent: &str,
+        files: &[(String, Option<String>)],
+        author: Author,
+        message: &str,
+        at: Millis,
+    ) -> Result<String> {
+        let mut entries = Vec::new();
+        for (path, content) in files {
+            let blob = match content {
+                Some(content) => {
+                    let write = ["hash-object", "-w", "--stdin"];
+                    Some(self.run(&write, Some(content.as_bytes()), &[])?)
+                }
+                None => None,
+            };
+            entries.push((path.as_str(), blob));
+        }
         let index = self.scratch("index")?;
-        let committed = self.commit_through(&index, &blob, change);
+        let committed = self.commit_through(&index, parent, &entries, author, message, at);
         let _ = std::fs::remove_file(&index);
         committed
+    }
+
+    /// Whether the clone has a remote at all.
+    pub fn has_remote(&self) -> Result<bool> {
+        Ok(!self.run(&["remote"], None, &[])?.is_empty())
     }
 
     /// Moves `HEAD` from `from` to `to`, unless it left `from`, and brings along each file of the
@@ -278,32 +305,42 @@ impl Git {
         })
     }
 
-    fn commit_through(&self, index: &Path, blob: &str, change: &Change) -> Result<String> {
+    fn commit_through(
+        &self,
+        index: &Path,
+        parent: &str,
+        entries: &[(&str, Option<String>)],
+        author: Author,
+        message: &str,
+        at: Millis,
+    ) -> Result<String> {
         let index = index.to_string_lossy();
         let with_index = [("GIT_INDEX_FILE", index.as_ref())];
-        self.run(&["read-tree", change.parent], None, &with_index)?;
-        let entry = format!("100644,{blob},{}", change.path);
-        self.run(
-            &["update-index", "--add", "--cacheinfo", &entry],
-            None,
-            &with_index,
-        )?;
+        self.run(&["read-tree", parent], None, &with_index)?;
+        for (path, blob) in entries {
+            let entry = blob.as_ref().map(|blob| format!("100644,{blob},{path}"));
+            let args = match &entry {
+                Some(entry) => ["update-index", "--add", "--cacheinfo", entry],
+                None => ["update-index", "--force-remove", "--", path],
+            };
+            self.run(&args, None, &with_index)?;
+        }
         let tree = self.run(&["write-tree"], None, &with_index)?;
-        let date = format!("@{} +0000", change.at.div_euclid(SECOND));
+        let date = format!("@{} +0000", at.div_euclid(SECOND));
         self.run(
             &[
                 "commit-tree",
                 "--no-gpg-sign",
                 &tree,
                 "-p",
-                change.parent,
+                parent,
                 "-F",
                 "-",
             ],
-            Some(change.message.as_bytes()),
+            Some(message.as_bytes()),
             &[
-                ("GIT_AUTHOR_NAME", change.author.name),
-                ("GIT_AUTHOR_EMAIL", change.author.email),
+                ("GIT_AUTHOR_NAME", author.name),
+                ("GIT_AUTHOR_EMAIL", author.email),
                 ("GIT_AUTHOR_DATE", &date),
                 ("GIT_COMMITTER_NAME", "codescope-bots"),
                 ("GIT_COMMITTER_EMAIL", COMMITTER_EMAIL),

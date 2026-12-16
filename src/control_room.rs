@@ -1128,6 +1128,7 @@ mod tests {
             purpose: String::new(),
             paused: false,
             working: false,
+            new: false,
             open_cases: 0,
             needs_you: 0,
         }];
