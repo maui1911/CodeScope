@@ -397,6 +397,19 @@ CREATE TABLE notices (
 ) WITHOUT ROWID;
 CREATE INDEX notices_not_over ON notices (channel) WHERE over_at IS NULL;
 "#,
+    // Where a phone's notifications go. `heard`: up to which pairing it was told of new devices.
+    r#"
+CREATE TABLE pushes (
+    device_id TEXT PRIMARY KEY REFERENCES devices (id),
+    endpoint  TEXT NOT NULL,
+    key       BLOB NOT NULL,
+    auth      BLOB NOT NULL,
+    since     INTEGER NOT NULL,
+    heard     INTEGER NOT NULL,
+    gone      INTEGER NOT NULL DEFAULT 0,
+    problem   TEXT
+);
+"#,
 ];
 
 /// The host's open database.

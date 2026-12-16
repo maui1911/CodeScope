@@ -314,9 +314,11 @@ fn set_wrong_codes(conn: &Connection, kind: Kind, count: i64) -> Result<()> {
     Ok(())
 }
 
-/// Text from a device, as the host keeps it: no control characters, at most [`LABEL_LENGTH`].
+/// Text from a device, as the host keeps it: no control characters, none that hide or turn the
+/// text around them, at most [`LABEL_LENGTH`].
 pub fn label(text: &str) -> String {
-    let visible: String = text.chars().filter(|c| !c.is_control()).collect();
+    let shows = |c: &char| !c.is_control() && !crate::written::hides(*c);
+    let visible: String = text.chars().filter(shows).collect();
     visible.trim().chars().take(LABEL_LENGTH).collect()
 }
 
@@ -568,6 +570,7 @@ pub fn revoke(conn: &Connection, id: &str, now: Millis) -> Result<bool> {
         params![id, now],
     )? > 0;
     if changed {
+        conn.execute("DELETE FROM pushes WHERE device_id = ?1", [id])?;
         let host_case = cases::host_case(conn, now)?;
         cases::timeline(
             conn,

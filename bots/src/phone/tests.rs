@@ -35,20 +35,20 @@ fn sent(signed: &Signed) -> Value {
             "authenticator_data": signed.authenticator_data, "signature": signed.signature })
 }
 
-struct Host {
+pub(super) struct Host {
     _dir: tempfile::TempDir,
-    state: AppState,
-    phones: Phones,
+    pub(super) state: AppState,
+    pub(super) phones: Phones,
     clock: Arc<AtomicI64>,
 }
 
 impl Host {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Host::with(|_| {})
     }
 
     /// A host whose bots repo `more` adds to.
-    fn with(more: impl FnOnce(&std::path::Path)) -> Self {
+    pub(super) fn with(more: impl FnOnce(&std::path::Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -61,7 +61,11 @@ impl Host {
         let state = AppState::new(db, Repo::load(&root).unwrap(), now);
         let url = PhoneUrl::parse(URL).unwrap();
         state.set_phone(url.clone());
-        Host { _dir: dir, phones: Phones::new(state.clone(), url), state, clock }
+        Host { _dir: dir, phones: Phones::new(state.clone(), url).unwrap(), state, clock }
+    }
+
+    pub(super) fn later(&self, by: Millis) {
+        self.clock.fetch_add(by, Ordering::SeqCst);
     }
 
     async fn phone_code(&self, name: Option<&'static str>) -> String {
@@ -80,7 +84,7 @@ impl Host {
     }
 
     /// A paired CodeScope with every scope: its token and its PIN.
-    async fn desk(&self) -> (String, String) {
+    pub(super) async fn desk(&self) -> (String, String) {
         let (code, pin) = self.code().await;
         let (status, paired) = self.api("POST", "/v1/pair", None, json!({ "code": code })).await;
         assert_eq!(status, StatusCode::OK, "{paired}");
@@ -113,7 +117,7 @@ impl Host {
         read(router(self.phones.clone()).oneshot(request).await.unwrap()).await
     }
 
-    async fn get(&self, path: &str, session: &str) -> (StatusCode, Value) {
+    pub(super) async fn get(&self, path: &str, session: &str) -> (StatusCode, Value) {
         let request = from_page("GET", path).header("cookie", format!("{COOKIE}={session}"));
         let (status, _, body) = self.send(request, Value::Null).await;
         (status, body)
@@ -124,7 +128,7 @@ impl Host {
     }
 
     /// A paired phone's session.
-    async fn phone(&self) -> String {
+    pub(super) async fn phone(&self) -> String {
         self.phone_of(&finger()).await
     }
 
@@ -136,7 +140,7 @@ impl Host {
         session_in(&headers)
     }
 
-    async fn post(&self, path: &str, session: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn post(&self, path: &str, session: &str, body: Value) -> (StatusCode, Value) {
         self.post_with(path, session, body, None).await
     }
 
@@ -612,7 +616,7 @@ async fn a_link_is_made_only_while_the_page_is_served() {
     let repo = (*host.state.repo()).clone();
     let db = Db::open(&host._dir.path().join("host.db")).unwrap();
     host.state = AppState::new(db, repo, Arc::new(|| 10 * DAY));
-    let phones = Phones::new(host.state.clone(), PhoneUrl::parse(URL).unwrap());
+    let phones = Phones::new(host.state.clone(), PhoneUrl::parse(URL).unwrap()).unwrap();
     let (desk, pin) = host.desk().await;
     let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let taken = tokio::spawn(listen(busy.local_addr().unwrap(), phones.clone()));
@@ -786,7 +790,7 @@ async fn a_phone_settles_memory_and_edits_a_proposal_with_a_fingerprint_for_each
 async fn a_host_for_a_browser() {
     let mut host = Host::with(a_full_repo);
     let url = PhoneUrl::parse("http://localhost:7443").unwrap();
-    host.phones = Phones::new(host.state.clone(), url.clone());
+    host.phones = Phones::new(host.state.clone(), url.clone()).unwrap();
     let real = || crate::time::now();
     host.clock.store(real(), Ordering::SeqCst);
     let (desk, _) = host.desk().await;
@@ -971,7 +975,7 @@ async fn a_passkey_comes_with_the_code_it_is_for_and_a_bad_one_leaves_the_code()
 }
 
 /// An ask with a proposal of `effect` on its option A, or the host's own for `purpose`.
-async fn ask_with(host: &Host, effect: Option<&'static str>) -> (String, String) {
+pub(super) async fn ask_with(host: &Host, effect: Option<&'static str>) -> (String, String) {
     let now = host.state.now();
     let made = host.state.db.write(move |tx| {
         let case = cases::host_case(tx, now)?;

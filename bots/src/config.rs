@@ -182,6 +182,10 @@ pub struct Reach {
     /// Hours in which only the excepted priority reaches the owner.
     #[serde(default)]
     pub quiet: Option<Quiet>,
+    /// Whether a notification holds the question; without it, only who asks. A bot writes its
+    /// question itself and can quote a customer in it, and a locked screen shows it to anyone.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 /// Quiet hours.

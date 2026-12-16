@@ -217,7 +217,7 @@ pub fn message(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn hides(c: char) -> bool {
+pub(crate) fn hides(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || INVISIBLE
             .iter()

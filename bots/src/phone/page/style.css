@@ -147,3 +147,4 @@ details .btn { margin-top: 10px; }
 /* Over everything, while the page asks whether it is still open. */
 #app.covered::after { content: ""; position: absolute; inset: 0; z-index: 3; background: var(--bg) url("/logo.svg") center / 92px no-repeat; }
 .toast { position: absolute; left: 16px; right: 16px; top: calc(60px + env(safe-area-inset-top)); background: #fff; color: #000; border-radius: 16px; padding: 13px 16px; font-weight: 550; z-index: 2; }
+section > .sub + .acts, section > .sub + .btn { margin-top: 12px; }
