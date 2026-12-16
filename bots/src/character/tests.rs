@@ -283,6 +283,8 @@ async fn the_climber_cannot_give_itself_what_only_its_owner_may() {
         (cron("*/5 * * * *"), "once an hour at most"),
         (cron("0,30 * * * *"), "once an hour at most"),
         (cron("0 25 * * *"), "outside 0 to 23"),
+        (watch(json!({ "cron": "0 7 * * *" })), "needs its tz"),
+        (watch(json!({ "cron": "0 7 * * *", "tz": "Mars/Base" })), "Mars/Base"),
         (hourly(2), "more than once an hour"),
         (hourly(11), "10 watches at most"),
         // What only the owner sets has no field.
@@ -381,7 +383,9 @@ async fn an_unticked_event_leaves_the_watch_it_would_replace_and_a_paused_one_st
     let host = Host::new().await;
     let watches = r#"[
         { "id": "a", "on": { "connector": "kuma", "kind": "monitor.up" }, "prompt": "A." },
-        { "id": "b", "on": { "connector": "jobs" }, "paused": true, "prompt": "B." }
+        { "id": "b", "on": { "connector": "jobs" }, "paused": true, "prompt": "B." },
+        { "id": "q", "on": { "connector": "jobs" }, "case": "attach", "wake": false,
+          "prompt": "Q." }
     ]"#;
     push(&host, &[
         ("connectors.json", Some(CONNECTORS)),
@@ -391,6 +395,11 @@ async fn an_unticked_event_leaves_the_watch_it_would_replace_and_a_paused_one_st
     .await;
     let (_, opened) = host.post("/v1/cases", json!({ "bot": "sentinel", "text": "Hi." })).await;
     let case = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
+    // The owner had this one never wake the bot. Only loading the repo with the change finds that.
+    let loud = json!({ "id": "q", "connector": "jobs", "prompt": "Wake me." });
+    let said = propose(&host, case, json!({ "summary": "Louder.", "watches": [loud] })).await;
+    let said = said.unwrap_err();
+    assert!(said.contains("would not load") && said.contains("\"wake\": false"), "{said}");
     propose(&host, case, json!({ "summary": "More.", "watches": [
         { "id": "a", "connector": "kuma", "event": "monitor.down", "prompt": "Down." },
         { "id": "b", "connector": "jobs", "prompt": "Still." },
@@ -404,7 +413,7 @@ async fn an_unticked_event_leaves_the_watch_it_would_replace_and_a_paused_one_st
     let now_is = &host.state.repo().bots["sentinel"].watches;
     let is: Vec<(&str, &str, bool)> =
         now_is.iter().map(|w| (w.id.as_str(), w.prompt.as_str(), w.paused)).collect();
-    assert_eq!(is, [("a", "A.", false), ("b", "Still.", true)]);
+    assert_eq!(is, [("a", "A.", false), ("b", "Still.", true), ("q", "Q.", false)]);
 }
 
 #[tokio::test]
