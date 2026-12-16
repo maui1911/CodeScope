@@ -40,7 +40,7 @@ async fn push(host: &Host, files: &[(&str, Option<&str>)]) {
     let parent = host.owner.fetch("origin", "main", &[]).unwrap();
     let commit = owner_commit(&host.owner, &parent, files);
     host.owner.push("origin", "main", &commit, &[]).unwrap();
-    for _ in 0..200 {
+    for _ in 0..1500 {
         host.state.sync_now();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         if host.state.repo().commit.as_ref() == Some(&commit) {
@@ -491,18 +491,25 @@ async fn a_changed_time_does_not_leave_the_old_one_in_the_soul() {
         asked
     };
     for (soul, names) in [
-        ("I look at 07:00.\n", Some("07:00")),
-        ("I look at 7:00, and at night.\n", Some("07:00")),
-        ("From 19:00 on I am quiet.\n", Some("19:00")),
+        ("I look at 07:00.\n", "07:00"),
+        ("I look at 7:00, and at night.\n", "07:00"),
+        ("From 19:00 on I am quiet.\n", "19:00"),
     ] {
         let files = [("bots/sentinel/SOUL.md", Some(soul)),
                      ("bots/sentinel/watches.json", Some(watches))];
         push(&host, &files).await;
         let said = propose(&host, case, later(None)).await.unwrap_err();
-        let named = names.unwrap();
-        assert!(said.contains(&format!("Your soul still names {named}")), "{soul}: {said}");
+        assert!(said.contains(&format!("Your soul still names {names}")), "{soul}: {said}");
     }
-    push(&host, &[("bots/sentinel/SOUL.md", Some("At 17:00, 107:00 or 7:001 nothing.\n"))]).await;
+    let mut config = json_at(&host, "bots/sentinel/bot.json");
+    let kept = config.to_string();
+    config["purpose"] = json!("Looks around at 07:00.");
+    let files = [("bots/sentinel/SOUL.md", Some("At 17:00, 107:00 or 7:001 nothing.\n")),
+                 ("bots/sentinel/bot.json", Some(&config.to_string()))];
+    push(&host, &files).await;
+    let said = propose(&host, case, later(None)).await.unwrap_err();
+    assert!(said.contains("Your purpose still names 07:00"), "{said}");
+    push(&host, &[("bots/sentinel/bot.json", Some(&kept))]).await;
     propose(&host, case, later(None)).await.unwrap();
     host.post(&format!("/v1/asks/{}/answer", asked(&host).await["id"].as_str().unwrap()),
               json!({ "option": "B" })).await;

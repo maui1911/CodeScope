@@ -421,13 +421,16 @@ fn draw_up(
         }
     }
     body["watches"] = watches(repo, bot, now_is, asked, &dropped, &mut rights, now)?;
-    if asked.soul.is_none()
-        && let Some(time) = old_time(now_is, &body["watches"])
-    {
-        return Err(format!(
-            "Your soul still names {time}, and with this no schedule of yours wakes you then. Give \
-             your whole soul along, without the times at which you wake"
-        ));
+    let soul = now_is.soul.as_deref().filter(|_| asked.soul.is_none());
+    let purpose = now_is.config["purpose"].as_str().filter(|_| asked.purpose.is_none());
+    for (what, text) in [("soul", soul), ("purpose", purpose)] {
+        let time = text.and_then(|text| old_time(text, now_is, &body["watches"]));
+        if let Some(time) = time {
+            return Err(format!(
+                "Your {what} still names {time}, and with this no schedule of yours wakes you \
+                 then. Give your whole {what} along, without the times at which you wake"
+            ));
+        }
     }
     if rights.len() > RIGHTS_MAX {
         return Err(format!("A proposal asks for {RIGHTS_MAX} rights at most"));
@@ -868,20 +871,19 @@ fn schedule(watch: &Value) -> Option<When> {
     When::parse(field("cron"), field("tz")).ok().filter(|_| !paused)
 }
 
-/// A time of day that the soul names, at which a schedule wakes the bot now and none of `watches`
+/// A time of day that `text` names, at which a schedule wakes the bot now and none of `watches`
 /// does.
-fn old_time(now_is: &Now, watches: &Value) -> Option<String> {
-    let soul = now_is.soul.as_deref()?;
+fn old_time(text: &str, now_is: &Now, watches: &Value) -> Option<String> {
     let stays: BTreeSet<String> =
         watches.as_array()?.iter().flat_map(|one| times(&one["watch"])).collect();
     let gone = now_is.watches.iter().flat_map(times).filter(|time| !stays.contains(time));
     gone.into_iter().find(|time| {
         // `07:00` is also written `7:00`, and `17:00` is another time.
         let short = time.strip_prefix('0').unwrap_or(time);
-        soul.match_indices(short).any(|(at, _)| {
-            let before = soul[..at].strip_suffix('0').filter(|_| short != time);
-            let before = before.unwrap_or(&soul[..at]);
-            let after = &soul[at + short.len()..];
+        text.match_indices(short).any(|(at, _)| {
+            let before = text[..at].strip_suffix('0').filter(|_| short != time);
+            let before = before.unwrap_or(&text[..at]);
+            let after = &text[at + short.len()..];
             !before.ends_with(|c: char| c.is_ascii_digit() || c == ':')
                 && !after.starts_with(|c: char| c.is_ascii_digit())
         })
