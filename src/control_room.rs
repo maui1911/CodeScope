@@ -800,12 +800,14 @@ fn request_block(request: &RequestView, theme: &Arc<Theme>) -> gpui::Div {
         (Some(_), true) => "It sends this along, as a form:",
     };
     let dim = theme::ink_dim(theme);
+    let mut head = vec![request.line.clone()];
+    head.extend(request.headers.iter().cloned());
     div()
         .flex()
         .flex_col()
         .gap(px(4.0))
         .child(quiet_line(format!("Asks {}, with your key:", request.service), dim))
-        .child(boxed(request.line.clone()))
+        .child(boxed(head.join("\n")))
         .child(quiet_line(how, dim))
         .children(request.body.clone().map(boxed))
 }

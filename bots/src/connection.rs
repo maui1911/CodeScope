@@ -229,6 +229,9 @@ pub struct Filled {
     pub method: Method,
     /// The whole address, without a key that goes in it.
     pub url: String,
+    /// The headers the connection has with every request; the host's own are not among them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// The body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
@@ -246,22 +249,26 @@ enum Piece {
 fn pieces(text: &str) -> Result<Vec<Piece>, String> {
     let mut all = Vec::new();
     let mut plain = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
         match c {
-            '{' | '}' if chars.peek() == Some(&c) => {
-                chars.next();
+            '{' | '}' if rest.starts_with(c) => {
+                rest = &rest[1..];
                 plain.push(c);
             }
             '{' => {
-                let name: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                if !actions::is_input_name(&name) {
+                let Some((name, after)) = rest.split_once('}') else {
+                    return Err(format!("{text:?} opens a brace it never closes"));
+                };
+                if !actions::is_input_name(name) {
                     return Err(format!("{text:?} holds {{{name}}}, which names no input"));
                 }
+                rest = after;
                 if !plain.is_empty() {
                     all.push(Piece::Text(std::mem::take(&mut plain)));
                 }
-                all.push(Piece::Input(name));
+                all.push(Piece::Input(name.to_string()));
             }
             '}' => return Err(format!("{text:?} closes a brace it never opened")),
             other => plain.push(other),
@@ -352,22 +359,30 @@ impl Request {
             title: connection.title.clone(),
             method: self.method,
             url: url.to_string(),
+            headers: connection.headers.clone(),
             body: self.body.as_ref().and_then(|body| self.body(body, values)),
             form: self.form,
         })
     }
 
-    /// What makes this change the same as another with the same: its `same` inputs, written one
-    /// way. `None` when it has none.
+    /// What makes this change the same as another with the same: its `same` inputs by name, each
+    /// written one way. `None` when it has none.
     pub fn identity(&self, values: &Values) -> Option<String> {
         if self.same.is_empty() {
             return None;
         }
-        let same = self.same.iter().map(|name| match self.typed(name, values) {
-            Some(Value::String(text)) => Value::from(text.trim()),
-            other => other.unwrap_or_default(),
+        let same = self.same.iter().map(|name| {
+            let value = match self.typed(name, values) {
+                Some(Value::String(text)) => text.trim().to_string(),
+                // 1, 1.0 and 1.00 are one number, and so are 0 and -0.
+                Some(Value::Number(number)) => {
+                    (number.as_f64().unwrap_or_default() + 0.0).to_string()
+                }
+                other => other.unwrap_or_default().to_string(),
+            };
+            (name, value)
         });
-        Some(Value::Array(same.collect()).to_string())
+        serde_json::to_string(&same.collect::<BTreeMap<_, _>>()).ok()
     }
 
     fn check(&self) -> Result<(), String> {
@@ -418,8 +433,12 @@ impl Request {
                 },
                 _ => None,
             };
-            if words.is_some_and(|all| all.is_empty() || !all.iter().all(|word| line(word, 100))) {
-                return Err(format!("input {name}: one_of names the words it takes, each a line"));
+            let fits = |word: &String| line(word, 100) && !word.starts_with('-');
+            if words.is_some_and(|all| all.is_empty() || !all.iter().all(fits)) {
+                return Err(format!(
+                    "input {name}: one_of names the words it takes, each a line that does not \
+                     start with '-'"
+                ));
             }
         }
         let mut used = BTreeSet::new();
@@ -459,6 +478,11 @@ impl Request {
         }
         if let Some(body) = &self.body {
             texts(body, &mut |text| uses(text, false))?;
+            if !exact(body) {
+                return Err("its body holds a number of more than 15 digits: write it as text, as \
+                            many programs can't hold it"
+                    .into());
+            }
         }
         if let Some(unused) = inputs.keys().find(|name| !used.contains(*name)) {
             return Err(format!("input {unused} goes nowhere: not in path, query or body"));
@@ -482,6 +506,18 @@ fn texts(
         Value::Array(items) => items.iter().try_for_each(|item| texts(item, each)),
         Value::Object(fields) => fields.values().try_for_each(|field| texts(field, each)),
         _ => Ok(()),
+    }
+}
+
+/// Whether every number in `value` is one that each side that shows or sends it can hold.
+fn exact(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64() || number.as_i64().is_some_and(|n| n.abs() < 1_000_000_000_000_000)
+        }
+        Value::Array(items) => items.iter().all(exact),
+        Value::Object(fields) => fields.values().all(exact),
+        _ => true,
     }
 }
 

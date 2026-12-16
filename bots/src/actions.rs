@@ -639,7 +639,14 @@ pub fn load(
         }
     }
     for action in builtin {
-        actions.insert(action.id.clone(), action);
+        let id = action.id.clone();
+        // Each of these names is read as the host's own action wherever a proposal is shown.
+        let own = [MAIL_DRAFT, MAIL_SEND, TICKET_NOTE, TICKET_REPLY, BOARD_FILE];
+        if matches!(action.runner, Runner::Api { .. }) && own.contains(&id.as_str()) {
+            bail!("connectors.json: {id} is the host's own action; give the connection or its \
+                   request another name");
+        }
+        actions.insert(id, action);
     }
     Ok(actions)
 }

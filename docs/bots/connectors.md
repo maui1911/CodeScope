@@ -949,8 +949,8 @@ with `propose_self`.
 **The address and the key**
 
 - `url` is `https`, or `http` on this machine's loopback. Every request
-  goes under it. The host follows no redirect, so the key goes nowhere
-  else.
+  goes under it. The host follows no redirect, and sends plain `http`
+  through no proxy, so the key goes nowhere else.
 - `sign_in` says where the key goes. Leave it out for an API that asks
   for none.
 
@@ -962,8 +962,9 @@ with `propose_self`.
 | `query` | the parameter `name` of the address |
 
 - `headers` go with every request, such as the version an API asks for.
-- The host takes the key out of every answer before a bot reads it. A
-  service that refuses the key (401), or a key the store lacks, shows as
+  They are no place for a key: a proposal shows them.
+- The host takes the key out of every answer before a bot reads it, also
+  in the form in which it was sent. A service that refuses the key (401), or a key the store lacks, shows as
   the connector's problem on `calls`.
 
 **A request**
@@ -973,7 +974,8 @@ with `propose_self`.
 - `{name}` in the path, the query or the body is the input of that name.
   Write a brace itself twice. A body's text that is exactly one `{name}`
   takes the input's own kind, so a number goes out as a number. What
-  holds an input that was left out goes with it.
+  holds an input that was left out goes with it. Write a fixed number of
+  more than 15 digits as text.
 - `form: true` sends a flat body as a form instead of JSON.
 - An input takes `line`, `text` (several lines), `number` (`1234.56`, 15
   digits at most), `date` (`2026-12-31`), `yes_no`, or
@@ -981,6 +983,8 @@ with `propose_self`.
   left out; `one_of` takes `optional` too.
 - An input in a path can not change the path: the host refuses `..` and
   slashes in it.
+- A connection can not take the name of one of the host's own actions,
+  such as `mail.send` or `board.file`.
 
 **Reading.** The bot makes a read with `look_up`. The answer taints the
 case, unless the request says `"outside": false`. The bot gets up to 40
@@ -993,19 +997,21 @@ text it then still asks, unless the request says
 `"auto_when_tainted": true`, which only the effect `change` takes. What
 can not be undone always asks.
 
-The proposal shows the whole request but for the key, and the host sends
-exactly that. How it ends depends on the service's answer:
+The proposal shows the whole request with its `headers`, but for the key,
+and the host sends exactly that. When the bots repo changed after you
+approved, nothing is sent. How it ends depends on the service's answer:
 
 | Answer | Outcome |
 |---|---|
 | 2xx | done; the answer goes to the bot |
-| 4xx | refused: nothing was changed, and it may be made again |
-| none, 408, 5xx or a redirect | unknown: the host asks you whether it was done |
+| 4xx, but for 408 | refused: nothing was changed, and it may be made again |
+| anything else, or none | unknown: the host asks you whether it was done |
 
 **The same change goes once.** `same` names the inputs that make two
 changes the same one. The host refuses the second, on any case and for
 any bot, and names the run that made the first. An unknown outcome counts
-as made until you answer *It did not*. To make the same change again
+as made until you answer *It did not*. If you said you would look, the
+host asks again when a bot comes back with the same change. To make the same change again
 after you undid it at the service, do it there.
 
 **Not possible yet:** a list of lines whose length the bot chooses, files,

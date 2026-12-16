@@ -929,9 +929,8 @@ fn propose(
     if decision.policy == Policy::Never {
         return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
     }
-    checked!(
-        crate::connection::call::made_before(conn, action, &resolved)?.map_err(refusal)
-    );
+    let made = crate::connection::call::made_before(conn, action, &resolved, caller.case, now)?;
+    checked!(made.map_err(refusal));
     let mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
     let ticket =
         checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
@@ -990,9 +989,8 @@ fn act(
         }
         Policy::Never => return Ok(refusal(format!("{}, so it never runs", decision.why))),
     }
-    checked!(
-        crate::connection::call::made_before(conn, action, &resolved)?.map_err(refusal)
-    );
+    let made = crate::connection::call::made_before(conn, action, &resolved, caller.case, now)?;
+    checked!(made.map_err(refusal));
     let ticket =
         checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
     let mut body = serde_json::to_value(&resolved)?;

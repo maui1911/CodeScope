@@ -344,7 +344,8 @@ the `conversation` id, its `number` and `subject`, `to`, `cc` and `bcc`
 for a reply, `kind` (`note` or `reply`) and `text`
 ([connectors.md §8.1](connectors.md#81-freescout)). A change of a
 connected service has `request`: the `title` of the service, the
-`method`, the whole `url`, the `body` if it sends one, and `form` when
+`method`, the whole `url`, the connection's `headers` if it has any, the
+`body` if it sends one, and `form` when
 that goes as a form; never the key
 ([connectors.md §14](connectors.md#14-a-service-with-an-http-api)).
 CodeScope approves only a proposal it reads whole: one that holds a key

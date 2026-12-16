@@ -30,7 +30,7 @@ const KNOWN = new Set([
   'request',
 ]);
 
-const REQUEST = new Set(['title', 'method', 'url', 'body', 'form']);
+const REQUEST = new Set(['title', 'method', 'url', 'headers', 'body', 'form']);
 // What draws nothing or turns the text around it, as `hides` of bots-proto has it: a page that
 // shows it shows something else than what goes out.
 const HIDES = new RegExp(
@@ -39,6 +39,12 @@ const HIDES = new RegExp(
   + '\\u{1bca0}-\\u{1bca3}\\u{1d173}-\\u{1d17a}\\u{e0000}-\\u{e0fff}]',
   'u',
 );
+
+/** Whether this page holds every number in `value` as the host sent it. */
+const safe = (value) => {
+  if (typeof value === 'number') return !Number.isInteger(value) || Number.isSafeInteger(value);
+  return value === null || typeof value !== 'object' || Object.values(value).every(safe);
+};
 
 const EFFECTS = {
   read: 'Only reads',
@@ -56,7 +62,18 @@ export function proposal(data) {
   let body = null;
   let readable = Object.keys(data).every((key) => KNOWN.has(key));
   const command = commandLine(data.argv);
-  if (data.mail !== undefined || data.action === 'mail.send') {
+  if (data.request !== undefined) {
+    const request = data.request ?? {};
+    const headers = Object.entries(request.headers ?? {});
+    const all = [text(request.title), text(request.method), text(request.url)];
+    const along = headers.map(([name, value]) => `${name}: ${text(value)}`);
+    body = request.body === undefined ? '' : JSON.stringify(request.body, null, 2);
+    readable &&= command === '' && !all.includes('') && Object.keys(request).every((key) => REQUEST.has(key))
+      && headers.every(([, value]) => typeof value === 'string') && safe(request.body)
+      && ![...all, ...along, body.replaceAll('\n', '')].some((said) => HIDES.test(said));
+    rows.push(['Service', all[0]], ['Asks', `${all[1]} ${all[2]}`], ['Headers', along.join(', ')]);
+    if (body) rows.push(['Sends', request.form ? 'this, as a form' : 'this']);
+  } else if (data.mail !== undefined || data.action === 'mail.send') {
     const mail = data.mail ?? {};
     body = text(mail.text);
     readable &&= text(mail.to) !== '' && typeof mail.text === 'string';
@@ -79,14 +96,6 @@ export function proposal(data) {
     body = text(issue.text);
     readable &&= body !== '' && text(issue.repo) !== '' && text(issue.title) !== '';
     rows.push(['Board', text(issue.repo)], ['Title', text(issue.title)]);
-  } else if (data.request !== undefined) {
-    const request = data.request ?? {};
-    const all = [text(request.title), text(request.method), text(request.url)];
-    body = request.body === undefined ? '' : JSON.stringify(request.body, null, 2);
-    readable &&= command === '' && !all.includes('') && Object.keys(request).every((key) => REQUEST.has(key))
-      && !HIDES.test(all.join('')) && !HIDES.test(body.replaceAll('\n', ''));
-    rows.push(['Service', all[0]], ['Asks', `${all[1]} ${all[2]}`]);
-    if (body) rows.push(['Sends', request.form ? 'this, as a form' : 'this']);
   } else {
     readable &&= command !== '';
   }

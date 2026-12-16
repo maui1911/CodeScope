@@ -185,6 +185,8 @@ pub(crate) struct RequestView {
     pub service: String,
     /// The method and the address: `POST https://api.books.example/v1/bookings`.
     pub line: String,
+    /// The headers that go along because the connection has them, each `name: value`.
+    pub headers: Vec<String>,
     /// The body, a field on each line; none for a request without one.
     pub body: Option<String>,
     /// The body goes as a form instead of JSON.
@@ -196,7 +198,7 @@ impl RequestView {
     /// card could show something else than what goes out.
     fn read(data: &Value) -> Option<RequestView> {
         let fields = data.as_object()?;
-        let known = ["title", "method", "url", "body", "form"];
+        let known = ["title", "method", "url", "headers", "body", "form"];
         let field = |key: &str| {
             fields.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
         };
@@ -208,7 +210,16 @@ impl RequestView {
             None => None,
             Some(body) => Some(serde_json::to_string_pretty(body).ok()?),
         };
+        let headers = match fields.get("headers") {
+            None => Vec::new(),
+            Some(headers) => headers
+                .as_object()?
+                .iter()
+                .map(|(name, value)| Some(format!("{name}: {}", value.as_str()?)))
+                .collect::<Option<Vec<_>>>()?,
+        };
         let view = RequestView {
+            headers,
             service: field("title")?.to_string(),
             line: format!("{} {}", field("method")?, field("url")?),
             body,
@@ -217,7 +228,9 @@ impl RequestView {
         let plain = |text: &str| !text.chars().any(hides);
         let whole = view.body.as_deref().is_none_or(|body| body.len() <= BODY_MAX && plain(body));
         let all = fields.keys().all(|key| known.contains(&key.as_str()));
-        (all && whole && plain(&view.service) && plain(&view.line)).then_some(view)
+        let clear =
+            view.headers.iter().chain([&view.service, &view.line]).all(|text| plain(text));
+        (all && whole && clear).then_some(view)
     }
 }
 
@@ -328,7 +341,9 @@ impl ProposalView {
         let posts = data.get("ticket").is_some();
         // The host's own board.file runs no command; an action of the owner's that carries the
         // name on a host without a board does, and its card shows the command.
-        let files = text(data, "action") == "board.file" && argv.is_empty();
+        let files = text(data, "action") == "board.file"
+            && argv.is_empty()
+            && data.get("request").is_none();
         let issue = data.get("input").filter(|_| files).and_then(IssueView::read);
         let request = data.get("request").and_then(RequestView::read);
         let becomes = text(data, "action") == bot_self::ACTION;
@@ -536,11 +551,12 @@ mod tests {
             "input": { "supplier": "s-7", "amount": "121.50" },
             "request": { "title": "Example Books", "method": "POST",
                          "url": "https://api.books.example/v1/bookings",
-                         "body": { "amount": 121.5 } },
+                         "headers": { "X-Tenant": "main" }, "body": { "amount": 121.5 } },
             "commits": { "bots": "abc" }, "id": "p_3", "hash": "sha256:ab", "status": "open" });
         let read = ProposalView::read(&data).unwrap();
         let request = read.request.as_ref().unwrap();
         assert_eq!(request.line, "POST https://api.books.example/v1/bookings");
+        assert_eq!(request.headers, ["X-Tenant: main"]);
         assert_eq!(request.body.as_deref(), Some("{\n  \"amount\": 121.5\n}"));
         assert!(read.approvable() && !read.command_shown() && !request.form, "{read:?}");
         assert!(matches!(read.edit(), Some(Edit::Fields(fields)) if fields.len() == 2));
@@ -554,6 +570,8 @@ mod tests {
         refused(&|data| data["request"]["url"] = json!(""));
         refused(&|data| data["request"]["also"] = json!(1));
         refused(&|data| data["request"]["form"] = json!("yes"));
+        refused(&|data| data["request"]["headers"] = json!({ "X-Tenant": 1 }));
+        refused(&|data| data["request"]["headers"] = json!(["X-Tenant"]));
         refused(&|data| data["request"]["title"] = json!("a\u{200b}b"));
         refused(&|data| data["request"]["body"]["note"] = json!("b\u{202e}c"));
         refused(&|data| data["request"]["body"]["note"] = json!("x".repeat(BODY_MAX)));

@@ -970,6 +970,7 @@ fn follow_answer(
         Some(HostPurpose::UnknownOutcome { run }) => {
             if let (true, Some(run)) = (answer["option"] == "A", run) {
                 crate::sending::went_out(conn, run)?;
+                crate::connection::call::was_made(conn, run)?;
             }
             if let (true, Some(run)) = (answer["option"] == "B", run) {
                 crate::connection::call::not_made(conn, run)?;

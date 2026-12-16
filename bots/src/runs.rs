@@ -450,7 +450,9 @@ pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
     Ok(again)
 }
 
-fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
+/// Asks the owner on `case` whether run `id` took effect, unless that case asks something of a run
+/// already.
+pub(crate) fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> Result<()> {
     if cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved) {
         return Ok(());
     }

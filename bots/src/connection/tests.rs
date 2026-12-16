@@ -289,6 +289,57 @@ async fn a_service_that_refuses_or_points_elsewhere_gives_no_read() {
 }
 
 #[tokio::test]
+async fn a_key_that_comes_back_in_another_form_is_taken_out_too() {
+    use base64::Engine as _;
+    let key = json!({ "secret": "books-key" });
+    let basic = json!({ "kind": "basic", "user": "ann", "key": key });
+    let query = json!({ "kind": "query", "name": "api_key", "key": key });
+    let sent = base64::engine::general_purpose::STANDARD.encode("ann:k+9 f/2=");
+    for (sign_in, said, gone) in [
+        (basic.clone(), json!({ "header": format!("Basic {sent}") }).to_string(), sent.as_str()),
+        (basic, format!("you sent Basic {sent}"), sent.as_str()),
+        (query.clone(), "/v1/suppliers?api_key=k%2B9+f%2F2%3D".into(), "k%2B9"),
+        (query.clone(), "/v1/suppliers?api_key=k%2B9%20f%2F2%3D".into(), "k%2B9"),
+        (query, r#"{"a":"\u006b+9 f/2="}"#.into(), "k+9"),
+    ] {
+        for status in [200, 400] {
+            let host = Host::with(|c| c["sign_in"] = sign_in.clone()).await;
+            std::fs::write(host.secrets.join("books-key"), "k+9 f/2=").unwrap();
+            host.service.answers(status, &said);
+            let read = host.look_up("books.suppliers", json!({ "name": "x" })).await;
+            assert!(read.text.contains("[secret]"), "{}", read.text);
+            assert!(!read.text.contains(gone), "{}", read.text);
+        }
+    }
+    // Nor does cutting what a refusal says leave a part of it.
+    for before in 560..600 {
+        let host = Host::new().await;
+        host.service.answers(400, &format!("{}{KEY}", "x".repeat(before)));
+        let read = host.look_up("books.suppliers", json!({ "name": "x" })).await;
+        assert!(!read.text.contains(&KEY[..3]), "{before}: {}", read.text);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_the_host_cannot_give_is_no_read() {
+    let host = Host::new().await;
+    host.service.answers(200, &"x".repeat(4 * 1024 * 1024 + 1));
+    let read = host.look_up("books.suppliers", json!({ "name": "x" })).await;
+    assert!(read.is_error && read.text.contains("over 4 MiB"), "{}", read.text);
+    assert_eq!(host.count("SELECT count(*) FROM reads").await, 0);
+}
+
+#[tokio::test]
+async fn a_read_is_cited_as_what_it_asked_or_not_at_all() {
+    let long = |c: &mut Value| c["requests"]["suppliers"]["input"]["name"] = json!("text");
+    let host = Host::with(long).await;
+    for name in ["a'b'c".to_string(), "x".repeat(2_000)] {
+        let read = host.look_up("books.suppliers", json!({ "name": name })).await;
+        assert!(!read.is_error && !read.text.contains("cites this read"), "{}", read.text);
+    }
+}
+
+#[tokio::test]
 async fn a_long_answer_is_cut_and_says_so() {
     let host = Host::new().await;
     host.service.answers(200, &json!(vec!["\"\n é"; 20_000]).to_string());
@@ -373,8 +424,76 @@ async fn a_change_whose_outcome_is_unknown_waits_for_the_owner() {
 }
 
 #[tokio::test]
+async fn an_owner_who_would_look_is_asked_again_when_the_change_comes_up() {
+    let host = Host::new().await;
+    let answer = async |option: &'static str| {
+        let answered = host.state.db.write(move |tx| {
+            let open = "SELECT id FROM asks WHERE closed_at IS NULL";
+            let ask = tx.query_row(open, [], |r| r.get(0))?;
+            let answer = crate::cases::Answer::Option(option.to_string());
+            crate::cases::answer_ask(tx, ask, &answer, "codescope:d_1", 3_000)?;
+            Ok(())
+        });
+        answered.await.unwrap()
+    };
+    let open = "SELECT count(*) FROM asks WHERE closed_at IS NULL";
+    let again = async || {
+        let input = invoice("1");
+        let arguments = json!({ "question": "Book it?",
+            "options": [{ "label": "Yes" }, { "label": "No" }],
+            "proposal": { "option": "A", "action": "books.draft-booking", "input": input } });
+        host.call("propose", arguments).await
+    };
+    host.service.answers(502, "bad gateway");
+    assert!(host.book(invoice("1")).await.uncertain);
+    answer("C").await;
+    assert_eq!(host.count(open).await, 0);
+    let refused = again().await;
+    assert!(refused.is_error && refused.text.contains("the host asks"), "{}", refused.text);
+    assert_eq!(host.count(open).await, 1);
+    answer("A").await;
+    let refused = again().await;
+    assert!(refused.is_error && !refused.text.contains("the host asks"), "{}", refused.text);
+    assert_eq!(host.count(open).await, 0, "the owner said it was done");
+}
+
+#[tokio::test]
+async fn only_a_4xx_says_that_nothing_was_done() {
+    for (status, unknown) in [(400, false), (409, false), (408, true), (302, true), (503, true)] {
+        let host = Host::new().await;
+        host.service.answers(status, "");
+        assert_eq!(host.book(invoice("1")).await.uncertain, unknown, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_the_same_one_however_its_numbers_and_its_same_are_written() {
+    let request = |same: Value| -> Request {
+        let mut request = books("https://x.example")["requests"]["draft-booking"].clone();
+        request["same"] = same;
+        serde_json::from_value(request).unwrap()
+    };
+    let with = |amount: &str| {
+        let mut input = invoice("1");
+        input["amount"] = json!(amount);
+        serde_json::from_value::<BTreeMap<String, String>>(input).unwrap()
+    };
+    let by = request(json!(["supplier", "amount"]));
+    let same = by.identity(&with("1")).unwrap();
+    for amount in ["1.0", "1.00"] {
+        assert_eq!(by.identity(&with(amount)).unwrap(), same);
+    }
+    assert_eq!(by.identity(&with("0")), by.identity(&with("-0")));
+    assert_ne!(by.identity(&with("1.01")).unwrap(), same);
+    assert_eq!(request(json!(["amount", "supplier"])).identity(&with("1")).unwrap(), same);
+}
+
+#[tokio::test]
 async fn a_run_that_is_not_what_was_approved_sends_nothing() {
     let host = Host::new().await;
+    let mut started = host.queued(invoice("3")).await;
+    started.body["commits"]["bots"] = json!("0123abc");
+    assert!(host.run(started).await.stale, "the repo moved on");
     let mut started = host.queued(invoice("1")).await;
     started.body["request"]["url"] = json!("https://elsewhere.example/v1/bookings");
     assert!(host.run(started).await.stale);
@@ -401,6 +520,7 @@ async fn a_proposal_shows_the_whole_request_and_never_the_key() {
     assert_eq!(body["request"]["title"], "Example Books");
     assert_eq!(body["request"]["method"], "POST");
     assert!(body["request"]["url"].as_str().unwrap().ends_with("/v1/bookings"));
+    assert_eq!(body["request"]["headers"], json!({ "X-Version": "3" }));
     assert_eq!(body["request"]["body"]["lines"], json!([{ "amount": 121.5 }]));
     assert!(!body.to_string().contains(KEY));
 }
@@ -493,6 +613,9 @@ fn a_connection_that_could_do_more_than_it_says_is_refused() {
     refused("no input of it", &|c| book(c, "body", json!({ "a": "{other}" })));
     refused("names no input", &|c| book(c, "body", json!({ "a": "{Other}" })));
     refused("never opened", &|c| book(c, "body", json!({ "a": "x}" })));
+    refused("never closes", &|c| book(c, "body", json!({ "a": "{supplier" })));
+    refused("never closes", &|c| read(c, "path", json!("/suppliers/{name")));
+    refused("15 digits", &|c| book(c, "body", json!({ "a": 9007199254740993_u64 })));
     refused("form's body", &|c| book(c, "form", json!(true)));
     for path in ["suppliers", "", "/a/../b", "/a?b=1", "/a#b", "/a%2Fb", "//b", "/a b"] {
         refused("path", &|c| read(c, "path", json!(path)));
@@ -513,6 +636,9 @@ fn a_connection_that_could_do_more_than_it_says_is_refused() {
     refused("a name takes", &|c| c["requests"]["No"] = c["requests"]["suppliers"].clone());
     refused("one_of", &|c| {
         c["requests"]["suppliers"]["input"]["name"] = json!({ "one_of": [] });
+    });
+    refused("one_of", &|c| {
+        c["requests"]["suppliers"]["input"]["name"] = json!({ "one_of": ["-1", "1"] });
     });
     refused("unknown field", &|c| read(c, "run", json!("ls")));
     refused("unknown field", &|c| c["sign_in"]["scope"] = json!("all"));
@@ -552,6 +678,10 @@ fn a_host_takes_a_connection_by_https_and_by_names_that_are_free() {
     let mut own = books("https://api.books.example");
     own["sign_in"]["key"]["secret"] = json!(crate::connectors::HOST_SECRETS[0]);
     assert!(load(json!({ "books": own }), none).unwrap_err().contains("the host's own secret"));
+    let mut board = books("https://api.books.example");
+    board["requests"]["file"] = board["requests"]["draft-booking"].clone();
+    let board = load(json!({ "board": board }), json!([]));
+    assert!(board.unwrap_err().contains("board.file is the host's own action"));
     let taken = json!([{ "id": "books.suppliers", "argv": ["ls"] }]);
     let taken = load(json!({ "books": books("https://api.books.example") }), taken);
     assert!(taken.unwrap_err().contains("already"));

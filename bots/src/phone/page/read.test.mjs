@@ -66,10 +66,13 @@ test('a request to a service is shown whole, and one that hides something is not
   assert.deepEqual(shown.rows, [['Service', 'Example Books'], ['Asks', 'POST https://api.books.example/v1/bookings'], ['Sends', 'this']]);
   assert.equal(shown.body, '{\n  "amount": 121.5,\n  "note": "Paid\\nby bank ✔️"\n}');
   assert.equal(asks({ ...request, body: undefined }).refusal, '');
-  for (const odd of [null, { ...request, url: '' }, { ...request, also: 1 }, { ...request, title: 'a\u200bb' }, { ...request, body: { a: 'b\u202ec' } }]) {
+  for (const odd of [null, { ...request, url: '' }, { ...request, also: 1 }, { ...request, title: 'a\u200bb' }, { ...request, body: { a: 'b\u202ec' } },
+    { ...request, body: { id: 9007199254740993 } }, { ...request, headers: { 'X-Tenant': 1 } }]) {
     assert.match(asks(odd).refusal, /CodeScope/);
   }
   assert.match(asks(request, { argv: ['ls'] }).refusal, /CodeScope/);
+  const board = asks({ ...request, headers: { 'X-Tenant': 'main' } }, { action: 'board.file', input: { repo: 'a/b', title: 'T', text: 'Hi' } });
+  assert.deepEqual(board.rows[2], ['Headers', 'X-Tenant: main']);
 });
 
 test('a timeline says who did what', () => {

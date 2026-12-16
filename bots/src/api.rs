@@ -1326,7 +1326,9 @@ async fn revise(
             if decision.policy == crate::actions::Policy::Never {
                 return Ok(Revising::Refused(format!("{}, so it never runs", decision.why)));
             }
-            if let Err(why) = crate::connection::call::made_before(tx, action, &resolved)? {
+            let made =
+                crate::connection::call::made_before(tx, action, &resolved, case.id, now)?;
+            if let Err(why) = made {
                 return Ok(Revising::Refused(why));
             }
             let mut mirror = None;
