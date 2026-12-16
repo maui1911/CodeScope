@@ -346,6 +346,10 @@ pub struct CaseView {
     pub priority: Priority,
     /// Whether outside text ever reached it.
     pub tainted: bool,
+    /// Whether it is work the host gave the bot by itself, such as a memory tidy-up or a
+    /// connection to work out, and so no conversation, whatever its kind says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// The subjects it holds now.
     pub subjects: Vec<String>,
     /// The bot's summary; empty until a wake writes one.

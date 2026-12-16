@@ -195,9 +195,9 @@ fn follow_newest(chat: &mut ChatOn, cases: &[CaseView]) {
     }
 }
 
-/// The bot's newest chat case.
+/// The bot's newest conversation; a chat case the host opened for work of its own is none.
 pub(crate) fn newest_chat(cases: &[CaseView]) -> Option<&CaseView> {
-    let chats = cases.iter().filter(|case| case.kind == CaseKind::Chat);
+    let chats = cases.iter().filter(|case| case.kind == CaseKind::Chat && !case.background);
     chats.max_by(|a, b| a.opened_at.cmp(&b.opened_at))
 }
 
@@ -1259,6 +1259,10 @@ mod tests {
         ];
         assert_eq!(newest_chat(&cases).map(|c| c.id.as_str()), Some("c_7"));
         assert_eq!(newest_chat(&cases[..1]), None);
+        let at = "2026-12-12T10:00:00Z";
+        let work = CaseView { background: true, ..case("c_10", "chat", "open", at, at) };
+        let with_work = [cases[2].clone(), work];
+        assert_eq!(newest_chat(&with_work).map(|c| c.id.as_str()), Some("c_7"));
     }
 
     #[test]

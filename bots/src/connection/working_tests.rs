@@ -230,6 +230,12 @@ async fn a_service_is_connected_once_its_reads_work_with_the_key_its_owner_typed
     assert!(bot.reach.reads.contains(&"books.suppliers".to_string()));
     assert!(bot.actions.contains(&"books.draft-booking".to_string()));
     assert_eq!(trial.row().await.status, "connected");
+    // Its case is closed, and stays no conversation of the bot's.
+    let chat = trial.chat;
+    for (id, background) in [(case, true), (chat, false)] {
+        let seen = trial.write(move |tx| crate::views::case(tx, id)).await.unwrap();
+        assert_eq!(seen.background, background, "{seen:?}");
+    }
 
     // The chat's bot hears the names, and no word that came from a page.
     let events = trial.events(trial.chat).await;
