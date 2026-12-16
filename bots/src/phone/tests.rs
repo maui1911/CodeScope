@@ -15,6 +15,8 @@ use crate::db::Db;
 use crate::passkey::tests::{Finger, client};
 use crate::time::DAY;
 
+mod public;
+
 const URL: &str = "https://bots.example.ts.net:8443";
 const NAME: &str = "bots.example.ts.net:8443";
 
@@ -243,19 +245,22 @@ fn the_page_has_one_address_with_a_name_and_tls() {
 }
 
 #[test]
-fn the_page_is_served_on_loopback_only_and_not_in_public() {
+fn the_page_is_served_on_loopback_only_and_is_public_when_the_owner_says_so() {
     let host = |phone: Value| -> HostConfig {
         serde_json::from_value(json!({ "name": "ops", "phone": phone })).unwrap()
     };
     let on = host(json!({ "listen": "127.0.0.1:7343", "url": URL }));
     let (at, url) = address(&on).unwrap().unwrap();
     assert_eq!((at.to_string().as_str(), url.origin()), ("127.0.0.1:7343", URL));
+    assert!(!url.is_public());
+    let all = host(json!({ "listen": "127.0.0.1:7343", "url": URL, "public": true }));
+    assert!(address(&all).unwrap().unwrap().1.is_public());
     for (wrong, says) in [
         (json!({ "listen": "0.0.0.0:7343", "url": URL }), "not loopback"),
         (json!({ "listen": "10.0.0.5:7343", "url": URL }), "not loopback"),
         (json!({ "listen": "7343", "url": URL }), "phone.listen"),
         (json!({ "listen": "127.0.0.1:7343", "url": "http://x.example" }), "phone.url"),
-        (json!({ "listen": "127.0.0.1:7343", "url": URL, "public": true }), "phone.public"),
+        (json!({ "listen": "0.0.0.0:7343", "url": URL, "public": true }), "not loopback"),
     ] {
         let error = address(&host(wrong.clone())).unwrap_err().to_string();
         assert!(error.contains(says), "{wrong}: {error}");
@@ -314,7 +319,7 @@ async fn a_phone_pairs_with_a_phones_code_and_gets_a_session_of_its_own() {
     assert_eq!(status, StatusCode::OK);
     let until = "1970-01-11T00:30:00Z";
     let named = json!({ "host": "ops", "device": body["device"], "name": "My phone",
-                        "open_until": until });
+                        "open_until": until, "public": false });
     assert_eq!(me, named);
     let (status, _, again) = host.pair(&code).await;
     assert_eq!((status, code_of(&again)), (StatusCode::FORBIDDEN, "pair_refused"), "once");
@@ -784,7 +789,8 @@ async fn a_phone_settles_memory_and_edits_a_proposal_with_a_fingerprint_for_each
     assert!(status.is_success(), "{body}");
 }
 
-/// `cargo test -p codescope-bots --lib a_host_for_a_browser -- --ignored --nocapture`
+/// `cargo test -p codescope-bots --lib a_host_for_a_browser -- --ignored --nocapture`; with
+/// `PUBLIC_ONCE_PAIRED` set, it starts again as a public page when a phone has paired.
 #[tokio::test]
 #[ignore = "serves a page to look at"]
 async fn a_host_for_a_browser() {
@@ -828,6 +834,19 @@ async fn a_host_for_a_browser() {
     let api = tokio::net::TcpListener::bind("127.0.0.1:7441").await.unwrap();
     let router = api::router(host.state.clone());
     tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
+    if std::env::var_os("PUBLIC_ONCE_PAIRED").is_some() {
+        let serving = tokio::spawn(listen(([127, 0, 0, 1], 7443).into(), host.phones.clone()));
+        let paired = |rows: Vec<devices::DeviceRow>| rows.iter().any(|d| d.kind == "phone");
+        while !paired(host.state.db.read(devices::list).await.unwrap()) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            host.clock.store(real(), Ordering::SeqCst);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        host.state.stop();
+        serving.await.unwrap();
+        host = host.restarted_at(url.reached_by_all(true));
+        println!("public");
+    }
     let serving = listen(([127, 0, 0, 1], 7443).into(), host.phones.clone());
     let ticking = async {
         for _ in 0..1200 {

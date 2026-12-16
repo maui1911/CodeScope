@@ -67,6 +67,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         .with_context(|| format!("listening on {address}"))?;
     let now = time::now();
     let noted = refused.clone();
+    let no_phone_page = repo.host.phone.is_none();
     let recovered = db
         .write(move |tx| {
             if accepted.as_deref() != Some(commit.as_str()) {
@@ -77,6 +78,9 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
                 sync::refuse(tx, head, &commit, why, now)?;
             }
             phone::keep_served(tx, None)?;
+            if no_phone_page {
+                phone::none_served(tx, now)?;
+            }
             crate::runs::recover(tx, now)?;
             wakes::recover(tx, now)
         })

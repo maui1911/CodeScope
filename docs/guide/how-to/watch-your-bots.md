@@ -130,6 +130,9 @@ down; the host's version and what this pairing may do; then each connector with 
 the host knows of no problem), its type, when it last reconciled, its problems, and how long ago its
 last event arrived. A host that offers no connectors has no connector list.
 
+*The phone page is public.* shows in amber when the internet reaches the page the host serves to
+phones; see [Pair a phone with a bot host](pair-a-phone.md#open-it-without-tailscale-on-the-phone).
+
 ## The plan
 
 Bots run on the same Claude plan as your own sessions, and the host holds back what may not start

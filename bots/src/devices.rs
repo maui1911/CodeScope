@@ -1,5 +1,7 @@
 //! Paired devices: pairing codes, tokens and their scopes. See `docs/bots/host-api.md` §2.
 
+use std::collections::HashSet;
+
 use anyhow::{Result, anyhow, bail};
 use codescope_bots_proto::api::{
     PAIRING_ALPHABET, PAIRING_CODE_LENGTH, PairRequest, Paired, Scope, pairing_code,
@@ -429,6 +431,19 @@ pub fn by_token(conn: &Connection, token: &str) -> Result<Option<Device>> {
 /// The phone a session belongs to, revoked or not. A CodeScope's token is none.
 pub fn by_session(conn: &Connection, session: &str) -> Result<Option<Device>> {
     find(conn, Kind::Phone, session)
+}
+
+/// The hashes of the sessions of every phone that is signed in, as [`session_hash`] makes them.
+pub fn phone_sessions(conn: &Connection) -> Result<HashSet<String>> {
+    let sql = "SELECT token_hash FROM devices WHERE kind = ?1 AND revoked_at IS NULL";
+    let mut read = conn.prepare(sql)?;
+    let hashes = read.query_map([Kind::Phone.as_str()], |row| row.get(0))?;
+    Ok(hashes.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What the host keeps of a session.
+pub fn session_hash(session: &str) -> String {
+    sha256(session)
 }
 
 fn find(conn: &Connection, kind: Kind, token: &str) -> Result<Option<Device>> {

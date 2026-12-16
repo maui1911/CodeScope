@@ -2,7 +2,7 @@
 //! for phones paired with a code of their own, and the fingerprint that guards them. See
 //! `docs/bots/phone.md` §2 to §4.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,18 +17,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use codescope_bots_proto::Event;
 use codescope_bots_proto::api::{PairRequest, pairing_code};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::api::{self, AppState, Body, Failure, OnPhone};
 use crate::config::{self, HostConfig};
 use crate::devices::{self, Device, Lock};
-use crate::listener::{self, Limits, Off};
+use crate::listener::{self, Limits, Off, Place};
 use crate::passkey::{self, Made, Signed, Site};
+use crate::router;
 use crate::store::{self, LogEntry, ask_ref, parse_ref};
 use crate::stream::REVOKED;
 use crate::time::{MINUTE, Millis, rfc3339};
@@ -57,6 +59,13 @@ pub const CHALLENGE_FOR: Millis = 2 * MINUTE;
 /// The header a fingerprint for one request comes in: what the passkey signed, as JSON.
 pub const FINGERPRINT: &str = "codescope-fingerprint";
 
+/// The header Tailscale puts on what comes from the internet, over Funnel. It takes one that a
+/// stranger sends off first.
+const FUNNEL: &str = "tailscale-funnel-request";
+
+/// What stays at the desk while the internet reaches the page: every route under it.
+const MEMORY: &str = "/v1/bots/{bot}/memory";
+
 /// The close code of a stream whose page closed, 30 minutes after the fingerprint.
 pub const CLOSED: u16 = 4403;
 
@@ -71,11 +80,12 @@ const SILENT: Duration = Duration::from_secs(75);
 
 const LIMITS: Limits = Limits {
     connections: 256,
+    own: 64,
     headers_within: Duration::from_secs(10),
     answered_within: Duration::from_secs(60),
 };
 
-/// The page's one address, `phone.url` in `host.json`.
+/// The page's one address, `phone.url` in `host.json`, and who reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhoneUrl {
     origin: String,
@@ -83,6 +93,7 @@ pub struct PhoneUrl {
     /// The same with the port its scheme has anyway, which a proxy may write out.
     host_with_port: String,
     name: String,
+    public: bool,
 }
 
 impl PhoneUrl {
@@ -114,7 +125,7 @@ impl PhoneUrl {
         let host_with_port = format!("{name}:{port}");
         let host = if port == usual { name.to_string() } else { host_with_port.clone() };
         let origin = format!("{scheme}://{host}");
-        Ok(PhoneUrl { origin, host, host_with_port, name: name.to_string() })
+        Ok(PhoneUrl { origin, host, host_with_port, name: name.to_string(), public: false })
     }
 
     /// As a browser names it in `Origin`.
@@ -126,6 +137,17 @@ impl PhoneUrl {
     /// so the code reaches no proxy's log.
     pub fn pairing_link(&self, code: &str) -> String {
         format!("{}/#pair={code}", self.origin)
+    }
+
+    /// The same address, which the internet reaches when `public`.
+    pub fn reached_by_all(self, public: bool) -> Self {
+        PhoneUrl { public, ..self }
+    }
+
+    /// Whether the internet reaches the page: then a stranger gets nothing at all, no phone
+    /// pairs, and the heaviest changes stay at the desk (`docs/bots/phone.md` §6).
+    pub fn is_public(&self) -> bool {
+        self.public
     }
 
     fn site(&self) -> Site<'_> {
@@ -169,32 +191,99 @@ pub fn address(host: &HostConfig) -> Result<Option<(SocketAddr, PhoneUrl)>> {
              proxy on the same machine, which brings TLS"
         );
     }
-    if phone.public {
-        bail!("host.json: phone.public: this host does not serve the phone page in public yet");
-    }
-    Ok(Some((address, PhoneUrl::parse(&phone.url)?)))
+    Ok(Some((address, PhoneUrl::parse(&phone.url)?.reached_by_all(phone.public))))
 }
 
 /// Writes down where the running host serves the phone page, for `ctl`, which has no other way
 /// to know: the bots repo can name another address by now, which takes a restart.
 pub fn keep_served(conn: &Connection, url: Option<&PhoneUrl>) -> Result<()> {
-    match url {
-        Some(url) => conn.execute(
-            "INSERT INTO host_meta (key, value) VALUES ('phone_url', ?1)
-             ON CONFLICT (key) DO UPDATE SET value = ?1",
-            [url.origin()],
-        )?,
-        None => conn.execute("DELETE FROM host_meta WHERE key = 'phone_url'", [])?,
+    let Some(url) = url else {
+        conn.execute("DELETE FROM host_meta WHERE key = 'phone_url'", [])?;
+        return Ok(());
     };
+    for (key, value) in [("phone_url", url.origin()), (PUBLIC, yes_or_no(url.public))] {
+        conn.execute(
+            "INSERT INTO host_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = ?2",
+            [key, value],
+        )?;
+    }
+    Ok(())
+}
+
+/// Where `host_meta` has whether the page was public when it was last served. It stays when the
+/// host stops, so the next start can tell that it changed.
+const PUBLIC: &str = "phone_public";
+
+fn yes_or_no(public: bool) -> &'static str {
+    if public { "yes" } else { "no" }
+}
+
+fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let sql = "SELECT value FROM host_meta WHERE key = ?1";
+    Ok(conn.query_row(sql, [key], |row| row.get(0)).optional()?)
+}
+
+/// Writes down where the page is served from now on, and puts on the host case that the internet
+/// reaches it, or no longer does.
+fn now_served(conn: &Connection, url: &PhoneUrl, now: Millis) -> Result<()> {
+    let was = was_public(conn)?;
+    keep_served(conn, Some(url))?;
+    if was == url.public {
+        return Ok(());
+    }
+    note_public(conn, url.public, now)
+}
+
+/// Notes for a host that starts without a phone page that the internet no longer reaches one.
+pub fn none_served(conn: &Connection, now: Millis) -> Result<()> {
+    if !was_public(conn)? {
+        return Ok(());
+    }
+    conn.execute("DELETE FROM host_meta WHERE key = ?1", [PUBLIC])?;
+    note_public(conn, false, now)
+}
+
+fn was_public(conn: &Connection) -> Result<bool> {
+    Ok(meta(conn, PUBLIC)?.is_some_and(|value| value == yes_or_no(true)))
+}
+
+fn note_public(conn: &Connection, public: bool, now: Millis) -> Result<()> {
+    let (kind, title, body) = if public {
+        (
+            "phone.public",
+            "The phone page is public",
+            "host.json sets phone.public, so the host answers requests from the internet. Whoever \
+             has no paired phone gets an empty answer. No phone can be paired, and irreversible \
+             approvals, memory and files stay at the desk.",
+        )
+    } else {
+        (
+            "phone.private",
+            "The phone page is no longer public",
+            "host.json no longer sets phone.public, or has no phone page.",
+        )
+    };
+    let event = Event {
+        id: format!("phone/{kind}/{now}"),
+        connector: String::new(),
+        kind: kind.into(),
+        subject: "host:phone".into(),
+        actor: None,
+        to: None,
+        occurred_at: rfc3339(now),
+        title: title.into(),
+        body: body.into(),
+        data: json!({}),
+    };
+    router::record_on_host_case(conn, &event, now)?;
     Ok(())
 }
 
 /// Where the host serves the phone page, as [`keep_served`] wrote it.
 pub fn served(conn: &Connection) -> Result<Option<PhoneUrl>> {
-    let url: Option<String> = conn
-        .query_row("SELECT value FROM host_meta WHERE key = 'phone_url'", [], |row| row.get(0))
-        .optional()?;
-    url.map(|url| PhoneUrl::parse(&url)).transpose()
+    let Some(url) = meta(conn, "phone_url")? else { return Ok(None) };
+    Ok(Some(PhoneUrl::parse(&url)?.reached_by_all(was_public(conn)?)))
 }
 
 /// What a phone was asked to sign.
@@ -233,6 +322,9 @@ pub struct Phones {
     /// The challenges not answered yet, by phone, oldest first. A restart forgets them, and the
     /// page asks for another.
     challenges: Arc<Mutex<HashMap<String, Vec<Challenge>>>>,
+    /// The sessions there were when the first request came, by hash. No phone pairs while the
+    /// page is public, so any other is a stranger's, who is told so without a look at the disk.
+    sessions: Arc<OnceCell<HashSet<String>>>,
     push: Push,
 }
 
@@ -245,6 +337,7 @@ impl Phones {
             url: Arc::new(url),
             streams: Arc::new(Semaphore::new(STREAMS)),
             challenges: Arc::default(),
+            sessions: Arc::default(),
         })
     }
 
@@ -323,6 +416,36 @@ impl Phones {
         })
     }
 
+    /// The answer for a request that gets none, if it is one: from the internet while the page is
+    /// for the owner's own network, or without the session of a paired phone while it is public.
+    /// A session that cannot be looked up is a 503: after a 404 a phone takes itself for signed
+    /// out, and drops what was being typed.
+    async fn nothing_for(&self, parts: &mut Parts) -> Option<Response> {
+        if !self.url.public {
+            return parts.headers.contains_key(FUNNEL).then(|| nothing(StatusCode::NOT_FOUND));
+        }
+        let Some(session) = session(&parts.headers) else {
+            return Some(nothing(StatusCode::NOT_FOUND));
+        };
+        let read = || self.state.db.read(devices::phone_sessions);
+        match self.sessions.get_or_try_init(read).await {
+            Ok(known) if known.contains(&devices::session_hash(&session)) => {}
+            Ok(_) => return Some(nothing(StatusCode::NOT_FOUND)),
+            Err(error) => {
+                eprintln!("codescope-bots: reading the phones' sessions: {error:#}");
+                return Some(nothing(StatusCode::SERVICE_UNAVAILABLE));
+            }
+        }
+        // It can be signed out since.
+        match Session::from_request_parts(parts, self).await {
+            Ok(_) => None,
+            Err(failure) if failure.is(StatusCode::UNAUTHORIZED) => {
+                Some(nothing(StatusCode::NOT_FOUND))
+            }
+            Err(_) => Some(nothing(StatusCode::SERVICE_UNAVAILABLE)),
+        }
+    }
+
     /// Why a request is not for this page: another name, as a page of a stranger's has that
     /// points its own name here, or a change another page asks for.
     fn stray(&self, request: &Request) -> Option<Failure> {
@@ -350,6 +473,11 @@ impl Phones {
     }
 }
 
+/// An answer that says nothing, not even whose it is.
+fn nothing(status: StatusCode) -> Response {
+    status.into_response()
+}
+
 /// The value of a header that is there once.
 fn only(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     let mut values = headers.get_all(name).iter();
@@ -365,14 +493,18 @@ fn only(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 pub fn router(phones: Phones) -> Router {
     let mut cockpit = Router::new();
     for (path, how, on_phone) in api::routes() {
-        if on_phone != OnPhone::Never {
+        let at_desk = phones.url.public && path.starts_with(MEMORY);
+        if on_phone != OnPhone::Never && !at_desk {
             let gate = middleware::from_fn_with_state((phones.clone(), on_phone), gate);
             cockpit = cockpit.route(path, how.layer(gate));
         }
     }
-    let own = Router::new()
+    let mut own = Router::new();
+    if !phones.url.public {
+        own = own.route("/v1/phone/pair", post(pair));
+    }
+    let own = own
         .route("/v1/phone", get(me))
-        .route("/v1/phone/pair", post(pair))
         .route("/v1/phone/challenge", post(challenge))
         .route("/v1/phone/unlock", post(unlock))
         .route("/v1/phone/lock", post(lock))
@@ -380,7 +512,8 @@ pub fn router(phones: Phones) -> Router {
         .route("/v1/phone/push", get(push_standing).post(push_on).delete(push_off))
         .route("/v1/phone/push/test", post(push_test))
         .route("/v1/phone/stream", get(stream));
-    own.with_state(phones.clone())
+    let served = own
+        .with_state(phones.clone())
         .merge(cockpit.with_state(phones.state.clone()))
         .merge(page::router())
         .method_not_allowed_fallback(|| async {
@@ -391,7 +524,11 @@ pub fn router(phones: Phones) -> Router {
             )
         })
         .fallback(|| async { Failure::not_found("that path") })
-        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(DefaultBodyLimit::max(MAX_BODY));
+    // Around the whole of it: a router puts `allow` on the answer for a path it has, also on one
+    // of a layer of its own, and that tells a stranger which paths there are.
+    Router::new()
+        .fallback_service(served)
         .layer(middleware::from_fn_with_state(phones, guard))
 }
 
@@ -431,6 +568,16 @@ async fn gate(
 }
 
 async fn guard(State(phones): State<Phones>, request: Request, next: Next) -> Response {
+    let (mut parts, body) = request.into_parts();
+    if let Some(nothing) = phones.nothing_for(&mut parts).await {
+        return nothing;
+    }
+    if phones.url.public
+        && let Some(place) = parts.extensions.get::<Place>()
+    {
+        place.own();
+    }
+    let request = Request::from_parts(parts, body);
     let mut response = match phones.stray(&request) {
         Some(failure) => failure.into_response(),
         None => next.run(request).await,
@@ -456,14 +603,20 @@ pub async fn listen(address: SocketAddr, phones: Phones) {
         return;
     };
     // Only now is a link to it worth making.
-    let served = phones.url.clone();
-    if let Err(error) = state.db.write(move |tx| keep_served(tx, Some(&served))).await {
+    let (served, now) = (phones.url.clone(), state.now());
+    if let Err(error) = state.db.write(move |tx| now_served(tx, &served, now)).await {
         eprintln!("codescope-bots: keeping where the phone page is: {error:#}");
+        if phones.url.public {
+            eprintln!("codescope-bots: so the phone page is not served, as it would be public");
+            return;
+        }
     }
     state.set_phone((*phones.url).clone());
-    let url = phones.url.origin().to_string();
-    eprintln!("codescope-bots: the phone page is served on http://{address}, as {url}");
-    listener::note(&state, "phone.on", json!({ "address": address, "url": url })).await;
+    let (url, public) = (phones.url.origin().to_string(), phones.url.public);
+    let to = if public { ", to the internet" } else { "" };
+    eprintln!("codescope-bots: the phone page is served on http://{address}, as {url}{to}");
+    let on = json!({ "address": address, "url": url, "public": public });
+    listener::note(&state, "phone.on", on).await;
     let stopping = state.stopping();
     listener::serve(bound, router(phones), LIMITS, stopping).await;
 }
@@ -557,6 +710,8 @@ struct Me {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     open_until: Option<String>,
+    /// Whether the internet reaches the page, so some things stay at the desk.
+    public: bool,
 }
 
 async fn me(Session(device, lock): Session, State(phones): State<Phones>) -> Json<Me> {
@@ -566,6 +721,7 @@ async fn me(Session(device, lock): Session, State(phones): State<Phones>) -> Jso
         device: device.id,
         name: device.name,
         open_until: lock.open_until.filter(|until| now < *until).map(rfc3339),
+        public: phones.url.public,
     })
 }
 

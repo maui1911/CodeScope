@@ -114,7 +114,7 @@ pub struct PhoneConfig {
     pub listen: String,
     /// The one address phones open the page at, `https://bots.example.ts.net:8443`.
     pub url: String,
-    /// Whether the internet reaches the proxy; no host serves that yet.
+    /// Whether the internet reaches the proxy, as with Tailscale Funnel.
     #[serde(default)]
     pub public: bool,
 }

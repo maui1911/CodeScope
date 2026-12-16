@@ -99,6 +99,7 @@ pub async fn listen(address: SocketAddr, hooks: Hooks) {
 
 const LIMITS: Limits = Limits {
     connections: 256,
+    own: 0,
     headers_within: Duration::from_secs(10),
     answered_within: Duration::from_secs(2 * kuma::PATIENCE.as_secs()),
 };
@@ -797,6 +798,7 @@ mod tests {
         let at = listener.local_addr().unwrap();
         let limits = Limits {
             connections: 1,
+            own: 0,
             headers_within: Duration::from_millis(300),
             answered_within: Duration::from_millis(600),
         };
