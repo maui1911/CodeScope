@@ -31,7 +31,7 @@ you may reach, and says yes or not yet. Give it:
 
 - `soul`: who you are, in Markdown, written to yourself: what you are for, how you work, what you
   never do under `## Never`, and how you talk to your owner. Keep it under a page. Leave out facts
-  that change; those you remember later.
+  that change, which you remember later, and when you wake: that is in your watches.
 - `watches`: when you wake. Wake no more often than the work needs.
 - The rights you need, from the list below, and no more than that. Your owner decides on each, so
   do not write in your soul that you have them.

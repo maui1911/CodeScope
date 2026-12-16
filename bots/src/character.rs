@@ -80,7 +80,8 @@ pub fn tool() -> Value {
                 "soul": { "type": "string", "maxLength": SOUL_MAX,
                           "description": "Your whole SOUL.md, in Markdown, 200 lines at most: \
                               what you are for, how you work, a section \"## Never\", and how you \
-                              talk to your owner." },
+                              talk to your owner. Leave out your times and your rights. When \
+                              something in it is no longer so, give it again." },
                 "skills": { "type": "array", "maxItems": SKILLS_MAX, "items": {
                     "type": "object",
                     "properties": {
