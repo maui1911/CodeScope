@@ -15,12 +15,21 @@ use crate::{claude, paths, webhook};
 pub const RESERVED: [&str; 2] = [crate::config::HOST, "codescope"];
 
 /// The secrets the host keeps for itself, which no connector may name.
-pub const HOST_SECRETS: [&str; 4] = [
+pub const HOST_SECRETS: [&str; 7] = [
     claude::TOKEN_SECRET,
+    claude::API_KEY_SECRET,
     paths::DEPLOY_KEY,
     paths::REPO_TOKEN,
     paths::READER_KEY,
+    paths::ACTOR_KEY,
+    paths::ANSIBLE_KEY,
 ];
+
+/// Whether the host keeps the secret `name` for itself, whether it is there yet or not.
+pub fn is_hosts_own(name: &str) -> bool {
+    // `repo-<name>-key` signs in at a repository of `repos.json`.
+    HOST_SECRETS.contains(&name) || name.starts_with("repo-") && name.ends_with("-key")
+}
 
 /// The header a signature comes in when `connectors.json` names none; GitHub, Gitea and
 /// Forgejo all send it.
@@ -543,7 +552,7 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
                      letters, digits, '.', '_' and '-', not starting or ending with '.'"
                 );
             }
-            if HOST_SECRETS.contains(&secret) {
+            if is_hosts_own(secret) {
                 bail!("{at}: {secret:?} is the host's own secret, which no connector may use");
             }
         }

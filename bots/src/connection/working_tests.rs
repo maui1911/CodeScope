@@ -64,7 +64,7 @@ impl Trial {
         let at = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(answer).with_state(books.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let opened = json!({ "bot": "sentinel", "text": "Do my books." });
+        let opened = json!({ "bot": "sentinel", "text": format!("Do my books, at {at}/v1.") });
         let (_, opened) = host.post("/v1/cases", opened).await;
         let chat = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
         Trial { host, chat, books, at, secrets }
@@ -483,7 +483,8 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
         .write(move |tx| proposals::body(tx, proposals::on_option(tx, ask, YES)?.unwrap().id))
         .await;
     let connection = connection_of(&body).unwrap();
-    let aside = || keys::set_aside(&trial.secrets, "books", &connection, KEY, NOW).unwrap();
+    let its = ("books", &connection);
+    let aside = || keys::set_aside(&trial.secrets, "p_1", its, KEY, NOW).unwrap();
 
     // Approving it again after a stop halfway finds it there.
     let change = || trial.host.state.change_repo(change(body.clone(), "p_1", "here"));
@@ -497,7 +498,10 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
     // The host stopped before the commit: nothing reads it, and it goes after a day.
     aside();
     keys::settle(&trial.secrets, &repo, NOW + 1);
-    assert_eq!(trial.kept(), [".books-key.waiting"]);
+    assert_eq!(trial.kept(), [".p_1.waiting"]);
+    std::fs::write(trial.secrets.join("..p_1.waiting.new"), KEY).unwrap();
+    keys::settle(&trial.secrets, &repo, NOW + 1);
+    assert_eq!(trial.kept(), [".p_1.waiting"], "what a stop left half written goes");
     keys::settle(&trial.secrets, &repo, NOW + 2 * DAY);
     assert!(trial.kept().is_empty());
 
@@ -505,11 +509,57 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
     aside();
     let mut moved = connection.clone();
     moved.url = "https://elsewhere.example/v1".into();
-    for (there, kept) in [(moved, ".books-key.waiting"), (connection.clone(), "books-key")] {
+    // Another form of the same service has a key of its own, and takes nothing along.
+    keys::set_aside(&trial.secrets, "p_2", ("books", &moved), "k-other", NOW).unwrap();
+    keys::drop(&trial.secrets, "p_2");
+    for (there, kept) in [(moved, ".p_1.waiting"), (connection.clone(), "books-key")] {
         let mut repo = Repo::clone(&repo);
         repo.connectors.insert("books".into(), Connector::Api(there));
         keys::settle(&trial.secrets, &repo, NOW + 1);
         assert_eq!(trial.kept(), [kept]);
+    }
+    assert!(keys::is_kept(&trial.secrets, &connection, KEY));
+    assert!(!keys::is_kept(&trial.secrets, &connection, "k-other"));
+}
+
+#[tokio::test]
+async fn a_closed_case_takes_its_form_along() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    trial.call(case, PROPOSE, trial.found()).await.unwrap();
+    trial.write(move |tx| cases::resolve(tx, case, "owner", NOW)).await;
+    assert!(trial.form().await.is_null(), "nothing could mend it");
+    assert_eq!(trial.row().await.status, "stopped");
+    trial.connect().await;
+}
+
+#[tokio::test]
+async fn an_address_is_one_the_owner_wrote() {
+    let trial = Trial::new().await;
+    let port = trial.at.rsplit(':').next().unwrap().to_string();
+    let wants = |address: &str| json!({ "service": "B", "wants": "Books.", "address": address });
+    for other in ["https://nas.internal", "http://127.0.0.1:1", "http://127.0.0.1",
+                  &format!("https://7.0.0.1:{port}"), &format!("http://127.0.0.1:{}", &port[1..])] {
+        let refused = trial.call(trial.chat, CONNECT, wants(other)).await.unwrap_err();
+        assert!(refused.contains("not written that address"), "{other}: {refused}");
+    }
+    trial.call(trial.chat, CONNECT, wants(&trial.at)).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_key_of_a_service_takes_no_secret_of_the_hosts_own() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    for name in ["anthropic-api", "bot-actor", "repo-infra"] {
+        let mut found = trial.found();
+        found["name"] = json!(name);
+        trial.call(case, PROPOSE, found).await.unwrap();
+        let ask = parse_ref("a", trial.form().await["id"].as_str().unwrap()).unwrap();
+        let body = trial
+            .write(move |tx| proposals::body(tx, proposals::on_option(tx, ask, YES)?.unwrap().id))
+            .await;
+        let secret = connection_of(&body).unwrap().sign_in.unwrap().key().secret.clone();
+        assert_eq!(secret, format!("{name}-key-2"));
     }
 }
 

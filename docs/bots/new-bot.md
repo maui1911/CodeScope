@@ -210,7 +210,9 @@ KEY         Authorization: Bearer <key>      made under Settings > API
 
 1. The bot tells the host which service it needs and what it wants to do
    there, with the tool `connect`. It can do so only in a chat you
-   started that holds nothing from outside, for one service at a time.
+   started that holds nothing from outside, for one service at a time. The
+   address of a service you run yourself counts only as you wrote it in
+   that chat.
 2. The host starts **a separate wake to work it out**, on a case of its
    own. That wake has nothing of the bot's: no soul, memory, files or
    reads. It searches the web, reads public pages through the host, and

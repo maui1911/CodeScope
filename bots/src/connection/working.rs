@@ -54,7 +54,6 @@ const AT_ONCE: i64 = 2;
 /// How many reads the host tries at a time, and how long each may take.
 const TRIES_MAX: usize = 6;
 const TRY_WITHIN: Duration = Duration::from_secs(15);
-const SOURCES_MAX: usize = 8;
 const KEY_MAX: usize = 4_096;
 
 /// A connection that is worked out, or was.
@@ -245,6 +244,12 @@ pub fn start(
     }
     let address = match wanted.address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
         Some(address) => match connectors::check_service_url("The address", address) {
+            Ok(()) if !owner_wrote(conn, case.id, address)? => {
+                return Ok(Err("Your owner has not written that address in this chat. Leave it \
+                               out for a service on the internet; for one they run themselves, \
+                               have them write its address here first"
+                    .into()));
+            }
             Ok(()) => Some(address.trim_end_matches('/').to_string()),
             Err(why) => return Ok(Err(format!("{why:#}"))),
         },
@@ -292,6 +297,40 @@ pub fn start(
          goes only in that form; then go on with what else there is, or end.",
         case_ref(on)
     )))
+}
+
+/// Whether the owner wrote the host and the port of `address` on `case`. The host reads there also
+/// inside their network, so it is not for a bot to say.
+fn owner_wrote(conn: &Db, case: i64, address: &str) -> Result<bool> {
+    let Ok(url) = reqwest::Url::parse(address) else { return Ok(false) };
+    let host = url.host_str().unwrap_or_default();
+    let known = format!("{host}:{}", url.port_or_known_default().unwrap_or_default());
+    // Without a port it is the usual one, which the owner may have written too.
+    let ways = if url.port().is_some() { vec![known] } else { vec![known, host.to_string()] };
+    let mut stmt = conn.prepare(
+        "SELECT e.body, coalesce(json_extract(e.data, '$.answer.text'), '')
+         FROM case_events ce JOIN events e ON e.id = ce.event_id
+         WHERE ce.case_id = ?1 AND e.origin = 'owner'",
+    )?;
+    let said = stmt.query_map([case], |row| {
+        Ok(format!("{}\n{}", row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for said in said {
+        let said = said?.to_ascii_lowercase();
+        let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        // As a whole: not the end of another name, nor the start of a longer one or port.
+        let whole = |(at_byte, found): (usize, &str)| {
+            let before = said[..at_byte].chars().next_back();
+            let mut after = said[at_byte + found.len()..].chars();
+            let (next, then) = (after.next(), after.next());
+            !before.is_some_and(|c| part(c) || c == '.')
+                && !next.is_some_and(|c| part(c) || ".:".contains(c) && then.is_some_and(part))
+        };
+        if !host.is_empty() && ways.iter().any(|at| said.match_indices(at).any(whole)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Puts a host event on `case` and wakes its bot for it.
@@ -363,8 +402,10 @@ pub fn wake_line(wake: i64, case: i64, nonce: &str) -> String {
 
 /// Keeps that a page of `host` was read for `working`.
 pub fn read_from(conn: &Db, working: &Working, host: &str) -> Result<()> {
-    let mut sources = working.sources.clone();
-    if sources.len() < SOURCES_MAX && !sources.iter().any(|known| known == host) {
+    // As it stands now: the wake may read several at once.
+    let now = one(conn, "id", working.id)?.unwrap_or_else(|| working.clone());
+    let mut sources = now.sources;
+    if !sources.iter().any(|known| known == host) {
         sources.push(host.to_string());
         conn.execute(
             "UPDATE workings SET sources = ?2 WHERE id = ?1",
@@ -499,7 +540,8 @@ fn draw_up(
         }
         let taken = |secret: &String| {
             let named = repo.connectors.values().flat_map(Connector::secrets);
-            secrets.contains(secret) || named.into_iter().any(|known| known == secret)
+            let known = secrets.contains(secret) || connectors::is_hosts_own(secret);
+            known || named.into_iter().any(|known| known == secret)
         };
         let names = (1..).map(|n| match n {
             1 => format!("{name}-key"),
@@ -563,7 +605,7 @@ fn goes(sign_in: &SignIn) -> String {
         SignIn::Header { name, prefix, .. } => format!("{name}: {prefix}<key>"),
         SignIn::Basic { user: Some(user), .. } => format!("user {user}, with the key as password"),
         SignIn::Basic { user: None, .. } => "the key is user:password".into(),
-        SignIn::Query { name, .. } => format!("?{name}=<key>"),
+        SignIn::Query { name, .. } => format!("?{}=<key>", in_query(name)),
     }
 }
 
@@ -883,7 +925,14 @@ pub fn given_up(conn: &Db, case: i64, now: Millis) -> Result<()> {
 
 /// `case` is closed: what was worked out on it, or for it, stops.
 pub fn closed(conn: &Db, case: i64, now: Millis) -> Result<()> {
-    if let Some(working) = of_case(conn, case)?.filter(|w| w.status == "working") {
+    let open = |working: &Working| matches!(working.status.as_str(), "working" | "asked");
+    if let Some(working) = of_case(conn, case)?.filter(open) {
+        // Its form goes too: nothing could mend what does not work.
+        if let Some(ask) = working.ask
+            && cases::ask_state(conn, ask)?.is_some_and(|ask| ask.status == AskStatus::Open)
+        {
+            cases::withdraw_ask(conn, ask, crate::config::HOST, now)?;
+        }
         stop(conn, &working, "its case was closed", now)?;
     }
     let mut stmt = conn.prepare(

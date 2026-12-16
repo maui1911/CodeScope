@@ -2037,7 +2037,7 @@ async fn keep_it(
         (None, _) => Ok(()),
         (Some(_), None) => Err("The host has no secret store".into()),
         (Some(key), Some(store)) => {
-            keys::set_aside(store, connector, connection, key, state.now())
+            keys::set_aside(store, &name, (connector, connection), key, state.now())
         }
     };
     if let Err(why) = aside {
@@ -2049,10 +2049,16 @@ async fn keep_it(
     let outdated = matches!(&made, Ok(Err(refused)) if refused.code == character::OUTDATED);
     let (done, now) = (matches!(&made, Ok(Ok(_))), state.now());
     // After any other failure the remote may have the commit: then the key waits for it.
-    if let Some(store) = store.filter(|_| outdated) {
-        keys::drop(&store, connection);
+    if let Some(store) = store.as_ref().filter(|_| outdated) {
+        keys::drop(store, &name);
     }
     state.settle_keys().await?;
+    let lacks = match (&key, &store, &connection.sign_in) {
+        (Some(key), Some(store), Some(sign_in)) if done => {
+            (!keys::is_kept(store, connection, key)).then_some(&sign_in.key().secret)
+        }
+        _ => None,
+    };
     state
         .db
         .write(move |tx| {
@@ -2077,6 +2083,14 @@ async fn keep_it(
         state.hold_key(id, None);
     }
     made?.map_err(Failure::refused)?;
+    if let Some(secret) = lacks {
+        let why = format!(
+            "{} is connected, but the host could not keep its key as the secret {secret}. Put it \
+             there with ctl secret.",
+            connection.title
+        );
+        return Err(Failure::conflict("key_not_kept", why));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -530,8 +530,9 @@ input, never a command line.
   sandbox mounts. Referenced by name from `connectors.json` and
   `actions.json`. A name there is a file name in the store, in
   lowercase so no other spelling opens the same file, and never one of
-  the host's own secrets (the Claude token, the bots repo's key and token,
-  the reader key): a connector sends its secrets to the address its
+  the host's own secrets (the Claude token, the Anthropic API key, the bots
+  repo's key and token, the reader, actor and Ansible keys, a
+  `repo-<name>-key`): a connector sends its secrets to the address its
   config names, so a commit naming the Claude token as Kuma's metrics
   key would hand it to whoever that address is. Only those are
   kept from a commit; any other secret in the store, another hook's

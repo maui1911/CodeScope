@@ -25,15 +25,17 @@ struct Waiting {
     at: Millis,
 }
 
-fn place(store: &Path, secret: &str) -> PathBuf {
-    store.join(format!(".{secret}{END}"))
+/// Where the key typed for the form `proposal` waits: no other form's takes its place.
+fn place(store: &Path, proposal: &str) -> PathBuf {
+    store.join(format!(".{proposal}{END}"))
 }
 
-/// Sets `key` aside for `connection`, to be called `connector`. `Err` says why it can't.
+/// Sets `key` aside for `connection`, to be called `connector`, of the form `proposal`. `Err` says
+/// why it can't.
 pub fn set_aside(
     store: &Path,
-    connector: &str,
-    connection: &Connection,
+    proposal: &str,
+    (connector, connection): (&str, &Connection),
     key: &str,
     now: Millis,
 ) -> Result<(), String> {
@@ -45,7 +47,6 @@ pub fn set_aside(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("The host can't read its secret store: {error}")),
     }
-    let file = place(store, &secret);
     let waiting = Waiting {
         connector: connector.into(),
         url: connection.url.clone(),
@@ -54,22 +55,31 @@ pub fn set_aside(
         at: now,
     };
     let text = serde_json::to_string(&waiting).map_err(|error| error.to_string())?;
-    crate::ctl::keep(&file, &text)
+    crate::ctl::keep(&place(store, proposal), &text)
         .map_err(|why| format!("The host can't write its secret store: {why:#}"))
 }
 
-/// Drops the key that waits for `connection`, which is not going to be there.
-pub fn drop(store: &Path, connection: &Connection) {
-    if let Some(sign_in) = &connection.sign_in {
-        let _ = std::fs::remove_file(place(store, &sign_in.key().secret));
-    }
+/// Drops the key of the form `proposal`, whose connection is not going to be there.
+pub fn drop(store: &Path, proposal: &str) {
+    let _ = std::fs::remove_file(place(store, proposal));
+}
+
+/// Whether the store holds `key` as the one of `connection`.
+pub fn is_kept(store: &Path, connection: &Connection, key: &str) -> bool {
+    let secret = connection.sign_in.as_ref().map(|sign_in| &sign_in.key().secret);
+    secret.is_some_and(|secret| {
+        std::fs::read_to_string(store.join(secret)).is_ok_and(|there| there.trim() == key)
+    })
 }
 
 /// Gives each waiting key its name when `repo` has the connection it is for, and drops one that
-/// waited too long.
+/// waited too long. Only one at a time: it clears up what a stop of the host left half written.
 pub fn settle(store: &Path, repo: &Repo, now: Millis) {
     for entry in std::fs::read_dir(store).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(&format!("{END}.new")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
         if !name.starts_with('.') || !name.ends_with(END) {
             continue;
         }
@@ -80,7 +90,6 @@ pub fn settle(store: &Path, repo: &Repo, now: Millis) {
         };
         if is_for(&waiting, repo) {
             let file = store.join(&waiting.secret);
-            // One that is there already is the owner's own.
             if !file.exists()
                 && let Err(error) = crate::ctl::keep(&file, &format!("{}\n", waiting.key))
             {
