@@ -7,7 +7,8 @@ notifications on.
 
 You need a paired host ([Pair with a bot host](pair-a-bot-host.md)), with this CodeScope paired
 with `--scopes read,chat,approve --pin`, and something in front of the host that brings TLS. The
-steps use [Tailscale](https://tailscale.com) for that, on the host's machine and on the phone. How
+steps use [Tailscale](https://tailscale.com) for that, on the host's machine and on the phone. With
+a Headscale server, or without Tailscale, use [a proxy of your own](#use-a-proxy-of-your-own). How
 it all works is in [the phone page's design](../../bots/phone.md).
 
 ## Turn the page on
@@ -74,6 +75,34 @@ it. A notification says which bot needs you. Add `"preview": true` to `reach` to
 in it, which a locked screen shows to anyone.
 
 When one doesn't arrive, *Host* on the phone says why.
+
+## Use a proxy of your own
+
+Any proxy on the host's machine that brings TLS does in place of `tailscale serve`. You need one
+when your tailnet runs on Headscale, whose releases up to 0.29 give `tailscale serve` no
+certificate. With [Caddy](https://caddyserver.com) it is this, in place of step 1 above:
+
+```
+bots.example.com {
+  bind 10.0.0.5
+  reverse_proxy 127.0.0.1:7343
+}
+```
+
+- **The name** is one of your own, for this page alone, and `url` in `host.json` is
+  `https://bots.example.com`. Choose it for good: a phone's fingerprint is bound to it, so after
+  another name you pair each phone again.
+- **The address** behind the name and in `bind` is the machine's private one. The phone reaches it
+  at home, or over your VPN.
+- **The certificate** is one the phone trusts by itself. Let's Encrypt gives one for a name that
+  the internet can't reach through a DNS challenge, for which Caddy needs the module of your DNS
+  provider.
+- **Another proxy than Caddy** has to pass on the `Host` header as it came, and WebSockets.
+- **In a container**, the proxy needs the machine's own network (`network_mode: host`), as the page
+  is on loopback.
+
+**Keep the proxy off the internet.** The host knows what comes over Tailscale Funnel and refuses
+it, but can't tell with another proxy. So forward no port to it.
 
 ## Open it without Tailscale on the phone
 

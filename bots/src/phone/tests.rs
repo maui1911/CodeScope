@@ -795,7 +795,9 @@ async fn a_phone_settles_memory_and_edits_a_proposal_with_a_fingerprint_for_each
 #[ignore = "serves a page to look at"]
 async fn a_host_for_a_browser() {
     let mut host = Host::with(a_full_repo);
-    let url = PhoneUrl::parse("http://localhost:7443").unwrap();
+    // Another address is for a proxy that stands before this one.
+    let url = std::env::var("PHONE_URL").unwrap_or_else(|_| "http://localhost:7443".into());
+    let url = PhoneUrl::parse(&url).unwrap();
     host.phones = Phones::new(host.state.clone(), url.clone()).unwrap();
     let real = || crate::time::now();
     host.clock.store(real(), Ordering::SeqCst);

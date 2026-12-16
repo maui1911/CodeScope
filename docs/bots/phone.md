@@ -87,6 +87,13 @@ not to be notified: a notification comes through the phone's own push
 service. When the host cannot be reached the page says so, with
 *Turn on Tailscale and try again*, in place of the browser's error.
 
+Nothing else here needs Tailscale: any proxy on the machine does that
+brings a certificate the phone trusts and passes on `Host`, `Origin` and
+WebSockets ([the steps](../guide/how-to/pair-a-phone.md#use-a-proxy-of-your-own)).
+The host reads no `X-Forwarded-*`. It cannot tell whether such a proxy
+is reachable from the internet, as it can with Funnel, so keeping it off
+is the owner's part.
+
 The certificate puts the machine's name and the tailnet's name in a
 public log. Neither should say whose they are.
 
