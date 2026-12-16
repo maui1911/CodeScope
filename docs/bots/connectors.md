@@ -964,7 +964,7 @@ with `propose_self`.
 - `headers` go with every request, such as the version an API asks for.
   They are no place for a key: a proposal shows them.
 - The host takes the key out of every answer before a bot reads it, also
-  in the form in which it was sent. A service that refuses the key (401), or a key the store lacks, shows as
+  encoded as it was sent or as JSON writes it. A service that refuses the key (401), or a key the store lacks, shows as
   the connector's problem on `calls`.
 
 **A request**
@@ -973,7 +973,8 @@ with `propose_self`.
   that reads is a `GET` without a body.
 - `{name}` in the path, the query or the body is the input of that name.
   Write a brace itself twice. A body's text that is exactly one `{name}`
-  takes the input's own kind, so a number goes out as a number. What
+  takes the input's own kind, so a number goes out as a number; a
+  form holds only texts. What
   holds an input that was left out goes with it. Write a fixed number of
   more than 15 digits as text.
 - `form: true` sends a flat body as a form instead of JSON.
@@ -1011,7 +1012,8 @@ approved, nothing is sent. How it ends depends on the service's answer:
 changes the same one. The host refuses the second, on any case and for
 any bot, and names the run that made the first. An unknown outcome counts
 as made until you answer *It did not*. If you said you would look, the
-host asks again when a bot comes back with the same change. To make the same change again
+host asks again when a bot comes back with the same change, one question
+at a time on a case. To make the same change again
 after you undid it at the service, do it there.
 
 **Not possible yet:** a list of lines whose length the bot chooses, files,

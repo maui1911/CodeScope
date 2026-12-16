@@ -279,7 +279,7 @@ async fn the_ghostwriter_gets_no_soul_proposed_from_outside_a_read_or_a_machine(
     )
     .await
     .unwrap();
-    refused(case, "ran a read command").await;
+    refused(case, "made a read").await;
     change("DELETE FROM reads WHERE case_id = ?1").await.unwrap();
 
     assert_eq!(host.get("/v1/asks").await["asks"], json!([]));

@@ -360,7 +360,17 @@ impl Request {
             method: self.method,
             url: url.to_string(),
             headers: connection.headers.clone(),
-            body: self.body.as_ref().and_then(|body| self.body(body, values)),
+            body: match self.body.as_ref().and_then(|body| self.body(body, values)) {
+                // A form holds only texts: what is shown is what goes out.
+                Some(Value::Object(fields)) if self.form => {
+                    let text = |value: Value| match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
+                    Some(fields.into_iter().map(|(name, v)| (name, text(v))).collect())
+                }
+                body => body,
+            },
             form: self.form,
         })
     }
@@ -512,8 +522,12 @@ fn texts(
 /// Whether every number in `value` is one that each side that shows or sends it can hold.
 fn exact(value: &Value) -> bool {
     match value {
+        // A number that lost digits when it was read has all of the 16 or 17 that fit.
         Value::Number(number) => {
-            number.is_f64() || number.as_i64().is_some_and(|n| n.abs() < 1_000_000_000_000_000)
+            let said = number.to_string();
+            let said = said.split('e').next().unwrap_or_default().trim_end_matches(".0");
+            let digits = said.trim_start_matches(['-', '0', '.']);
+            digits.bytes().filter(u8::is_ascii_digit).count() <= 15
         }
         Value::Array(items) => items.iter().all(exact),
         Value::Object(fields) => fields.values().all(exact),
@@ -535,7 +549,11 @@ impl Connection {
             return Err(format!("title is the service's name, {TITLE_MAX} characters at most"));
         }
         let visible = |text: &str| text.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+        let mut names = std::collections::BTreeSet::new();
         for (name, value) in &self.headers {
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(format!("the header {name} is there twice"));
+            }
             if OWN_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
                 return Err(format!("the host sets the header {name} by itself"));
             }

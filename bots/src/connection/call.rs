@@ -95,51 +95,60 @@ fn pair<'a>(user: &'a Option<String>, key: &'a str) -> (&'a str, &'a str) {
     }
 }
 
-/// `key` in every form in which `sign_in` sends it, the longest first: a service that echoes a
-/// request must not give it away.
+/// What of `key` a service must not give away: the key, and what `sign_in` makes of it.
 fn forms(sign_in: &SignIn, key: &str) -> Vec<String> {
     use base64::Engine as _;
     let mut all = vec![key.to_string()];
-    match sign_in {
-        SignIn::Basic { user, .. } => {
-            let (user, password) = pair(user, key);
-            let sent = format!("{user}:{password}");
-            all.push(base64::engine::general_purpose::STANDARD.encode(&sent));
-            // Without a password, the user is the key.
-            all.push(if password.is_empty() { user } else { password }.to_string());
-            all.push(sent);
-        }
-        SignIn::Query { name, .. } => {
-            let body = Value::from_iter([(name.clone(), Value::from(key))]);
-            let sent = form(&body);
-            all.extend(sent.split_once('=').map(|(_, value)| value.to_string()));
-            all.push(sent.split_once('=').map_or("", |(_, v)| v).replace('+', "%20"));
-        }
-        _ => {}
+    if let SignIn::Basic { user, .. } = sign_in {
+        let (user, password) = pair(user, key);
+        let sent = format!("{user}:{password}");
+        all.push(base64::engine::general_purpose::STANDARD.encode(&sent));
+        // Without a password, the user is the key.
+        all.push(if password.is_empty() { user } else { password }.to_string());
+        all.push(sent);
     }
     all.retain(|form| !form.is_empty());
     all.sort_by_key(|form| std::cmp::Reverse(form.len()));
     all
 }
 
-/// `text` with `bare` over each of its texts: JSON is read first, as an escape in it can hide
-/// what `bare` looks for, and comes back without the space around it.
-fn screened(text: &str, bare: &dyn Fn(&str) -> String) -> String {
-    fn each(value: Value, bare: &dyn Fn(&str) -> String) -> Value {
-        match value {
-            Value::String(text) => Value::from(bare(&text)),
-            Value::Array(items) => items.into_iter().map(|item| each(item, bare)).collect(),
-            Value::Object(fields) => {
-                fields.into_iter().map(|(name, v)| (bare(&name), each(v, bare))).collect()
+/// `text` without `form`, also where a JSON escape or an address's `%` writes a part of it.
+fn struck(text: &str, form: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let taken = match begins(rest, form) {
+            Some(taken) => {
+                out.push_str("[secret]");
+                taken
             }
-            other => other,
-        }
+            None => {
+                out.push(c);
+                c.len_utf8()
+            }
+        };
+        rest = &rest[taken..];
     }
-    match serde_json::from_str::<Value>(text) {
-        // Once more as a whole, for a key that is a number there or spans its parts.
-        Ok(value) => bare(&each(value, bare).to_string()),
-        Err(_) => bare(text),
-    }
+    out
+}
+
+/// How much of `text` says `form`, when it begins with it.
+fn begins(text: &str, form: &str) -> Option<usize> {
+    let Some(want) = form.chars().next() else { return Some(0) };
+    let hex = |from: usize, to: usize| {
+        let digits = text.get(from..to).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        char::from_u32(u32::from_str_radix(digits, 16).ok()?)
+    };
+    let ways = [
+        (text.starts_with(want), want.len_utf8()),
+        (want == ' ' && text.starts_with('+'), 1),
+        (text.starts_with('%') && hex(1, 3) == Some(want), 3),
+        (text.starts_with("\\u") && hex(2, 6) == Some(want), 6),
+        ("/\\\"".contains(want) && text.strip_prefix('\\').is_some_and(|t| t.starts_with(want)), 2),
+    ];
+    ways.into_iter().filter(|(says, _)| *says).find_map(|(_, taken)| {
+        Some(taken + begins(&text[taken..], &form[want.len_utf8()..])?)
+    })
 }
 
 /// Makes `filled` on `connection` with its `key`, and takes the key out of what comes back.
@@ -154,7 +163,7 @@ async fn send(
         _ => Vec::new(),
     };
     let bare = |text: &str| {
-        forms.iter().fold(text.to_string(), |text, form| text.replace(form, "[secret]"))
+        forms.iter().fold(text.to_string(), |text, form| struck(&text, form))
     };
     made(connection, filled, key, patience, &bare).await
 }
@@ -251,7 +260,7 @@ async fn made(
     let status = response.status();
     let code = status.as_u16();
     // The key goes before anything is cut, or half of it would stay.
-    let answer = text_of(response).await.map(|text| screened(&text, &|text| bare(text)));
+    let answer = text_of(response).await.map(|text| bare(&text));
     let quote = |text: &str| match text.trim() {
         "" => String::new(),
         text => format!(": {}", clip(text, QUOTED_MAX)),
@@ -286,8 +295,7 @@ fn cause(error: &(dyn std::error::Error + 'static)) -> String {
 fn form(body: &Value) -> String {
     let mut pairs = reqwest::Url::parse("http://form/").expect("a fixed address parses");
     for (name, value) in body.as_object().into_iter().flatten() {
-        let value = value.as_str().map_or_else(|| value.to_string(), str::to_string);
-        pairs.query_pairs_mut().append_pair(name, &value);
+        pairs.query_pairs_mut().append_pair(name, value.as_str().unwrap_or_default());
     }
     pairs.query().unwrap_or_default().to_string()
 }
@@ -407,8 +415,7 @@ pub async fn read(
     let came = ask(state, &secrets, connector, connection, filled, READ_WITHIN).await;
     let (text, failed, said) = match came {
         Came::Done(_, Ok(text)) => {
-            let text = screened(&text, &|text| policy.redact(text));
-            (shown(&connection.title, &text), false, true)
+            (shown(&connection.title, &policy.redact(&compact(text))), false, true)
         }
         Came::Done(_, Err(why)) => {
             (format!("{} answered, but {why}", connection.title), true, false)
@@ -424,6 +431,11 @@ pub async fn read(
         failed,
         outside: said && request.outside,
     })
+}
+
+/// `text` without the space around its parts, when it is JSON.
+fn compact(text: String) -> String {
+    serde_json::from_str::<Value>(&text).map_or(text, |value| value.to_string())
 }
 
 /// `text` as the bot gets it, cut where the tool's answer is full.
@@ -489,8 +501,19 @@ pub fn made_before(
             let open = "SELECT 1 FROM changes_made c JOIN runs r ON r.id = c.run_id
                         WHERE c.run_id = ?1 AND r.status = 'unknown' AND NOT c.sure";
             if crate::store::optional_i64(conn, open, [run])?.is_some() {
-                crate::runs::ask_owner(conn, run, case, now)?;
-                why.push_str(". Whether it was done is for your owner to say: the host asks");
+                why.push_str(". Whether it was done is for your owner to say: ");
+                why.push_str(match crate::cases::asks_outcome(conn, run, case)? {
+                    // One question about a run at a time, or two answers could differ; and one on
+                    // a case, or a bot could fill it with them.
+                    Some(asked) if asked != run => {
+                        "come back when the host's open question on this case has its answer"
+                    }
+                    Some(_) => "the host asks",
+                    None => {
+                        crate::runs::ask_owner(conn, run, case, now)?;
+                        "the host asks"
+                    }
+                });
             }
             Err(why)
         }
@@ -528,9 +551,10 @@ pub fn was_made(conn: &Db, run: i64) -> Result<()> {
     Ok(())
 }
 
-/// Run `run` made no change after all: the same one may be made again.
+/// Run `run` made no change after all: the same one may be made again. What the owner said was
+/// done stays.
 pub fn not_made(conn: &Db, run: i64) -> Result<()> {
-    conn.execute("DELETE FROM changes_made WHERE run_id = ?1", [run])?;
+    conn.execute("DELETE FROM changes_made WHERE run_id = ?1 AND NOT sure", [run])?;
     Ok(())
 }
 

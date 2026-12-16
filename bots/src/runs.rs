@@ -469,8 +469,12 @@ pub(crate) fn ask_owner(conn: &Connection, id: i64, case: i64, now: Millis) -> R
     let place = body["host"].as_str().map(|h| format!(" on {h}")).unwrap_or_default();
     let question = match (body.get("mail"), body.get("ticket")) {
         _ if body.get("request").is_some() => {
-            let why: Option<String> =
-                conn.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let (own, why): (i64, Option<String>) =
+                conn.query_row("SELECT case_id, error FROM runs WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            // What the service said is outside text, which tainted the run's own case only.
+            let why = if own == case { why } else { Some(format!("see {}", case_ref(own))) };
             let of = |name: &str| body["request"][name].as_str().unwrap_or_default().to_string();
             format!(
                 "Whether {} took {}, {} ({} {}), is unknown: {}. Look for it there. The host does \
