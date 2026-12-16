@@ -2320,7 +2320,7 @@ of sandboxes, and nothing in it has a right on the machine.
 ## ADR-0044 — A bot is made in a conversation, and proposes its own soul
 
 **Date:** 2026-12-16
-**Status:** Proposed
+**Status:** Accepted
 
 A bot is a folder in the bots repo (ADR-0039), and so far someone writes
 that folder by hand: a soul, skills, a schedule and the names of what it
