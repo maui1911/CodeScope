@@ -37,6 +37,9 @@ jobs:
       - name: Test
         run: cargo test --locked -p codescope-bots -p codescope-bots-proto
 
+      - name: Test the phone page's script
+        run: node --test src/phone/page/read.test.mjs
+
       - name: Build the images
         run: docker compose build
 

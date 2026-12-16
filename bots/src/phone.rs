@@ -33,6 +33,8 @@ use crate::store::{self, LogEntry, ask_ref, parse_ref};
 use crate::stream::REVOKED;
 use crate::time::{MINUTE, Millis, rfc3339};
 
+mod page;
+
 /// The cookie a phone's session is in. With this prefix a browser takes it only over TLS, for
 /// this name alone, and from no page but ours.
 pub const COOKIE: &str = "__Host-codescope-bots";
@@ -363,10 +365,12 @@ pub fn router(phones: Phones) -> Router {
         .route("/v1/phone/pair", post(pair))
         .route("/v1/phone/challenge", post(challenge))
         .route("/v1/phone/unlock", post(unlock))
+        .route("/v1/phone/lock", post(lock))
         .route("/v1/phone/sign-out", post(sign_out))
         .route("/v1/phone/stream", get(stream));
     own.with_state(phones.clone())
         .merge(cockpit.with_state(phones.state.clone()))
+        .merge(page::router())
         .method_not_allowed_fallback(|| async {
             Failure::new(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -423,10 +427,12 @@ async fn guard(State(phones): State<Phones>, request: Request, next: Next) -> Re
         (header::CACHE_CONTROL, "no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'"),
     ] {
         response.headers_mut().insert(name, HeaderValue::from_static(value));
     }
+    // The page's own files bring theirs.
+    let nothing = HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'");
+    response.headers_mut().entry(header::CONTENT_SECURITY_POLICY).or_insert(nothing);
     response
 }
 
@@ -667,6 +673,16 @@ async fn pair(
     Ok(([(header::SET_COOKIE, cookie(&paired.token, COOKIE_AGE))], Json(name)).into_response())
 }
 
+/// Closes the page before its half hour is over.
+async fn lock(
+    Session(device, _): Session,
+    State(phones): State<Phones>,
+) -> Result<StatusCode, Failure> {
+    let now = phones.state.now();
+    phones.state.db.write(move |tx| devices::close_phone(tx, &device.id, now)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn sign_out(
     Session(device, _): Session,
     State(phones): State<Phones>,
@@ -774,15 +790,17 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
     loop {
         changes.borrow_and_update();
         let (from, id) = (cursor, phone.to_string());
-        let (last, full, revoked, touched) = state
+        let (last, full, revoked, closed, touched) = state
             .db
             .read(move |conn| {
                 let entries = store::log_after(conn, from, BATCH)?;
-                let revoked = entries
-                    .iter()
-                    .any(|e| e.kind == "device.revoked" && e.data["device"] == id.as_str());
+                let says = |kind: &str| {
+                    entries.iter().any(|e| e.kind == kind && e.data["device"] == id.as_str())
+                };
+                let (revoked, closed) = (says("device.revoked"), says("phone.closed"));
                 let last = entries.last().map_or(from, |e| e.seq);
-                Ok((last, entries.len() == BATCH, revoked, Touched::by(conn, &entries)?))
+                let full = entries.len() == BATCH;
+                Ok((last, full, revoked, closed, Touched::by(conn, &entries)?))
             })
             .await?;
         cursor = last;
@@ -791,7 +809,7 @@ async fn pump(socket: &mut WebSocket, state: &AppState, phone: &str) -> Result<C
         }
         // By the host's clock, as for a request: a timer stands still while the machine sleeps.
         // The page may also have been opened again for longer.
-        if state.now() >= until {
+        if closed || state.now() >= until {
             until = match open_until(state, phone).await? {
                 Ok(until) => until,
                 Err(closing) => return Ok(closing),
