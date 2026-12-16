@@ -125,6 +125,13 @@ fn a_list_has_the_cases_of_the_same_subject_first_with_what_helped() {
         [helped],
     )
     .unwrap();
+    let says = |status: &str| {
+        conn.execute("UPDATE verifies SET status = ?1", [status]).unwrap();
+        actions(conn, helped).unwrap()
+    };
+    assert!(says("waiting").ends_with("and the host still reads whether it holds"));
+    assert!(says("dropped").ends_with("and the host stopped reading whether it held"));
+    says("held");
     let other = past.incident("the site is down", "kuma:monitor/27", NOON - DAY);
     past.case("herald", CaseKind::Incident, "not yours", "kuma:monitor/28", NOON - DAY);
     let now = past.case("sentinel", CaseKind::Incident, "down", "kuma:monitor/28", NOON);
@@ -275,8 +282,8 @@ fn a_case_reads_as_it_went_between_fences() {
          \n{at} read, as evidence: ssh web-1 df -h\n\
          \n{at} sentinel asked the owner: Send it?\n\
          \n{at} the owner chose: Yes, send\n\
-         \n{at} action mail.send: done\nIt leaves today.\n\
-         \n{at} the action ran, and it held\n\
+         \n{at} r_1, action mail.send: done\nIt leaves today.\n\
+         \n{at} r_1 ran, and it held\n\
          \n{at} the owner answered: Tell her Monday.\n\
          \n{at} the ask expired without an answer\n\
          >>>>>>>\n"
@@ -305,7 +312,7 @@ fn a_long_case_gives_its_newest_entries_and_fits_the_answer() {
     assert!(read.contains("number 199 ") && !read.contains("number 0 "));
     assert!(read.contains("earlier entries are left out)"), "it says so");
     let list = past.list(now);
-    assert!(list.contains("And 11 older ones; look for words."), "{list}");
+    assert!(list.contains("And 11 more; look for words."), "{list}");
     for text in [read, list] {
         assert!(Value::from(text).to_string().len() < crate::wire::MAX_ANSWER);
     }

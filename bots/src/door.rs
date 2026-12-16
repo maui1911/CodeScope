@@ -163,7 +163,8 @@ impl Wake {
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
         let asking = name == "ask";
-        let looking_back = name == "history";
+        // It takes this wake's secrets out of what it reads.
+        let rules = (name == "history").then(|| self.policy.clone());
         let commits = matches!(name.as_str(), "remember" | "forget");
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
@@ -197,6 +198,9 @@ impl Wake {
                 if let Some(read) = issues {
                     return tools::issues(tx, caller, &arguments, call.as_deref(), read, now);
                 }
+                if let Some(rules) = rules {
+                    return tools::history(tx, caller, &arguments, call.as_deref(), &rules, now);
+                }
                 if let Some(found) = found {
                     let call = call.as_deref();
                     return tools::follow_issue(tx, caller, &arguments, call, found, now);
@@ -204,7 +208,7 @@ impl Wake {
                 tools::run(tx, &repo, caller, &name, &arguments, call.as_deref(), now)
             })
             .await;
-        let mut result = ran.unwrap_or_else(|error| {
+        let result = ran.unwrap_or_else(|error| {
             eprintln!(
                 "codescope-bots: a host tool of {}: {error:#}",
                 wake_ref(self.wake)
@@ -216,10 +220,6 @@ impl Wake {
                 "The host could not carry out this call, so nothing was changed. Try again."
             })
         });
-        // An earlier case can hold what the host had no secret for then.
-        if looking_back {
-            result.text = self.policy.redact(&result.text);
-        }
         if asking && !result.is_error {
             self.asked.notify_one();
         }
@@ -713,6 +713,10 @@ mod tests {
         assert!(wake.answer(&state.db, pass, 2).await.allow);
         let read = wake.call(&state, "history".into(), asked, 3).await;
         assert!(read.text.contains("the log had [secret] in it"), "{read:?}");
+        let kept = state.db.read(|conn| {
+            Ok(conn.query_row("SELECT result FROM host_calls", [], |row| row.get::<_, String>(0))?)
+        });
+        assert_eq!(kept.await.unwrap(), read.text, "the host keeps no secret either");
         assert!(tainted(&state, &wake).await);
     }
 

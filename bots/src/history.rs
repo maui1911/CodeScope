@@ -292,7 +292,7 @@ fn list(conn: &Connection, case: &Case, kin: &Kin, words: &str, now: Millis) -> 
         )?;
     }
     if rows.len() > LISTED {
-        writeln!(text, "And {} older ones; look for words.", rows.len() - LISTED)?;
+        writeln!(text, "And {} more; look for words.", rows.len() - LISTED)?;
     }
     Ok(Read { text, outside: false })
 }
@@ -320,6 +320,7 @@ fn readings(status: &str) -> &'static str {
         "held" => "and it held",
         "failed" => "but it did not hold",
         "unverified" => "but the host could not read whether it held",
+        "dropped" => "and the host stopped reading whether it held",
         _ => "and the host still reads whether it holds",
     }
 }
@@ -452,7 +453,7 @@ fn entry(conn: &Connection, kind: &str, data: &Value) -> Result<Option<String>> 
             run(conn, data)?
         }
         "verify" if matches!(data["status"].as_str(), Some("held" | "failed" | "unverified")) => {
-            Some(format!("the action ran, {}", readings(&text("status"))))
+            Some(format!("{} ran, {}", text("run"), readings(&text("status"))))
         }
         "status" => Some(format!("{} by {}", text("status"), text("by"))),
         _ => None,
@@ -475,7 +476,8 @@ fn run(conn: &Connection, data: &Value) -> Result<Option<String>> {
     let words: Vec<&str> =
         body["argv"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let mut said = format!(
-        "action {}: {}",
+        "{}, action {}: {}",
+        crate::runs::run_ref(id),
         body["action"].as_str().unwrap_or_default(),
         data["status"].as_str().unwrap_or_default()
     );

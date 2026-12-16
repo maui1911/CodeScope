@@ -17,6 +17,7 @@ use crate::config::Repo;
 use crate::evidence;
 use crate::git::Git;
 use crate::memory::{self, Outcome};
+use crate::policy::Policy as Rules;
 use crate::proposals;
 use crate::reads::clip;
 use crate::store::{self, ask_ref, case_ref, wake_ref};
@@ -322,7 +323,6 @@ pub fn run(
                 change_memory(conn, repo, caller, name, arguments, call, now)?
             }
             "overview" => overview(conn, arguments, now)?,
-            "history" => history(conn, caller, arguments, now)?,
             other => ToolResult::refused(format!(
                 "The host has no tool {:?}. Its tools are {}.",
                 clip(other, 64),
@@ -349,6 +349,29 @@ pub fn issues(
             cases::taint(conn, caller.case, now)?;
         }
         Ok(ToolResult::done(listing.text))
+    })
+}
+
+/// Gives the bot its other cases, or how one went, and records the call. Outside text in what it
+/// gives taints the case before the bot reads it. An earlier case can hold what was no secret of
+/// the host's then, so `rules` takes those out before anything is kept.
+pub fn history(
+    conn: &Connection,
+    caller: Caller,
+    arguments: &Value,
+    call: Option<&str>,
+    rules: &Rules,
+    now: Millis,
+) -> Result<ToolResult> {
+    once(conn, caller, "history", arguments, call, now, || {
+        let arguments = if arguments.is_null() { &json!({}) } else { arguments };
+        let asked = checked!(parse("history", arguments));
+        let case = checked!(held_case(conn, caller, true)?);
+        let read = checked!(crate::history::read(conn, &case, &asked, now)?.map_err(refusal));
+        if read.outside {
+            cases::taint(conn, case.id, now)?;
+        }
+        Ok(ToolResult::done(rules.redact(&read.text)))
     })
 }
 
@@ -433,24 +456,6 @@ fn overview(conn: &Connection, arguments: &Value, now: Millis) -> Result<ToolRes
     let arguments = if arguments.is_null() { &json!({}) } else { arguments };
     let NoArguments {} = checked!(parse("overview", arguments));
     Ok(ToolResult::done(crate::overview::text(conn, now)?))
-}
-
-/// Gives the bot its other cases, or how one went. Outside text in what it gives taints the case
-/// before the bot reads it.
-fn history(
-    conn: &Connection,
-    caller: Caller,
-    arguments: &Value,
-    now: Millis,
-) -> Result<ToolResult> {
-    let arguments = if arguments.is_null() { &json!({}) } else { arguments };
-    let asked = checked!(parse("history", arguments));
-    let case = checked!(held_case(conn, caller, true)?);
-    let read = checked!(crate::history::read(conn, &case, &asked, now)?.map_err(refusal));
-    if read.outside {
-        cases::taint(conn, case.id, now)?;
-    }
-    Ok(ToolResult::done(read.text))
 }
 
 fn refusal(why: String) -> ToolResult {
