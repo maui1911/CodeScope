@@ -424,7 +424,10 @@ impl AppShell {
             })
             .collect();
         if let Some(proposal) = &proposal {
-            details.push(proposal_block(proposal, now_secs(), theme).into_any_element());
+            details.push(match &proposal.itself {
+                Some(view) => self.self_block(live, ask, (proposal, view), sending, theme, cx),
+                None => proposal_block(proposal, now_secs(), theme).into_any_element(),
+            });
         }
         let mut buttons: Vec<AnyElement> = options
             .iter()
@@ -436,7 +439,13 @@ impl AppShell {
                         None => can_answer,
                     };
                 let approval = carried.map(|proposal| {
-                    (proposal.hash.clone(), proposal.effect == Effect::Irreversible)
+                    let ticked = live.ticked(ask, &proposal.hash).into_iter().collect();
+                    let approval = Approval {
+                        hash: proposal.hash.clone(),
+                        pin: None,
+                        rights: proposal.itself.is_some().then_some(ticked),
+                    };
+                    (approval, proposal.effect == Effect::Irreversible)
                 });
                 let (follow, id, key) = (live.follow, ask.to_string(), option.key.clone());
                 let listener = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -444,12 +453,12 @@ impl AppShell {
                         return;
                     }
                     match approval.clone() {
-                        Some((hash, true)) => {
-                            this.open_pin_dialog(follow, id.clone(), key.clone(), hash, window, cx)
+                        Some((approval, true)) => {
+                            let (id, key) = (id.clone(), key.clone());
+                            this.open_pin_dialog(follow, id, key, approval.hash, window, cx)
                         }
-                        Some((hash, false)) => {
-                            let approval = Some(Approval { hash, pin: None });
-                            this.answer_ask(follow, id.clone(), key.clone(), approval, cx);
+                        Some((approval, false)) => {
+                            this.answer_ask(follow, id.clone(), key.clone(), Some(approval), cx);
                         }
                         None => this.answer_ask(follow, id.clone(), key.clone(), None, cx),
                     }

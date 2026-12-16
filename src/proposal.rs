@@ -3,8 +3,11 @@
 //! runs, the check the host ran first, and where it stands. The host sends it as JSON on the
 //! ask; this reads it once, clipped but for a message's text, so drawing it is plain.
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
+use crate::bot_self::{self, SelfView};
 use crate::bots::clip;
 
 const LABEL_MAX: usize = 80;
@@ -221,6 +224,8 @@ pub(crate) struct ProposalView {
     pub ticket: Option<TicketView>,
     /// The issue it files, for a `board.file`.
     pub issue: Option<IssueView>,
+    /// Who a bot proposes to be, for a `~self`.
+    pub itself: Option<Arc<SelfView>>,
     /// It sends a message or posts a text CodeScope cannot read, holds what CodeScope does not
     /// know, or shows nothing of what it does, so CodeScope does not approve it.
     pub unreadable: bool,
@@ -274,6 +279,8 @@ impl ProposalView {
         // name on a host without a board does, and its card shows the command.
         let files = text(data, "action") == "board.file" && argv.is_empty();
         let issue = data.get("input").filter(|_| files).and_then(IssueView::read);
+        let becomes = text(data, "action") == bot_self::ACTION;
+        let itself = SelfView::read(data).filter(|_| becomes).map(Arc::new);
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
                 || output.lines().count() > CHECK_LINES
@@ -292,13 +299,18 @@ impl ProposalView {
             check,
             check_cut,
             input: data.get("input").and_then(Value::as_object).cloned().unwrap_or_default(),
-            unreadable: (sends && mail.is_none())
-                || (posts && ticket.is_none())
-                || (files && issue.is_none())
-                || (argv.is_empty() && mail.is_none() && ticket.is_none() && issue.is_none())
-                || data.as_object().is_some_and(|keys| {
-                    keys.keys().any(|key| !PROPOSAL_KEYS.contains(&key.as_str()))
-                }),
+            unreadable: if becomes {
+                itself.is_none()
+            } else {
+                (sends && mail.is_none())
+                    || (posts && ticket.is_none())
+                    || (files && issue.is_none())
+                    || (argv.is_empty() && mail.is_none() && ticket.is_none() && issue.is_none())
+                    || data.as_object().is_some_and(|keys| {
+                        keys.keys().any(|key| !PROPOSAL_KEYS.contains(&key.as_str()))
+                    })
+            },
+            itself,
             mail,
             ticket,
             issue,
@@ -312,7 +324,8 @@ impl ProposalView {
 
     /// Whether its ask shows the command: it neither sends a message nor posts a text.
     pub fn command_shown(&self) -> bool {
-        self.mail.is_none() && self.ticket.is_none() && self.issue.is_none() && !self.unreadable
+        let none = self.mail.is_none() && self.ticket.is_none() && self.issue.is_none();
+        none && self.itself.is_none() && !self.unreadable
     }
 
     /// Whether the owner can still edit it.

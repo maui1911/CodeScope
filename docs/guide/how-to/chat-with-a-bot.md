@@ -7,8 +7,9 @@ workspace* goes back to your tabs. The words *bot*, *case* and *ask* are those o
 [paired host](pair-a-bot-host.md) for this, and reads everything from it: the page stays current
 while the host's stream is live.
 
-The header shows the bot's name, what it is for, and whether it is *quiet*, *working*, *paused* or
-*needs you*. Three tabs follow: **Chat**, **Cases**, with the count of its cases that aren't
+The header shows the bot's name, what it is for, and whether it is *quiet*, *working*, *paused*,
+*needs you* or *not finished*. *Remove…* takes the bot off its host; see
+[Make a bot](make-a-bot.md#remove-a-bot). Three tabs follow: **Chat**, **Cases**, with the count of its cases that aren't
 resolved, and **Memory**, with the count of the changes to its memory that wait for you.
 
 ## Chat
@@ -68,7 +69,7 @@ A case reads oldest first, and goes to the bottom when something new arrives:
 | A verify | One line each: the watch the host keeps after a run, *v_1 watches kuma:monitor/12 after r_3: 3 readings*, each reading (*up* green, *down* red), and the verdict: *held* (green), *failed* (red) or *unverified*. |
 | An approval, an edit | *You approved p_2*, or *You on telegram approved p_4* for one from another channel; *You edited p_1; p_2 takes its place*. |
 | A memory change you settled | *You accepted m_3, to remember "…"* (green), or *You rejected m_4, to forget "…"*, on the case that taught it; see [Memory](#memory). |
-| An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
+| An answer, a status, a wake | One line each: *You answered A · Restart*, *You answered A · Restart, which approves p_2*, *You answered A · Start, which approves p_1, with read:docker-ps and without server:web-1* for [a bot's proposal of itself](make-a-bot.md#read-what-it-proposes), *Resolved by you*, *Sentinel woke · 3 events*, *Sentinel's wake failed: …*. |
 | A terminal | *You opened this case in a terminal*, and *The terminal closed: …* with why. |
 | An issue for the board | *Filed github/acme/portal#11 for the board: "…"* (green), when the bot filed an issue with `board.file`. Its run's card has the issue's link, and says whether it went on the board in *Todo*. Moving it on is yours, on the board; see [The board](watch-your-bots.md#the-board). |
 | An issue that was there already | *Follows github/acme/portal#11, which is on the board already*, when the bot found the case's bug on the board and filed nothing. The case hears of the issue as the one that filed it does. |

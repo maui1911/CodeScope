@@ -4,10 +4,10 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Of the parts in [§10](#10-the-parts), the first two are built: the host
-makes and removes a bot, the bot interviews you, and it proposes itself
-over the API. CodeScope does not show such a proposal yet. Why a
-conversation and not a form or a template is in
+Of the parts in [§10](#10-the-parts), the first three are built: the host
+makes and removes a bot, the bot interviews you and proposes itself, and
+CodeScope does all of that with you
+([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
 ## 1. How it goes
@@ -170,7 +170,8 @@ came on stays tainted when it moves, and `propose_bot` refuses there.
   cases, as it would get them as its own past: a second Herald is
   `herald-2`, and still called Herald.
 - A bot whose interview you left stays in the list as *not finished*,
-  with *Continue* and *Remove*. It costs nothing: only you can wake it.
+  until you go on with its chat or remove it. It costs nothing: only you
+  can wake it.
 
 | Method and path | Scope | What |
 |---|---|---|
@@ -269,7 +270,7 @@ host with.
 |---|---|---|
 | 1, built | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
 | 2, built | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
-| 3 | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
+| 3, built | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
 | 4 | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
 | 5 | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
 | 6 | Attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |

@@ -194,7 +194,8 @@ impl AppShell {
                     cx.notify();
                     return;
                 }
-                let approval = Approval { hash: hash.clone(), pin: Some(typed) };
+                let approval =
+                    Approval { hash: hash.clone(), pin: Some(typed), ..Default::default() };
                 let (follow, ask, key) = (state.follow, state.ask.clone(), key.clone());
                 self.proposal_dialog = None;
                 // Where the answer stands shows on the ask, as for any other answer.
