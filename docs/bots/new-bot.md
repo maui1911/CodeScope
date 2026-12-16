@@ -1,0 +1,270 @@
+# Bots — a new bot
+
+You make a bot by talking to it. It starts empty, asks what it is for,
+and writes down who it is. You read that, tick what it may reach, and it
+starts. Changing it later goes the same way.
+
+Nothing here is built yet; [§10](#10-the-parts) gives the order. Why a
+conversation and not a form or a template is in
+[ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
+
+## 1. How it goes
+
+**You make one yourself.** *New bot* in CodeScope or on the phone asks
+for a name, and takes a line about what you want if you have one. A chat
+opens, and the bot speaks first:
+
+> Hi, I'm Herald. I know nothing yet and can reach nothing. What would
+> you like me to do for you?
+
+**Or Chief starts it.** You tell Chief *"I want something that keeps an
+eye on my backups"*. Chief looks at the bots you have. If one of them
+does that, or nearly, it says so and hands you over. If none does, it
+proposes a new one, with a name and one line on what it is for. You
+approve, and the new bot opens its own chat, knowing what you told
+Chief.
+
+Either way the new bot does the interview, so you get to know it while
+it gets to know you.
+
+## 2. The interview
+
+The bot wants to know five things:
+
+| It asks | It becomes |
+|---|---|
+| What am I for? | the purpose, and the first lines of the soul |
+| When should I do something? | watches: a schedule, or an event such as a mail |
+| What do I need to see? | the reach it will ask for |
+| What must I never do? | the soul's `## Never` section |
+| How do I talk to you, and how often? | the soul's tone, and when it stays quiet |
+
+- It asks one thing at a time and offers an answer with each question,
+  so *yes* is often enough.
+- It skips what you already told it or Chief, and stops when it knows
+  enough. *"Just fill it in"* makes it propose at once.
+- It knows what your host has: which connectors, read commands, servers
+  and actions there are. When something is missing, it offers to make the
+  connection in the same chat ([§8](#8-a-connection-made-in-the-conversation)).
+  What can not be connected it lists under *not possible yet*.
+
+The host gives a bot these instructions as long as it has no `SOUL.md`
+and only in a chat with you. There is no other mark of a new bot, and
+none to forget.
+
+## 3. What you approve
+
+The bot proposes itself in one ask:
+
+```
+Herald — tells you every morning what happened overnight
+
+WHO I AM          the whole soul, to read
+WHEN I WAKE       weekdays at 07:00 — about 22 times a month
+WHAT I CAN DO     skill: write-the-briefing
+
+I WOULD LIKE TO REACH                                  (you tick)
+  [ ] read: backup-age        on backup-1
+  [ ] read: certificate-days  on *.example.com
+
+NOT POSSIBLE YET  the updates of your NAS: the host has no way to see them
+
+[ Start ]   [ Not yet ]
+```
+
+- **Every right has a tick of its own, and none is ticked beforehand.**
+  Without any, the bot starts and can only talk.
+- A right is: a read command, a server, a web address, an action, and an
+  event that wakes it. A watch on a mailbox hands the bot every mail in
+  it, so that is a right too.
+- *Not yet* keeps the chat open. Say what should be different, and the
+  bot makes a new proposal.
+- What you approve is what the host commits, byte for byte, less the
+  rights you did not tick. When one of those files changed in git in the
+  meantime, the host refuses the approval and has the bot look again.
+
+## 4. Changing it later
+
+Say it in a chat: *"keep it shorter"*, *"look at the backups too"*. The
+bot proposes the change in the same kind of ask, with the lines that
+change, and ticks only for rights it does not have yet. Giving up a
+right takes no tick.
+
+What it is and how it works goes in the soul. A fact it learned stays in
+memory ([README §5.7](README.md#57-memory)), as now.
+
+Editing the files in git stays possible, and is the only way to what a
+bot may not propose (§5).
+
+## 5. What a bot cannot give itself
+
+The bot writes its character; what it may do comes from you. The host
+enforces that, whatever the bot writes:
+
+- **It proposes fields, not files.** It gives its soul, its skills, its
+  schedule and the names of the rights it wants. The host writes
+  `bot.json` and `watches.json` from them, loads the whole repository
+  with the change in it, and tells the bot why when that fails.
+- **It can only ask for what the host has.** A read command, a connector
+  or an action it names must be in `reads.json`, `connectors.json` or
+  `actions.json`. An action keeps the policy it has there: one that asks
+  first still asks first.
+- **Some things it cannot propose:** its backend, its sandbox, its
+  budgets, its priority above *normal*, a schedule of more than once an
+  hour, a precheck that runs a program, and anything of another bot.
+- **Nobody outside writes a soul.** The tool works only in a chat you
+  started, on which no outside text has come. Once the bot read a mail,
+  a log or a web page there, the host refuses the proposal and the bot
+  asks you to start a new chat about it. An instruction hidden in a mail
+  can then not become part of who the bot is.
+- A soul or a skill holds no host heading and no secret-shaped string,
+  the checks memory has, and is limited in size: 200 lines for a soul,
+  ten skills of 200 lines.
+- Approving takes what approving an action takes: a device with the
+  `approve` scope, and on the phone your fingerprint.
+
+## 6. Chief
+
+Chief is the bot that takes a message that names no other, the
+`default_bot` of `owner.json`. It is made like any other bot. When a
+host has no bots yet, *New bot* offers to start with it.
+
+It has three tools that other bots lack:
+
+| Tool | What it does |
+|---|---|
+| `bots` | lists your bots: what each is for, when it wakes, what it may reach, whether it is busy |
+| `hand_over` | moves this chat to another bot, with a note ([README §5.8](README.md#58-handing-off)) |
+| `propose_bot` | asks you to make a bot: its name, one line on what it is for, and what you said about it |
+
+Chief can do nothing in another bot's name. It cannot change a bot,
+approve for you, or read another bot's cases. A chat that outside text
+came on stays tainted when it moves, and `propose_bot` refuses there.
+
+## 7. On the host
+
+- **A new bot is a commit**: a `bot.json` with its name and nothing it
+  may reach, and no soul. From then on it is a bot like any other, and
+  its interview is a chat like any other.
+- **The host makes these commits on the remote's newest one and pushes
+  before it counts them.** When the push fails, nothing changed and the
+  ask stays open. Such a commit never waits in the clone, so what the
+  host does on a conflict ([README §4.4](README.md#44-the-bots-repo-on-the-host))
+  stays as it is. The token or key it has must be able to push, as for
+  memory.
+- The commit names the bot as its author, and the device that approved
+  it in `Accepted-By:`. A changed `bot.json` is an event on the host
+  case, as any change of policy is.
+- **Removing a bot** is a commit that takes its folder away. Its cases
+  close and stay readable. A new bot cannot take the ID of one that has
+  cases, as it would get them as its own past.
+- A bot whose interview you left stays in the list as *not finished*,
+  with *Continue* and *Remove*. It costs nothing: only you can wake it.
+
+| Method and path | Scope | What |
+|---|---|---|
+| `POST /v1/bots` | approve | `{name, note, client_id}`: make a bot and open its first chat; 201 with `{bot, case}` |
+| `DELETE /v1/bots/{bot}` | approve | remove a bot; 409 while a wake of it runs, and for the `default_bot` |
+| `POST /v1/asks/{ask}/answer` | approve | gains `rights`: those you ticked, for an ask that proposes a bot or a change to one |
+
+## 8. A connection, made in the conversation
+
+You say *"get the invoices out of my mail and put them in my
+bookkeeping"*. The bot asks which package you use, works out how to talk
+to it, and asks you for the key. Nobody writes a connector for that
+package first, and you edit no file.
+
+That works because a connection is **data and not code**: an address, a
+way to sign in, and a list of the requests that may be made. The host has
+one program that carries out such a list, for any service with an HTTP
+API.
+
+```
+A CONNECTION WITH  Example Books    api.books.example
+
+IT READS                               IT CHANGES
+  suppliers                              make a draft booking    [asks me v]
+  bookings of a supplier                 add a file to a booking [asks me v]
+
+KEY  [ ••••••••••••••• ]   made under Settings > API in Example Books
+
+[ Connect ]   [ Not yet ]
+```
+
+### 8.1 How the bot gets there
+
+1. The bot tells the host which service it needs and what it wants to do
+   there.
+2. The host starts **a separate wake to work it out**. It searches and
+   reads the service's own documentation, through the host, and can reach
+   nothing else. Its answer is the connection as fields, and no prose.
+3. The host checks the fields and shows them to you as above. You type
+   the key in that form. It goes to the host's secret store; no bot,
+   case or log sees it, and no request gives it back.
+4. The separate wake tries the reads, and mends what is wrong. The chat
+   hears only that it works, or what you have to do.
+
+The wake is separate because documentation is text from outside. In the
+chat it would end the bot's right to propose its soul (§5). Of what the
+wake found, the bot in the chat gets the names of the requests and their
+inputs, in letters, digits and `-`; the descriptions are for you.
+
+### 8.2 What a connection holds
+
+- **One address**, `https`, and the key goes there only. Another address
+  is another connection, with its key typed again.
+- **The requests**: for each a method, a path, typed inputs, and whether
+  it reads or changes. What is not on the list can not be done. Without
+  a request that pays, no bot can pay.
+- **Every change asks first** at the start. You can let one go without
+  asking, such as making a draft, on this form or later. A request that
+  can not be undone always asks.
+- **What makes a change the same one**, such as supplier and invoice
+  number: the host refuses to do it twice.
+- **Files**: an attachment of a mail can go into a request. The host
+  moves it; the bot names it.
+
+It ends up in the bots repo as any other connector and its actions, so
+you can read it and take it back in git. Another bot can use it once you
+tick it there.
+
+### 8.3 What can be connected
+
+| Kind | Needs |
+|---|---|
+| a mailbox | its address and password; the host knows most providers' servers |
+| a service with an HTTP API | a key, or signing in with your account at the service |
+| a service that calls you (webhook) | the host gives an address and a token to fill in there |
+| a server | one command to run there, which the bot gives you |
+| a service that takes mail, such as a package's mail-in address | a mailbox, and that address as the only one it may send to |
+
+Where there is none of these, the bot says so, and what does work.
+
+## 9. Examples
+
+*New bot* shows a few sentences to begin with, and no finished bots:
+
+- *Watch something, and tell me when it is wrong.*
+- *Take in what arrives, and sort it out.*
+- *Tell me regularly how things are.*
+- *Do a chore I keep putting off.*
+
+A sentence only opens the conversation. Sentinel, Concierge and Herald
+in `bots/example-repo` stay what they are: files to read, and to test the
+host with.
+
+## 10. The parts
+
+| Part | What | Done when |
+|---|---|---|
+| 1 | Host: make and remove a bot, the interview, commits pushed before they count | a bot made through the API asks its first question |
+| 2 | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
+| 3 | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
+| 4 | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
+| 5 | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
+| 6 | Attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
+| 7 | The phone: all of the above | walked through in a browser |
+| 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
+
+The trial of the whole is one conversation: *"do my bookkeeping"*, said
+to an empty bot, with nothing in the host that knows what bookkeeping is.

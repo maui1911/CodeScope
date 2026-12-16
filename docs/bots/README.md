@@ -23,6 +23,7 @@ bot.
 | [host-api.md](host-api.md) | the API between CodeScope and the bot host, and the host's data model |
 | [phone.md](phone.md) | the page the host serves to your phone: asks, cases, chat, notifications |
 | [agent-backends.md](agent-backends.md) | how the host runs Claude Code and Codex on a subscription |
+| [new-bot.md](new-bot.md) | making a bot and its connections by talking to it, and Chief (a design, not built) |
 | [install-a-host.md](install-a-host.md) | running a host on Linux with Sentinel, from the example bots repo |
 | [`../design/html/CodeScope - Bots.html`](../design/html/CodeScope%20-%20Bots.html) | mockup: one bot, one outage, one decision |
 | [`../design/html/CodeScope - Bots Control Room.html`](../design/html/CodeScope%20-%20Bots%20Control%20Room.html) | mockup: every bot, everything that needs you |
@@ -1351,7 +1352,9 @@ a security review of its own.
 
 - The Codex backend, once it passes the veto requirement
   ([agent-backends.md §4](agent-backends.md#4-codex)).
-- Chief and bot-to-bot handoffs; Steward; look-arounds; more templates.
+- A bot and its connections made in a conversation, and Chief with
+  handoffs, in the parts of [new-bot.md §10](new-bot.md#10-the-parts).
+- Steward; look-arounds.
 - Several hosts in one CodeScope (home and business).
 
 ### Testing, throughout
