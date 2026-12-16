@@ -82,6 +82,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
                 phone::none_served(tx, now)?;
             }
             crate::runs::recover(tx, now)?;
+            crate::newborn::recover(tx)?;
             wakes::recover(tx, now)
         })
         .await?;

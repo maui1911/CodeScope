@@ -12,8 +12,10 @@ use serde_json::json;
 
 use crate::claude::BACKEND;
 use crate::config::{Repo, is_bot_id};
+use crate::devices::sha256;
 use crate::git::Git;
-use crate::publish::{Change, Refused};
+use crate::publish::{Change, Edit, Refused};
+use crate::reads::clip;
 use crate::store;
 use crate::time::Millis;
 use crate::{cases, wakes, written};
@@ -23,6 +25,11 @@ const NAME_MAX: usize = 40;
 const ID_MAX: usize = 32;
 /// The most lines the interview lists of what the host has, of each kind.
 const LISTED: usize = 50;
+
+/// The most characters of each such line.
+const LINE_MAX: usize = 300;
+/// What follows the bot's id in the title of the commit that makes it.
+const MADE: &str = "): new bot";
 
 /// What `bot.json` says a new bot is for, until it knows.
 pub const PURPOSE: &str = "New: finding out what it is for";
@@ -51,55 +58,72 @@ fn slug(name: &str) -> String {
     id.trim_end_matches('-').to_string()
 }
 
-/// The id a bot called `name` gets. One that was removed left its cases under its id, so a bot
-/// of the same name takes another; the name of a bot that is there gives that bot's id.
-pub fn id_for(conn: &Connection, repo: &Repo, name: &str) -> Result<String> {
-    let base = slug(name);
-    let mut id = base.clone();
-    for n in 2.. {
-        let free = is_bot_id(&id)
-            && (repo.bots.contains_key(&id)
-                || store::optional_i64(conn, "SELECT 1 FROM cases WHERE bot = ?1 LIMIT 1", [&id])?
-                    .is_none());
-        if free {
-            break;
-        }
-        let end = format!("-{n}");
-        let keep = base.len().min(ID_MAX - end.len());
-        id = format!("{}{end}", base[..keep].trim_end_matches('-'));
-    }
-    Ok(id)
+/// The ids a new bot cannot get: those of the bots that have cases, since a bot's cases are its
+/// past, and of the ones the host serves now.
+pub fn taken(conn: &Connection, repo: &Repo) -> Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare("SELECT DISTINCT bot FROM cases")?;
+    let mut taken = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    taken.extend(repo.bots.keys().cloned());
+    Ok(taken)
 }
 
-/// The commit that makes the bot `id`, called `name`, as `device` asked with `request`. Asked
-/// again with the same request, it finds the bot there and changes nothing.
-pub fn make(id: &str, name: &str, device: &str, request: &str) -> Change {
-    let asked = format!("Request: {request}");
-    let message = format!("bot({id}): new bot\n\nAccepted-By: {device}\n{asked}\n");
-    let (folder, shown) = (id.to_string(), name.to_string());
-    Change {
-        build: Arc::new(move |git: &Git, head: &str| {
-            let path = format!("bots/{folder}");
-            if !git.files(head, &path)?.is_empty() {
-                let ours = git.find(&asked)?.is_some();
-                return Ok(if ours { Ok(Vec::new()) } else { Err(there_already(&shown)) });
-            }
-            let Some(host) = git.read(head, "host.json")? else {
-                return Ok(Err(Refused::new("repo_refused", "The bots repo has no host.json.")));
-            };
-            let config = json!({
-                "name": shown, "purpose": PURPOSE, "backend": { "agent": backend(&host) },
+/// The `n`th id to try for a bot whose name gives `base`.
+fn nth_id(base: &str, n: usize) -> String {
+    if n == 1 {
+        return base.to_string();
+    }
+    let end = format!("-{n}");
+    let keep = base.len().min(ID_MAX - end.len());
+    format!("{}{end}", base[..keep].trim_end_matches('-'))
+}
+
+/// The commit that makes a bot called `name`, as `device` asked with `request`, under an id that
+/// is not in `taken`. The commit it goes on decides: when that has the bot of this request, under
+/// whatever name, nothing changes; when it has another of this name, the change is refused.
+pub fn make(name: &str, taken: BTreeSet<String>, device: &str, request: &str) -> Change {
+    // A digest, as the device chooses what its request is called.
+    let asked = format!("Request: {}", &sha256(request)[..32]);
+    let (name, device) = (name.to_string(), device.to_string());
+    Arc::new(move |git: &Git, head: &str| {
+        let edit = |id: String, files| {
+            let message = format!("bot({id}{MADE}\n\nAccepted-By: {device}\n{asked}\n");
+            Edit { files, bot: (name.clone(), id), message }
+        };
+        if let Some(commit) = git.find(&asked)? {
+            let message = git.info(&commit)?.message;
+            let id = message.strip_prefix("bot(").and_then(|rest| rest.split_once(MADE));
+            return Ok(match id {
+                Some((id, _)) if !git.files(head, &format!("bots/{id}"))?.is_empty() => {
+                    Ok(edit(id.to_string(), Vec::new()))
+                }
+                _ => Err(Refused::not_served()),
             });
-            let text = format!("{}\n", serde_json::to_string_pretty(&config)?);
-            Ok(Ok(vec![(format!("{path}/bot.json"), Some(text))]))
-        }),
-        bot: (name.to_string(), id.to_string()),
-        message,
-    }
-}
-
-fn there_already(name: &str) -> Refused {
-    Refused::new("bot_exists", format!("There is a bot called {name} already."))
+        }
+        let base = slug(&name);
+        let mut n = 1;
+        let id = loop {
+            let id = nth_id(&base, n);
+            if !git.files(head, &format!("bots/{id}"))?.is_empty() {
+                let why = format!("There is a bot called {name} already.");
+                return Ok(Err(Refused::new("bot_exists", why)));
+            }
+            if is_bot_id(&id) && !taken.contains(&id) {
+                break id;
+            }
+            n += 1;
+        };
+        let Some(host) = git.read(head, "host.json")? else {
+            return Ok(Err(Refused::new("repo_refused", "The bots repo has no host.json.")));
+        };
+        let config = json!({
+            "name": name, "purpose": PURPOSE, "backend": { "agent": backend(&host) },
+        });
+        let text = format!("{}\n", serde_json::to_string_pretty(&config)?);
+        let path = format!("bots/{id}/bot.json");
+        Ok(Ok(edit(id, vec![(path, Some(text))])))
+    })
 }
 
 /// The backend a new bot runs on: the subscription's, or else the first that `host.json` lists.
@@ -114,14 +138,13 @@ fn backend(host: &str) -> String {
 
 /// The commit that takes the bot `id`, called `name`, out of the bots repo, as `device` asked.
 pub fn remove(id: &str, name: &str, device: &str) -> Change {
-    let folder = format!("bots/{id}");
-    Change {
-        build: Arc::new(move |git: &Git, head: &str| {
-            Ok(Ok(git.files(head, &folder)?.into_iter().map(|path| (path, None)).collect()))
-        }),
-        bot: (name.to_string(), id.to_string()),
-        message: format!("bot({id}): removed\n\nAccepted-By: {device}\n"),
-    }
+    let bot = (name.to_string(), id.to_string());
+    let message = format!("bot({id}): removed\n\nAccepted-By: {device}\n");
+    Arc::new(move |git: &Git, head: &str| {
+        let there = git.files(head, &format!("bots/{}", bot.1))?;
+        let files = there.into_iter().map(|path| (path, None)).collect();
+        Ok(Ok(Edit { files, bot: bot.clone(), message: message.clone() }))
+    })
 }
 
 /// Writes down that `by` removes the bot `id`, and holds its wakes back until that is settled.
@@ -146,6 +169,15 @@ pub fn let_go(conn: &Connection, id: &str) -> Result<()> {
         Some(left) => mark(conn, id, &Leaving { held: false, ..left }),
         None => Ok(()),
     }
+}
+
+/// After a start: lets go of every bot whose removal the last stop cut short, so that none waits
+/// for a remote that may be away. The sync finds out which of them are gone.
+pub fn recover(conn: &Connection) -> Result<()> {
+    for id in open_removals(conn)? {
+        let_go(conn, &id)?;
+    }
+    Ok(())
 }
 
 /// Whether the bot `id` is being removed, so that no wake of it may start.
@@ -230,31 +262,35 @@ pub fn gone(conn: &Connection, id: &str, by: &str, now: Millis) -> Result<()> {
 /// and what this host has.
 pub fn interview(repo: &Repo) -> String {
     let mut out = INTERVIEW.to_string();
-    let mut list = |what: &str, all: Vec<String>| {
+    let mut list = |what: &str, all: &mut dyn Iterator<Item = String>| {
         out.push_str(&format!("\n{what}:\n"));
-        if all.is_empty() {
+        let mut all = all.peekable();
+        if all.peek().is_none() {
             out.push_str("- none\n");
         }
-        for line in all.iter().take(LISTED) {
-            out.push_str(&format!("- {line}\n"));
+        for line in all.by_ref().take(LISTED) {
+            out.push_str(&format!("- {}\n", clip(&line, LINE_MAX)));
+        }
+        if all.next().is_some() {
+            out.push_str("- and more\n");
         }
     };
     let others = repo.bots.values().filter(|bot| bot.soul);
     list(
         "Your owner's other bots",
-        others.map(|bot| format!("{}: {}", bot.config.name, bot.config.purpose)).collect(),
+        &mut others.map(|bot| format!("{}: {}", bot.config.name, bot.config.purpose)),
     );
     list(
         "Services that are connected and can wake a bot",
-        repo.connectors.iter().map(|(name, what)| format!("{name} ({})", what.kind())).collect(),
+        &mut repo.connectors.iter().map(|(name, what)| format!("{name} ({})", what.kind())),
     );
     list(
         "Read commands a bot can be given",
-        repo.reads.iter().map(|(id, read)| format!("{id}: {}", read.display())).collect(),
+        &mut repo.reads.iter().map(|(id, read)| format!("{id}: {}", read.display())),
     );
     list(
         "Actions a bot can be given",
-        repo.actions.iter().map(|(id, action)| format!("{id}: {}", action.summary())).collect(),
+        &mut repo.actions.iter().map(|(id, action)| format!("{id}: {}", action.summary())),
     );
     out
 }

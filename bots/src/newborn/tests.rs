@@ -56,6 +56,8 @@ impl Host {
         }
         let repo = Repo::at(&clone, &clone.head().unwrap()).unwrap();
         let db = Db::open(&dir.path().join("host.db")).unwrap();
+        let head = clone.head().unwrap();
+        db.write(move |tx| sync::describe_from(tx, &head)).await.unwrap();
         let state = AppState::new(db, repo, Arc::new(|| NOW));
         let places = Places { access: Access::default(), secrets: at("secrets") };
         let (stop, stopping) = watch::channel(false);
@@ -138,6 +140,18 @@ impl Host {
             .await
             .unwrap()
     }
+
+    /// Syncs until `sql` counts `rows`.
+    async fn until(&self, sql: &'static str, rows: i64) {
+        for _ in 0..200 {
+            self.state.sync_now();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if self.count(sql).await == rows {
+                return;
+            }
+        }
+        assert_eq!(self.count(sql).await, rows, "{sql}");
+    }
 }
 
 fn code(body: &Value) -> &str {
@@ -151,22 +165,23 @@ fn writing(
     first: impl Fn() + Send + Sync + 'static,
 ) -> Change {
     let ran = AtomicBool::new(false);
-    Change {
-        build: Arc::new(move |_: &Git, _: &str| {
-            if !ran.swap(true, Ordering::SeqCst) {
-                first();
-            }
-            Ok(Ok(vec![(path.to_string(), Some(text.to_string()))]))
-        }),
-        bot: ("Herald".into(), "herald".into()),
-        message: "bot(herald): a change\n".into(),
-    }
+    Arc::new(move |_: &Git, _: &str| {
+        if !ran.swap(true, Ordering::SeqCst) {
+            first();
+        }
+        Ok(Ok(Edit {
+            files: vec![(path.to_string(), Some(text.to_string()))],
+            bot: ("Herald".into(), "herald".into()),
+            message: "bot(herald): a change\n".into(),
+        }))
+    })
 }
 
 #[tokio::test]
 async fn a_new_bot_is_a_commit_at_the_remote_and_speaks_first_in_its_chat() {
     let host = Host::new().await;
-    let asked = json!({ "name": " Herald ", "client_id": "one" });
+    let asked = json!({ "name": " Herald ", "client_id": "a-word-of-the-devices" });
+    let before = host.pushed();
     let (status, made) = host.make(asked.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(made["bot"], "herald");
@@ -179,6 +194,9 @@ async fn a_new_bot_is_a_commit_at_the_remote_and_speaks_first_in_its_chat() {
     let info = host.remote.info(&host.pushed()).unwrap();
     assert_eq!((info.author_name.as_str(), info.parents), ("Herald", 1));
     assert!(info.message.starts_with("bot(herald): new bot\n\nAccepted-By: "), "{info:?}");
+    assert!(!info.message.contains("a-word-of-the-devices"), "{info:?}");
+    let changed = ["diff", "--name-status", &before, &host.pushed()];
+    assert_eq!(host.remote.run(&changed, None, &[]).unwrap(), "A\tbots/herald/bot.json");
 
     let served = host.state.repo();
     let bot = &served.bots["herald"];
@@ -308,6 +326,9 @@ async fn a_change_that_does_not_load_or_cannot_be_pushed_leaves_nothing_behind()
     std::fs::rename(host.dir.path().join("remote"), host.dir.path().join("away")).unwrap();
     let (status, body) = host.make(json!({ "name": "Herald" })).await;
     assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_pushed"), "{body}");
+    let why = &body["error"]["message"];
+    assert_eq!(why, "The host could not push to the bots repo. Its log says why.");
+    assert_eq!(host.count("SELECT COUNT(*) FROM log WHERE type = 'repo.not_pushed'").await, 1);
     std::fs::rename(host.dir.path().join("away"), host.dir.path().join("remote")).unwrap();
 
     assert_eq!((host.clone.head().unwrap(), host.pushed()), (head, pushed));
@@ -324,6 +345,43 @@ async fn a_clone_without_a_remote_takes_the_change_itself() {
     assert!(host.clone.read(&head, "bots/herald/bot.json").unwrap().is_some());
     let said = "SELECT COUNT(*) FROM events WHERE external_id LIKE 'repo/policy/%'";
     assert_eq!(host.count(said).await, 1);
+
+    // As when the host stopped before it told of the commit: the next round does.
+    let commit = owner_commit(&host.clone, &head, &[("bots/herald/bot.json", None)]);
+    host.clone.move_head(&head, &commit).unwrap();
+    host.until(said, 2).await;
+}
+
+#[tokio::test]
+async fn a_request_cut_short_after_the_push_finds_its_bot_under_any_name() {
+    let host = Host::new().await;
+    let device = host
+        .state
+        .db
+        .read(|conn| Ok(conn.query_row("SELECT id FROM devices", [], |r| r.get::<_, String>(0))?))
+        .await
+        .unwrap();
+    let change = make("Herald", BTreeSet::new(), "me", &format!("{device}/x"));
+    assert_eq!(host.state.change_repo(change).await.unwrap().unwrap().bot, "herald");
+    let pushed = host.pushed();
+
+    let (status, made) = host.make(json!({ "name": "Scout", "client_id": "x" })).await;
+    assert_eq!((status, &made["bot"]), (StatusCode::CREATED, &json!("herald")), "{made}");
+    assert_eq!(host.pushed(), pushed);
+    let case = host.get(&format!("/v1/cases/{}", made["case"].as_str().unwrap())).await;
+    assert_eq!(case["title"], "Getting to know Herald");
+}
+
+#[tokio::test]
+async fn a_bot_the_owner_took_out_of_git_leaves_its_id_to_no_one() {
+    let host = Host::new().await;
+    host.make(json!({ "name": "Herald" })).await;
+    // The host still serves it while the remote is without it.
+    let parent = host.owner.fetch("origin", "main", &[]).unwrap();
+    let commit = owner_commit(&host.owner, &parent, &[("bots/herald/bot.json", None)]);
+    host.owner.push("origin", "main", &commit, &[]).unwrap();
+    let (_, again) = host.make(json!({ "name": "Herald" })).await;
+    assert_eq!(again["bot"], "herald-2", "{again}");
 }
 
 #[tokio::test]
@@ -404,7 +462,8 @@ async fn no_wake_starts_on_a_bot_that_goes_and_its_pause_is_the_owners() {
             let attach = wakes::start_attach(tx, &repo, "herald", None, NOW).unwrap_err();
             assert_eq!(attach.to_string(), "herald is being removed");
             wakes::set_paused(tx, "herald", true, NOW)?;
-            let_go(tx, "herald")?;
+            recover(tx)?;
+            assert!(open_removals(tx)?.contains("herald"), "the sync settles it");
             assert!(wakes::is_paused(tx, "herald")?, "the owner paused it meanwhile");
             wakes::set_paused(tx, "herald", false, NOW)?;
             assert_eq!(start(tx).as_deref(), Some("herald"));
@@ -434,14 +493,7 @@ async fn a_removal_that_was_cut_short_is_finished_once_the_bot_is_gone() {
         .await
         .unwrap();
     let left = "SELECT COUNT(*) FROM host_meta WHERE key GLOB 'leaving/*'";
-    for _ in 0..200 {
-        host.state.sync_now();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        if host.count(left).await == 0 {
-            break;
-        }
-    }
-    assert_eq!(host.count(left).await, 0);
+    host.until(left, 0).await;
     let open = "SELECT COUNT(*) FROM cases WHERE status != 'resolved' AND bot = ";
     let of = |bot: &str| -> &'static str { format!("{open}'{bot}'").leak() };
     assert_eq!(host.count(of("herald")).await, 0);
@@ -453,25 +505,22 @@ async fn memory_kept_while_a_bot_is_removed_does_not_bring_its_folder_back() {
     let host = Host::new().await;
     host.make(json!({ "name": "Herald" })).await;
     let removal = remove("herald", "Herald", "me");
-    let (clone, build, ran) = (host.clone.clone(), removal.build.clone(), AtomicBool::new(false));
-    let change = Change {
-        build: Arc::new(move |git: &Git, head: &str| {
-            let files = build(git, head);
-            if !ran.swap(true, Ordering::SeqCst) {
-                let memory = GitChange {
-                    parent: head,
-                    path: "bots/herald/memory/news.md",
-                    content: "- a fact\n",
-                    author: Author { name: "Herald", email: "herald@codescope-bots.invalid" },
-                    message: "memory(herald): remember in memory/news.md\n",
-                    at: NOW,
-                };
-                clone.commit(&memory).unwrap();
-            }
-            files
-        }),
-        ..removal
-    };
+    let (clone, ran) = (host.clone.clone(), AtomicBool::new(false));
+    let change: Change = Arc::new(move |git: &Git, head: &str| {
+        let edit = removal(git, head);
+        if !ran.swap(true, Ordering::SeqCst) {
+            let memory = GitChange {
+                parent: head,
+                path: "bots/herald/memory/news.md",
+                content: "- a fact\n",
+                author: Author { name: "Herald", email: "herald@codescope-bots.invalid" },
+                message: "memory(herald): remember in memory/news.md\n",
+                at: NOW,
+            };
+            clone.commit(&memory).unwrap();
+        }
+        edit
+    });
     host.state.change_repo(change).await.unwrap().unwrap();
     assert!(host.remote.files(&host.pushed(), "bots/herald").unwrap().is_empty());
     assert_eq!(host.clone.head().unwrap(), host.pushed());
@@ -513,4 +562,14 @@ fn the_interview_says_what_this_host_has() {
     assert!(text.contains("can wake a bot:\n- none\n"), "{text}");
     assert!(text.contains("- docker-ps: ssh {host} docker ps\n"), "{text}");
     assert!(text.contains("Actions a bot can be given:\n- none\n"), "{text}");
+
+    let mut repo = Repo::load(dir.path()).unwrap();
+    let mut bot = repo.bots["sentinel"].clone();
+    bot.config.purpose = "x".repeat(1 << 20);
+    for n in 0..LISTED {
+        repo.bots.insert(format!("bot-{n}"), bot.clone());
+    }
+    let text = interview(&repo);
+    assert!(text.len() < INTERVIEW.len() + 2 * LISTED * LINE_MAX, "{}", text.len());
+    assert!(text.contains("- and more\n"));
 }

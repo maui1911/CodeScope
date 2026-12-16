@@ -10,9 +10,13 @@ use tokio::sync::oneshot;
 
 use crate::config::Repo;
 use crate::git::{Author, Files, Git};
+use crate::reads::clip;
 use crate::remote::Access;
 use crate::sync::{Upstream, redact};
 use crate::time::Millis;
+
+/// The most characters a refusal quotes of an error.
+const WHY_MAX: usize = 500;
 
 /// Why a change was not made, or is not served.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,29 +43,37 @@ impl Refused {
     }
 }
 
-/// The files a change writes at a commit, or takes away; none when that commit has it already.
-/// Asked again when the remote moved on.
-pub type Build = Arc<dyn Fn(&Git, &str) -> Result<Result<Files, Refused>> + Send + Sync>;
+/// Works a change out for the commit it goes on. Asked again when the remote moved on.
+pub type Change = Arc<dyn Fn(&Git, &str) -> Result<Result<Edit, Refused>> + Send + Sync>;
 
-/// A change, as the sync's queue holds it.
-pub struct Change {
-    /// What it writes.
-    pub build: Build,
+/// What a change does to one commit.
+pub struct Edit {
+    /// The files it writes or takes away; none when that commit has the change already.
+    pub files: Files,
     /// Whose commit it is: a bot's name and id.
     pub bot: (String, String),
     /// The whole commit message.
     pub message: String,
 }
 
+/// A change that was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    /// The commit that has it.
+    pub commit: String,
+    /// The id of the bot it is about.
+    pub bot: String,
+}
+
 pub(crate) struct Asked {
     pub change: Change,
-    pub answer: oneshot::Sender<Result<Result<String, Refused>>>,
+    pub answer: oneshot::Sender<Result<Result<Made, Refused>>>,
 }
 
 /// How one try came out.
 pub(crate) enum Tried {
-    /// The remote has it at this commit.
-    Done(String),
+    /// The remote has it.
+    Done(Made),
     Refused(Refused),
     /// The push failed, as when the remote moved on since the last fetch.
     NotPushed(String),
@@ -77,21 +89,23 @@ pub(crate) fn attempt(
     now: Millis,
 ) -> Result<Tried> {
     let head = git.head()?;
-    let files = match (change.build)(git, &head)? {
-        Ok(files) if files.is_empty() => return Ok(Tried::Done(head)),
-        Ok(files) => files,
+    let edit = match change(git, &head)? {
+        Ok(edit) => edit,
         Err(refused) => return Ok(Tried::Refused(refused)),
     };
-    let (name, id) = &change.bot;
+    let (name, id) = &edit.bot;
+    if edit.files.is_empty() {
+        return Ok(Tried::Done(Made { commit: head, bot: id.clone() }));
+    }
     let email = format!("{id}@codescope-bots.invalid");
     let author = Author { name, email: &email };
-    let commit = git.commit_files(&head, &files, author, &change.message, now)?;
+    let commit = git.commit_files(&head, &edit.files, author, &edit.message, now)?;
     if let Err(error) = Repo::at(git, &commit) {
         return Ok(Tried::Refused(Refused::new(
             "repo_refused",
             format!(
                 "The bots repo would not load with this change: {}.",
-                redact(&format!("{error:#}"), secrets)
+                clip(&redact(&format!("{error:#}"), secrets), WHY_MAX)
             ),
         )));
     }
@@ -111,5 +125,5 @@ pub(crate) fn attempt(
     } else if !git.has_remote()? {
         return Ok(Tried::NotPushed("the bots repo moved on".into()));
     }
-    Ok(Tried::Done(commit))
+    Ok(Tried::Done(Made { commit, bot: id.clone() }))
 }

@@ -151,12 +151,12 @@ impl AppState {
         self.0.sync.notify_one();
     }
 
-    /// Has the sync commit and push `change`, and serve the configuration with it. Returns the
-    /// commit, or why nothing changed.
+    /// Has the sync commit and push `change`, and serve the configuration with it. Returns
+    /// what was made, or why it was not.
     pub(crate) async fn change_repo(
         &self,
         change: publish::Change,
-    ) -> anyhow::Result<Result<String, publish::Refused>> {
+    ) -> anyhow::Result<Result<publish::Made, publish::Refused>> {
         let (answer, made) = oneshot::channel();
         let asked = self.0.changes.send(publish::Asked { change, answer });
         self.sync_now();
@@ -762,22 +762,21 @@ async fn make_bot(
     request: String,
 ) -> Answered<(StatusCode, Json<BotMade>)> {
     let _turn = state.bots.lock().await;
-    let (repo, made, called) = (state.repo(), router::made_id(&request), name.clone());
-    let (before, id) = state
+    let (repo, made) = (state.repo(), router::made_id(&request));
+    let (before, taken) = state
         .db
-        .read(move |conn| {
-            Ok((views::made_bot(conn, &made)?, newborn::id_for(conn, &repo, &called)?))
-        })
+        .read(move |conn| Ok((views::made_bot(conn, &made)?, newborn::taken(conn, &repo)?)))
         .await?;
     if let Some(before) = before {
         return Ok((StatusCode::CREATED, Json(before)));
     }
-    let change = newborn::make(&id, &name, &by(&device), &request);
-    state.change_repo(change).await?.map_err(Failure::refused)?;
+    let change = newborn::make(&name, taken, &by(&device), &request);
+    let id = state.change_repo(change).await?.map_err(Failure::refused)?.bot;
     let (repo, now) = (state.repo(), state.now());
-    if !repo.bots.contains_key(&id) {
+    let Some(bot) = repo.bots.get(&id) else {
         return Err(Failure::refused(publish::Refused::not_served()));
-    }
+    };
+    let name = bot.config.name.clone();
     let made = router::made_id(&request);
     let subject = format!("codescope:{made}");
     let first = note.map(|note| {

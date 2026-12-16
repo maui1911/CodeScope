@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -805,20 +804,32 @@ pub async fn run(
     }
 }
 
-/// Describes the commits a clone without a remote got since `from`, as a round does for what
-/// arrives.
-async fn describe_own(state: &AppState, git: &Git, places: &Places, from: String) -> Result<()> {
+/// Describes the commits a clone without a remote got, as a round does for what arrives.
+async fn describe_own(state: &AppState, git: &Git, places: &Places) -> Result<()> {
     let described = state.db.read(described).await?;
     let (git, places, now) = (git.clone(), places.clone(), state.now());
-    let (round, events) = tokio::task::spawn_blocking(move || {
+    let (head, events) = tokio::task::spawn_blocking(move || {
         let head = git.head()?;
-        let since = described.unwrap_or_else(|| from.clone());
-        let events = describe(&git, &since, &head, &places.secrets()?, now);
-        anyhow::Ok((Round { from, head, ..Round::default() }, events))
+        let events = match described {
+            Some(from) if from != head => describe(&git, &from, &head, &places.secrets()?, now),
+            _ => Vec::new(),
+        };
+        anyhow::Ok((head, events))
     })
     .await??;
-    state.db.write(move |tx| record(tx, &round, &events, now)).await
+    state
+        .db
+        .write(move |tx| {
+            for event in &events {
+                router::record_on_host_case(tx, event, now)?;
+            }
+            set_meta(tx, DESCRIBED, &head)
+        })
+        .await
 }
+
+/// The most characters the log keeps of why a push failed.
+const LOGGED_MAX: usize = 2000;
 
 struct Syncing {
     failed: Option<String>,
@@ -850,8 +861,7 @@ impl Syncing {
         git: &Git,
         places: &Places,
         change: publish::Change,
-    ) -> Result<std::result::Result<String, Refused>> {
-        let change = Arc::new(change);
+    ) -> Result<std::result::Result<publish::Made, Refused>> {
         for left in (0..TRIES).rev() {
             if state.db.read(held).await? != Hold::Free {
                 return Ok(Err(Refused::new(
@@ -868,18 +878,14 @@ impl Syncing {
             .await??;
             let why = match tried {
                 Tried::Refused(refused) => return Ok(Err(refused)),
-                Tried::Done(commit) => {
-                    if git.has_remote()? {
-                        self.round(state, git, places).await?;
-                    } else {
-                        describe_own(state, git, places, before).await?;
-                    }
+                Tried::Done(made) => {
+                    self.round(state, git, places).await?;
                     self.reload(state, git, places).await?;
                     let serving = state.repo().commit.clone().unwrap_or_default();
-                    if !git.is_ancestor(&commit, &serving)? {
+                    if !git.is_ancestor(&made.commit, &serving)? {
                         return Ok(Err(Refused::not_served()));
                     }
-                    return Ok(Ok(commit));
+                    return Ok(Ok(made));
                 }
                 Tried::NotPushed(why) => why,
             };
@@ -887,9 +893,13 @@ impl Syncing {
             self.reload(state, git, places).await?;
             // Only a remote that had moved on is worth another try.
             if left == 0 || git.head()? == before {
+                eprintln!("codescope-bots: a change of the bots repo was not pushed: {why}");
+                let now = state.now();
+                let why = json!({ "why": clip(&why, LOGGED_MAX) });
+                state.db.write(move |tx| store::log(tx, now, "repo.not_pushed", why)).await?;
                 return Ok(Err(Refused::new(
                     "not_pushed",
-                    format!("The host could not push to the bots repo, so nothing changed: {why}."),
+                    "The host could not push to the bots repo. Its log says why.",
                 )));
             }
         }
@@ -903,6 +913,9 @@ impl Syncing {
             .await?;
         if hold == Hold::Waiting {
             return Ok(());
+        }
+        if !git.has_remote()? {
+            describe_own(state, git, places).await?;
         }
         let now = state.now();
         let (git, places) = (git.clone(), places.clone());
