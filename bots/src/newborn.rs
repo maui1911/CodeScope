@@ -2,7 +2,7 @@
 //! and no `SOUL.md`; as long as it has none, a chat with its owner is its interview. See
 //! `docs/bots/new-bot.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -154,17 +154,27 @@ pub fn is_held(conn: &Connection, id: &str) -> Result<bool> {
 }
 
 /// Finishes the removals that a stop or a failed push left open: closes the cases of a bot that
-/// `repo` no longer has. `newest` says that `repo` is what the remote has now; a bot it still has
-/// then stays.
-pub fn settle(conn: &Connection, repo: &Repo, newest: bool, now: Millis) -> Result<()> {
+/// `repo` no longer has. Of the bots in `stay`, whose removal was open before the host read the
+/// newest `repo`, one that is still there was not removed after all.
+pub fn settle(
+    conn: &Connection,
+    repo: &Repo,
+    stay: &BTreeSet<String>,
+    now: Millis,
+) -> Result<()> {
     for (id, left) in leaving(conn)? {
         if !repo.bots.contains_key(&id) {
             gone(conn, &id, &left.by, now)?;
-        } else if newest {
+        } else if stay.contains(&id) {
             unmark(conn, &id)?;
         }
     }
     Ok(())
+}
+
+/// The bots whose removal is not settled.
+pub fn open_removals(conn: &Connection) -> Result<BTreeSet<String>> {
+    Ok(leaving(conn)?.into_keys().collect())
 }
 
 /// A removal that is not settled, under `leaving/<bot>` in `host_meta`.

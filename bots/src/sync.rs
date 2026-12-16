@@ -781,13 +781,15 @@ pub async fn run(
     };
     let mut changes = state.take_changes();
     loop {
+        // Before the fetch: one that is marked later may be on the remote already, unseen.
+        let leaving = state.db.read(newborn::open_removals).await.unwrap_or_default();
         if let Err(error) = syncing.round(&state, &git, &places).await {
             eprintln!("codescope-bots: syncing the bots repo: {error:#}");
         }
         if let Err(error) = syncing.reload(&state, &git, &places).await {
             eprintln!("codescope-bots: reading the bots repo: {error:#}");
         }
-        if let Err(error) = syncing.settle(&state, &git).await {
+        if let Err(error) = syncing.settle(&state, &git, leaving).await {
             eprintln!("codescope-bots: settling a bot's removal: {error:#}");
         }
         // The round before brought in what the remote has, so a change goes on top of that.
@@ -824,14 +826,21 @@ struct Syncing {
 }
 
 impl Syncing {
-    /// Finishes removals of bots that were left open, unless one goes on now.
-    async fn settle(&self, state: &AppState, git: &Git) -> Result<()> {
+    /// Finishes removals of bots that were left open, unless one goes on now. `leaving` are those
+    /// that were open before this round.
+    async fn settle(
+        &self,
+        state: &AppState,
+        git: &Git,
+        leaving: BTreeSet<String>,
+    ) -> Result<()> {
         let Some(_turn) = state.bots_turn_now() else {
             return Ok(());
         };
         let newest = self.refused.is_none() && (self.failed.is_none() || !git.has_remote()?);
+        let stay = if newest { leaving } else { BTreeSet::new() };
         let (repo, now) = (state.repo(), state.now());
-        state.db.write(move |tx| newborn::settle(tx, &repo, newest, now)).await
+        state.db.write(move |tx| newborn::settle(tx, &repo, &stay, now)).await
     }
 
     /// Makes `change` and serves the configuration with it; returns its commit.

@@ -419,7 +419,10 @@ async fn a_removal_that_was_cut_short_is_finished_once_the_bot_is_gone() {
     let host = Host::new().await;
     host.make(json!({ "name": "Herald" })).await;
     host.make(json!({ "name": "Scout" })).await;
-    // As after a push whose answer never came.
+    // As after a push whose answer never came: the remote has it before the host gives up.
+    let parent = host.owner.fetch("origin", "main", &[]).unwrap();
+    let commit = owner_commit(&host.owner, &parent, &[("bots/herald/bot.json", None)]);
+    host.owner.push("origin", "main", &commit, &[]).unwrap();
     host.state
         .db
         .write(|tx| {
@@ -430,9 +433,6 @@ async fn a_removal_that_was_cut_short_is_finished_once_the_bot_is_gone() {
         })
         .await
         .unwrap();
-    let parent = host.owner.fetch("origin", "main", &[]).unwrap();
-    let commit = owner_commit(&host.owner, &parent, &[("bots/herald/bot.json", None)]);
-    host.owner.push("origin", "main", &commit, &[]).unwrap();
     let left = "SELECT COUNT(*) FROM host_meta WHERE key GLOB 'leaving/*'";
     for _ in 0..200 {
         host.state.sync_now();
