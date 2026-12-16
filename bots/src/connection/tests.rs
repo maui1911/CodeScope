@@ -468,8 +468,12 @@ async fn a_question_on_another_case_holds_no_word_of_the_service() {
     let action = host.state.repo().actions["books.draft-booking"].clone();
     let resolved = action.resolve(&invoice("1")).unwrap();
     let asked = host.state.db.write(move |tx| {
-        tx.execute("UPDATE asks SET status = 'answered', closed_at = 5", [])?;
         let (case, _) = crate::tools::tests::case_and_wake(tx);
+        let why = call::made_before(tx, &action, &resolved, case, 5)?.unwrap_err();
+        assert!(why.contains("the host asks"), "{why}");
+        let none = "SELECT count(*) FROM asks WHERE case_id = ?1";
+        assert_eq!(tx.query_row::<i64, _, _>(none, [case], |r| r.get(0))?, 0, "it asks on c_1");
+        tx.execute("UPDATE asks SET status = 'answered', closed_at = 5", [])?;
         assert!(call::made_before(tx, &action, &resolved, case, 6)?.is_err());
         let question = "SELECT question FROM asks WHERE case_id = ?1 AND status = 'open'";
         let question: String = tx.query_row(question, [case], |r| r.get(0))?;
@@ -486,6 +490,35 @@ async fn a_question_on_another_case_holds_no_word_of_the_service() {
     assert!(question.contains("see c_1") && !question.contains("ignore"), "{question}");
     assert!(why.contains("come back when"), "{why}");
     assert_eq!(open, 1);
+}
+
+#[tokio::test]
+async fn a_run_sends_once_and_what_the_owner_said_was_done_stays_done() {
+    let host = Host::new().await;
+    let started = host.queued(invoice("1")).await;
+    assert_eq!(host.run(started.clone()).await.exit_code, Some(0));
+    assert!(host.run(started).await.error.unwrap().contains("Nothing was sent"));
+    let freed = host.state.db.write(|tx| {
+        call::was_made(tx, 1)?;
+        call::not_made(tx, 1)
+    });
+    freed.await.unwrap();
+    assert_eq!(host.count("SELECT count(*) FROM changes_made").await, 1);
+}
+
+/// Runs a test of its own again, where every address is to be asked through a proxy that is not
+/// there.
+#[test]
+fn plain_http_goes_through_no_proxy() {
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "connection::tests::a_bot_reads_a_service_it_was_never_written_for"])
+        .envs([("HTTP_PROXY", "http://127.0.0.1:9"), ("http_proxy", "http://127.0.0.1:9")])
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && said.contains("1 passed"), "{said}");
 }
 
 #[tokio::test]

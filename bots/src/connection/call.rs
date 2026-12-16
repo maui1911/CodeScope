@@ -610,11 +610,12 @@ async fn run(state: &AppState, secrets: &Path, started: &Started) -> Ran {
         let claimed = state
             .db
             .write(move |tx| {
-                if let Some(other) = earlier(tx, &id, &same)?.filter(|other| *other != run) {
+                // Not even for this very run: what it sent before may have arrived.
+                if let Some(other) = earlier(tx, &id, &same)? {
                     return Ok(Err(told(tx, &id, &names, other)?));
                 }
                 tx.execute(
-                    "INSERT OR IGNORE INTO changes_made (action, same, run_id, at)
+                    "INSERT INTO changes_made (action, same, run_id, at)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![id, same, run, now],
                 )?;
