@@ -480,12 +480,15 @@ async fn memory_kept_while_a_bot_is_removed_does_not_bring_its_folder_back() {
 #[tokio::test]
 async fn a_bot_the_owner_undid_at_once_gets_no_chat() {
     let host = Host::new().await;
-    // The remote answers the host's push with a commit that takes it back.
+    // The remote answers the host's push with a commit that takes it back and adds a file.
     let hook = host.dir.path().join("remote/hooks/post-update");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     let script = "#!/bin/sh\n\
-        export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x\n\
-        undone=$(git commit-tree 'main~1^{tree}' -p main -m undo)\n\
+        export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x\n\
+        export GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x\n\
+        blob=$(echo why | git hash-object -w --stdin)\n\
+        add() { git ls-tree main~1; printf '100644 blob %s\\twhy.md\\n' $blob; }\n\
+        undone=$(git commit-tree $(add | git mktree) -p main -m undo)\n\
         git update-ref refs/heads/main $undone\n";
     std::fs::write(&hook, script).unwrap();
     #[cfg(unix)]
@@ -495,6 +498,8 @@ async fn a_bot_the_owner_undid_at_once_gets_no_chat() {
     }
     let (status, body) = host.make(json!({ "name": "Herald" })).await;
     assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_served"), "{body}");
+    assert_eq!(host.state.repo().commit, Some(host.pushed()));
+    assert_eq!(host.at_remote("why.md").as_deref(), Some("why\n"));
     assert_eq!(host.count("SELECT COUNT(*) FROM cases WHERE bot = 'herald'").await, 0);
 }
 
