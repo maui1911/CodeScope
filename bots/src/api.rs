@@ -11,20 +11,20 @@ use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{MethodRouter, delete, get, post};
 use codescope_bots_proto::api::{
     MemoryHistory, MemoryView, PendingRequest, PendingResults, RevertRequest,
     AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
     ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired,
     PhoneCode, PhoneCodeRequest, PhoneList, PhoneView, Posted, Scope, WakeView, Usage, UsageShare,
-    HeldWake,
+    HeldWake, BotMade, NewBot,
 };
 use codescope_bots_proto::{API_VERSION, AskStatus, CaseKind, CaseStatus, Event};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::actions::Effect;
 use crate::cases::{self, Answer};
@@ -40,12 +40,12 @@ use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
 use crate::time::{MINUTE, Millis, rfc3339};
 use crate::views::{self, AskFilter, CaseFilter};
-use crate::{stream, wakes};
+use crate::{newborn, publish, stream, wakes};
 
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = codescope_bots_proto::api::MESSAGE_MAX;
 
-const FEATURES: [&str; 10] = [
+const FEATURES: [&str; 11] = [
     "bots",
     "cases",
     "asks",
@@ -56,6 +56,7 @@ const FEATURES: [&str; 10] = [
     "connectors",
     "usage",
     "schedules",
+    "new-bots",
 ];
 
 /// The wall clock, or a test's.
@@ -75,6 +76,9 @@ pub struct Shared {
     stopping: watch::Sender<bool>,
     streams: AtomicUsize,
     sync: Notify,
+    /// Changes of the bots repo the owner asked for, until the sync takes them.
+    changes: mpsc::UnboundedSender<publish::Asked>,
+    changes_asked: std::sync::Mutex<Option<mpsc::UnboundedReceiver<publish::Asked>>>,
     plan: Notify,
     /// The connectors' health.
     pub connectors: Health,
@@ -89,6 +93,7 @@ pub struct Shared {
 impl AppState {
     /// The state of a server on `db`, serving `repo`.
     pub fn new(db: Db, repo: Repo, clock: Clock) -> Self {
+        let (changes, asked) = mpsc::unbounded_channel();
         AppState(Arc::new(Shared {
             db,
             repo: RwLock::new(Arc::new(repo)),
@@ -96,6 +101,8 @@ impl AppState {
             stopping: watch::Sender::new(false),
             streams: AtomicUsize::new(0),
             sync: Notify::new(),
+            changes,
+            changes_asked: std::sync::Mutex::new(Some(asked)),
             plan: Notify::new(),
             connectors: Health::default(),
             secrets: std::sync::OnceLock::new(),
@@ -139,6 +146,29 @@ impl AppState {
     /// Has the bots repo's sync run a round now rather than at its next minute.
     pub fn sync_now(&self) {
         self.0.sync.notify_one();
+    }
+
+    /// Has the sync commit and push `change`, and serve the configuration with it. Returns the
+    /// commit, or why nothing changed.
+    pub(crate) async fn change_repo(
+        &self,
+        change: publish::Change,
+    ) -> anyhow::Result<Result<String, publish::Refused>> {
+        let (answer, made) = oneshot::channel();
+        let asked = self.0.changes.send(publish::Asked { change, answer });
+        self.sync_now();
+        match (asked, tokio::time::timeout(publish::PATIENCE, made).await) {
+            (Ok(()), Ok(Ok(made))) => made,
+            _ => Ok(Err(publish::Refused::new(
+                "no_answer",
+                "The host is stopping, or its bots repo does not answer. Look again in a minute \
+                 whether the change was made.",
+            ))),
+        }
+    }
+
+    pub(crate) fn take_changes(&self) -> Option<mpsc::UnboundedReceiver<publish::Asked>> {
+        self.0.changes_asked.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     pub(crate) async fn sync_asked(&self) {
@@ -214,7 +244,9 @@ pub(crate) fn routes() -> Vec<(&'static str, MethodRouter<AppState>, OnPhone)> {
         // The phone has `GET /v1/phone` for what it needs of this.
         ("/v1/host", get(host), OnPhone::Never),
         ("/v1/bots", get(bots), OnPhone::Open),
+        ("/v1/bots", post(new_bot), OnPhone::Never),
         ("/v1/bots/{bot}", get(bot), OnPhone::Open),
+        ("/v1/bots/{bot}", delete(remove_bot), OnPhone::Never),
         ("/v1/bots/{bot}/pause", post(pause), OnPhone::Open),
         ("/v1/bots/{bot}/resume", post(resume), OnPhone::Open),
         ("/v1/bots/{bot}/memory", get(memory_view), OnPhone::Open),
@@ -290,6 +322,16 @@ impl Failure {
 
     pub(crate) fn bad(message: impl Into<String>) -> Self {
         Failure::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    /// A change of the bots repo that was not made.
+    fn refused(refused: publish::Refused) -> Self {
+        Failure::conflict(refused.code, refused.why)
+    }
+
+    /// For a case whose bot the owner removed: it can be read and no more.
+    fn bot_gone() -> Self {
+        Failure::conflict("bot_gone", "The bot of this case was removed. You can still read it.")
     }
 
     fn conflict(code: &'static str, message: impl Into<String>) -> Self {
@@ -683,6 +725,112 @@ async fn set_paused(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn new_bot(
+    device: Device,
+    State(state): State<AppState>,
+    Body(asked): Body<NewBot>,
+) -> Answered<(StatusCode, Json<BotMade>)> {
+    allow(&device, Scope::Approve)?;
+    let name = newborn::name(&asked.name).map_err(|why| Failure::bad(format!("{why}.")))?;
+    let note = match asked.note.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(note) => Some(message_text(note)?),
+    };
+    let request = message_id(&device, asked.client_id.as_deref())?;
+    to_the_end(make_bot(device, state, name, note, request)).await
+}
+
+/// Runs `work` to its end, also when the device that asked for it hangs up halfway.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Answered<T>> + Send + 'static,
+) -> Answered<T> {
+    tokio::spawn(work).await.map_err(|error| Failure::from(anyhow::Error::from(error)))?
+}
+
+async fn make_bot(
+    device: Device,
+    state: AppState,
+    name: String,
+    note: Option<String>,
+    request: String,
+) -> Answered<(StatusCode, Json<BotMade>)> {
+    let (repo, made, called) = (state.repo(), router::made_id(&request), name.clone());
+    let (before, id) = state
+        .db
+        .read(move |conn| {
+            Ok((views::made_bot(conn, &made)?, newborn::id_for(conn, &repo, &called)?))
+        })
+        .await?;
+    if let Some(before) = before {
+        return Ok((StatusCode::CREATED, Json(before)));
+    }
+    let change = newborn::make(&id, &name, &by(&device), &request);
+    state.change_repo(change).await?.map_err(Failure::refused)?;
+    let (repo, now) = (state.repo(), state.now());
+    let subject = format!("codescope:chat/{request}");
+    let first = note.map(|note| {
+        owner_message(&device, request.clone(), subject.clone(), Some(id.clone()), note, now)
+    });
+    let made = state
+        .db
+        .write(move |tx| {
+            router::introduce(tx, &repo, &id, &name, &request, &subject, now)?;
+            if let Some(first) = &first {
+                router::route(tx, &repo, first, Some("codescope"), now)?;
+            }
+            views::made_bot(tx, &router::made_id(&request))
+        })
+        .await?
+        .ok_or_else(|| Failure::from(anyhow::anyhow!("the new bot has no chat")))?;
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
+async fn remove_bot(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+) -> Answered<StatusCode> {
+    allow(&device, Scope::Approve)?;
+    to_the_end(take_away(device, state, id)).await
+}
+
+async fn take_away(device: Device, state: AppState, id: String) -> Answered<StatusCode> {
+    let repo = state.repo();
+    let Some(bot) = repo.bots.get(&id) else {
+        return Err(Failure::not_found(&format!("bot {id}")));
+    };
+    if repo.owner.default_bot.as_ref() == Some(&id) {
+        return Err(Failure::conflict(
+            "default_bot",
+            format!(
+                "{} takes the messages that name no bot. Name another in owner.json first.",
+                bot.config.name
+            ),
+        ));
+    }
+    let (now, held) = (state.now(), id.clone());
+    let paused = state
+        .db
+        .write(move |tx| newborn::hold(tx, &held, now))
+        .await?
+        .map_err(Failure::refused)?;
+    let by = by(&device);
+    let removed = state.change_repo(newborn::remove(&id, &bot.config.name, &by)).await;
+    let now = state.now();
+    let done = matches!(removed, Ok(Ok(_)));
+    state
+        .db
+        .write(move |tx| {
+            if done {
+                newborn::gone(tx, &id, &by, now)?;
+            }
+            wakes::set_paused(tx, &id, paused && !done, now)
+        })
+        .await?;
+    removed?.map_err(Failure::refused)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaseQuery {
@@ -892,16 +1040,17 @@ async fn message(
     let posted = state
         .db
         .write(move |tx| {
-            if cases::get(tx, case)?.is_none() {
-                return Ok(None);
+            let Some(found) = cases::get(tx, case)? else {
+                return Ok(Err(Failure::not_found(&format!("case {text}"))));
+            };
+            if is_gone(&repo, &found) {
+                return Ok(Err(Failure::bot_gone()));
             }
             let routed = router::route(tx, &repo, &event, Some("codescope"), now)?;
-            posted(tx, &event, routed, now).map(Some)
+            posted(tx, &event, routed, now).map(Ok)
         })
-        .await?;
-    posted
-        .map(|p| (StatusCode::ACCEPTED, Json(p)))
-        .ok_or_else(|| Failure::not_found(&format!("case {text}")))
+        .await??;
+    Ok((StatusCode::ACCEPTED, Json(posted)))
 }
 
 /// Why a PIN did not do. `what` happens only with one, and `so` says what did not now.
@@ -976,22 +1125,25 @@ async fn reopen(
 ) -> Answered<StatusCode> {
     allow(&device, Scope::Chat)?;
     let id = case_id(&text)?;
-    let (by, now) = (by(&device), state.now());
-    let found = state
+    let (by, now, repo) = (by(&device), state.now(), state.repo());
+    state
         .db
         .write(move |tx| {
-            if cases::get(tx, id)?.is_none() {
-                return Ok(false);
+            let Some(found) = cases::get(tx, id)? else {
+                return Ok(Err(Failure::not_found(&format!("case {text}"))));
+            };
+            if is_gone(&repo, &found) {
+                return Ok(Err(Failure::bot_gone()));
             }
             cases::reopen(tx, id, &by, now)?;
-            Ok(true)
+            Ok(Ok(StatusCode::NO_CONTENT))
         })
-        .await?;
-    if found {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(Failure::not_found(&format!("case {text}")))
-    }
+        .await?
+}
+
+/// Whether the bot of `case` is no longer in the bots repo.
+fn is_gone(repo: &Repo, case: &cases::Case) -> bool {
+    case.kind != CaseKind::Host && !repo.bots.contains_key(&case.bot)
 }
 
 #[derive(Deserialize)]

@@ -773,6 +773,11 @@ fn prepare(
         "until it is gone from the bot's folder in the bots repo",
     )?;
     let soul = read_if_there(&home.join("SOUL.md"))?;
+    let interview = if soul.trim().is_empty() {
+        crate::newborn::interview(repo)
+    } else {
+        String::new()
+    };
     let memory = read_if_there(&home.join("MEMORY.md"))?;
     let skills = skills_of(&home.join("skills"))?;
     let reads: Vec<(String, String)> = bot
@@ -797,6 +802,7 @@ fn prepare(
                 name: &bot.config.name,
                 nonce,
                 soul: &soul,
+                interview: &interview,
                 memory: &memory,
                 watches: &bot.watches,
                 reads: &reads,

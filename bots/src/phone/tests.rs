@@ -880,6 +880,8 @@ fn each_route_says_what_a_phone_may_do_with_it() {
         [
             "/v1/pair",
             "/v1/host",
+            "/v1/bots",
+            "/v1/bots/{bot}",
             "/v1/phones",
             "/v1/phones/code",
             "/v1/phones/{device}/sign-out",

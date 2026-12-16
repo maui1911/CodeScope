@@ -474,6 +474,8 @@ the clone's own config names for it (`origin` by default), so
   changed in the working tree, by anyone, never reaches a wake; the
   working tree follows `HEAD` wherever nobody changed it and no folder
   above the file is a link.
+- A bot that is made or removed from CodeScope is a commit the host
+  pushes before it counts ([new-bot.md §7](new-bot.md#7-on-the-host)).
 - The host's own commits — memory, files saved from CodeScope — are
   made on the commit the clone's `HEAD` is at, through a scratch index,
   so a file changed in the working tree never reaches one. Git finds no

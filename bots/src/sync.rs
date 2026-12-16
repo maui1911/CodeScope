@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -16,6 +17,7 @@ use crate::api::AppState;
 use crate::cases::{self, Asker, HostPurpose, NewAsk};
 use crate::config::Repo;
 use crate::git::{Author, COMMITTER_EMAIL, Change, CommitInfo, Git, Merged};
+use crate::publish::{self, Refused, Tried};
 use crate::remote::{self, Access, Env};
 use crate::router;
 use crate::runner::read_secrets;
@@ -24,6 +26,8 @@ use crate::time::{Millis, rfc3339};
 use crate::written;
 
 const ROUND: Duration = Duration::from_secs(60);
+/// How often a change is put on top of a remote that moved on.
+const TRIES: usize = 3;
 const DIFF_MAX: usize = 64 * 1024;
 const POLICY_FILES: [&str; 5] = [
     "actions.json",
@@ -101,6 +105,11 @@ impl Upstream {
             branch: theirs,
             env,
         }))
+    }
+
+    /// Pushes `commit` to the branch, never by force.
+    pub(crate) fn push(&self, git: &Git, commit: &str) -> Result<()> {
+        git.push(&self.remote, &self.branch, commit, &self.env())
     }
 
     fn env(&self) -> Vec<(&str, &str)> {
@@ -433,7 +442,7 @@ fn undescribed(
     }
 }
 
-fn redact(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return "[left out: it holds a private key]".into();
     }
@@ -751,7 +760,7 @@ impl Places {
 }
 
 /// Runs a round a minute, and one at once when asked, until `stopping` turns true; reads the
-/// configuration again after each.
+/// configuration again after each. Between them it makes the changes the owner asked for.
 /// `refused` is the commit at `HEAD` the host refused at its start.
 pub async fn run(
     state: AppState,
@@ -764,12 +773,18 @@ pub async fn run(
         failed: None,
         refused,
     };
+    let mut changes = state.take_changes();
     loop {
         if let Err(error) = syncing.round(&state, &git, &places).await {
             eprintln!("codescope-bots: syncing the bots repo: {error:#}");
         }
         if let Err(error) = syncing.reload(&state, &git, &places).await {
             eprintln!("codescope-bots: reading the bots repo: {error:#}");
+        }
+        // The round before brought in what the remote has, so a change goes on top of that.
+        while let Some(asked) = changes.as_mut().and_then(|changes| changes.try_recv().ok()) {
+            let made = syncing.change(&state, &git, &places, asked.change).await;
+            let _ = asked.answer.send(made);
         }
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
@@ -785,6 +800,59 @@ struct Syncing {
 }
 
 impl Syncing {
+    /// Makes `change` and serves the configuration with it; returns its commit.
+    async fn change(
+        &mut self,
+        state: &AppState,
+        git: &Git,
+        places: &Places,
+        change: publish::Change,
+    ) -> Result<std::result::Result<String, Refused>> {
+        let change = Arc::new(change);
+        for left in (0..TRIES).rev() {
+            if state.db.read(held).await? != Hold::Free {
+                return Ok(Err(Refused::new(
+                    "sync_stopped",
+                    "The bots repo does not sync until you answer the question on the host's case.",
+                )));
+            }
+            let before = git.head()?;
+            let (at, now) = ((git.clone(), places.clone(), change.clone()), state.now());
+            let tried = tokio::task::spawn_blocking(move || {
+                let (git, places, change) = at;
+                publish::attempt(&git, &places.access, &places.secrets()?, &change, now)
+            })
+            .await??;
+            let why = match tried {
+                Tried::Refused(refused) => return Ok(Err(refused)),
+                Tried::Done(commit) => {
+                    self.round(state, git, places).await?;
+                    self.reload(state, git, places).await?;
+                    let serving = state.repo().commit.clone().unwrap_or_default();
+                    if !git.is_ancestor(&commit, &serving)? {
+                        return Ok(Err(Refused::new(
+                            "not_served",
+                            "The bots repo has the change, and the host does not serve it yet. \
+                             The host's log says why.",
+                        )));
+                    }
+                    return Ok(Ok(commit));
+                }
+                Tried::NotPushed(why) => why,
+            };
+            self.round(state, git, places).await?;
+            self.reload(state, git, places).await?;
+            // Only a remote that had moved on is worth another try.
+            if left == 0 || git.head()? == before {
+                return Ok(Err(Refused::new(
+                    "not_pushed",
+                    format!("The host could not push to the bots repo, so nothing changed: {why}."),
+                )));
+            }
+        }
+        unreachable!("the last try returns")
+    }
+
     async fn round(&mut self, state: &AppState, git: &Git, places: &Places) -> Result<()> {
         let (hold, described) = state
             .db

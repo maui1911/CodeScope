@@ -480,6 +480,9 @@ pub struct Bot {
     pub config: BotConfig,
     /// `watches.json`, in file order; the first that matches an event wins.
     pub watches: Vec<Watch>,
+    /// Whether it has a `SOUL.md` with something in it. A bot without one is new, and a chat with
+    /// its owner is its interview.
+    pub soul: bool,
 }
 
 /// Everything the host reads from the bots repo at one commit.
@@ -677,6 +680,8 @@ fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
         id: id.to_string(),
         config,
         watches,
+        soul: std::fs::read_to_string(root.join(format!("bots/{id}/SOUL.md")))
+            .is_ok_and(|soul| !soul.trim().is_empty()),
     })
 }
 

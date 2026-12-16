@@ -115,7 +115,9 @@ POST /v1/pair
 | Method and path | Scope | What |
 |---|---|---|
 | `GET /v1/host` | read | name, version, features, backends and their health |
-| `GET /v1/bots` | read | every bot: name, purpose, whether it is paused and whether a wake of it runs (`working`), open cases, needs-you count |
+| `GET /v1/bots` | read | every bot: name, purpose, whether it is paused, whether a wake of it runs (`working`), whether it has no soul yet (`new`), open cases, needs-you count |
+| `POST /v1/bots` | approve | `{name, note, client_id}`: make a bot ([new-bot.md](new-bot.md)), which then speaks first in a chat of its own; `note` is the owner's first message there. 201 with `{bot, case}`, the same again for the same `client_id`. 400 for a name that will not do; 409 `bot_exists`, or one of the codes below |
+| `DELETE /v1/bots/{bot}` | approve | take a bot out of the bots repo and close its cases, which stay to be read. 204; 409 `default_bot` for the one `owner.json` names, `bot_working` while a wake of it runs, or one of the codes below |
 | `GET /v1/bots/{bot}` | read | one bot as the host loaded it (`bot.json` and watches, defaults filled in) and its recent wakes |
 | `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
 | `PUT /v1/bots/{bot}/files/{path}` | approve | save a file; body has the content and the commit it was based on; the host commits and pushes it, or answers 409 when the file moved on |
@@ -140,6 +142,15 @@ POST /v1/pair
 | `POST /v1/phones/code` | approve | `{pin, device}`: a `link` that pairs a phone, once, and when it expires (`expires_at`). `pin` is the asking device's, refused as for an `irreversible` approval; `device` names the phone. 409 `phone_page_public` while the internet reaches the page, 409 `no_phone_page` on a host without `phone` in `host.json` |
 | `POST /v1/phones/{device}/sign-out` | chat | end a phone's session and its stream at once; 404 for a device that is no phone |
 | `GET /v1/log?after=&limit=` | read | the audit log, oldest first, paged: `limit` 200 by default and at most 1000, `next` for `after`. With `order=newest` newest first, and `next` is for `before` |
+
+Making or removing a bot is a commit, which counts once the bots repo's
+remote has it. When it was not made, the answer is a 409:
+`repo_refused` (the repo would not load with it), `not_pushed` (the
+remote did not take it), `sync_stopped` (an ask on the host case waits).
+Two more mean that it may still come: `not_served` (it was pushed, and
+the host does not serve it yet) and `no_answer` (the host is stopping,
+or the remote is slow). A message on a case whose bot was removed, or
+reopening it, is a 409 `bot_gone`.
 
 A message's `client_id` is the client's own ID for it: sending the same
 one again changes nothing, so a retry after a dropped connection does
@@ -208,6 +219,7 @@ The host sends every change as one message:
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
 | `memory.reverted`, `memory.rejected` | the owner reverted a memory commit (`reverts`, the new `commit`), or rejected a held change (`pending`); the bot and the device (`via`) |
 | `bot.changed` | soul, skills, watches, status |
+| `bot.removed` | the bot is gone from the bots repo; its cases were closed |
 | `pair.code`, `pair.burned`, `device.paired`, `device.revoked` | a pairing code made or withdrawn, a device paired or signed out |
 | `connector.health` | a connector goes red or green |
 | `schedule.fired`, `schedule.skipped`, `schedule.missed` | a schedule came due and woke its bot, its precheck found nothing wrong, or the host was down past its grace |
