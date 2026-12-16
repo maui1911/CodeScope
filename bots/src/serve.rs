@@ -83,6 +83,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             }
             crate::runs::recover(tx, now)?;
             crate::newborn::recover(tx)?;
+            crate::proposals::recover(tx)?;
             wakes::recover(tx, now)
         })
         .await?;

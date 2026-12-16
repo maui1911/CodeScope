@@ -282,7 +282,11 @@ pub fn interview(repo: &Repo) -> String {
     );
     list(
         "Services that are connected and can wake a bot",
-        &mut repo.connectors.iter().map(|(name, what)| format!("{name} ({})", what.kind())),
+        &mut repo.connectors.iter().filter_map(|(name, what)| match what.events() {
+            Some([]) => None,
+            Some(events) => Some(format!("{name} ({}): {}", what.kind(), events.join(", "))),
+            None => Some(format!("{name} ({})", what.kind())),
+        }),
     );
     list(
         "Read commands a bot can be given",
@@ -296,4 +300,4 @@ pub fn interview(repo: &Repo) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -365,6 +365,18 @@ impl Connector {
         !matches!(self, Connector::Mail(_) | Connector::Board(_))
     }
 
+    /// The events it can report; `None` for a webhook, whose sender names them.
+    pub fn events(&self) -> Option<&'static [&'static str]> {
+        match self {
+            Connector::Kuma(_) => Some(&crate::kuma::EVENTS),
+            Connector::Mail(_) => Some(&["mail.received"]),
+            Connector::FreeScout(_) => Some(&crate::freescout::EVENTS),
+            // A push only has the bots repo synced, and an issue reaches the cases that follow it.
+            Connector::RepoPush(_) | Connector::Board(_) => Some(&[]),
+            Connector::Webhook(_) => None,
+        }
+    }
+
     /// The `type` it has in `connectors.json`.
     pub fn kind(&self) -> &'static str {
         match self {

@@ -132,7 +132,7 @@ POST /v1/pair
 | `POST /v1/cases/{case}/messages` | chat | `{text, client_id}`: write on a case; wakes the bot. 202 with the case that took it, a new one that follows a case resolved more than a day ago |
 | `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
 | `GET /v1/asks?status=&case=&before=&limit=` | read | asks, newest first, paged: `limit` 100 by default and at most 500, `next` for `before`; the open ones unless `status` says otherwise (`all` for every one) |
-| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and `pin` for `irreversible`: 403 `pin` for a device paired without one, `pin_wrong` (saying how many tries are left) and `pin_locked`, and the ask stays open. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. A proposal still checked answers 409 `proposal_checking`, one whose check failed 409 `proposal_check_failed` |
+| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and `pin` for `irreversible`: 403 `pin` for a device paired without one, `pin_wrong` (saying how many tries are left) and `pin_locked`, and the ask stays open. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. A proposal still checked answers 409 `proposal_checking`, one whose check failed 409 `proposal_check_failed`. For an option on which a bot proposes itself, `rights` names the `key` of each right the owner ticked, and `[]` gives none; without it, or with one the proposal does not ask for, 400. The answer comes when the bots repo's remote has the commit, and the codes below say when it was not made |
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of the newest proposal on an open ask, such as another container name; or, for a `mail.send`, `{text}`: the draft it sends, which the host keeps as the case's next draft, to the address and thread the one before went to, and puts in the mailbox's Drafts in place of the one before, as `mail.draft` does (a copy that fails leaves the draft saved, and the host's log says why). Not both; `{text}` for any other action is 400, as is a `mail.send` without it, one whose draft the bot has replaced since the proposal (the edit would answer whoever the newer one does), and one whose send is on its way or has an unknown outcome not settled as unsent. A refused edit changes no draft. The input is checked and resolved as the bot's was, and the action's policy for it on this case must not be `never` (400 with why otherwise). The host makes it a new proposal on the same option, with its own hash and hour, checked first again for an `ansible` action; the old one becomes `revised`, so only the new hash approves. Answers 200 `{proposal}`, as the ask shows it. 409 `ask_closed`, `no_proposal`, `proposal_settled` (approved, expired, closed or revised) or `action_gone` |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook`, `reconcile`, or `intake` for a mailbox), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
@@ -143,14 +143,18 @@ POST /v1/pair
 | `POST /v1/phones/{device}/sign-out` | chat | end a phone's session and its stream at once; 404 for a device that is no phone |
 | `GET /v1/log?after=&limit=` | read | the audit log, oldest first, paged: `limit` 200 by default and at most 1000, `next` for `after`. With `order=newest` newest first, and `next` is for `before` |
 
-Making or removing a bot is a commit, which counts once the bots repo's
-remote has it. When it was not made, the answer is a 409:
+Making or removing a bot, and approving what one proposes to be, is a
+commit, which counts once the bots repo's remote has it. When it was not
+made, the answer is a 409:
 `repo_refused` (the repo would not load with it), `not_pushed` (the
 remote did not take it; the host's log says why), `sync_stopped` (an ask on the host case waits).
 Two more mean that it may have been made: `not_served` (it was pushed,
 and the host does not serve it, as when a later commit undid it) and
-`stopping` (the host stops now). A removal that a stop cut short is
-finished after the next start. A message on a case whose bot was removed, or
+`stopping` (the host stops now). An approval that was not carried out
+leaves its ask open, to be answered again; `proposal_outdated` closes it,
+as the bot's files changed since it asked, and the bot looks again. While one is being carried out,
+another answer to the ask is a 409 `proposal_applying`. A removal that a
+stop cut short is finished after the next start. A message on a case whose bot was removed, or
 reopening it, is a 409 `bot_gone`.
 
 A message's `client_id` is the client's own ID for it: sending the same
@@ -354,6 +358,44 @@ closed another way; an answer to an approved proposal carries `approved`
 with its id and `run` with its run's, so the bot knows. `on_expiry` must
 name an option without a proposal; the host refuses an ask that does
 not.
+
+A bot's proposal of itself ([new-bot.md §3](new-bot.md#3-what-you-approve))
+is on option `A` of its ask, with the `action` `~self`:
+
+```json
+{
+  "id": "p_14", "option": "A", "action": "~self", "effect": "change",
+  "bot": "herald", "name": "Herald", "new": true,
+  "purpose": "Tells you every morning what happened overnight",
+  "soul": "# Herald\n…",
+  "skills": [ { "name": "write-the-briefing", "for": "When it is morning", "text": "# When it is morning\n…" } ],
+  "watches": [ { "watch": { "id": "morning", "kind": "chat", "prompt": "Write the briefing.",
+                            "schedule": { "cron": "0 7 * * 1-5", "tz": "Europe/Amsterdam" } },
+                 "was": null, "a_month": 22 },
+               { "watch": { "id": "down", "on": { "connector": "kuma", "kind": "monitor.down" }, "prompt": "…" },
+                 "was": null, "right": "event:kuma/monitor.down" } ],
+  "rights": [ { "key": "read:backup-age", "kind": "read", "name": "backup-age", "says": "ssh {host} backup-age" },
+              { "key": "event:kuma/monitor.down", "kind": "event", "name": "kuma", "event": "monitor.down",
+                "says": "every monitor.down of kuma (kuma)" } ],
+  "drops": [], "not_possible": ["The updates of your NAS"],
+  "was": { "purpose": "New: finding out what it is for", "soul": null },
+  "valid_until": "2027-01-08T07:00:00Z", "hash": "sha256:71c0…", "status": "open"
+}
+```
+
+`rights` are those it does not have yet: `kind` is `read`, `server`,
+`web`, `action` (with its `effect` and `policy`) or `event`, and `says`
+is what it lets the bot do. A `watch` with a `right` comes only with
+that right. `purpose`, `soul` and `skills` hold what changes, and `was`
+what those were; `watches` is every watch the bot will have, with the
+one it replaces as `was`, and `a_month` how often its schedule comes due
+in 30 days. `drops` is what it gives up (`read:<id>`, `server:<name>`,
+`web:<name>`, `action:<id>`, `watch:<id>`, `skill:<name>`). `config`,
+`base` and `drop_files` are what the host writes and checks the files
+against; the hash covers them with the rest. `status` is `open`,
+`applying` while the host commits it, or settled as above, and a settled
+one leaves out `soul`, `skills`, `was`, `config` and `base`. The answer
+the bot gets carries `approved`, `rights` and `not_given`, or `outdated`.
 
 ## 6. What the host keeps
 

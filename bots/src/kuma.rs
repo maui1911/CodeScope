@@ -40,6 +40,9 @@ const ID_DIGITS: usize = 18;
 const TEXT_MAX: usize = 4_000;
 const DOWN: &str = "monitor.down";
 const UP: &str = "monitor.up";
+const EXPIRING: &str = "monitor.cert_expiring";
+/// Every event a Kuma reports.
+pub const EVENTS: [&str; 3] = [DOWN, UP, EXPIRING];
 
 /// The last `monitor.down` or `monitor.up` the host stored for one monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +167,7 @@ pub fn cert_event(
         event: Event {
             id: String::new(),
             connector: name.to_string(),
-            kind: "monitor.cert_expiring".into(),
+            kind: EXPIRING.into(),
             subject: format!("{name}:monitor/{id}"),
             actor: None,
             to: None,

@@ -120,6 +120,11 @@ impl When {
         Ok(When { cron: Cron::parse(cron)?, zone })
     }
 
+    /// The most runs it has on one day.
+    pub fn most_a_day(&self) -> usize {
+        (self.cron.minutes.count_ones() * self.cron.hours.count_ones()) as usize
+    }
+
     /// The first run after `after`, if there is one within eight years.
     pub fn next_after(&self, after: Millis) -> Option<Millis> {
         let start = jiff::Timestamp::from_millisecond(after).ok()?.to_zoned(self.zone.clone());

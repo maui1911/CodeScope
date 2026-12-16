@@ -162,7 +162,7 @@ impl Wake {
         let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
-        let asking = name == "ask";
+        let asking = name == "ask" || name == crate::character::TOOL;
         // It takes this wake's secrets out of what it reads.
         let rules = (name == "history").then(|| self.policy.clone());
         let commits = matches!(name.as_str(), "remember" | "forget");

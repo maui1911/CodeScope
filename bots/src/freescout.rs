@@ -44,6 +44,10 @@ pub const NOTE_ADDED: &str = "ticket.note_added";
 /// The conversation's status changed: active, pending, closed or spam.
 pub const STATUS_CHANGED: &str = "ticket.status_changed";
 
+/// Every event a FreeScout reports.
+pub const EVENTS: [&str; 5] =
+    [CREATED, CUSTOMER_REPLY, AGENT_REPLY, NOTE_ADDED, STATUS_CHANGED];
+
 /// The longest title an event gets, in characters.
 pub const TITLE_MAX: usize = crate::webhook::FIELD_MAX;
 

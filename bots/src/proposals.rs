@@ -290,6 +290,11 @@ pub fn of_ask(conn: &Connection, ask: i64) -> Result<Option<Value>> {
         return Ok(None);
     };
     let mut view: Value = serde_json::from_str(&body)?;
+    if view["action"] == crate::character::ACTION
+        && !matches!(status.as_str(), "open" | "applying")
+    {
+        crate::character::shorten(&mut view);
+    }
     view["id"] = json!(proposal_ref(id));
     view["hash"] = json!(hash);
     view["status"] = json!(status);
@@ -312,7 +317,8 @@ pub fn approve(
     now: Millis,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE proposals SET status = 'approved' WHERE id = ?1 AND status = 'open'",
+        "UPDATE proposals SET status = 'approved'
+         WHERE id = ?1 AND status IN ('open', 'applying')",
         [proposal.id],
     )?;
     conn.execute(
@@ -368,6 +374,39 @@ pub fn revise(conn: &Connection, id: i64, by: i64, via: &str, now: Millis) -> Re
         "proposal.revised",
         json!({ "proposal": proposal_ref(id), "by": proposal_ref(by), "via": via }),
     )?;
+    Ok(())
+}
+
+/// Holds the bot's proposal `id` while the host commits what it says: until that is settled its
+/// ask takes no other answer.
+pub fn start_applying(conn: &Connection, id: i64) -> Result<()> {
+    let sql = "UPDATE proposals SET status = 'applying' WHERE id = ?1 AND status = 'open'";
+    conn.execute(sql, [id])?;
+    Ok(())
+}
+
+/// What a proposal goes back to once nothing carries it out: `open`, or `closed` when its ask
+/// closed meanwhile.
+const AS_ITS_ASK: &str = "UPDATE proposals SET status = iif(
+    (SELECT status FROM asks WHERE id = proposals.ask_id) = 'open', 'open', 'closed')
+    WHERE status = 'applying'";
+
+/// Lets the bot's proposal `id` go, as the host is done with its commit.
+pub fn stop_applying(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(&format!("{AS_ITS_ASK} AND id = ?1"), [id])?;
+    Ok(())
+}
+
+/// Whether the host is committing what a proposal on ask `ask` says.
+pub fn is_applying(conn: &Connection, ask: i64) -> Result<bool> {
+    let sql = "SELECT 1 FROM proposals WHERE ask_id = ?1 AND status = 'applying' LIMIT 1";
+    Ok(store::optional_i64(conn, sql, [ask])?.is_some())
+}
+
+/// After a start: opens every proposal whose commit the last stop cut short. When it was made
+/// after all, approving it again finds that.
+pub fn recover(conn: &Connection) -> Result<()> {
+    conn.execute(AS_ITS_ASK, [])?;
     Ok(())
 }
 

@@ -579,6 +579,10 @@ pub struct AnswerRequest {
     /// what was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    /// For an option on which a bot proposes itself: the `key` of each right the owner ticked, so
+    /// an empty list gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights: Option<Vec<String>>,
     /// For an `irreversible` proposal: the PIN set when the device was paired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
