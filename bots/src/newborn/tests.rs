@@ -373,6 +373,25 @@ async fn a_request_cut_short_after_the_push_finds_its_bot_under_any_name() {
 }
 
 #[tokio::test]
+async fn a_change_is_refused_only_for_what_the_remote_has_now() {
+    let host = Host::new().await;
+    host.make(json!({ "name": "Herald" })).await;
+    // Both wait for the same round, and the remote moves on after it.
+    let owner = host.owner.clone();
+    let first: Change = Arc::new(move |_: &Git, _: &str| {
+        let parent = owner.fetch("origin", "main", &[]).unwrap();
+        let commit = owner_commit(&owner, &parent, &[("bots/herald/bot.json", None)]);
+        owner.push("origin", "main", &commit, &[]).unwrap();
+        Ok(Err(Refused::new("repo_refused", "Not this one.")))
+    });
+    let taken = BTreeSet::from(["herald".to_string()]);
+    let second = make("Herald", taken, "me", "d/1");
+    let (_, made) =
+        tokio::join!(host.state.change_repo(first), host.state.change_repo(second));
+    assert_eq!(made.unwrap().unwrap().bot, "herald-2");
+}
+
+#[tokio::test]
 async fn a_bot_the_owner_took_out_of_git_leaves_its_id_to_no_one() {
     let host = Host::new().await;
     host.make(json!({ "name": "Herald" })).await;

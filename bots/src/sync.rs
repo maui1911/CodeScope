@@ -791,7 +791,6 @@ pub async fn run(
         if let Err(error) = syncing.settle(&state, &git, leaving).await {
             eprintln!("codescope-bots: settling a bot's removal: {error:#}");
         }
-        // The round before brought in what the remote has, so a change goes on top of that.
         while let Some(asked) = changes.as_mut().and_then(|changes| changes.try_recv().ok()) {
             let made = syncing.change(&state, &git, &places, asked.change).await;
             let _ = asked.answer.send(made);
@@ -862,6 +861,9 @@ impl Syncing {
         places: &Places,
         change: publish::Change,
     ) -> Result<std::result::Result<publish::Made, Refused>> {
+        // A push finds out that the remote moved on since the last round, but a refusal does not.
+        self.round(state, git, places).await?;
+        self.reload(state, git, places).await?;
         for left in (0..TRIES).rev() {
             if state.db.read(held).await? != Hold::Free {
                 return Ok(Err(Refused::new(
