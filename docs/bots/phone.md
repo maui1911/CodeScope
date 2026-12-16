@@ -6,7 +6,7 @@ home screen and it opens like an app. Why a page and not Telegram or an
 app from a store is in
 [ADR-0042](../DECISIONS.md#adr-0042--the-phone-gets-a-page-the-bot-host-serves-not-a-messenger).
 
-Nothing here is built yet; [§8](#8-the-parts) says in what order it comes.
+[§8](#8-the-parts) says in what order it comes and what is built.
 
 ## 1. What it does
 
@@ -40,9 +40,20 @@ the hooks' ([host-api.md §1](host-api.md#1-transport)), off unless
 ```
 
 - **`listen`** is loopback only. A proxy on the same machine brings TLS.
-- **`url`** is the page's one address. The host refuses a request whose
-  `Host` is another, and one that changes something from another `Origin`.
+  A host in a container ([install-a-host.md](install-a-host.md)) keeps
+  port 7343 here: the compose file publishes that one, on the machine's
+  loopback.
+- **`url`** is the page's one address: a name in lowercase, as a passkey
+  is bound to one and to no IP address, with a port if it is not 443.
+  The host refuses a request whose `Host` is another (421), and one that
+  changes something or opens the stream from another `Origin` (403).
+  `http://localhost:…` does for development.
 - **`public`** says that the proxy is reachable from the internet (§6).
+  Until part 8 a `host.json` that sets it is refused.
+
+`host.json` is read for this when the host starts. A host in a dev slot
+leaves the address to the real one and logs `phone.off`, as does a host
+that cannot have it, which tries again every minute.
 
 With Tailscale, `tailscale serve` puts that address on your tailnet with
 a certificate. Your phone then needs Tailscale on to open the page, and
@@ -59,8 +70,16 @@ The address serves a list of routes of its own and nothing else:
 |---|---|
 | the page's own files | — |
 | the API's routes for bots, memory, files, cases, asks, wakes, connectors, schedules, usage and the log ([host-api.md §3](host-api.md#3-requests)) | the cockpit |
+| `GET /v1/phone` | the host's name and which phone this is |
 | `GET /v1/phone/stream` | that a case, an ask or a bot changed, by its id; the page reads it again |
 | `POST /v1/phone/pair`, `/unlock`, `/challenge`, `/push`, `/sign-out` | the phone itself |
+
+The stream is a WebSocket. It opens with `{"ready": true}`, so what
+changed before is in what the page reads next, and then sends
+`{"cases": ["c_4"], "asks": ["a_2"], "bots": ["sentinel"]}` with what it
+has. It closes with 4401 when the host signs the phone out. A phone that
+sends nothing for two minutes, not even the answer to a ping that a
+browser gives by itself, is gone, and its connection is dropped by then.
 
 A route not on the list is 404 there, so a new route of the API reaches
 the phone only when someone adds it and says which lock of §4 it has.
@@ -68,8 +87,11 @@ the phone only when someone adds it and says which lock of §4 it has.
 ## 3. Pairing a phone
 
 In CodeScope, *Settings → Bot hosts → Pair a phone* shows a QR code for
-ten minutes. On the phone it opens the page and pairs it. `ctl pair
---phone` prints the same link on the server. A code works once, as in
+ten minutes. On the phone it opens the page and pairs it. CodeScope asks
+its PIN for that: a phone approves `irreversible` actions with its
+passkey, so pairing one takes what approving one at the desk does, and a
+stolen token alone makes no phone. `ctl pair --phone` prints the same
+link on the server, without a PIN. A code works once, as in
 [host-api.md §2](host-api.md#2-pairing-and-devices), and only for a
 phone. Five wrong ones withdraw the phones' codes and no others, so
 nobody at this address can spoil the pairing of a CodeScope. The code
@@ -82,6 +104,8 @@ reaches no proxy's log.
   `Secure`, `SameSite=Strict`). The host keeps its hash.
 - A cookie is not bound to a port, so another service under the same host
   name receives it too. Give the bot host a name of its own.
+- A browser keeps the cookie for 400 days. Pairing again in the same
+  browser signs the phone it was before out.
 - CodeScope lists the phones and signs one out at once. Its stream
   closes, and it gets no more notifications.
 
@@ -175,10 +199,11 @@ the phone is you. CodeScope signs a lost phone out at once.
 
 One pull request each, on the one before.
 
-1. **The address.** `phone` in `host.json`, the route list, the cookie
+1. **The address.** *Built.* `phone` in `host.json`, the route list, the cookie
    session, the `Host` and `Origin` checks, the device kind, pairing with
    a link and codes of its own, the phone's stream, listing and signing
-   out phones. It serves nothing to read yet.
+   out phones. It serves nothing to read yet: the stream names what
+   changed, and part 2 puts it behind the fingerprint.
 2. **The fingerprint.** The passkey at pairing, the 30 minutes, and the
    challenge for a heavy change, with a mark on every route and every
    question of the host's. From here the address serves the cockpit.

@@ -69,6 +69,8 @@ services:
       - "127.0.0.1:${CODESCOPE_BOTS_PORT:-7341}:7341"
       # The hooks: set this to the machine's own private address and a port, 10.0.0.5:7342.
       - "${CODESCOPE_BOTS_HOOKS:-127.0.0.1:7342}:7342"
+      # The phone page, for the proxy on this machine that brings TLS.
+      - "127.0.0.1:${CODESCOPE_BOTS_PHONE_PORT:-7343}:7343"
 
   # As many wakes run at once as there are sandboxes, up to max_wakes in host.json. For one more,
   # copy a block and count on in its name and its four folders, up to 8.

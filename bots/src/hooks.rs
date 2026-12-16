@@ -3,7 +3,6 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -14,8 +13,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use hmac::{Hmac, Mac};
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use rusqlite::{Connection, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -23,16 +20,16 @@ use sha2::{Digest, Sha256};
 use crate::api::{AppState, Failure, Segment};
 use crate::config::{HostConfig, Repo};
 use crate::connectors::{Auth, Connector, Part};
+use crate::listener::{self, Limits, Off};
+pub(crate) use crate::listener::note;
 use crate::router::{self, Routed};
 use crate::reads::clip;
-use crate::{freescout, kuma, store};
+use crate::{freescout, kuma};
 use crate::time::{DAY, Millis};
 use crate::webhook::{self, Draft, Once};
 
 /// The largest body a hook takes, in bytes; a FreeScout's takes as much as its API answers with.
 pub const MAX_BODY: usize = 1024 * 1024;
-
-const RETRY: Duration = Duration::from_secs(60);
 
 const EVENT_SHOWN: usize = 100;
 
@@ -89,36 +86,15 @@ pub fn is_private(ip: IpAddr) -> bool {
 /// bound, says why in the log and tries again every minute.
 pub async fn listen(address: SocketAddr, hooks: Hooks) {
     let state = hooks.state.clone();
-    let mut stopping = state.stopping();
-    let mut off: Option<String> = None;
-    let listener = loop {
-        match tokio::net::TcpListener::bind(address).await {
-            Ok(listener) => break listener,
-            Err(error) => {
-                let why = format!("listening on {address}: {error}");
-                if off.as_ref() != Some(&why) {
-                    eprintln!("codescope-bots: no hook is heard on {address}: {why}");
-                    note(&state, "hooks.off", json!({ "address": address, "why": why })).await;
-                    off = Some(why);
-                }
-            }
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(RETRY) => {}
-            _ = stopping.wait_for(|stop| *stop) => return,
-        }
+    let off = Off { kind: "hooks.off", lost: "no hook is heard" };
+    let Some(listener) = listener::bind(address, &state, off).await else {
+        return;
     };
     eprintln!("codescope-bots: hooks are heard on http://{address}");
     note(&state, "hooks.on", json!({ "address": address })).await;
     let app = router(hooks).fallback(|| async { Failure::not_found("that path") });
-    serve(listener, app, LIMITS, stopping).await;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Limits {
-    connections: usize,
-    headers_within: Duration,
-    answered_within: Duration,
+    let stopping = state.stopping();
+    listener::serve(listener, app, LIMITS, stopping).await;
 }
 
 const LIMITS: Limits = Limits {
@@ -126,45 +102,6 @@ const LIMITS: Limits = Limits {
     headers_within: Duration::from_secs(10),
     answered_within: Duration::from_secs(2 * kuma::PATIENCE.as_secs()),
 };
-
-async fn serve(
-    listener: tokio::net::TcpListener,
-    app: Router,
-    limits: Limits,
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-) {
-    let permits = Arc::new(tokio::sync::Semaphore::new(limits.connections));
-    let service = TowerToHyperService::new(app);
-    loop {
-        let permit = tokio::select! {
-            permit = permits.clone().acquire_owned() => permit,
-            _ = stopping.wait_for(|stop| *stop) => return,
-        };
-        let Ok(permit) = permit else { return };
-        let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
-            _ = stopping.wait_for(|stop| *stop) => return,
-        };
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
-            Err(error) => {
-                eprintln!("codescope-bots: accepting a hook's connection: {error}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        let service = service.clone();
-        tokio::spawn(async move {
-            let _held = permit;
-            let connection = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(limits.headers_within)
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(limits.answered_within, connection).await;
-        });
-    }
-}
 
 async fn receive(
     State(hooks): State<Hooks>,
@@ -461,18 +398,6 @@ pub(crate) async fn reconciled(
         }
     };
     note(state, kind, data).await;
-}
-
-/// Writes `kind` with `data` to the host's log, and says on stderr when that fails.
-pub(crate) async fn note(state: &AppState, kind: &'static str, data: serde_json::Value) {
-    let now = state.now();
-    let logged = state
-        .db
-        .write(move |tx| store::log(tx, now, kind, data))
-        .await;
-    if let Err(error) = logged {
-        eprintln!("codescope-bots: logging {kind}: {error:#}");
-    }
 }
 
 #[cfg(test)]
@@ -876,7 +801,7 @@ mod tests {
             answered_within: Duration::from_millis(600),
         };
         let app = router(host.hooks.clone());
-        tokio::spawn(serve(listener, app, limits, host.hooks.state.stopping()));
+        tokio::spawn(listener::serve(listener, app, limits, host.hooks.state.stopping()));
         let closed = |mut stream: tokio::net::TcpStream| async move {
             let mut rest = Vec::new();
             tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut rest)).await

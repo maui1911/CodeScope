@@ -70,6 +70,50 @@ pub struct Paired {
     pub scopes: Vec<Scope>,
 }
 
+/// `POST /v1/phones/code`: a link that pairs a phone, once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneCodeRequest {
+    /// What the phone is called; the phone's own name for itself when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The asking device's PIN: a phone approves `irreversible` actions with its passkey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+/// The link, which is as good as the code in it: for a QR code, and for no log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneCode {
+    /// `https://bots.example.ts.net:8443/#pair=7KQ-4HX-29P`.
+    pub link: String,
+    /// RFC 3339, UTC.
+    pub expires_at: String,
+}
+
+/// `GET /v1/phones`: the phones that are signed in, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneList {
+    /// The phones.
+    pub phones: Vec<PhoneView>,
+}
+
+/// One paired phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneView {
+    /// `d_…`; what `/v1/phones/{id}/sign-out` takes.
+    pub id: String,
+    /// The name it was paired under.
+    pub name: String,
+    /// What it said it runs on; empty when it said nothing.
+    pub platform: String,
+    /// RFC 3339, UTC.
+    pub paired_at: String,
+    /// When it last asked the host something, to the minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+}
+
 /// `GET /v1/host`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {

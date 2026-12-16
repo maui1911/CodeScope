@@ -15,6 +15,7 @@ use crate::db::Db;
 use crate::git::Git;
 use crate::hooks::{self, Hooks};
 use crate::paths::HostPaths;
+use crate::phone::{self, Phones};
 use crate::remote;
 use crate::runner::{self, Launcher};
 use crate::store;
@@ -75,12 +76,15 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
             if let Some((head, why)) = &noted {
                 sync::refuse(tx, head, &commit, why, now)?;
             }
+            phone::keep_served(tx, None)?;
             crate::runs::recover(tx, now)?;
             wakes::recover(tx, now)
         })
         .await?;
     let hooks_address = hooks::address(&repo.host)?
         .map(|at| SocketAddr::new(within.unwrap_or(at.ip()), at.port()));
+    let phone_page = phone::address(&repo.host)?
+        .map(|(at, url)| (SocketAddr::new(within.unwrap_or(at.ip()), at.port()), url));
     let state = AppState::new(db, repo, Arc::new(time::now));
     state.set_secrets_dir(paths.secrets_dir());
     let hooks = Hooks {
@@ -99,6 +103,21 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         }
         (Some(address), None) => {
             tokio::spawn(hooks::listen(address, hooks.clone()));
+        }
+        (None, _) => {}
+    }
+    match (phone_page, &paths.dev_slot) {
+        (Some((address, _)), Some(slot)) => {
+            let why = format!(
+                "dev slot {slot} serves no phone page, and leaves {address} to the host it runs \
+                 next to"
+            );
+            eprintln!("codescope-bots: the phone page is not served on {address}: {why}");
+            let data = serde_json::json!({ "address": address, "why": why });
+            log(&state, "phone.off", data).await;
+        }
+        (Some((address, url)), None) => {
+            tokio::spawn(phone::listen(address, Phones::new(state.clone(), url)));
         }
         (None, _) => {}
     }
@@ -207,9 +226,9 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
     Ok(())
 }
 
-/// The address inside its own container the host listens on, for the API and the hooks alike, as
-/// `CODESCOPE_BOTS_LISTEN` says: a container's loopback is nobody else's, so which of the
-/// machine's addresses lead there is up to what the container publishes.
+/// The address inside its own container the host listens on, for the API, the hooks and the phone
+/// page alike, as `CODESCOPE_BOTS_LISTEN` says: a container's loopback is nobody else's, so which
+/// of the machine's addresses lead there is up to what the container publishes.
 fn listen_within() -> Result<Option<IpAddr>> {
     match std::env::var("CODESCOPE_BOTS_LISTEN") {
         Ok(text) if !text.is_empty() => match text.parse() {

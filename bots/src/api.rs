@@ -15,8 +15,9 @@ use axum::routing::{get, post};
 use codescope_bots_proto::api::{
     MemoryHistory, MemoryView, PendingRequest, PendingResults, RevertRequest,
     AnswerRequest, ApiError, AskList, BotDetail, BotList, CaseDetail, CasePage, ConnectorList,
-    ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired, Posted,
-    Scope, WakeView, Usage, UsageShare, HeldWake,
+    ConnectorView, ErrorBody, HostInfo, LogPage, NewChat, NewMessage, PairRequest, Paired,
+    PhoneCode, PhoneCodeRequest, PhoneList, PhoneView, Posted, Scope, WakeView, Usage, UsageShare,
+    HeldWake,
 };
 use codescope_bots_proto::{API_VERSION, AskStatus, CaseKind, CaseStatus, Event};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,9 +31,10 @@ use crate::cases::{self, Answer};
 use crate::config::Repo;
 use crate::connectors::{Health, Part};
 use crate::db::Db;
-use crate::devices::{self, Device};
+use crate::devices::{self, Device, Kind};
 use crate::git::Git;
 use crate::memory::{self, owner::Reverted};
+use crate::phone::PhoneUrl;
 use crate::proposals;
 use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
@@ -78,6 +80,8 @@ pub struct Shared {
     pub connectors: Health,
     /// The secret store, once `serve` names it: what a handler that reaches a service needs.
     secrets: std::sync::OnceLock<std::path::PathBuf>,
+    /// Where phones open the phone page, once `serve` serves it.
+    phone: std::sync::OnceLock<PhoneUrl>,
     /// Held while a draft's copy goes into Drafts or a sent draft's copies come out.
     drafts: tokio::sync::Mutex<()>,
 }
@@ -95,6 +99,7 @@ impl AppState {
             plan: Notify::new(),
             connectors: Health::default(),
             secrets: std::sync::OnceLock::new(),
+            phone: std::sync::OnceLock::new(),
             drafts: tokio::sync::Mutex::new(()),
         }))
     }
@@ -102,6 +107,11 @@ impl AppState {
     /// Names the secret store, once.
     pub fn set_secrets_dir(&self, dir: std::path::PathBuf) {
         let _ = self.0.secrets.set(dir);
+    }
+
+    /// Names where this host serves the phone page, once.
+    pub fn set_phone(&self, url: PhoneUrl) {
+        let _ = self.0.phone.set(url);
     }
 
     /// The host's turn at a mailbox's Drafts: one copy goes in, or a sent draft's come out, at
@@ -210,6 +220,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/asks/{ask}/revise", post(revise))
         .route("/v1/wakes/{wake}", get(wake))
         .route("/v1/connectors", get(connectors))
+        .route("/v1/phones", get(phones))
+        .route("/v1/phones/code", post(phone_code))
+        .route("/v1/phones/{device}/sign-out", post(sign_phone_out))
         .route("/v1/usage", get(usage))
         .route("/v1/schedules", get(schedules))
         .route("/v1/log", get(log))
@@ -256,6 +269,14 @@ impl Failure {
 
     fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Failure::new(StatusCode::CONFLICT, code, message)
+    }
+
+    fn signed_out() -> Self {
+        Failure::new(
+            StatusCode::UNAUTHORIZED,
+            "revoked",
+            "The host signed this device out. Pair it again.",
+        )
     }
 
     fn unauthorized() -> Self {
@@ -351,11 +372,7 @@ impl FromRequestParts<AppState> for Device {
             .await?
             .ok_or_else(Failure::unauthorized)?;
         if device.revoked {
-            return Err(Failure::new(
-                StatusCode::UNAUTHORIZED,
-                "revoked",
-                "The host signed this device out. Pair it again.",
-            ));
+            return Err(Failure::signed_out());
         }
         let now = state.now();
         if device.last_used_at.is_none_or(|at| now - at >= MINUTE) {
@@ -409,9 +426,92 @@ async fn host(device: Device, State(state): State<AppState>) -> Answered<Json<Ho
         name: state.repo().host.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: API_VERSION,
-        features: FEATURES.iter().map(|f| f.to_string()).collect(),
+        features: FEATURES
+            .iter()
+            .copied()
+            .chain(state.0.phone.get().map(|_| "phones"))
+            .map(str::to_string)
+            .collect(),
         backends: state.repo().host.backends.keys().cloned().collect(),
     }))
+}
+
+async fn phones(device: Device, State(state): State<AppState>) -> Answered<Json<PhoneList>> {
+    allow(&device, Scope::Read)?;
+    let rows = state.db.read(devices::list).await?;
+    let phones = rows
+        .into_iter()
+        .filter(|d| d.kind == Kind::Phone.as_str() && d.revoked_at.is_none())
+        .map(|d| PhoneView {
+            id: d.id,
+            name: d.name,
+            platform: d.platform,
+            paired_at: rfc3339(d.paired_at),
+            last_used_at: d.last_used_at.map(rfc3339),
+        })
+        .collect();
+    Ok(Json(PhoneList { phones }))
+}
+
+async fn phone_code(
+    device: Device,
+    State(state): State<AppState>,
+    Body(request): Body<PhoneCodeRequest>,
+) -> Answered<Json<PhoneCode>> {
+    allow(&device, Scope::Approve)?;
+    let Some(url) = state.0.phone.get() else {
+        return Err(Failure::conflict(
+            "no_phone_page",
+            "This host serves no phone page; host.json's phone turns it on when the host starts.",
+        ));
+    };
+    let now = state.now();
+    // A phone approves irreversible actions with its passkey, so pairing one takes what approving
+    // one here does.
+    let made = state
+        .db
+        .write(move |tx| {
+            Ok(match devices::check_pin(tx, &device.id, request.pin.as_deref(), now)? {
+                devices::Pin::Right => {
+                    Ok(devices::create_phone_code(tx, request.device.as_deref(), now)?)
+                }
+                other => Err(other),
+            })
+        })
+        .await?;
+    let code = made.map_err(|pin| {
+        let none = "No link was made; ctl pair --phone on the server makes one too.";
+        pin_refused(pin, "A phone is paired", none)
+    })?;
+    Ok(Json(PhoneCode {
+        link: url.pairing_link(&code),
+        expires_at: rfc3339(now + devices::CODE_LIFETIME),
+    }))
+}
+
+async fn sign_phone_out(
+    device: Device,
+    State(state): State<AppState>,
+    Segment(id): Segment,
+) -> Answered<StatusCode> {
+    allow(&device, Scope::Chat)?;
+    let (now, phone) = (state.now(), id.clone());
+    let known = state
+        .db
+        .write(move |tx| {
+            let known = devices::list(tx)?
+                .iter()
+                .any(|d| d.id == phone && d.kind == Kind::Phone.as_str());
+            if known {
+                devices::revoke(tx, &phone, now)?;
+            }
+            Ok(known)
+        })
+        .await?;
+    if !known {
+        return Err(Failure::not_found(&format!("phone {id}")));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn bots(device: Device, State(state): State<AppState>) -> Answered<Json<BotList>> {
@@ -755,6 +855,37 @@ async fn message(
     posted
         .map(|p| (StatusCode::ACCEPTED, Json(p)))
         .ok_or_else(|| Failure::not_found(&format!("case {text}")))
+}
+
+/// Why a PIN did not do. `what` happens only with one, and `so` says what did not now.
+fn pin_refused(pin: devices::Pin, what: &str, so: &str) -> Failure {
+    let (code, why) = match pin {
+        devices::Pin::SignedOut => return Failure::signed_out(),
+        devices::Pin::NotSet => (
+            "pin",
+            format!(
+                "{what} only with a PIN, and this device was paired without one: pair it again \
+                 with ctl pair --pin."
+            ),
+        ),
+        devices::Pin::Locked => (
+            "pin_locked",
+            "Too many wrong PINs: this device approves nothing irreversible until it is paired \
+             again."
+                .to_string(),
+        ),
+        devices::Pin::Right | devices::Pin::Wrong(_) => {
+            let left = if let devices::Pin::Wrong(left) = pin { left } else { 0 };
+            (
+                "pin_wrong",
+                format!(
+                    "That is not this device's PIN; {left} more wrong and it approves nothing \
+                     irreversible until it is paired again."
+                ),
+            )
+        }
+    };
+    Failure::new(StatusCode::FORBIDDEN, code, format!("{why} {so}"))
 }
 
 fn by(device: &Device) -> String {
@@ -1370,31 +1501,8 @@ async fn answer(
                  proposal on ask {text} has another. Load the ask again."
             ),
         )),
-        Answering::Pin(devices::Pin::NotSet) => Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "pin",
-            "An irreversible action is approved only with a PIN, and this device was paired \
-             without one: pair it again with ctl pair --pin. Nothing was approved.",
-        )),
-        Answering::Pin(devices::Pin::Locked) => Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            "pin_locked",
-            "Too many wrong PINs: this device approves nothing irreversible until it is paired \
-             again. Nothing was approved.",
-        )),
         Answering::Pin(pin) => {
-            let left = match pin {
-                devices::Pin::Wrong(left) => left,
-                _ => 0,
-            };
-            Err(Failure::new(
-                StatusCode::FORBIDDEN,
-                "pin_wrong",
-                format!(
-                    "That is not this device's PIN; {left} more wrong and it approves nothing \
-                     irreversible until it is paired again. Nothing was approved."
-                ),
-            ))
+            Err(pin_refused(pin, "An irreversible action is approved", "Nothing was approved."))
         }
         Answering::Expired(name) => {
             state.sync_now();
