@@ -770,7 +770,7 @@ fn kinds<'a>(
 
 /// The first of `watches` that event `kind` of `connector` reaches, with what it does: as in the
 /// router, one after it does not see the event.
-fn first<'a>(watches: &'a [Value], connector: &str, kind: Option<&str>) -> Option<(usize, u8)> {
+fn first(watches: &[Value], connector: &str, kind: Option<&str>) -> Option<(usize, u8)> {
     let mut each = watches.iter().map(|watch| strength(watch, connector, kind)).enumerate();
     each.find(|(_, strength)| *strength > 0)
 }

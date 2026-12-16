@@ -559,7 +559,13 @@ async fn a_case_that_closes_while_the_proposal_is_made_takes_the_proposal_along(
         .await
         .unwrap();
     drop(turn);
-    host.until("SELECT COUNT(*) FROM proposals WHERE status = 'approved'", 1).await;
+    for _ in 0..3_000 {
+        if host.count(status).await == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(host.count("SELECT COUNT(*) FROM proposals WHERE status = 'approved'").await, 1);
     assert_eq!(host.at_remote("bots/herald/SOUL.md").as_deref(), Some(SOUL));
     assert_eq!(host.count("SELECT COUNT(*) FROM asks WHERE answer IS NOT NULL").await, 0);
 }

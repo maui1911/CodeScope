@@ -118,7 +118,8 @@ enforces that, whatever the bot writes:
   first still asks first.
 - **Some things it cannot propose:** its backend, its sandbox, its
   budgets, its priority above *normal*, schedules that together can
-  wake it more than 24 times on one day, a precheck, and anything of another bot.
+  wake it more than 24 times on one day, a precheck, and anything of
+  another bot.
 - **Nobody outside writes a soul.** The tool works only in a chat you
   started, on which no outside text has come. Once the bot ran any read
   command there, such as one that shows a log, or read a mail, the host
