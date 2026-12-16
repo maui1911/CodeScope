@@ -475,6 +475,44 @@ async fn each_way_an_event_can_wake_it_more_is_a_right_of_its_own() {
 }
 
 #[tokio::test]
+async fn a_changed_time_does_not_leave_the_old_one_in_the_soul() {
+    let host = Host::new().await;
+    let watches = r#"[{ "id": "morning", "schedule": { "cron": "0 7,19 * * *", "tz": "UTC" },
+                        "prompt": "Look." }]"#;
+    let opened = json!({ "bot": "sentinel", "text": "Look later." });
+    let (_, opened) = host.post("/v1/cases", opened).await;
+    let case = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
+    let later = |soul: Option<&str>| {
+        let mut asked = json!({ "summary": "Later.", "drop": ["watch:morning"], "watches": [
+            { "id": "later", "cron": "30 7,19 * * *", "tz": "UTC", "prompt": "Look." }] });
+        if let Some(soul) = soul {
+            asked["soul"] = json!(soul);
+        }
+        asked
+    };
+    for (soul, names) in [
+        ("I look at 07:00.\n", Some("07:00")),
+        ("I look at 7:00, and at night.\n", Some("07:00")),
+        ("From 19:00 on I am quiet.\n", Some("19:00")),
+    ] {
+        let files = [("bots/sentinel/SOUL.md", Some(soul)),
+                     ("bots/sentinel/watches.json", Some(watches))];
+        push(&host, &files).await;
+        let said = propose(&host, case, later(None)).await.unwrap_err();
+        let named = names.unwrap();
+        assert!(said.contains(&format!("Your soul still names {named}")), "{soul}: {said}");
+    }
+    push(&host, &[("bots/sentinel/SOUL.md", Some("At 17:00, 107:00 or 7:001 nothing.\n"))]).await;
+    propose(&host, case, later(None)).await.unwrap();
+    host.post(&format!("/v1/asks/{}/answer", asked(&host).await["id"].as_str().unwrap()),
+              json!({ "option": "B" })).await;
+
+    // With its soul along it can keep the time: that soul is the owner's to read.
+    push(&host, &[("bots/sentinel/SOUL.md", Some("I look at 07:00.\n"))]).await;
+    propose(&host, case, later(Some("Until 07:00 I say nothing.\n"))).await.unwrap();
+}
+
+#[tokio::test]
 async fn no_choice_of_ticks_and_no_season_wakes_it_more_than_it_may() {
     let hourly = |id: &str, minute: u8| {
         json!({ "id": id, "cron": format!("{minute} * * * *"), "tz": "UTC", "prompt": "Look." })

@@ -101,10 +101,12 @@ pub(crate) struct SkillView {
 pub(crate) struct WakeView {
     /// `weekdays at 07:00 (Europe/Amsterdam) — about 22 times a month`.
     pub when: String,
-    /// What it was, for one that changes.
+    /// When it was, where that changes.
     pub was: Option<String>,
     /// What the bot is told then.
     pub prompt: String,
+    /// What it was told, where that changes.
+    pub prompt_was: Option<String>,
     /// It comes only with a right that is ticked.
     pub needs_right: bool,
 }
@@ -171,10 +173,14 @@ impl SelfView {
                 Value::String(right) if keys.contains(right.as_str()) => true,
                 _ => return None,
             };
+            let prompt = watch["prompt"].as_str()?.to_string();
+            let now = when(watch, None)?;
+            let before = if was.is_null() { None } else { Some(when(was, None)?) };
             wakes.push(WakeView {
                 when: when(watch, one["a_month"].as_u64())?,
-                was: if was.is_null() { None } else { Some(when(was, None)?) },
-                prompt: watch["prompt"].as_str()?.to_string(),
+                was: before.filter(|before| *before != now),
+                prompt_was: optional(&was["prompt"])?.filter(|before| *before != prompt),
+                prompt,
                 needs_right,
             });
         }
@@ -237,7 +243,8 @@ fn right(data: &Value) -> Option<RightView> {
                 "never" => "The host runs it never",
                 _ => return None,
             };
-            (format!("action: {name}"), format!("{}. {first}.", text("says")?.trim_end_matches('.')))
+            let says = text("says")?.trim_end_matches('.');
+            (format!("action: {name}"), format!("{says}. {first}."))
         }
         _ => return None,
     };
@@ -440,12 +447,16 @@ impl AppShell {
                 wakes = wakes
                     .child(quiet_line(format!("{}{needs}", wake.when), ink))
                     .children(wake.was.as_ref().map(|was| quiet_line(format!("Was: {was}"), dim)))
-                    .child(quiet_line(wake.prompt.clone(), dim).pl(px(12.0)));
+                    .child(quiet_line(wake.prompt.clone(), dim).pl(px(12.0)))
+                    .children(wake.prompt_was.as_ref().map(|was| {
+                        quiet_line(format!("Was: {was}"), theme::text_faint()).pl(px(12.0))
+                    }));
             }
             let stay = match view.wakes_stay {
                 0 => None,
-                1 => Some("One other time stays as it is.".to_string()),
-                stay => Some(format!("{stay} other times stay as they are.")),
+                _ if view.wakes.is_empty() => Some("As it does now.".to_string()),
+                1 => Some("One other stays as it is.".to_string()),
+                stay => Some(format!("{stay} others stay as they are.")),
             };
             block = block.child(wakes.children(stay.map(|stay| quiet_line(stay, dim))));
         }
@@ -504,11 +515,11 @@ fn standing(proposal: &ProposalView, view: &SelfView, ticked: usize, now: f64) -
         (Standing::Open, Some(left)) => {
             let rights = match (view.rights.len(), ticked) {
                 (0, _) => "It asks for no right it doesn't have.".to_string(),
-                (_, 0) if view.new => "Nothing is ticked: it can only talk.".to_string(),
+                (_, 0) if view.new => "Nothing is ticked: it can reach nothing.".to_string(),
                 (_, 0) => "Nothing is ticked: it gets no new right.".to_string(),
                 (all, ticked) => format!("It gets {ticked} of the {all} rights it asks for."),
             };
-            format!("{rights} Choosing {option} makes it exactly this, for another {left}.")
+            format!("{rights} Choosing {option} makes it exactly this; you can for another {left}.")
         }
         (Standing::Settled(status), _) if status == "applying" => {
             "The host is making it now.".to_string()
@@ -704,7 +715,13 @@ mod tests {
         assert_eq!(view.skills[0].text, Text::Changed(vec![Change::Gap]));
         assert_eq!((view.wakes.len(), view.wakes_stay), (1, 1));
         assert_eq!(view.wakes[0].was.as_deref(), Some("weekdays at 07:00 (Europe/Amsterdam)"));
+        assert_eq!(view.wakes[0].prompt_was, None, "it is told the same");
         assert_eq!(view.purpose_was.as_deref(), Some("It told."));
+        data["watches"][0]["watch"]["schedule"]["cron"] = json!("0 7 * * 1-5");
+        data["watches"][0]["watch"]["prompt"] = json!("Tell it twice.");
+        let view = SelfView::read(&data).unwrap();
+        let wake = &view.wakes[0];
+        assert_eq!((wake.was.as_deref(), wake.prompt_was.as_deref()), (None, Some("Tell it.")));
     }
 
     #[test]
@@ -729,7 +746,7 @@ mod tests {
         let (shown, now) = (ProposalView::read(&herald()).unwrap(), 1_798_000_000.0);
         let view = shown.itself.clone().unwrap();
         let said = |ticked| standing(&shown, &view, ticked, now);
-        assert!(said(0).starts_with("Nothing is ticked: it can only talk. Choosing A"));
+        assert!(said(0).starts_with("Nothing is ticked: it can reach nothing. Choosing A"));
         assert!(said(2).starts_with("It gets 2 of the 3 rights it asks for."));
         let mut data = herald();
         data["status"] = json!("applying");

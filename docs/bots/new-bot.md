@@ -129,6 +129,8 @@ enforces that, whatever the bot writes:
 - A soul or a skill holds no host heading and no secret-shaped string,
   the checks a reply has, and is limited in size: 200 lines for a soul,
   ten skills of 200 lines, and ten watches.
+- A change of its times is refused while its soul still names the old
+  one, until it gives its soul along.
 - Approving takes what approving an action takes: a device with the
   `approve` scope, and on the phone your fingerprint.
 

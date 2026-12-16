@@ -46,7 +46,7 @@ and it can ask for it again later. An action says whether it runs without asking
 and keeps the chat open: say what should be different, and it proposes again. When a new proposal
 takes the place of the one you were ticking, the ticks start empty again.
 
-The proposal holds for an hour. After that, or when the bots repo changed in the meantime, the bot
+The proposal holds for 30 days. After that, or when the bot's files changed in the meantime, the bot
 looks again instead. As for any proposal, CodeScope doesn't approve one it can't show whole; update
 CodeScope when it says so.
 

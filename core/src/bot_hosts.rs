@@ -11,8 +11,8 @@ use anyhow::{Context as _, Result};
 use codescope_bots_proto::API_VERSION;
 use codescope_bots_proto::api::{
     AnswerRequest, ApiError, AskList, AskView, BotList, BotMade, BotView, CaseDetail, CasePage,
-    CaseView, ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewBot, NewChat, NewMessage,
-    PairRequest, Paired, PendingRequest, PendingResult, PendingResults, PhoneCode,
+    CaseView, ConnectorList, ConnectorView, HostInfo, MemoryHistory, MemoryView, NewBot, NewChat,
+    NewMessage, PairRequest, Paired, PendingRequest, PendingResult, PendingResults, PhoneCode,
     PhoneCodeRequest, PhoneList, PhoneView, Posted, RevertRequest, ReviseRequest, ScheduleList,
     ScheduleView, Scope, Usage,
 };
