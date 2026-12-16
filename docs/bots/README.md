@@ -872,8 +872,23 @@ ask may wait before it moves to the next channel.
   "default_bot": "sentinel",
   "reach": { "order": ["codescope", "telegram", "signal"],
              "escalate_after": { "urgent": "5m", "normal": "4h" },
-             "quiet": { "from": "22:30", "to": "07:00", "except": "urgent" } } }
+             "quiet": { "from": "22:30", "to": "07:00", "except": "urgent",
+                        "tz": "Europe/Amsterdam" } } }
 ```
+
+- **The order.** Every ask is in CodeScope from the moment it opens,
+  whatever the order says; there, `codescope` stands for the time it
+  waits at the desk. The first channel gets an ask at once, and one still
+  open after its wait goes to the next as well. A channel the host does
+  not serve is passed over and costs no wait. The first it will serve is
+  `phone` ([phone.md §5](phone.md#5-notifications)).
+- **The wait** is that of the case's priority at that moment. A priority
+  without one stays where it is: above, background work never leaves the
+  desk.
+- **Quiet hours** hold what is due until they end. `except` lets that
+  priority through and any more urgent one. `tz` is the clock they go by;
+  without it the machine's own, which in a container is UTC.
+- A channel is told of an ask once, and that it is over once it closed.
 
 CodeScope needs no ID here: every paired device is yours
 ([host-api.md §2](host-api.md#2-pairing-and-devices)). A ticket

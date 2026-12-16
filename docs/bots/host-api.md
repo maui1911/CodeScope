@@ -199,6 +199,7 @@ The host sends every change as one message:
 | `connector.reconciled` | a reconcile found what the connector's service says and the host had not heard: the subjects it `reported` as synthetic events, and how many more it `held` for the next round when it found more than a round reports; a reconcile that finds nothing new is not logged |
 | `event.received`, `event.dropped` | an event stored, and one that no case took (an `attach` watch without an open case); for the audit, CodeScope may ignore them |
 | `ask.opened`, `ask.answered`, `ask.expired`, `ask.withdrawn` | the needs-you list |
+| `ask.told` | an ask that waited went to a `channel` of the owner's reach |
 | `memory.changed` | a memory commit (`commit`), or a change held for the owner (`pending`, with its `fact`): the bot, `change` (`remember` or `forget`), the file, the case and the wake |
 | `memory.reverted`, `memory.rejected` | the owner reverted a memory commit (`reverts`, the new `commit`), or rejected a held change (`pending`); the bot and the device (`via`) |
 | `bot.changed` | soul, skills, watches, status |

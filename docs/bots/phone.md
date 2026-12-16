@@ -263,8 +263,10 @@ One pull request each, on the one before.
 4. **The rest of the cockpit.** *Built.* Editing a draft or another
    proposal, memory and its files with what waits for you and *undo*,
    pausing, the plan's usage, connectors and the log on the page.
-5. **Reach.** The order, the wait and the quiet hours of `owner.json`,
-   which the host reads and does not act on yet. Tested without a phone.
+5. **Reach.** *Built.* The order, the wait and the quiet hours of
+   `owner.json` ([README §5.5](README.md#55-asks-and-needs-you)), and
+   what each channel was told. Tested without a phone, and nothing is
+   sent until part 6 gives it one.
 6. **Push.** The keys, the subscription, the encryption, and `phone` as a
    channel of the reach.
 7. **CodeScope.** *Pair a phone* with its QR code, the list, signing one
