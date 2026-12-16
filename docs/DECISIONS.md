@@ -2316,3 +2316,46 @@ of sandboxes, and nothing in it has a right on the machine.
 * The sandboxes share the machine's kernel, as the containers before did.
 * The host's image holds nothing of Anthropic's and could be published;
   the sandbox's is built on the owner's machine.
+
+## ADR-0044 — A bot is made in a conversation, and proposes its own soul
+
+**Date:** 2026-12-16
+**Status:** Proposed
+
+A bot is a folder in the bots repo (ADR-0039), and so far someone writes
+that folder by hand: a soul, skills, a schedule and the names of what it
+may reach. That takes knowing the files, and a person who only wants help
+with their mail or their bookkeeping stops there.
+
+**Decision:** a new bot starts empty and interviews its owner. It then
+proposes its soul, its skills, its schedule and the rights it would like,
+and the host commits what the owner approves
+([new-bot.md](bots/new-bot.md)).
+
+* **The bot writes its character, the owner gives the rights.** Each
+  right has a tick of its own, none ticked beforehand, and only what the
+  host has can be asked for.
+* **Changing a bot goes the same way**, so there is one road to a soul
+  besides git.
+* **Only in a chat the owner started, without outside text.** A soul is
+  trusted in every later wake, so a mail must never get a line into it.
+* **The host builds the files** from the fields the bot gives, and pushes
+  the commit before it counts.
+* **Ready-made bots** bring a soul and skills for a common job, and say
+  what needs connecting, which CodeScope then does with a form.
+
+**Alternatives:**
+
+* **A form with fields**: predictable, but a person has to know what a
+  good soul says before they have met the bot. Not chosen.
+* **One helper that makes all bots**: the owner would not talk to the bot
+  they get. Chief does point to a bot or propose a new one, and the new
+  bot does its own interview.
+* **Templates only**: they fit nobody exactly, and adjusting one is the
+  same work by hand. They stay, as a start for the interview.
+
+**Consequences:**
+
+* The host writes policy files to the bots repo, which only a person did
+  before. Its token or key could already push.
+* A bot can ask for more than it needs. The owner reads the list.
