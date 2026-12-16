@@ -1977,14 +1977,19 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
         }
     };
     let held = |failed| HeldKey { url: connection.url.clone(), key: key.clone(), failed };
-    let (code, why) = match working::try_reads(&it.body, &connection, key.as_deref()).await {
+    let title = &connection.title;
+    let (code, says, why) = match working::try_reads(&it.body, &connection, key.as_deref()).await {
         Tried::Works(tried) => return keep_it(state, it, id, &connection, key, tried).await,
         Tried::Wrong(reads) => {
             state.hold_key(id, Some(held(false)));
             return mend_it(state, it, reads).await;
         }
-        Tried::KeyRefused(why) => ("key_refused", why),
-        Tried::Silent(why) => ("no_answer", why),
+        Tried::KeyRefused(why) => {
+            ("key_refused", format!("{title} does not take this key. Check it and try again."), why)
+        }
+        Tried::Silent(why) => {
+            ("no_answer", format!("{title} gives no answer. Try again in a while."), why)
+        }
     };
     if failed_before {
         // The same key twice: the owner is sure of it, so it is the connection that is wrong.
@@ -1996,8 +2001,8 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
     Err(Failure::conflict(
         code,
         format!(
-            "{why}. Nothing is connected yet. Check the key and try again. When the same key \
-             fails once more, the host looks again at how this service works."
+            "{says} When the same key fails once more, the host looks again at how this service \
+             works. ({why})"
         ),
     ))
 }

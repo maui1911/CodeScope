@@ -83,6 +83,8 @@ ask's options. The card then shows the proposal under the options:
   text; the host adds the line that says which bot filed it from which case;
 - for a change at a service you connected, the whole request: the service, the address, its
   headers, and all that goes along. Your key goes with it and is never shown;
+- for the form that [connects a service](make-a-bot.md#connect-a-service), where it goes, what the
+  bot can read and change there, and where the key goes; its option asks for that key;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.

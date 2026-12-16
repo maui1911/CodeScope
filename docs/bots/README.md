@@ -701,6 +701,7 @@ The bot works with two kinds of tools:
 | `look_up` | make one of this bot's reads of a connected service; the host adds the key, and the answer taints the case unless the owner said it can't hold outside text ([connectors.md §14](connectors.md#14-a-service-with-an-http-api)) |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `propose_self` | put who this bot is, or a change of it, to the owner: its soul, its skills, when it wakes and the rights it asks for, each with a tick of its own; only in a chat the owner started, without outside text ([new-bot.md](new-bot.md)) |
+| `connect` | have a service connected that the host has no connection with: a separate wake works out how, and the owner gets a form for the key; only in a chat the owner started, without outside text ([new-bot.md §8](new-bot.md#8-a-connection-made-in-the-conversation)) |
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |
 | `remember` / `forget` | the only way to change memory; checked at the call, with provenance |

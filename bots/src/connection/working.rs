@@ -641,8 +641,8 @@ pub fn change(body: Value, proposal: &str, device: &str) -> Change {
 /// The key as the owner typed it, without the space around it; `Err` says why it is none.
 pub fn checked_key(typed: &str) -> std::result::Result<String, String> {
     let key = typed.trim();
-    if key.is_empty() || key.len() > KEY_MAX || !key.chars().all(|c| c == ' ' || c.is_ascii_graphic())
-    {
+    let plain = key.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+    if key.is_empty() || key.len() > KEY_MAX || !plain {
         return Err("That is no key: it is one line of letters, digits and signs.".into());
     }
     Ok(key.to_string())

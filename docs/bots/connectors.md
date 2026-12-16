@@ -906,7 +906,9 @@ with the account's token from the secret store ([ADR-0041](../DECISIONS.md)).
 Built in, for a service the host was never written for. It is data: one
 address, a way to sign in, and a list of requests. What is not on the
 list can not be done ([new-bot.md §8](new-bot.md#8-a-connection-made-in-the-conversation)).
-You can write it by hand:
+A bot has it worked out when you tell it which service you use
+([new-bot.md §8.1](new-bot.md#81-how-the-bot-gets-there)). You can also
+write it by hand:
 
 ```json
 "books": {
@@ -986,6 +988,11 @@ with `propose_self`.
   slashes in it.
 - A connection can not take the name of one of the host's own actions,
   such as `mail.send` or `board.file`.
+- `"worked_out": true` is on a connection that was worked out from the
+  service's pages. A bot then reads only the names of its requests and
+  inputs, not `what` or the paths, and the words of a `one_of` are
+  letters, digits, `.`, `_` and `-`. Take it out once you have read the
+  connection and want your bots to read the rest.
 
 **Reading.** The bot makes a read with `look_up`. The answer taints the
 case, unless the request says `"outside": false`. The bot gets up to 40

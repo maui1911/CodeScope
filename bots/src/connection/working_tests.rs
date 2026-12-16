@@ -14,7 +14,10 @@ const KEY: &str = "k-9f2e7c-typed";
 
 /// A made-up bookkeeping package: it takes [`KEY`], and has suppliers.
 #[derive(Clone, Default)]
-struct Books(Arc<Mutex<Vec<(String, Option<String>)>>>);
+struct Books(Arc<Mutex<Vec<Heard>>>);
+
+/// A request's address, and the `Authorization` it came with.
+type Heard = (String, Option<String>);
 
 async fn answer(
     State(books): State<Books>,

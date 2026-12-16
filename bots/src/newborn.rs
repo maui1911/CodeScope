@@ -299,7 +299,10 @@ pub fn interview(repo: &Repo) -> String {
     );
     list(
         "Actions a bot can be given",
-        &mut repo.actions.iter().map(|(id, action)| format!("{id}: {}", crate::connection::told(action))),
+        &mut repo
+            .actions
+            .iter()
+            .map(|(id, action)| format!("{id}: {}", crate::connection::told(action))),
     );
     out
 }

@@ -62,7 +62,8 @@ impl Policy {
     /// The policy of a wake that works a connection out: it searches the web, and has the three
     /// tools for it. It reaches nothing of the bot's.
     pub fn works_out(secrets: &[String]) -> Self {
-        Policy { reach: BotReach::default(), reads: vec![], secrets: kept(secrets), works_out: true }
+        let reach = BotReach::default();
+        Policy { reach, reads: vec![], secrets: kept(secrets), works_out: true }
     }
 
     /// Whether this is [`Policy::works_out`].
