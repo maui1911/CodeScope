@@ -11,8 +11,9 @@ Use it on every support case, for the first reply and for each one after.
    first. Put what they need in one line, in your reply to your owner:
    *"Ann: invoice 2026-118 shows 21 % VAT, should be 9 %."* Name the
    kind: question, bug, billing, account, other.
-2. **What is known.** Look in the case: an earlier case it follows, a
-   draft your owner changed before, an issue you filed. Look in your
+2. **What is known.** Look in the case: a draft your owner changed
+   before, an issue you filed. Look with `history` whether this customer
+   wrote before, and read what was answered then. Look in your
    memory for the customer's company and for a known issue. Run a read
    only when it answers the question; say which one in your reply.
 3. **The draft.** Short: a greeting, the answer or what happens next,

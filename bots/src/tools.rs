@@ -17,6 +17,7 @@ use crate::config::Repo;
 use crate::evidence;
 use crate::git::Git;
 use crate::memory::{self, Outcome};
+use crate::policy::Policy as Rules;
 use crate::proposals;
 use crate::reads::clip;
 use crate::store::{self, ask_ref, case_ref, wake_ref};
@@ -29,7 +30,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 11] = [
+pub const NAMES: [&str; 12] = [
     "reply",
     "case_update",
     "ask",
@@ -39,6 +40,7 @@ pub const NAMES: [&str; 11] = [
     "remember",
     "forget",
     "overview",
+    "history",
     "issues",
     "follow_issue",
 ];
@@ -291,6 +293,7 @@ pub fn catalog() -> Value {
                 and the plan's two windows. Changes nothing.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
+        crate::history::tool(),
         crate::board::issues::tool(),
         crate::board::issues::follow_tool()
     ])
@@ -346,6 +349,31 @@ pub fn issues(
             cases::taint(conn, caller.case, now)?;
         }
         Ok(ToolResult::done(listing.text))
+    })
+}
+
+/// Gives the bot its other cases, or how one went, and records the call. Outside text in what it
+/// gives taints the case before the bot reads it. An earlier case can hold what was no secret of
+/// the host's then, so `rules` takes those out before anything is kept.
+pub fn history(
+    conn: &Connection,
+    caller: Caller,
+    arguments: &Value,
+    call: Option<&str>,
+    rules: &Rules,
+    now: Millis,
+) -> Result<ToolResult> {
+    once(conn, caller, "history", arguments, call, now, || {
+        let arguments = if arguments.is_null() { &json!({}) } else { arguments };
+        let asked = checked!(parse("history", arguments));
+        let case = checked!(held_case(conn, caller, true)?);
+        let redact = |text: &str| rules.redact(text);
+        let read = crate::history::read(conn, &case, &asked, &redact, now)?;
+        let read = checked!(read.map_err(refusal));
+        if read.outside {
+            cases::taint(conn, case.id, now)?;
+        }
+        Ok(ToolResult::done(read.text))
     })
 }
 

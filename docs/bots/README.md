@@ -698,7 +698,7 @@ The bot works with two kinds of tools:
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |
 | `remember` / `forget` | the only way to change memory; checked at the call, with provenance |
 | `handoff` | pass the case to another bot, or file it on the board |
-| `history` | search earlier cases and wakes |
+| `history` | list this bot's other cases, or read how one went: its summary, what was said, the actions that ran and whether they held. On a case someone outside wrote on, only the cases of the same subject or sender ([security.md R2](security.md#r2--outside-text-is-data)); reading a tainted case taints this one |
 
 Anything for someone outside — a customer's reply, a public ticket
 comment — is an `outward` action (`mail.send`, `ticket.reply`), proposed

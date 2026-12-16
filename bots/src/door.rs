@@ -163,6 +163,8 @@ impl Wake {
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
         let asking = name == "ask";
+        // It takes this wake's secrets out of what it reads.
+        let rules = (name == "history").then(|| self.policy.clone());
         let commits = matches!(name.as_str(), "remember" | "forget");
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
@@ -195,6 +197,9 @@ impl Wake {
                 };
                 if let Some(read) = issues {
                     return tools::issues(tx, caller, &arguments, call.as_deref(), read, now);
+                }
+                if let Some(rules) = rules {
+                    return tools::history(tx, caller, &arguments, call.as_deref(), &rules, now);
                 }
                 if let Some(found) = found {
                     let call = call.as_deref();
@@ -488,6 +493,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::cases;
     use crate::config::Repo;
     use crate::config::tests::write_repo;
 
@@ -678,6 +684,40 @@ mod tests {
         let done: Vec<bool> = host_calls.iter().map(|e| e["done"] == true).collect();
         assert_eq!(done, [false, false, true, false, false]);
         assert_eq!(host_calls[2]["call"], "toolu_9");
+    }
+
+    #[tokio::test]
+    async fn an_earlier_case_reaches_the_bot_without_secrets_and_taints_its_case() {
+        let (_dir, state, wake) = setup().await;
+        let earlier = state.db.write(|tx| {
+            let id = cases::open(
+                tx,
+                &cases::NewCase {
+                    bot: "sentinel",
+                    kind: codescope_bots_proto::CaseKind::Incident,
+                    title: "api down before",
+                    priority: codescope_bots_proto::Priority::Normal,
+                    subject: "kuma:monitor/99",
+                    follows: None,
+                },
+                1,
+            )?;
+            let said = json!({ "from": "sentinel", "text": format!("the log had {TOKEN} in it") });
+            cases::timeline(tx, id, "message", said, 1)?;
+            cases::taint(tx, id, 1)?;
+            Ok(id)
+        });
+        let asked = json!({ "case": crate::store::case_ref(earlier.await.unwrap()) });
+        assert!(!tainted(&state, &wake).await);
+        let pass = hook_asks("mcp__host__history", asked.clone(), "toolu_1");
+        assert!(wake.answer(&state.db, pass, 2).await.allow);
+        let read = wake.call(&state, "history".into(), asked, 3).await;
+        assert!(read.text.contains("the log had [secret] in it"), "{read:?}");
+        let kept = state.db.read(|conn| {
+            Ok(conn.query_row("SELECT result FROM host_calls", [], |row| row.get::<_, String>(0))?)
+        });
+        assert_eq!(kept.await.unwrap(), read.text, "the host keeps no secret either");
+        assert!(tainted(&state, &wake).await);
     }
 
     #[tokio::test]

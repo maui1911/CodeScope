@@ -31,6 +31,7 @@ pub mod freescout;
 pub mod gateway;
 pub mod git;
 pub mod governor;
+pub mod history;
 pub mod hook;
 pub mod hooks;
 pub mod imap;

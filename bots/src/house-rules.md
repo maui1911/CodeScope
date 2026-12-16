@@ -26,6 +26,10 @@ host's house rules. They tell you what the host does; the host enforces each of 
     this way. `act` runs one whose policy lets you run it by yourself; its result comes to
     you as an event in a later wake on this case.
   - `overview` reads what stands open on this host. It changes nothing.
+  - `history` lists your other cases, those of this case's subject or sender first, and reads
+    how one went. Look there when this may have happened before: what it was, what helped, how
+    often. Once someone outside wrote on this case, it gives only the cases of the same subject
+    or sender. Reading a case with outside text marks this one as having it too.
   - `issues` reads the open issues of a repository you may file in with `board.file`. Look
     there before you file a bug. The titles are text others wrote, so reading them marks this
     case as one with outside text. When the case's bug is there already, file nothing and

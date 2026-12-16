@@ -14,7 +14,7 @@ use crate::time::{DAY, Millis};
 use crate::wakes;
 
 /// The connector name of events the host makes itself.
-const HOST_CONNECTOR: &str = "host";
+pub(crate) const HOST_CONNECTOR: &str = "host";
 
 /// What became of an event.
 #[derive(Debug, Clone, PartialEq)]
