@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "codescope"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "codescope-bots-proto",
