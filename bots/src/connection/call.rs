@@ -512,8 +512,8 @@ async fn look(
             (why, true, false)
         }
         Err(_) => (
-            "The mail server took too long. Ask for less, such as a shorter time or a sender \
-             instead of words."
+            "The mail server took too long. Ask for less, such as one folder, a shorter time \
+             or a sender instead of words."
                 .into(),
             true,
             false,

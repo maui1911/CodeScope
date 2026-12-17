@@ -611,7 +611,7 @@ pub(crate) mod tests {
     }
 
     /// The folder's messages, by UID.
-    type Folder = Arc<Mutex<Vec<Message>>>;
+    pub(crate) type Folder = Arc<Mutex<Vec<Message>>>;
     /// A message: its UID and its bytes.
     type Message = (u32, Vec<u8>);
 
@@ -621,6 +621,8 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct Server {
         messages: Folder,
+        /// What the folder `Archive` holds, which has the same UIDVALIDITY.
+        pub archive: Folder,
         added: Arc<Notify>,
         pub logins: Arc<Mutex<Vec<String>>>,
         /// Every other command it got, without its tag.
@@ -663,6 +665,7 @@ pub(crate) mod tests {
             write.write_all(b"* OK fake ready\r\n").await.unwrap();
             // How many messages this client has been told of.
             let mut told = 0;
+            let mut open = self.messages.clone();
             while let Ok(Some(line)) = lines.next_line().await {
                 let (tag, command) = line.split_once(' ').unwrap();
                 let upper = command.to_ascii_uppercase();
@@ -686,8 +689,13 @@ pub(crate) mod tests {
                     out.push_str("* CAPABILITY IMAP4rev1 IDLE\r\n");
                 } else if upper.starts_with("LIST") {
                     out.push_str("* LIST () \"/\" INBOX\r\n* LIST () \"/\" Archive\r\n");
+                    out.push_str("* LIST (\\Junk) \"/\" Spam\r\n");
                 } else if upper.starts_with("SELECT") || upper.starts_with("EXAMINE") {
-                    let messages = self.messages.lock().unwrap();
+                    open = match upper.ends_with("\"ARCHIVE\"") {
+                        true => self.archive.clone(),
+                        false => self.messages.clone(),
+                    };
+                    let messages = open.lock().unwrap();
                     let next = messages.iter().map(|m| m.0).max().unwrap_or(0) + 1;
                     told = messages.len();
                     out.push_str(&format!("* {told} EXISTS\r\n"));
@@ -711,7 +719,7 @@ pub(crate) mod tests {
                 } else if let Some(keys) = upper.strip_prefix("UID SEARCH ") {
                     // Each message that holds every quoted text of the search.
                     let wanted: Vec<&str> = keys.split('"').skip(1).step_by(2).collect();
-                    let messages = self.messages.lock().unwrap();
+                    let messages = open.lock().unwrap();
                     let fits = messages.iter().filter(|(_, raw)| {
                         let text = String::from_utf8_lossy(raw).to_ascii_uppercase();
                         wanted.iter().all(|word| text.contains(word))
@@ -721,7 +729,7 @@ pub(crate) mod tests {
                 } else if let Some(rest) = upper.strip_prefix("UID FETCH ") {
                     let set = rest.split(' ').next().unwrap();
                     let wanted: Vec<u32> = set.split(',').map(|u| u.parse().unwrap()).collect();
-                    let messages = self.messages.lock().unwrap().clone();
+                    let messages = open.lock().unwrap().clone();
                     let mut bytes = Vec::new();
                     for (seq, (uid, raw)) in messages.iter().enumerate() {
                         if wanted.contains(uid) {

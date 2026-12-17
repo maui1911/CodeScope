@@ -377,13 +377,22 @@ How a bot looks through it:
   `reach.reads`, with a tick of yours, and makes it with `look_up`. It
   covers every folder and all mail that is there, also from before the
   mailbox was connected.
-- **It lists** the 30 newest mails of a folder that fit what the bot
-  gives: `from`, `to`, `subject`, `words` (each somewhere in the mail),
-  `since` and `before` (days), and `folder`. Each has a name there, such
-  as `7/1841`: the folder's UIDVALIDITY and the mail's UID. With that
-  name in `mail` the bot gets the one mail, its text and the names of
-  the files with it. A bot can't open such a file yet.
-- **Nothing changes in the mailbox.** The host opens the folder with
+- **It lists** the 30 newest mails that fit what the bot gives: `from`,
+  `to`, `subject`, `words` (each of them somewhere in the mail), `any`
+  (one or more of them, such as *invoice factuur*), and `since` and
+  `before` (days). Between commas a word can be more than one, such as
+  *invoice number, factuur*.
+- **It looks in every folder**, or in the one the bot gives as `folder`.
+  Without one it leaves out those the server marks as junk, trash or
+  drafts (RFC 6154), and where one folder is marked as holding all mail
+  it looks in that one only. It looks in 100 folders at most, and starts
+  on no other after 12 seconds. The list says where it looked and where
+  it did not.
+- **Each mail has a name** in its folder, such as `7/1841`: the folder's
+  UIDVALIDITY and the mail's UID. With that name in `mail` and its
+  `folder` the bot gets the one mail, its text and the names of the files
+  with it. A bot can't open such a file yet.
+- **Nothing changes in the mailbox.** The host opens a folder with
   `EXAMINE` and fetches with `BODY.PEEK`, so a mail stays unread.
 - **What it gives is outside text**: it comes fenced and taints the case.
 - **On a case someone outside wrote on**, it gives only mail of that one

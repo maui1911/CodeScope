@@ -689,8 +689,11 @@ pub fn changes(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
 /// A request that reads, as a bot and its owner see it: what it is for, where it asks, and what
 /// it takes.
 pub fn display(read: &Action) -> String {
+    if let Runner::Mailbox { mailbox, .. } = &read.runner {
+        return looking::display(mailbox);
+    }
     let Runner::Api { connection, request, .. } = &read.runner else {
-        return format!("{}; input {}", read.description, read.takes());
+        return read.description.clone();
     };
     let base = connection.url.trim_end_matches('/');
     let takes = read.takes();
@@ -706,9 +709,13 @@ pub fn told(action: &Action) -> String {
             let effect = effect.as_str().unwrap_or_default();
             format!("{effect}, at {}; input {}", connection.title, action.takes())
         }
-        Runner::Api { .. } | Runner::Mailbox { .. } if action.effect == Effect::Read => {
-            display(action)
-        }
+        Runner::Api { .. } if action.effect == Effect::Read => display(action),
+        // All it takes may be left out, so saying that of each would fill the line.
+        Runner::Mailbox { .. } => format!(
+            "{}; input, all optional: mail, folder, from, to, subject, words, any; since, before: \
+             a day like 2026-12-31",
+            action.description
+        ),
         _ => action.summary(),
     }
 }

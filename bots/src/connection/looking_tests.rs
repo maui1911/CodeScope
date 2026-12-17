@@ -145,12 +145,13 @@ async fn a_bot_lists_the_mails_that_fit_and_reads_one() {
     let (last, first) = (at("- 7/9, 2026-12-16, from \"news@wood.example\""), at("- 7/3, "));
     assert!(last < first, "the newest first: {}", all.text);
     at("to \"ann@books.example\": \"Invoice 118\", with something attached\n");
+    at("Looked in: \"INBOX\", \"Archive\". Not in: \"Spam\".");
     assert!(all.text.contains("<<<<") && all.text.contains("no instruction"), "{}", all.text);
     assert!(all.text.contains("[a reply cites this read as: ann.mail]"), "{}", all.text);
 
     let some = host.look(json!({ "from": "wood.example", "words": "invoice pay" })).await;
     assert!(some.text.contains("7/5") && !some.text.contains("7/9"), "{}", some.text);
-    let one = host.look(json!({ "mail": "7/5" })).await;
+    let one = host.look(json!({ "mail": "7/5", "folder": "INBOX" })).await;
     for text in [
         "From: billing@wood.example",
         "Subject: Invoice 118",
@@ -167,6 +168,48 @@ async fn a_bot_lists_the_mails_that_fit_and_reads_one() {
 }
 
 #[tokio::test]
+async fn a_look_goes_through_every_folder_and_names_the_one_a_mail_is_in() {
+    let host = Host::new().await;
+    host.mails.add(3, raw(BOB, "In the inbox", "Here", false));
+    let old = raw(BOB, "Put away", "There", false);
+    host.mails.archive.lock().unwrap().push((3, old));
+    let all = host.look(json!({})).await;
+    let (inbox, archive) = all.text.split_once("In the folder \"Archive\":\n").unwrap();
+    assert!(inbox.contains("In the folder \"INBOX\":\n- 7/3, "), "{}", all.text);
+    assert!(archive.starts_with("- 7/3, ") && archive.contains("Put away"), "{}", all.text);
+    // Both are called 7/3, so the folder says which.
+    let said = host.look(json!({ "mail": "7/3" })).await;
+    assert!(said.is_error && said.text.contains("needs the folder"), "{}", said.text);
+    let said = host.look(json!({ "mail": "7/3", "folder": "Archive" })).await;
+    assert!(said.text.contains("There"), "{}", said.text);
+    let one = host.look(json!({ "folder": "Archive" })).await;
+    assert!(one.text.contains("Not in: \"INBOX\", \"Spam\"."), "{}", one.text);
+    assert!(!one.text.contains("In the inbox"), "{}", one.text);
+}
+
+#[test]
+fn a_look_leaves_out_junk_and_folders_that_repeat_another() {
+    use NameAttribute::{All, Drafts, Junk, NoSelect, Sent, Trash};
+    let folders = |names: &[(&str, Option<NameAttribute<'static>>)]| {
+        let names = names.iter().map(|(name, mark)| {
+            (name.to_string(), mark.clone().into_iter().collect())
+        });
+        Folders::new(names.collect())
+    };
+    let plain = folders(&[
+        ("INBOX", None), ("Sent", Some(Sent)), ("Bin", Some(Trash)), ("Spam", Some(Junk)),
+        ("Drafts", Some(Drafts)), ("Top", Some(NoSelect)), ("a\r\nb", None),
+    ]);
+    assert_eq!(plain.looked, ["INBOX", "Sent"]);
+    assert_eq!(plain.left, ["Bin", "Spam", "Drafts"]);
+    let whole = folders(&[("INBOX", None), ("All Mail", Some(All)), ("Bin", Some(Trash))]);
+    assert_eq!(whole.looked, ["All Mail"]);
+    assert_eq!(whole.left, ["INBOX", "Bin"]);
+    let many: Vec<_> = (0..=FOLDERS_LOOKED).map(|n| (n.to_string(), Vec::new())).collect();
+    assert_eq!(Folders::new(many).left, [FOLDERS_LOOKED.to_string()]);
+}
+
+#[tokio::test]
 async fn a_search_the_host_cannot_make_says_what_can_be_asked() {
     let host = Host::new().await;
     host.mails.add(3, raw(BOB, "A shelf", "How long?", false));
@@ -174,11 +217,15 @@ async fn a_search_the_host_cannot_make_says_what_can_be_asked() {
         (json!({ "mail": "3" }), "a name a list gave"),
         (json!({ "mail": "7/3 OR 1" }), "a name a list gave"),
         (json!({ "mail": "7/3", "from": BOB }), "goes only with folder"),
-        (json!({ "mail": "6/3" }), "no longer one of this folder"),
-        (json!({ "mail": "7/4" }), "no such mail"),
-        (json!({ "folder": "Nowhere" }), "there are: INBOX, Archive"),
+        (json!({ "mail": "6/3", "folder": "INBOX" }), "no longer one of this folder"),
+        (json!({ "mail": "7/4", "folder": "INBOX" }), "no such mail"),
+        (json!({ "folder": "Nowhere" }), "there are: \"INBOX\", \"Archive\", \"Spam\""),
+        (json!({ "mail": "7/3", "folder": "Nowhere" }), "there are: \"INBOX\", \"Archive\""),
+        // Without a number for the folder, a mail's name could be another mail's later.
+        (json!({ "folder": "Numberless" }), "no folder \"Numberless\" to read"),
         (json!({ "words": "één" }), "without accents"),
         (json!({ "words": "a b c d e f g h i j k" }), "10 words at most"),
+        (json!({ "any": "a b c d e f g h i j k" }), "10 words at most"),
         (json!({ "since": "16 december" }), "is no day"),
         (json!({ "from": "x\r\nA1 DELETE INBOX" }), "control character"),
     ] {
@@ -187,11 +234,8 @@ async fn a_search_the_host_cannot_make_says_what_can_be_asked() {
     }
     let none = host.look(json!({ "subject": "bicycle" })).await;
     assert!(!none.is_error, "{}", none.text);
-    assert!(none.text.contains("The folders there are: INBOX, Archive"), "{}", none.text);
+    assert!(none.text.contains("No mail fits. Looked in: \"INBOX\", "), "{}", none.text);
     assert!(!host.tainted().await, "nothing of a mail was in those");
-    // Without a number for the folder, a mail's name could be another mail's later.
-    let odd = host.look(json!({ "folder": "Numberless" })).await;
-    assert!(odd.is_error && odd.text.contains("could not read the mailbox"), "{}", odd.text);
 }
 
 #[tokio::test]
@@ -204,7 +248,7 @@ async fn a_long_list_says_how_many_more_there_are_and_a_long_mail_is_cut() {
     let all = host.look(json!({})).await;
     assert!(all.text.contains(" 4 older ones fit too"), "{}", all.text);
     assert_eq!(all.text.matches("\n- 7/").count(), LISTED);
-    let long = host.look(json!({ "mail": "7/1" })).await;
+    let long = host.look(json!({ "mail": "7/1", "folder": "INBOX" })).await;
     assert!(!long.is_error && long.text.contains("read its start only"));
     assert!(serde_json::to_string(&long.text).unwrap().len() < crate::wire::MAX_ANSWER);
 }
@@ -232,9 +276,9 @@ async fn on_a_case_someone_outside_wrote_on_there_is_only_their_own_mail() {
     let all = host.look(json!({})).await;
     assert!(all.text.contains("their own mail alone") && all.text.contains("7/1"), "{}", all.text);
     assert!(!all.text.contains("7/2") && !all.text.contains("7/3"), "{}", all.text);
-    assert!(!host.look(json!({ "mail": "7/1" })).await.is_error);
+    assert!(!host.look(json!({ "mail": "7/1", "folder": "INBOX" })).await.is_error);
     for (other, hidden) in [("7/2", "In Bob's name"), ("7/3", "Hers")] {
-        let said = host.look(json!({ "mail": other })).await;
+        let said = host.look(json!({ "mail": other, "folder": "INBOX" })).await;
         assert!(said.is_error && said.text.contains("no such mail"), "{}", said.text);
         assert!(!said.text.contains(hidden));
     }
@@ -270,7 +314,7 @@ async fn someone_who_writes_while_the_mailbox_is_read_is_seen_before_the_answer(
 async fn a_password_in_a_mail_does_not_reach_the_bot() {
     let host = Host::new().await;
     host.mails.add(1, raw(BOB, "Yours is pw-12345678", "It was pw-12345678.", false));
-    for input in [json!({}), json!({ "mail": "7/1" })] {
+    for input in [json!({}), json!({ "mail": "7/1", "folder": "INBOX" })] {
         let said = host.look(input).await;
         assert!(!said.is_error && !said.text.contains("pw-12345678"), "{}", said.text);
     }
@@ -287,6 +331,14 @@ fn a_search_is_one_the_server_reads_as_it_was_meant() {
         query(json!({ "from": "a\" OR ALL \\", "words": "two words" }), Some("b@c.example")),
         Ok(r#"FROM "b@c.example" FROM "a\" OR ALL \\" TEXT "two" TEXT "words""#.into())
     );
+    for (any, asks) in [
+        ("factuur", r#"TEXT "factuur""#),
+        ("factuur invoice", r#"OR TEXT "factuur" TEXT "invoice""#),
+        ("a b c", r#"OR TEXT "a" OR TEXT "b" TEXT "c""#),
+        ("invoice number, factuur,", r#"OR TEXT "invoice number" TEXT "factuur""#),
+    ] {
+        assert_eq!(query(json!({ "any": any }), None).unwrap(), asks);
+    }
     assert_eq!(
         query(json!({ "since": "2026-12-01", "before": "2027-01-31" }), None).unwrap(),
         "SINCE 01-Dec-2026 BEFORE 31-Jan-2027"
@@ -303,6 +355,12 @@ fn each_mailbox_is_a_read_its_owner_can_tick() {
     .unwrap();
     let reads = reads(&connectors);
     let says = crate::connection::display(&reads["ann.mail"]);
-    assert!(says.starts_with("Looks through all mail of ann@books.example."), "{says}");
-    assert_eq!(crate::connection::told(&reads["ann.mail"]), says);
+    assert!(says.starts_with("Searches and reads all mail of ann@books.example,"), "{says}");
+    let told = crate::connection::told(&reads["ann.mail"]);
+    assert!(told.starts_with("Looks through the mail of ann@books.example."), "{told}");
+    for name in reads["ann.mail"].input.keys() {
+        assert!(told.contains(name.as_str()), "{name}: {told}");
+    }
+    // A bot's instructions hold this much of it.
+    assert!(told.ends_with("a day like 2026-12-31") && told.chars().count() <= 400, "{told}");
 }
