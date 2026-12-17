@@ -127,22 +127,38 @@ pub fn sight(conn: &Connection, case: i64) -> Result<Sight> {
     })
 }
 
-/// The folder of `mail`, such as `7/1841`, when it came in through `connector` on `case`. The bot
-/// has its text already, whoever else wrote there.
-pub fn folder_of(
+/// A mail that came in on a case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Own {
+    pub folder: String,
+    /// Its own Message-ID and its sender, by which it is known again.
+    pub message_id: Option<String>,
+    pub from: Option<String>,
+}
+
+/// `mail`, such as `7/1841`, when it came in through `connector` on `case`. The bot has its text
+/// already, whoever else wrote there.
+pub fn own_mail(
     conn: &Connection,
     case: i64,
     connector: &str,
     mail: &str,
-) -> Result<Option<String>> {
-    let folder = conn.query_row(
-        "SELECT json_extract(e.data, '$.folder') FROM case_events ce
+) -> Result<Option<Own>> {
+    let own = conn.query_row(
+        "SELECT json_extract(e.data, '$.folder'), json_extract(e.data, '$.message_id'),
+                json_extract(e.data, '$.from')
+         FROM case_events ce
          JOIN events e ON e.id = ce.event_id
          WHERE ce.case_id = ?1 AND e.connector = ?2 AND e.external_id = 'uid/' || ?3",
         params![case, connector, mail],
-        |row| row.get::<_, Option<String>>(0),
+        |row| {
+            let (message_id, from) = (row.get(1)?, row.get(2)?);
+            // One from before the host kept the folder has none.
+            let folder = row.get::<_, Option<String>>(0)?;
+            Ok(folder.map(|folder| Own { folder, message_id, from }))
+        },
     );
-    Ok(folder.optional()?.flatten())
+    Ok(own.optional()?.flatten())
 }
 
 /// Who wrote each event from outside on `case`.

@@ -502,14 +502,14 @@ async fn look(
     let mail = resolved.input.get("mail").map(|mail| mail.trim().to_string());
     let connector = connector.to_string();
     let known = state.db.read(move |conn| {
-        let own = mail.map(|mail| history::folder_of(conn, case, &connector, &mail)).transpose()?;
+        let own = mail.map(|mail| history::own_mail(conn, case, &connector, &mail)).transpose()?;
         Ok((history::sight(conn, case)?, own.flatten()))
     });
     let (sight, own) = known.await.map_err(|error| {
         eprintln!("codescope-bots: who wrote on {}: {error:#}", case_ref(case));
         "The host could not look up who wrote on this case. Try again.".to_string()
     })?;
-    let asked = looking::Asked { input: &resolved.input, sight: &sight, own: own.as_deref() };
+    let asked = looking::Asked { input: &resolved.input, sight: &sight, own: own.as_ref() };
     let looked = looking::look(&secrets, mailbox, asked, policy, files);
     let (text, failed, outside) = match tokio::time::timeout(READ_WITHIN, looked).await {
         Ok(Ok(Ok(seen))) => (seen.text, false, seen.outside),

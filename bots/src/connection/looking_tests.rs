@@ -117,7 +117,8 @@ impl Host {
                 "INSERT INTO events (connector, external_id, kind, subject, origin, actor,
                                      occurred_at, received_at, title, body, data)
                  VALUES ('ann', ?1, 'mail.received', 'ann:thread/1', 'outsider', ?2,
-                         '2026-12-16T09:00:00Z', 1, 'hi', 'hi', '{\"folder\":\"INBOX\"}')",
+                         '2026-12-16T09:00:00Z', 1, 'hi', 'hi',
+                         json_object('folder', 'INBOX', 'from', json_extract(?2, '$.email')))",
                 params![id, actor.to_string()],
             )?;
             tx.execute(
@@ -405,6 +406,13 @@ async fn a_mail_of_the_case_itself_is_there_whoever_else_wrote_on_it() {
         let said = host.look(other.clone()).await;
         assert!(said.is_error && said.text.contains("can't tell for sure who"), "{other}");
     }
+    // Another mail of that name, as in a mailbox connected later under the same one.
+    let other = host.state.db.write(|tx| {
+        Ok(tx.execute("UPDATE events SET data = json_set(data, '$.message_id', 'other@x')", [])?)
+    });
+    other.await.unwrap();
+    let said = host.look(json!({ "mail": "7/5" })).await;
+    assert!(said.is_error && said.text.contains("no such mail"), "{}", said.text);
     // Its folder can be gone, and the names of the others are not for this case.
     let gone = host.state.db.write(|tx| {
         Ok(tx.execute("UPDATE events SET data = '{\"folder\":\"Nowhere\"}'", [])?)
