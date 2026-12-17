@@ -370,7 +370,9 @@ fn fetch(place: &Place, kept: &[String], source: &Source, secrets: &Path) -> Res
     }
     let commit = git.run(&["rev-parse", "--verify", COPY], None, &[])?;
     let (copy, before) = (place.at(&commit), place.all());
-    if !copy.is_dir() {
+    if copy.is_dir() {
+        remove(&part);
+    } else {
         std::fs::rename(&part, &copy).with_context(|| format!("naming {}", copy.display()))?;
     }
     for old in before.iter().skip(1).filter(|old| **old != copy) {

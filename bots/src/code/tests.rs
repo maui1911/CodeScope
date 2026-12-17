@@ -46,8 +46,9 @@ impl Trial {
         self.look(arguments).await.unwrap().text
     }
 
-    fn copies(&self) -> usize {
-        std::fs::read_dir(self.kept.path().join("code")).unwrap().count()
+    fn copies(&self) -> BTreeSet<std::ffi::OsString> {
+        let all = std::fs::read_dir(self.kept.path().join("code")).unwrap();
+        all.flatten().map(|entry| entry.file_name()).collect()
     }
 
     /// Has the copies count as old.
@@ -226,6 +227,25 @@ async fn what_git_could_not_write_whole_or_show_whole_stays_out() {
 }
 
 #[tokio::test]
+async fn a_search_that_git_cut_off_gives_whole_lines() {
+    let line = format!("needle {SECRET}");
+    let trial = host(&[("a.txt", &format!("{line}\n").repeat(TAKEN_MAX / 20))]);
+    trial.look(json!({ "repo": "portal" })).await.unwrap();
+    let copies = std::fs::read_dir(trial.kept.path().join("code")).unwrap();
+    let git = Git::new(copies.flatten().next().unwrap().path());
+    let commit = git.run(&["rev-parse", COPY], None, &[]).unwrap();
+    let until = Instant::now() + LOOKING;
+    let (found, more) = search_in(&git, &commit, "needle", "", until).unwrap().unwrap();
+    assert!(more);
+    let mut rest = found.as_str();
+    while let Some((path, number, text, after)) = first_match(rest) {
+        assert_eq!((below(path, &commit), text), ("a.txt", line.as_str()), "at {number}");
+        rest = after;
+    }
+    assert_eq!(rest, "");
+}
+
+#[tokio::test]
 async fn a_long_file_goes_on_from_where_it_stopped_and_a_large_folder_goes_by_level() {
     let long: String = (1..=2_000).map(|n| format!("line \"{n}\"\n")).collect();
     let names: Vec<String> = (0..=WHOLE).map(|n| format!("lib/f{n}.js")).collect();
@@ -267,14 +287,15 @@ async fn the_copy_is_fetched_anew_and_an_old_one_says_so() {
     trial.forget();
     let new = trial.text(readme.clone()).await;
     assert!(new.contains("# New") && !new.contains("it can be old"), "{new}");
+    let before = trial.copies();
     trial.forget();
     trial.text(readme.clone()).await;
-    assert_eq!(trial.copies(), 2, "the same commit is not fetched twice");
+    assert_eq!(trial.copies(), before, "the same commit is not fetched twice");
     std::fs::write(trial.portal.path().join("README.md"), "# New again\n").unwrap();
     commit_all(trial.portal.path());
     trial.forget();
     assert!(trial.text(readme.clone()).await.contains("# New again"));
-    assert_eq!(trial.copies(), 2, "an older copy goes");
+    assert_eq!(trial.copies().len(), 2, "an older copy goes");
 
     std::fs::rename(trial.portal.path().join(".git"), trial.portal.path().join("gone")).unwrap();
     trial.forget();
