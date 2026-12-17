@@ -22,6 +22,9 @@ app from a store is in
 - **Bots:** making one, approving who it will be with a tick for each
   right it asks for ([new-bot.md §3](new-bot.md#3-what-you-approve)),
   and removing one.
+- **What a bot is connected to:** the form of a service or a mailbox, and
+  its key or password
+  ([new-bot.md §8.1](new-bot.md#81-how-the-bot-gets-there)).
 
 It carries CodeScope's logo and name, with the host's name beside them.
 
@@ -51,6 +54,14 @@ Who a bot will be shows as in CodeScope: its soul whole, or the lines that
 change, its times in words, its skills, and a tick for each right, none of
 them set beforehand. A new proposal in its place starts without ticks. One
 that holds what the page does not know is not approved on it.
+
+A form that connects a service or a mailbox shows as in CodeScope, and
+its key or password is typed on a screen of its own. The page holds that
+only while this screen is there, and keeps it nowhere on the phone. The
+fingerprint is for that form with that key. What the service said of a
+key it refused stays above the box. The proxy that brings TLS can see
+what is typed, as it sees all of the page, so it belongs on a machine
+you trust with your keys.
 
 An edit of a proposal is saved as a new one in its place, which you then
 approve like any other. Saving and approving each take a fingerprint.
@@ -169,7 +180,7 @@ that check. There are two locks:
   nothing and the stream ends. Open, it reads, chats, answers an ask,
   resolves a case and pauses a bot.
 - **A heavy change** takes it again, each time: approving a proposal,
-  making a bot or removing one, changing a bot's memory or a file of it,
+  connecting something, making a bot or removing one, changing a bot's memory or a file of it,
   and an answer of which the
   host says that it throws something away: *Take the remote's* for a bots
   repo that cannot sync, *I'll look myself* for a wake the plan stops, and *It
@@ -278,8 +289,8 @@ What changes with `"public": true`:
   capped; a request of a paired phone moves to one of 64 places that
   strangers cannot take.
 - `irreversible` approvals, memory and files stay at the desk, and so do
-  making a bot, approving who it is and removing it, and an answer that
-  throws something away (§4): a mistake in the host's code then costs less.
+  making a bot, approving who it is and removing it, connecting a service
+  or a mailbox, and an answer that throws something away (§4): a mistake in the host's code then costs less.
 - The host case notes it, also when it ends, and a host that cannot
   write that down does not serve the page. The Control room shows
   *The phone page is public.*

@@ -1666,8 +1666,8 @@ async fn give_answer(
     let typed_key = request.key.map(|typed| typed.0);
     let (pin, device_id) = (request.pin, device.id.clone());
     let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
-    // What cannot be taken back, and who a bot is, is not answered over a page the internet
-    // reaches.
+    // What cannot be taken back, who a bot is and what it is connected to are not answered over a
+    // page the internet reaches.
     let in_public = on_phone && state.0.phone.get().is_some_and(PhoneUrl::is_public);
     let repo = state.repo();
     let answer = match (request.option, request.text) {
@@ -1723,7 +1723,9 @@ async fn give_answer(
                     }
                     let body = proposals::body(tx, proposal.id)?;
                     let makes_a_bot = body["action"] == character::ACTION;
-                    if in_public && (makes_a_bot || proposal.effect == Effect::Irreversible) {
+                    let is_form = crate::connection::is_form(&body["action"]);
+                    let for_the_desk = makes_a_bot || is_form;
+                    if in_public && (for_the_desk || proposal.effect == Effect::Irreversible) {
                         return Ok(Answering::AtDesk);
                     }
                     if on_phone && !fingerprint {
@@ -1743,7 +1745,6 @@ async fn give_answer(
                         cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
                         return Ok(Answering::Expired(name));
                     }
-                    let is_form = crate::connection::is_form(&body["action"]);
                     if typed_key.is_some() && !is_form {
                         return Ok(Answering::NoKey);
                     }

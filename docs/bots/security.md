@@ -186,7 +186,7 @@ what an answer on it is worth:
 | Channel | Identity from | May approve |
 |---|---|---|
 | CodeScope | a paired device token with the *approve* scope | everything; `irreversible` with the device's PIN |
-| The phone page | a paired phone's session, and a passkey on each approval ([phone.md §4](phone.md#4-the-fingerprint)) | everything; while the page is public up to `outward`, and not who a bot is |
+| The phone page | a paired phone's session, and a passkey on each approval ([phone.md §4](phone.md#4-the-fingerprint)) | everything; while the page is public up to `outward`, and not who a bot is or what it is connected to |
 | Signal | the sender's number, end-to-end encrypted | up to `outward` |
 | Telegram | the user ID Telegram reports | up to `outward` |
 | Matrix | the sender's user ID on the owner's own homeserver | up to `outward` |

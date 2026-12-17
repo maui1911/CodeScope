@@ -16,6 +16,7 @@ use crate::db::Db;
 use crate::passkey::tests::{Finger, client};
 use crate::time::DAY;
 
+mod connects;
 mod public;
 
 const URL: &str = "https://bots.example.ts.net:8443";
@@ -935,6 +936,7 @@ async fn a_host_for_a_browser() {
     ask_with(&host, None).await;
     ask_with_a_list(&host).await;
     let _committing = commits(&host).await;
+    connects::forms(&host).await;
     // One that asks who it may be, and one that wants to change.
     for (name, bot) in [("Courier", "courier"), ("Herald", "herald")] {
         let wants = json!({ "name": name, "note": "Tell me every morning how the servers are." });

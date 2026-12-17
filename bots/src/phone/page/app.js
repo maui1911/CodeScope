@@ -2,6 +2,7 @@
 // names what changed, and the page reads that again. Every text goes into the page as text.
 
 import { change, commitRow, connector, editOf, edited, factSource, fileTitle, logJoined, plan, settled, waits } from './cockpit.js';
+import { connects } from './connect.js';
 import { ago, diffLines, inOrder, joined, lines, proposal, ticked } from './read.js';
 
 const app = document.getElementById('app');
@@ -82,6 +83,11 @@ const state = {
   turned: new Map(),
   /** The edit of a proposal, by its ask, from *Edit it* until it is saved or dropped. */
   edits: new Map(),
+  /**
+   * The key or the password someone types for a form, by its ask, with the form it is for. It is
+   * kept nowhere else, and only while that screen is there.
+   */
+  keys: new Map(),
   /** The memory of the bot on show, and its history. */
   memory: null,
   usage: null,
@@ -92,6 +98,10 @@ const state = {
   toast: '',
   problem: '',
   busy: false,
+  /** The ask whose form the host tries at its service, for this phone. */
+  trying: null,
+  /** The box the next drawing gives the keyboard to. */
+  focus: '',
 };
 
 const now = () => Date.now() + state.skew;
@@ -127,18 +137,18 @@ class Refused extends Error {
 /** The host was not reached, or answered nothing this page knows. */
 class Away extends Error {}
 
-async function ask(method, path, body, headers) {
+async function ask(method, path, body, headers, patience) {
   try {
-    return await askOnce(method, path, body, headers);
+    return await askOnce(method, path, body, headers, patience);
   } catch (error) {
     // A phone that just woke loses its first request now and then; reading again harms nothing.
     if (method !== 'GET' || !(error instanceof Away)) throw error;
     await new Promise((done) => setTimeout(done, 400));
-    return askOnce(method, path, body, headers);
+    return askOnce(method, path, body, headers, patience);
   }
 }
 
-async function askOnce(method, path, body, headers) {
+async function askOnce(method, path, body, headers, patience = 75000) {
   let answer;
   try {
     answer = await fetch(path, {
@@ -147,7 +157,7 @@ async function askOnce(method, path, body, headers) {
       headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
       // The first question of every read: without Tailscale it would hang, not fail.
       // A change that took a finger can have the host push to the bots repo first.
-      signal: AbortSignal.timeout(path === '/v1/phone' ? 6000 : headers ? 75000 : 15000),
+      signal: AbortSignal.timeout(path === '/v1/phone' ? 6000 : headers ? patience : 15000),
     });
     const date = Date.parse(answer.headers.get('date') ?? '');
     if (date) state.skew = date - Date.now();
@@ -164,7 +174,7 @@ async function askOnce(method, path, body, headers) {
 }
 
 /** Sends a request, and once more with a fingerprint for it when the host asks for one. */
-async function call(method, path, value) {
+async function call(method, path, value, patience) {
   const body = value === undefined ? undefined : JSON.stringify(value);
   try {
     return await ask(method, path, body);
@@ -172,7 +182,7 @@ async function call(method, path, value) {
     if (error.code !== 'fingerprint') throw error;
   }
   const signed = await sign({ method, path, body: body ?? '' });
-  return ask(method, path, body, { 'codescope-fingerprint': JSON.stringify(signed) });
+  return ask(method, path, body, { 'codescope-fingerprint': JSON.stringify(signed) }, patience);
 }
 
 const encode = (buffer) =>
@@ -320,7 +330,7 @@ let signedOut = false;
 /** Drops all that the host said and all that was typed: the next pairing starts empty. */
 function forget() {
   Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null, memory: null, usage: null, connectors: [], log: null, push: null });
-  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'turned', 'edits']) state[kept].clear();
+  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'turned', 'edits', 'keys']) state[kept].clear();
   if (!pairing()) history.replaceState(null, '', '/');
 }
 
@@ -552,7 +562,7 @@ function toast(text) {
   toasting = setTimeout(() => {
     state.toast = '';
     app.querySelector('.toast')?.remove();
-  }, 4500);
+  }, Math.max(4500, text.length * 60));
 }
 
 const unlock = () => act(async () => {
@@ -565,6 +575,32 @@ const answer = (asked, value, approves) => act(async () => {
   sent(`ask/${asked.id}`);
   toast(approves ? `Approved. ${botName(asked.asker)} carries on.` : 'Answered.');
   if (hash() === `ask/${asked.id}`) go('needs');
+});
+
+/**
+ * Approves the form of `asked` with what was typed, if it takes a key. The host tries that at the
+ * service before it answers, so this can take minutes; what it says of it stays above the box.
+ */
+const connect = (asked, option, shown, typed) => act(async () => {
+  const value = { option, hash: shown, ...(typed?.text.trim() ? { key: typed.text.trim() } : {}) };
+  state.trying = asked.id;
+  toast('');
+  draw();
+  try {
+    await call('POST', `/v1/asks/${asked.id}/answer`, value, 180000);
+  } catch (error) {
+    if (typed && error instanceof Away) typed.why = 'The host’s answer got lost. It may be trying this still, so wait a minute.';
+    if (!typed || !(error instanceof Refused)) throw error;
+    typed.why = error.message;
+    if (['key_refused', 'no_answer', 'bad_request'].includes(error.code)) return;
+    throw error;
+  } finally {
+    state.trying = null;
+  }
+  state.keys.delete(asked.id);
+  sent(`ask/${asked.id}`);
+  toast('The host tried it. The case says how that went.');
+  if (hash() === `ask/${asked.id}`) go(`case/${asked.case}`);
 });
 
 /**
@@ -699,7 +735,6 @@ function wholeOrChanged({ text, changes }) {
 
 /** Who a bot will be, and a tick for each right it asks for. */
 function selfCard(bot, on, flip) {
-  const part = (title, ...more) => el('div', { class: 'part' }, el('h2', {}, title), more);
   const was = (said, text) => text !== null && [el('p', { class: 'note' }, said), el('div', { class: 'words was' }, text)];
   const stay = bot.wakes.length === 0 ? 'As it does now.' : bot.wakesStay === 1 ? 'One other stays as it is.' : `${bot.wakesStay} others stay as they are.`;
   return [
@@ -721,13 +756,46 @@ function selfCard(bot, on, flip) {
   ];
 }
 
+const part = (title, ...more) => el('div', { class: 'part' }, el('h2', {}, title), more);
+const note = (said) => el('p', { class: 'note' }, said);
+
+/** What a form connects. What came from a service's own pages stands in a box. */
+function formCard(form) {
+  const sent = (text) => el('div', { class: 'words sent' }, text);
+  if (form.kind === 'mailbox') {
+    return [
+      part('Servers', sent([`in   ${form.readsAt}`, form.sendsAt && `out  ${form.sendsAt}`, `as   ${form.user}`].filter(Boolean).join('\n')), form.found && note(form.found)),
+      part('What the bot may do',
+        el('p', {}, form.sends ? `${form.bot} drafts answers to the mail it gets, and sends one only after you approved it.` : `${form.bot} can’t send mail from it.`),
+        note(`It gets none of the mail yet: ${form.bot} asks you for that next.`)),
+      part('Password', el('p', {}, 'Only the host gets it, for these servers; the bot never sees it.'), form.help && el('p', {}, form.help)),
+    ];
+  }
+  const each = (title, requests) => requests.length > 0 && part(title, requests.map((one) =>
+    el('div', { class: 'part request' }, el('p', {}, one.id), words([one.what, el('div', { class: 'sent' }, one.sends)]), note(one.says))));
+  return [
+    part('Address', sent([form.url, ...form.headers].join('\n')), note(`${form.bot} reaches nothing else there.`),
+      form.sources.length > 0 && note(`The host read pages of ${form.sources.join(', ')}.`)),
+    each('It reads', form.reads),
+    each('It changes', form.changes),
+    form.key
+      ? part('Key', el('p', {}, 'Only the host gets it; the bot never sees it. It goes as:'), sent(form.key.goes),
+        form.key.help && [el('p', {}, 'Where you make one, by the service’s pages:'), words(form.key.help)])
+      : part('Key', el('p', {}, 'This service asks for none.')),
+  ];
+}
+
 function proposalCard(view, on, flip) {
   const bot = view.itself;
+  const headed = (title, kind) => el('div', { class: 'head' }, el('b', {}, title), kind && el('span', {}, kind));
   return el('section', { class: 'prop', 'aria-label': 'Proposal' },
     view.action === '~self'
-      ? el('div', { class: 'head' }, el('b', {}, bot?.name ?? 'Who it is'), bot && el('span', {}, bot.new ? 'New bot' : 'Change'))
-      : el('div', { class: 'head' }, el('b', {}, view.action), el('span', {}, view.effect)),
+      ? headed(bot?.name ?? 'Who it is', bot && (bot.new ? 'New bot' : 'Change'))
+      : connects(view.action)
+        ? headed(view.form?.title ?? 'What it connects', view.action === '~mailbox' ? 'Mailbox' : 'Service')
+        : headed(view.action, view.effect),
     bot && selfCard(bot, on, flip),
+    view.form && formCard(view.form),
     (view.rows.length > 0 || view.validUntil) && el('dl', {},
       view.rows.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
       view.validUntil && [el('dt', {}, 'Valid until'), el('dd', {}, until(view.validUntil))]),
@@ -755,10 +823,13 @@ function askScreen(id) {
   if (view && !changed) state.seen.set(id, markOf(view));
   const edit = state.edits.get(id);
   if (edit) return editScreen(one, view, edit);
+  const typed = state.keys.get(id);
+  if (typed) return keyScreen(one, view, typed);
   const own = state.shown.has(`own/${id}`);
   // The host refuses it too.
   const isSelf = view?.action === '~self';
-  const atDesk = state.me.public && (isSelf || one.proposal?.effect === 'irreversible');
+  const isForm = connects(view?.action);
+  const atDesk = state.me.public && (isSelf || isForm || one.proposal?.effect === 'irreversible');
   // What was turned on another proposal says nothing of this one.
   const kept = state.turned.get(id);
   const turned = kept && kept.hash === view?.hash ? kept.ticks : new Set();
@@ -783,8 +854,17 @@ function askScreen(id) {
     const blocked = approves && (view.refusal !== '' || changed || atDesk || (view.list && on.length === 0));
     const some = approves && on && gives();
     const picked = on && (view.list ? { items: on } : { rights: on });
-    const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail), some && el('small', {}, some)],
-      () => answer(one, { option: option.key, ...(approves ? { hash: view.hash, ...picked } : {}) }, approves), approves);
+    const asksFor = approves && view.form?.asksFor;
+    const tap = () => {
+      if (asksFor) {
+        state.keys.set(id, { option: option.key, ...markOf(view), text: '', why: '' });
+        state.focus = 'key';
+        draw();
+      } else if (approves && view.form) connect(one, option.key, view.hash);
+      else answer(one, { option: option.key, ...(approves ? { hash: view.hash, ...picked } : {}) }, approves);
+    };
+    const more = asksFor ? `You give the ${asksFor} next` : approves && state.trying === id ? 'The host is trying it now' : some;
+    const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail), more && el('small', {}, more)], tap, approves && !asksFor);
     node.disabled = blocked;
     return node;
   };
@@ -796,7 +876,7 @@ function askScreen(id) {
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view, on, flip),
-      atDesk && el('p', { class: 'note' }, isSelf ? 'Approve who a bot is in CodeScope: the internet reaches this page.' : 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
+      atDesk && el('p', { class: 'note' }, isSelf ? 'Approve who a bot is in CodeScope: the internet reaches this page.' : isForm ? 'Connect it in CodeScope: the internet reaches this page.' : 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
       changed && button('', 'I read the change', () => {
         state.seen.set(id, markOf(view));
         draw();
@@ -810,17 +890,63 @@ function askScreen(id) {
         button('', own ? 'Pick a choice' : 'Say it yourself', () => {
           if (own) state.shown.delete(`own/${id}`);
           else state.shown.add(`own/${id}`);
+          state.focus = 'write';
           draw();
-          document.getElementById('write')?.focus();
         }))),
     // A change of the proposal draws new buttons, so a tap is always on what is on show.
-    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${changed}/${view?.refusal}/${on}/${state.sent.get(key)}` },
+    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${changed}/${view?.refusal}/${on}/${state.trying === id}/${state.sent.get(key)}` },
       own || !one.options.length
         ? writeBox(key, `Answer ${botName(one.asker)}`, () => {
           const said = state.drafts.get(key)?.text.trim();
           if (said) answer(one, { text: said }, false);
         })
         : el('div', { class: 'acts' }, one.options.map(choose))),
+  ];
+}
+
+/** Where the key of a service is typed, or the password of a mailbox. The host tries it, and keeps it only when it works. */
+function keyScreen(one, view, typed) {
+  const place = `key/${one.id}/${typed.id}`;
+  const form = view?.form;
+  const what = form?.asksFor || 'key';
+  const trying = state.trying === one.id || (one.proposal?.status === 'applying' && !isOther(typed, view));
+  const blocked = trying ? 'The host is trying it now.' : !form || isOther(typed, view) ? 'This form changed. Read it again.' : view.refusal;
+  const box = el('input', {
+    id: 'key', type: 'password', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', maxlength: 4096,
+    oninput: () => {
+      typed.text = box.value;
+    },
+    // The keyboard's own button for a box that is not in a form.
+    onkeydown: (event) => event.key === 'Enter' && send(),
+  });
+  box.value = typed.text;
+  box.readOnly = state.busy;
+  const back = button('', 'Back to the form', () => {
+    if (state.busy) return;
+    state.keys.delete(one.id);
+    draw();
+  });
+  const send = () => {
+    if (state.busy || blocked) return;
+    if (!typed.text.trim() && !form.again) {
+      toast(`Type or paste the ${what} first.`);
+      draw();
+      return;
+    }
+    connect(one, typed.option, typed.hash, typed);
+  };
+  const tries = button('main', 'Connect', send, true);
+  tries.disabled = blocked !== '';
+  const keeps = what === 'password' ? 'The host signs in with it, and keeps it only when that works.' : 'The host tries the reads with it, and keeps it only when they work.';
+  return [
+    header(botName(one.asker), 'needs'),
+    el('main', { 'data-key': `${place}/${blocked}/${typed.why}` },
+      el('h1', { class: 'asks' }, `The ${what}`),
+      form && el('p', { class: 'sub pre' }, `${form.title}\n${form.goesTo}`),
+      blocked ? el('p', { class: 'refusal' }, blocked) : typed.why && el('p', { class: 'refusal' }, typed.why),
+      el('div', { class: 'fields' }, el('label', {}, el('span', {}, what === 'password' ? 'Password' : 'Key'), box)),
+      el('p', { class: 'sub' }, `${keeps} No bot sees it.${form?.again ? ' Leave it empty to use the key you gave before.' : ''}`)),
+    el('footer', { 'data-key': `${place}/${blocked}/try` }, el('div', { class: 'two' }, back, tries)),
   ];
 }
 
@@ -1295,8 +1421,12 @@ function draw() {
   const read = askById(hash().replace(/^ask\//, ''))?.proposal;
   // A check that came in is read from the top too.
   const edits = state.edits.has(hash().slice(4));
-  const reads = read && !edits ? `${read.id}/${read.hash}/${read.status}` : '';
-  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}/${edits}`;
+  // A key that was typed goes with its screen, and when the page closes, also out of reach of the host.
+  const over = !['open', 'away'].includes(state.at) || now() >= state.openUntil;
+  for (const id of state.keys.keys()) if (over || hash() !== `ask/${id}` || !askById(id)) state.keys.delete(id);
+  const types = state.keys.has(hash().slice(4));
+  const reads = read && !edits && !types ? `${read.id}/${read.hash}/${read.status}` : '';
+  const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}/${edits}/${types}`;
   const before = app.querySelector('main');
   const same = place === drawn;
   const top = same && before ? before.scrollTop : 0;
@@ -1314,6 +1444,8 @@ function draw() {
     if (node === after) after = node.nextSibling;
     else app.insertBefore(node, after);
   }
+  if (state.focus) document.getElementById(state.focus)?.focus();
+  state.focus = '';
   if (state.toast) app.append(el('div', { class: 'toast', role: 'status' }, state.toast));
   const main = app.querySelector('main');
   if (main) {
@@ -1350,6 +1482,7 @@ document.addEventListener('visibilitychange', () => {
 });
 addEventListener('online', refresh);
 setInterval(() => {
+  if (state.keys.size && now() >= state.openUntil) draw();
   if (state.at !== 'open' || document.hidden) return;
   if (now() >= state.openUntil) refresh();
   const left = document.getElementById('left');
@@ -1364,7 +1497,7 @@ if ('serviceWorker' in navigator) {
   // nothing typed would be lost.
   if (navigator.serviceWorker.controller) {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      const load = () => (state.busy || state.edits.size || [...state.drafts.values()].some((draft) => draft.text ?? draft)
+      const load = () => (state.busy || state.edits.size || state.keys.size || [...state.drafts.values()].some((draft) => draft.text ?? draft)
         ? setTimeout(load, 3000)
         : location.reload());
       load();

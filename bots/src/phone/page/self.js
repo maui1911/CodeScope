@@ -32,15 +32,15 @@ const COMPARED_MAX = 400000;
 
 /** Something this page does not know or can't show. */
 class Unknown extends Error {}
-const must = (holds) => {
+export const must = (holds) => {
   if (!holds) throw new Unknown();
 };
 
-const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const none = (value) => value === undefined || value === null;
-const known = (value, keys) => must(isObject(value) && Object.keys(value).every((key) => keys.includes(key)));
+export const known = (value, keys) => must(isObject(value) && Object.keys(value).every((key) => keys.includes(key)));
 /** A text that has to be there. */
-const said = (value) => {
+export const said = (value) => {
   must(typeof value === 'string');
   return value;
 };
@@ -50,7 +50,9 @@ const each = (value) => {
   must(none(value) || Array.isArray(value));
   return value ?? [];
 };
-const texts = (value) => each(value).map(said);
+export const texts = (value) => each(value).map(said);
+/** Absent, or an object or a list with nothing in it. */
+export const empty = (value) => none(value) || (typeof value === 'object' && !Object.keys(value).length);
 const own = (value, key) => (isObject(value) && Object.hasOwn(value, key) ? value[key] : null);
 
 const same = (a, b) => {
@@ -284,7 +286,7 @@ function read(data) {
   known(data, KEYS);
   must(shows(data) && data.effect === 'change');
   // It runs nothing: a command beside it would go unseen.
-  for (const key of ['argv', 'input']) must(none(data[key]) || (typeof data[key] === 'object' && !Object.keys(data[key]).length));
+  must(empty(data.argv) && empty(data.input));
   must(said(data.hash).length <= HASH_MAX && typeof data.new === 'boolean');
   const before = data.was;
   known(before, ['purpose', 'soul', 'skills']);
@@ -322,15 +324,18 @@ function read(data) {
   };
 }
 
-/** A `~self` proposal as its ask shows it, or null for one this page can't show whole. */
-export function selfOf(data) {
+/** What `work` reads, or null when it met what this page does not know or can't show whole. */
+export function reads(work) {
   try {
-    return read(data);
+    return work();
   } catch (error) {
     if (error instanceof Unknown) return null;
     throw error;
   }
 }
+
+/** A `~self` proposal as its ask shows it, or null for one this page can't show whole. */
+export const selfOf = (data) => reads(() => read(data));
 
 /** What an answer gave of the rights a bot asked for; empty for one that was about none. */
 export function rightsLine(answer) {
