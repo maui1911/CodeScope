@@ -1063,6 +1063,7 @@ dependencies = [
  "nix 0.31.2",
  "reqwest",
  "ring",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",

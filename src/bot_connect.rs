@@ -45,9 +45,9 @@ const KEYS: [&str; 20] = [
 const REQUEST_KEYS: [&str; 9] =
     ["id", "what", "effect", "asks", "input", "tried_with", "body", "form", "same"];
 /// The most a form may hold to be drawn whole; what a host makes stays far below it.
-const BYTES_MAX: usize = 200_000;
+pub(crate) const BYTES_MAX: usize = 200_000;
 const REQUESTS_MAX: usize = 60;
-const HASH_MAX: usize = 100;
+pub(crate) const HASH_MAX: usize = 100;
 
 /// A request the bot may make.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,22 +83,13 @@ pub(crate) struct ConnectView {
 impl ConnectView {
     /// Reads `data`; `None` when it holds what CodeScope does not know or cannot show.
     pub fn read(data: &Value) -> Option<ConnectView> {
-        let only = |value: &Value, keys: &[&str]| {
-            value.as_object().is_some_and(|has| has.keys().all(|key| keys.contains(&key.as_str())))
-        };
-        let empty = |key: &str| match &data[key] {
-            Value::Null => true,
-            Value::Array(list) => list.is_empty(),
-            Value::Object(fields) => fields.is_empty(),
-            _ => false,
-        };
         let mut bytes = 0;
         if !only(data, &KEYS)
             || !shows(data, &mut bytes)
             || bytes > BYTES_MAX
             || data["effect"] != "change"
-            || !empty("argv")
-            || !empty("input")
+            || !empty(&data["argv"])
+            || !empty(&data["input"])
             || data["hash"].as_str()?.len() > HASH_MAX
         {
             return None;
@@ -140,8 +131,22 @@ impl ConnectView {
     }
 }
 
+/// Whether `value` is an object with no key but `keys`.
+pub(crate) fn only(value: &Value, keys: &[&str]) -> bool {
+    value.as_object().is_some_and(|has| has.keys().all(|key| keys.contains(&key.as_str())))
+}
+
+pub(crate) fn empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(list) => list.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
 /// Whether nothing in `data` hides or turns text; counts what it holds.
-fn shows(data: &Value, bytes: &mut usize) -> bool {
+pub(crate) fn shows(data: &Value, bytes: &mut usize) -> bool {
     match data {
         Value::String(text) => {
             *bytes += text.len();

@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde_json::{Value, json};
 
 use crate::api::AppState;
-use crate::connection::{page, working};
+use crate::connection::{mailbox, page, working};
 use crate::db::Db;
 use crate::evidence;
 use crate::policy::{Decision, HOST_TOOLS, Policy};
@@ -40,6 +41,28 @@ const PASS_LASTS: Millis = 60_000;
 fn secret_names(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// The mailbox `arguments` ask for on `case`, with its servers; `Err` says why there is none.
+async fn servers_of(
+    state: &AppState,
+    case: i64,
+    arguments: &Value,
+) -> mailbox::Found {
+    let asked = mailbox::Asked::read(arguments)?;
+    let named = asked.named()?;
+    let wanted = asked.clone();
+    // Looking for them says the domain out loud, so first whether it is the owner's to look for.
+    let may = state.db.read(move |conn| {
+        let case = crate::cases::get(conn, case)?.context("the case is gone")?;
+        mailbox::may(conn, &case, &wanted)
+    });
+    may.await.map_err(|_| "The host could not look at this chat".to_string())??;
+    let servers = match named {
+        Some(named) => named,
+        None => asked.servers().await?,
+    };
+    Ok((asked, servers))
 }
 
 /// The wake behind a door.
@@ -170,12 +193,13 @@ impl Wake {
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
         let asking = name == "ask" || name == crate::character::TOOL;
+        let secrets = state.secrets_dir().map(|dir| secret_names(&dir)).unwrap_or_default();
         // It takes this wake's secrets out of what it reads.
         let rules = (name == "history").then(|| self.policy.clone());
         let commits = matches!(name.as_str(), "remember" | "forget");
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
-        let (mut issues, mut found, mut looked) = (None, None, None);
+        let (mut issues, mut found, mut looked, mut mail) = (None, None, None, None);
         if pass.is_some() && self.policy.is_working_out() {
             return self.work_out(state, name, arguments, pass, now).await;
         }
@@ -192,6 +216,7 @@ impl Wake {
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);
             }
+            (Some(_), mailbox::TOOL) => mail = Some(servers_of(state, case, &arguments).await),
             _ => {}
         }
         let ran = state
@@ -222,6 +247,11 @@ impl Wake {
                 if let Some(found) = found {
                     let call = call.as_deref();
                     return tools::follow_issue(tx, caller, &arguments, call, found, now);
+                }
+                if let Some(mail) = mail {
+                    let call = call.as_deref();
+                    let found = (mail, &secrets);
+                    return tools::connect_mailbox(tx, &repo, caller, &arguments, call, found, now);
                 }
                 tools::run(tx, &repo, caller, &name, &arguments, call.as_deref(), now)
             })

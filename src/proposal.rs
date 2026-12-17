@@ -9,6 +9,7 @@ use codescope_bots_proto::hides;
 use serde_json::{Map, Value};
 
 use crate::bot_connect::{self, ConnectView};
+use crate::bot_mailbox::{self, MailboxView};
 use crate::bot_self::{self, SelfView};
 use crate::bots::clip;
 
@@ -293,6 +294,8 @@ pub(crate) struct ProposalView {
     pub itself: Option<Arc<SelfView>>,
     /// The service it connects, for a `~connect`.
     pub connects: Option<Arc<ConnectView>>,
+    /// The mailbox it connects, for a `~mailbox`.
+    pub mailbox: Option<Arc<MailboxView>>,
     /// It sends a message or posts a text CodeScope cannot read, holds what CodeScope does not
     /// know, or shows nothing of what it does, so CodeScope does not approve it.
     pub unreadable: bool,
@@ -353,6 +356,8 @@ impl ProposalView {
         let itself = SelfView::read(data).filter(|_| becomes).map(Arc::new);
         let is_form = text(data, "action") == bot_connect::ACTION;
         let connects = ConnectView::read(data).filter(|_| is_form).map(Arc::new);
+        let is_mailbox = text(data, "action") == bot_mailbox::ACTION;
+        let mailbox = MailboxView::read(data).filter(|_| is_mailbox).map(Arc::new);
         let check_cut = output.is_some_and(|output| {
             data.pointer("/check/clipped").and_then(Value::as_bool) == Some(true)
                 || output.lines().count() > CHECK_LINES
@@ -375,6 +380,8 @@ impl ProposalView {
                 itself.is_none()
             } else if is_form {
                 connects.is_none()
+            } else if is_mailbox {
+                mailbox.is_none()
             } else {
                 (sends && mail.is_none())
                     || (posts && ticket.is_none())
@@ -391,6 +398,7 @@ impl ProposalView {
             },
             itself,
             connects,
+            mailbox,
             mail,
             ticket,
             issue,
@@ -407,7 +415,8 @@ impl ProposalView {
     /// text.
     pub fn command_shown(&self) -> bool {
         let none = self.mail.is_none() && self.ticket.is_none() && self.issue.is_none();
-        let form = self.itself.is_some() || self.connects.is_some();
+        let form =
+            self.itself.is_some() || self.connects.is_some() || self.mailbox.is_some();
         none && self.request.is_none() && !form && !self.unreadable
     }
 

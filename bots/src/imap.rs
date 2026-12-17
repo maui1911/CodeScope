@@ -140,7 +140,7 @@ pub fn take(
     raw: Option<&[u8]>,
     now: Millis,
 ) -> Result<Taken> {
-    let read = raw.map(|raw| mail::parse(raw, &mailbox.authserv_id));
+    let read = raw.map(|raw| mail::parse(raw, mailbox.authserv_id.as_deref()));
     let taken = match read {
         Some(Some(mail)) => {
             let event = event(name, &mail, validity, uid, now);
@@ -295,14 +295,38 @@ fn changed(mut next: impl FnMut() -> Option<UnsolicitedResponse>, exists: &mut u
 /// A session with `mailbox`'s server, logged in with its password from the secret store.
 pub(crate) async fn login(secrets: &Path, mailbox: &Mailbox) -> Result<Session> {
     let password = hooks::secret(secrets, &mailbox.password.secret).map_err(anyhow::Error::msg)?;
+    login_with(mailbox, &password).await?.map_err(|why| {
+        anyhow!("logging in as {:?}: {why}", mailbox.user)
+    })
+}
+
+/// A session with `mailbox`'s server, logged in with `password`; the inner error is what the
+/// server says when it does not take that.
+pub(crate) async fn login_with(
+    mailbox: &Mailbox,
+    password: &str,
+) -> Result<std::result::Result<Session, String>> {
     let stream = connect(&mailbox.imap).await?;
     let mut client = async_imap::Client::new(stream);
     within(client.read_response())
         .await??
         .context("the server sent no greeting")?;
-    within(client.login(&mailbox.user, &password))
-        .await?
-        .map_err(|(error, _)| anyhow!("logging in as {:?}: {error}", mailbox.user))
+    match within(client.login(&mailbox.user, password)).await? {
+        Ok(session) => Ok(Ok(session)),
+        Err((async_imap::error::Error::No(why) | async_imap::error::Error::Bad(why), _)) => {
+            Ok(Err(said(&why)))
+        }
+        Err((error, _)) => Err(error).with_context(|| format!("logging in as {:?}", mailbox.user)),
+    }
+}
+
+/// The server's own words in `why`, which the library gives as it would print them for itself:
+/// `code: None, info: Some("Wrong password")`.
+fn said(why: &str) -> String {
+    let words = why.split_once("info: Some(\"").and_then(|(_, rest)| rest.strip_suffix("\")"));
+    let Some(words) = words else { return why.to_string() };
+    // The quotes in it are written as JSON writes them.
+    serde_json::from_str(&format!("\"{words}\"")).unwrap_or_else(|_| words.to_string())
 }
 
 async fn known(state: &AppState, name: &str, folder: &str) -> Result<Option<(u32, u32)>> {
@@ -391,7 +415,7 @@ async fn catch_up(
 
 /// A connection to `imap`: TLS from the first byte, checked against the web's roots, or plain
 /// for a server on loopback.
-async fn connect(imap: &Imap) -> Result<Box<dyn Io>> {
+pub(crate) async fn connect(imap: &Imap) -> Result<Box<dyn Io>> {
     let address = (imap.host.as_str(), imap.port());
     let tcp = within(tokio::net::TcpStream::connect(address))
         .await?
@@ -439,7 +463,7 @@ async fn healed(state: &AppState, name: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -472,7 +496,7 @@ mod tests {
             password: crate::connectors::SecretRef {
                 secret: "mail-password".into(),
             },
-            authserv_id: "mx.example.com".into(),
+            authserv_id: Some("mx.example.com".into()),
             folder: "INBOX".into(),
         }
     }
@@ -562,10 +586,12 @@ mod tests {
     /// real one, it tells a client of new messages once: at the start of an IDLE, during one,
     /// or in the answer to whatever command it is busy with.
     #[derive(Clone, Default)]
-    struct Server {
+    pub(crate) struct Server {
         messages: Folder,
         added: Arc<Notify>,
-        logins: Arc<Mutex<Vec<String>>>,
+        pub logins: Arc<Mutex<Vec<String>>>,
+        /// The password it takes; any when there is none.
+        pub takes: Option<&'static str>,
         /// A message that arrives while the server answers the next UID FETCH.
         in_fetch: Arc<Mutex<Option<Message>>>,
         /// A message that arrives as the next IDLE starts, reported before its continuation.
@@ -582,7 +608,7 @@ mod tests {
             self.messages.lock().unwrap().len()
         }
 
-        async fn listen(&self) -> u16 {
+        pub async fn listen(&self) -> u16 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = self.clone();
@@ -606,6 +632,11 @@ mod tests {
                 let mut out = String::new();
                 if upper.starts_with("LOGIN") {
                     self.logins.lock().unwrap().push(command.to_string());
+                    if self.takes.is_some_and(|takes| !command.contains(takes)) {
+                        let no = format!("{tag} NO [AUTHENTICATIONFAILED] Wrong password\r\n");
+                        write.write_all(no.as_bytes()).await.unwrap();
+                        continue;
+                    }
                 } else if upper.starts_with("CAPABILITY") {
                     out.push_str("* CAPABILITY IMAP4rev1 IDLE\r\n");
                 } else if upper.starts_with("SELECT") {
@@ -793,16 +824,28 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_told_in_the_servers_own_words() {
+        for (info, told) in [
+            (Some("Wrong password"), "Wrong password"),
+            (Some("No login for \"Ann\" in C:\\mail"), "No login for \"Ann\" in C:\\mail"),
+            (None, "code: None, info: None"),
+        ] {
+            assert_eq!(said(&format!("code: None, info: {info:?}")), told);
+        }
+        assert_eq!(said("something else"), "something else");
+    }
+
+    #[test]
     fn a_mail_events_title_is_its_subject_cut_and_its_subject_its_thread() {
-        let mail = mail::parse(&raw("a@b.example", "x@y", false), "mx.example.com").unwrap();
+        let mail = mail::parse(&raw("a@b.example", "x@y", false), Some("mx.example.com")).unwrap();
         let event = event("support", &mail, 3, 8, 0);
         assert_eq!((event.id.as_str(), event.kind.as_str()), ("uid/3/8", "mail.received"));
         assert_eq!(event.subject, "support:thread/x@y");
         assert_eq!(event.title, "about x@y");
         let long = format!("From: a@b.example\r\nSubject: {}\r\n\r\nx", "é".repeat(500));
-        let mail = mail::parse(long.as_bytes(), "mx.example.com").unwrap();
+        let mail = mail::parse(long.as_bytes(), Some("mx.example.com")).unwrap();
         assert_eq!(event_title(&mail).chars().count(), TITLE_MAX);
-        let none = mail::parse(b"From: a@b.example\r\n\r\nx", "mx.example.com").unwrap();
+        let none = mail::parse(b"From: a@b.example\r\n\r\nx", Some("mx.example.com")).unwrap();
         assert_eq!(event_title(&none), "(no subject)");
     }
 

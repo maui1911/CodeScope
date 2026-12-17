@@ -437,6 +437,30 @@ writes and tries and the view leaves out, as they say the same. The answer
 the bot gets carries `approved`, `connected`, `reads`, `actions` and
 `reads_tried`, or `mending`, or `outdated`.
 
+The form that connects a mailbox
+([new-bot.md §8.4](new-bot.md#84-a-mailbox)) has the `action` `~mailbox`,
+and its answer takes the password as `key`:
+
+```json
+{
+  "id": "p_16", "option": "A", "action": "~mailbox", "effect": "change",
+  "bot": "penny", "bot_name": "Penny", "name": "ann",
+  "title": "ann@books.example", "user": "ann@books.example",
+  "reads_at": "imap.books.example:993 with TLS",
+  "sends_at": "smtp.books.example:587 with STARTTLS", "sends": true,
+  "found": "books.example itself names these servers.", "help": "",
+  "valid_until": "2027-01-08T07:00:00Z", "hash": "sha256:5b1e…", "status": "open"
+}
+```
+
+`sends` says whether the bot gets `mail.draft` and `mail.send`; without
+it `sends_at` is null, and the mailbox has no server to send on. `help` is
+the host's line on where the provider's app password is made. `hash` also
+covers `connection` and `gives`, which the host writes. A server that does
+not take the password answers 409 `key_refused`, one that can't be reached
+409 `no_answer`, and the form stays open. The answer the bot gets carries
+`approved`, `connected`, `mailbox`, `events` and `actions`, or `outdated`.
+
 ## 6. What the host keeps
 
 SQLite in WAL mode, one file under the host's state directory

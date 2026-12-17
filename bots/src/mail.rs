@@ -60,8 +60,8 @@ impl Mail {
 }
 
 /// Reads `raw`, a whole RFC 5322 message, trusting only the `Authentication-Results` header
-/// `authserv_id` wrote; `None` when it is no mail at all.
-pub fn parse(raw: &[u8], authserv_id: &str) -> Option<Mail> {
+/// `authserv_id` wrote, or none without one; `None` when it is no mail at all.
+pub fn parse(raw: &[u8], authserv_id: Option<&str>) -> Option<Mail> {
     let message = MessageParser::default().parse(raw)?;
     let from = message
         .from()
@@ -82,7 +82,10 @@ pub fn parse(raw: &[u8], authserv_id: &str) -> Option<Mail> {
         .headers_raw()
         .filter(|(name, _)| name.eq_ignore_ascii_case("Authentication-Results"))
         .map(|(_, value)| value);
-    let auth = authentication(results, authserv_id, domain);
+    let auth = match authserv_id {
+        Some(server) => authentication(results, server, domain),
+        None => Auth::default(),
+    };
     let message_id = message.message_id().and_then(id);
     let thread = thread_of(&message, message_id.as_deref(), raw);
     let ids = |value: &mail_parser::HeaderValue<'_>| -> Vec<String> {
@@ -270,7 +273,7 @@ mod tests {
     }
 
     fn origin_of(raw: &str) -> Origin {
-        let mail = parse(raw.as_bytes(), SERVER).unwrap();
+        let mail = parse(raw.as_bytes(), Some(SERVER)).unwrap();
         origin::resolve(&owner(), Some("email"), mail.actor().as_ref())
     }
 
@@ -282,21 +285,21 @@ mod tests {
              Subject: Re: invoice",
             "Thanks!",
         );
-        let read = parse(reply.as_bytes(), SERVER).unwrap();
+        let read = parse(reply.as_bytes(), Some(SERVER)).unwrap();
         assert_eq!(read.thread, "1@customer.example");
         assert_eq!(read.message_id.as_deref(), Some("3@customer.example"));
         assert_eq!(read.from.as_deref(), Some("ann@customer.example"));
         assert_eq!((read.subject.as_str(), read.text.trim()), ("Re: invoice", "Thanks!"));
 
         let answer = mail("From: a@b.example\r\nMessage-ID: <5@b>\r\nIn-Reply-To: <4@b>", "x");
-        assert_eq!(parse(answer.as_bytes(), SERVER).unwrap().thread, "4@b");
+        assert_eq!(parse(answer.as_bytes(), Some(SERVER)).unwrap().thread, "4@b");
         let first = mail("From: a@b.example\r\nMessage-ID: <6@b>", "x");
-        assert_eq!(parse(first.as_bytes(), SERVER).unwrap().thread, "6@b");
+        assert_eq!(parse(first.as_bytes(), Some(SERVER)).unwrap().thread, "6@b");
         let bare = mail("From: a@b.example", "x");
-        let thread = parse(bare.as_bytes(), SERVER).unwrap().thread;
+        let thread = parse(bare.as_bytes(), Some(SERVER)).unwrap().thread;
         assert!(thread.starts_with("no-id-") && thread.len() == 22, "{thread}");
         let odd = mail("From: a@b.example\r\nMessage-ID: <a b@c>", "x");
-        assert!(parse(odd.as_bytes(), SERVER).unwrap().thread.starts_with("no-id-"));
+        assert!(parse(odd.as_bytes(), Some(SERVER)).unwrap().thread.starts_with("no-id-"));
     }
 
     #[test]
@@ -319,8 +322,17 @@ mod tests {
                 "Authentication-Results: mx.example.com; dkim=pass {signer}\r\n\
                  From: me@mail.example.com"
             );
-            let read = parse(mail(&dkim, "x").as_bytes(), SERVER).unwrap();
+            let read = parse(mail(&dkim, "x").as_bytes(), Some(SERVER)).unwrap();
             assert_eq!(read.auth, Auth::default(), "{signer}");
+        }
+
+        // Without a server whose word counts, nobody's does.
+        for server in ["mx.example.com", "", "*"] {
+            let claims = format!(
+                "Authentication-Results: {server}; dmarc=pass header.from=example.com\r\n{from_me}"
+            );
+            let read = parse(mail(&claims, "x").as_bytes(), None).unwrap();
+            assert_eq!(read.auth, Auth::default(), "{server:?}");
         }
 
         // Nothing from the owner's server: an outsider, whatever the From says.
@@ -395,10 +407,10 @@ mod tests {
     fn a_mail_in_html_only_reads_as_text_and_a_long_one_is_cut() {
         let html = "From: a@b.example\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
                     <p>Hello <b>there</b></p>";
-        let read = parse(html.as_bytes(), SERVER).unwrap();
+        let read = parse(html.as_bytes(), Some(SERVER)).unwrap();
         assert!(read.text.contains("Hello there") || read.text.contains("Hello  there"));
         let long = mail("From: a@b.example", &"é".repeat(TEXT_MAX));
-        let read = parse(long.as_bytes(), SERVER).unwrap();
+        let read = parse(long.as_bytes(), Some(SERVER)).unwrap();
         assert!(read.cut && read.text.len() <= TEXT_MAX, "{}", read.text.len());
     }
 }

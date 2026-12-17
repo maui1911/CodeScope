@@ -686,7 +686,7 @@ fn standing(proposal: &ProposalView, view: &SelfView, ticked: usize, now: f64) -
         (Standing::Open, Some(left)) => {
             let rights = match (view.rights.len(), ticked) {
                 (0, _) => "It asks for no right it doesn't have.".to_string(),
-                (_, 0) if view.new => "Nothing is ticked: it can reach nothing.".to_string(),
+                // What it had connected in the chat it has already.
                 (_, 0) => "Nothing is ticked: it gets no new right.".to_string(),
                 (all, ticked) => format!("It gets {ticked} of the {all} rights it asks for."),
             };
@@ -1041,7 +1041,7 @@ mod tests {
         let (shown, now) = (ProposalView::read(&herald()).unwrap(), 1_798_000_000.0);
         let view = shown.itself.clone().unwrap();
         let said = |ticked| standing(&shown, &view, ticked, now);
-        assert!(said(0).starts_with("Nothing is ticked: it can reach nothing. Choosing A"));
+        assert!(said(0).starts_with("Nothing is ticked: it gets no new right. Choosing A"));
         assert!(said(2).starts_with("It gets 2 of the 3 rights it asks for."));
         let mut data = herald();
         data["status"] = json!("applying");

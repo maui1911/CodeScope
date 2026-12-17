@@ -702,6 +702,7 @@ The bot works with two kinds of tools:
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `propose_self` | put who this bot is, or a change of it, to the owner: its soul, its skills, when it wakes and the rights it asks for, each with a tick of its own; only in a chat the owner started, without outside text ([new-bot.md](new-bot.md)) |
 | `connect` | have a service connected that the host has no connection with: a separate wake works out how, and the owner gets a form for the key; only in a chat the owner started, without outside text ([new-bot.md §8](new-bot.md#8-a-connection-made-in-the-conversation)) |
+| `connect_mailbox` | have a mailbox of the owner's connected, by the address they wrote in such a chat: the host finds its servers, and the owner gets a form for the password ([new-bot.md §8.4](new-bot.md#84-a-mailbox)) |
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |
 | `remember` / `forget` | the only way to change memory; checked at the call, with provenance |

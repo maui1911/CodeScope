@@ -14,7 +14,7 @@ use crate::board::follow;
 use crate::board::issues::{Found, Listing};
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
 use crate::config::Repo;
-use crate::connection::{page, working};
+use crate::connection::{mailbox, page, working};
 use crate::evidence;
 use crate::git::Git;
 use crate::memory::{self, Outcome};
@@ -31,7 +31,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 16] = [
     "reply",
     "case_update",
     "ask",
@@ -47,6 +47,7 @@ pub const NAMES: [&str; 15] = [
     crate::connection::call::TOOL,
     crate::character::TOOL,
     working::CONNECT,
+    mailbox::TOOL,
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -302,7 +303,8 @@ pub fn catalog() -> Value {
         crate::board::issues::follow_tool(),
         crate::connection::call::tool(),
         crate::character::tool(),
-        working::connect_tool()
+        working::connect_tool(),
+        mailbox::tool()
     ])
 }
 
@@ -362,6 +364,24 @@ pub fn issues(
             cases::taint(conn, caller.case, now)?;
         }
         Ok(ToolResult::done(listing.text))
+    })
+}
+
+/// Puts the mailbox that `arguments` ask for before the owner, with the servers the door `found`,
+/// and records the call. `secrets` are the names the secret store holds.
+pub fn connect_mailbox(
+    conn: &Connection,
+    repo: &Repo,
+    caller: Caller,
+    arguments: &Value,
+    call: Option<&str>,
+    (found, secrets): (mailbox::Found, &std::collections::BTreeSet<String>),
+    now: Millis,
+) -> Result<ToolResult> {
+    once(conn, caller, mailbox::TOOL, arguments, call, now, || {
+        let found = checked!(found.map_err(|why| ToolResult::refused(format!("{why}."))));
+        let case = checked!(held_case(conn, caller, false)?);
+        Ok(said(mailbox::propose(conn, repo, caller, &case, found, secrets, now)?))
     })
 }
 

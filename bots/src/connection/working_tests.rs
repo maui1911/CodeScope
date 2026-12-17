@@ -483,7 +483,8 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
         .write(move |tx| proposals::body(tx, proposals::on_option(tx, ask, YES)?.unwrap().id))
         .await;
     let connection = connection_of(&body).unwrap();
-    let its = ("books", &connection);
+    let kept_for = Connector::Api(connection.clone());
+    let its = ("books", &kept_for);
     let aside = || keys::set_aside(&trial.secrets, "p_1", its, KEY, NOW).unwrap();
 
     // Approving it again after a stop halfway finds it there.
@@ -510,7 +511,8 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
     let mut moved = connection.clone();
     moved.url = "https://elsewhere.example/v1".into();
     // Another form of the same service has a key of its own, and takes nothing along.
-    keys::set_aside(&trial.secrets, "p_2", ("books", &moved), "k-other", NOW).unwrap();
+    let other = Connector::Api(moved.clone());
+    keys::set_aside(&trial.secrets, "p_2", ("books", &other), "k-other", NOW).unwrap();
     keys::drop(&trial.secrets, "p_2");
     // Nor does another connector that names the same secret get it.
     let mut both = Repo::clone(&repo);
@@ -524,8 +526,8 @@ async fn a_key_waits_for_its_own_connection_and_not_for_ever() {
         keys::settle(&trial.secrets, &repo, NOW + 1);
         assert_eq!(trial.kept(), [kept]);
     }
-    assert!(keys::is_kept(&trial.secrets, &connection, KEY));
-    assert!(!keys::is_kept(&trial.secrets, &connection, "k-other"));
+    assert!(keys::is_kept(&trial.secrets, &kept_for, KEY));
+    assert!(!keys::is_kept(&trial.secrets, &kept_for, "k-other"));
 }
 
 #[tokio::test]
@@ -552,6 +554,53 @@ async fn a_key_held_for_mending_is_forgotten_when_that_stops() {
     trial.write(move |tx| cases::resolve(tx, case, "owner", NOW)).await;
     trial.host.state.settle_keys().await.unwrap();
     assert_eq!(trial.host.state.keys_held(), 0);
+}
+
+#[test]
+fn what_an_owner_wrote_counts_as_a_whole_only() {
+    let host = |host: &str| Written::Host(vec![host.into()]);
+    let address = || Written::Address("ann@books.example".into());
+    let name = |name: &str| Written::Name(name.into());
+    for (what, text) in [
+        (address(), "It is Ann@Books.example."),
+        (address(), "<ann@books.example>, 'ann@books.example' or mailto:ann@books.example"),
+        (host("mail.books.example"), "see https://mail.books.example/inbox"),
+        (host("mail.books.example"), "on Mail.Books.Example."),
+        (name("AccountOne"), "sign in as `AccountOne`, please"),
+        (name("ann+work"), "as ann+work."),
+        (name("ann"), "as 'ann', or **ann**"),
+        (address(), "**ann@books.example**"),
+        (host("mail.books.example"), "`mail.books.example`, for ann@books.example"),
+        (host("git.books.example"), "https://git.books.example/@ann"),
+        (host("mail.books.example"), "dell'mail.books.example"),
+        (host("mail.books.example"), "mail.books.example/smtp.books.example"),
+    ] {
+        assert!(what.is_in(text), "{text}");
+    }
+    for (what, text) in [
+        (address(), "sales/ann@books.example"),
+        (address(), "j.ann@books.example or x+ann@books.example"),
+        (address(), "ann@books.example.org"),
+        (address(), "ann@books.examples"),
+        (address(), "\u{e9}ann@books.example"),
+        (host("books.example"), "ann@books.example"),
+        (host("books.example"), "www.books.example"),
+        (host("books.example"), "books.example:8443"),
+        (address(), "o'ann@books.example"),
+        (address(), "o*ann@books.example and o`ann@books.example"),
+        (host("imap.example.org"), "imap.example.org+sales@books.example"),
+        (host("imap.example.org"), "imap.example.org'sales@books.example"),
+        (host("imap.example.org"), "https://imap.example.org,sales@books.example/"),
+        (name("o"), "as o'connor"),
+        (name("connor"), "as o'connor"),
+        (name("ann"), "as ann/sales"),
+        (name("accountone"), "as AccountOne"),
+        (name("ann"), "ann@books.example"),
+        (name("ann"), "ann+work"),
+        (name("ann"), "ann.smith"),
+    ] {
+        assert!(!what.is_in(text), "{text}");
+    }
 }
 
 #[tokio::test]

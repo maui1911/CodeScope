@@ -4,8 +4,7 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Of the parts in [§10](#10-the-parts), the first four are built, and of the
-fifth all but the mailbox: the host makes and removes a bot, the bot
+Of the parts in [§10](#10-the-parts), the first five are built: the host makes and removes a bot, the bot
 interviews you, has the services it needs connected and proposes itself,
 and CodeScope does all of that with you
 ([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
@@ -272,6 +271,58 @@ tick it there.
 
 Where there is none of these, the bot says so, and what does work.
 
+### 8.4 A mailbox
+
+A mailbox needs no wake to work it out: every provider speaks IMAP and
+SMTP, and only the servers differ.
+
+```
+MAILBOX  ann@books.example
+
+SERVERS     in   imap.books.example:993 with TLS
+            out  smtp.books.example:587 with STARTTLS
+            as   ann@books.example
+            books.example itself names these servers.
+MAY DO      Penny drafts answers to the mail it gets, and sends one only after you approved it.
+PASSWORD    Only the host gets it, for these servers; the bot never sees it.
+
+[ Connect ]   [ Not yet ]
+```
+
+1. You write the address in the chat, and the bot calls
+   `connect_mailbox` with it, under the rule of §8.1: a chat you started
+   that holds nothing from outside. It says whether it needs to answer
+   mail.
+2. The host finds the servers: providers it knows, the settings the
+   domain itself publishes, Thunderbird's public list, the same for the
+   server that takes the domain's mail, and last the usual names under
+   the domain that answer with a right certificate. It tells those the
+   domain, never the whole address.
+3. Where it finds none, you write them in the chat. The bot can't give a
+   server, an address or a user name that you did not write there.
+4. *Connect* asks for the password. The host signs in at the server for
+   incoming mail, and at the one for outgoing mail when the bot is to
+   answer. It reads and sends nothing. Only when that works does it keep
+   the password, as §8.1 says for a key, and commit the mailbox. Else the
+   form stays open and says what the server said.
+
+The mailbox is then there, and the bot gets no mail of it: for that it
+asks for a watch, with a tick of its own (§3), and only mail that comes
+in from then on wakes it. With *drafts answers* it has `mail.draft` and
+`mail.send` too ([connectors.md §7](connectors.md#7-mail)). A mailbox
+connected without that has no server to send on, whatever the bot may do
+with another one; adding `smtp` in `connectors.json` gives it one.
+
+- **A provider with an app password**, such as Google or Apple, refuses
+  your own one. The form says where to make it.
+- **Microsoft 365 and Outlook** take only a sign-in with an account,
+  which comes in part 6. The bot says so.
+- **No mail there counts as yours** until you put your receiving server's
+  `authserv_id` in `connectors.json`
+  ([security.md §3](security.md#3-who-can-ask)). The host can't tell which
+  server's word counts, and a wrong guess would let a forged mail pass for
+  yours.
+
 ## 9. Examples
 
 *New bot* shows a few sentences to begin with, and no finished bots:
@@ -293,8 +344,8 @@ host with.
 | 2, built | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
 | 3, built | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
 | 4, built | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
-| 5, built but for the mailbox | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
-| 6 | Attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
+| 5, built | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
+| 6 | Looking through a mailbox, attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
 | 7 | The phone: all of the above | walked through in a browser |
 | 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
 
