@@ -341,7 +341,11 @@ fn news_comes_later_while_the_bot_follows_an_issue() {
     cases::resolve(conn, ticket, "support, on r_4", crew.tick()).unwrap();
     assert_eq!(crew.case(product.case).status, CaseStatus::Open, "still follows it");
 
-    // A bot that follows it for itself, without a watch on the board, does not hear of its close.
+    // Who follows it for itself, without a watch on the board, does not hear of its close.
+    let mine = crew.owner("product", "Keep an eye on 12 too");
+    let product = crew.wake("product");
+    cases::hold_subject(conn, mine, subject, crew.tick()).unwrap();
+    crew.end(&product);
     let own = crew.owner("developer", "Keep an eye on 12");
     let developer = crew.wake("developer");
     cases::hold_subject(conn, own, subject, crew.tick()).unwrap();
@@ -366,6 +370,7 @@ fn news_comes_later_while_the_bot_follows_an_issue() {
     conn.execute("UPDATE followed SET closed_at = 5", []).unwrap();
     router::route(conn, &crew.repo, &closed("issue.closed"), Some("git"), now).unwrap();
     let product = crew.wake("product");
+    assert_ne!(product.case, mine);
     crew.nobody_wakes();
     assert_eq!(crew.answer(&product, "It is fixed").text, "Sent to support, which wakes with it.");
     crew.end(&product);
@@ -373,6 +378,94 @@ fn news_comes_later_while_the_bot_follows_an_issue() {
     let support = crew.wake("support");
     assert_eq!(support.case, ticket, "open again, to tell the customer");
     assert!(crew.told(&support).contains("It is fixed"));
+}
+
+/// Has `case` follow issue 12, as filing it does.
+fn follow(crew: &Crew, case: i64) {
+    let subject = "board:gitea/house/portal#12";
+    let sql = "INSERT INTO followed (subject, connector, repo, number, followed_at, comments_since)
+               VALUES (?1, 'board', 'gitea/house/portal', 12, 1, '')";
+    crew.conn().execute(sql, [subject]).unwrap();
+    cases::hold_subject(crew.conn(), case, subject, crew.tick()).unwrap();
+}
+
+#[test]
+fn a_question_that_comes_while_it_answers_gets_an_answer_of_its_own() {
+    let crew = Crew::new();
+    crew.customer("ann@example.com", "The export gives an empty file");
+    let support = crew.wake("support");
+    crew.ask(&support, "product", "Is it known?");
+    let product = crew.wake("product");
+    assert!(!crew.ask(&support, "product", "And since when?").is_error);
+    crew.end(&support);
+    crew.answer(&product, "It is known");
+    crew.end(&product);
+    assert_eq!(crew.case(product.case).status, CaseStatus::Open);
+    let product = crew.wake("product");
+    assert!(crew.told(&product).contains("And since when?"));
+    let last = last_words(crew.conn(), product.wake, product.case, "Since May", crew.tick());
+    assert!(last.unwrap());
+    crew.end(&product);
+    assert!(crew.told(&crew.wake("support")).contains("Since May"));
+}
+
+#[test]
+fn who_asked_hears_it_when_the_owner_drops_the_question() {
+    let crew = Crew::new();
+    crew.customer("ann@example.com", "The export gives an empty file");
+    let support = crew.wake("support");
+    crew.ask(&support, "product", "Is it known?");
+    crew.end(&support);
+    let on = of_case_of(&crew, "product");
+    let sql = "SELECT id FROM wakes WHERE case_id = ?1 AND status = 'queued'";
+    let wake = store::optional_i64(crew.conn(), sql, [on]).unwrap().unwrap();
+    let answer = json!({ "option": "C" });
+    crate::governor::answered(crew.conn(), wake, &answer, crew.tick()).unwrap();
+    assert_eq!(crew.case(on).status, CaseStatus::Resolved);
+    let told = crew.told(&crew.wake("support"));
+    assert!(told.contains("product is done with it and gave no answer."), "{told}");
+    crew.nobody_wakes();
+}
+
+#[test]
+fn without_an_answer_it_still_hears_of_the_issue_it_follows() {
+    let crew = Crew::new();
+    let (_, product) = crew.asked();
+    follow(&crew, product.case);
+    crew.end(&product);
+    assert!(crew.told(&crew.wake("support")).contains("gave no answer"));
+    assert_eq!(crew.case(product.case).status, CaseStatus::Open);
+    // The issue is deleted, so no word of a close comes.
+    unfollowed(crew.conn(), product.case, crew.tick()).unwrap();
+    assert_eq!(crew.case(product.case).status, CaseStatus::Open, "it is still there");
+    crew.conn().execute("UPDATE followed SET closed_at = 5", []).unwrap();
+    unfollowed(crew.conn(), product.case, crew.tick()).unwrap();
+    assert_eq!(crew.case(product.case).status, CaseStatus::Resolved);
+}
+
+#[test]
+fn a_running_wake_closes_its_case_itself() {
+    let crew = Crew::new();
+    let (_, product) = crew.asked();
+    unfollowed(crew.conn(), product.case, crew.tick()).unwrap();
+    assert_eq!(crew.case(product.case).status, CaseStatus::Open);
+    assert!(!crew.answer(&product, "Yes").is_error);
+}
+
+#[test]
+fn a_case_that_closed_meanwhile_only_notes_that_no_answer_came() {
+    let crew = Crew::new();
+    let (ticket, product) = crew.asked();
+    cases::resolve(crew.conn(), ticket, "support, on r_4", crew.tick()).unwrap();
+    crew.end(&product);
+    crew.nobody_wakes();
+    assert_eq!(crew.case(ticket).status, CaseStatus::Resolved);
+    for case in [ticket, product.case] {
+        let sql = "SELECT count(*) FROM timeline WHERE case_id = ?1 AND kind = 'talk'
+                   AND json_extract(data, '$.what') = 'none'";
+        let noted: i64 = crew.conn().query_row(sql, [case], |row| row.get(0)).unwrap();
+        assert_eq!(noted, 1, "{case}");
+    }
 }
 
 #[test]

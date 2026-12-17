@@ -1045,10 +1045,12 @@ Orca's mechanics, with the lab's suspicion:
   too. The host closes the answering case when the answer is out and
   nothing is left to wait for: an ask, a run, a verify, a question to a
   third bot, or an issue it follows. If there was no answer, the bot
-  that asked hears that. An answer can also come later, as when the
+  that asked hears that, or only its timeline does when that case closed
+  in the meantime. An answer can also come later, as when the
   issue closes, which wakes the bot that filed or follows it there also
   without a watch on the board: it opens the asking case again, unless
-  you closed that one yourself. Closing it yourself closes what was still asked from it.
+  you closed that one yourself. Closing it yourself closes what was
+  still asked from it.
 - **To another bot for good.** Chief moves a chat to the bot it belongs
   with, with a note ([new-bot.md §6](new-bot.md#6-chief)). Not built yet.
 - **To you.** `codescope-bots attach` opens the case's agent session in

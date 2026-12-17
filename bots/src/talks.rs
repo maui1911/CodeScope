@@ -347,10 +347,18 @@ enum Sent<'a> {
     Nothing(&'a str),
 }
 
-/// Gives the asking bot its answer, or why there is none. Its case opens again for it, unless the
-/// owner closed that one. Says whether the bot wakes.
+/// Gives the asking bot its answer, or why there is none. Its case opens again for an answer,
+/// unless the owner closed that one. Says whether the bot wakes.
 fn give(conn: &Connection, talk: &Talk, sent: Sent, now: Millis) -> Result<bool> {
-    conn.execute("UPDATE talks SET open = 0 WHERE id = ?1", [talk.id])?;
+    // A question that came in while the bot worked on this answer still waits for its own.
+    conn.execute(
+        "UPDATE talks SET open = ?2 AND EXISTS (
+             SELECT 1 FROM case_events ce JOIN events e ON e.id = ce.event_id
+             WHERE ce.case_id = talks.answering AND ce.wake_id IS NULL
+                 AND e.connector = 'host' AND e.kind = ?3)
+         WHERE id = ?1",
+        params![talk.id, matches!(sent, Sent::Answer(_)), QUESTION],
+    )?;
     let (Some(asking), Some(answering)) =
         (cases::get(conn, talk.asking)?, cases::get(conn, talk.answering)?)
     else {
@@ -360,10 +368,7 @@ fn give(conn: &Connection, talk: &Talk, sent: Sent, now: Millis) -> Result<bool>
         cases::taint(conn, talk.asking, now)?;
     }
     if asking.status == CaseStatus::Resolved {
-        if matches!(sent, Sent::Nothing(_)) {
-            return Ok(false);
-        }
-        if closed_by_owner(conn, talk.asking)? {
+        if matches!(sent, Sent::Nothing(_)) || closed_by_owner(conn, talk.asking)? {
             note(conn, talk, sent, now)?;
             return Ok(false);
         }
@@ -475,7 +480,7 @@ pub fn last_words(
 
 /// A wake on `case` ended for good. When the case answers another bot and nothing is left to wait
 /// for, the host closes it; a question that is still open then gets no answer, and who asked
-/// hears that.
+/// hears that. It stays open while it follows an issue, for the news of its close.
 pub fn ended(conn: &Connection, case: i64, now: Millis) -> Result<()> {
     let Some(talk) = of_case(conn, case)? else { return Ok(()) };
     if is_busy(conn, case)? {
@@ -484,10 +489,35 @@ pub fn ended(conn: &Connection, case: i64, now: Millis) -> Result<()> {
     if talk.open {
         let why = format!("{} is done with it and gave no answer.", talk.bot);
         give(conn, &talk, Sent::Nothing(&why), now)?;
-    } else if follows_an_issue(conn, case)? {
+    }
+    if follows_an_issue(conn, case)? {
         return Ok(());
     }
     cases::resolve(conn, case, HOST, now)
+}
+
+/// The owner dropped `wake` on `case` before it started. What it was to read does not wait for a
+/// next wake when the case answers another bot: that one hears that no answer comes.
+pub fn dropped(conn: &Connection, wake: i64, case: i64, now: Millis) -> Result<()> {
+    if of_case(conn, case)?.is_none() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE case_events SET wake_id = ?1 WHERE case_id = ?2 AND wake_id IS NULL",
+        params![wake, case],
+    )?;
+    ended(conn, case, now)
+}
+
+/// An issue that `case` followed is closed or gone, and that may wake nobody. A wake that runs or
+/// is queued looks by itself whether the case is done.
+pub fn unfollowed(conn: &Connection, case: i64, now: Millis) -> Result<()> {
+    let running = "SELECT 1 FROM wakes WHERE case_id = ?1 AND status = 'running'";
+    let open = cases::get(conn, case)?.is_some_and(|case| case.status != CaseStatus::Resolved);
+    if !open || store::optional_i64(conn, running, [case])?.is_some() {
+        return Ok(());
+    }
+    ended(conn, case, now)
 }
 
 /// Whether something is still to come on `case` that will wake its bot.

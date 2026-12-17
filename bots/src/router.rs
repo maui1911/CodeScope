@@ -68,6 +68,8 @@ pub enum How {
 struct Target<'a> {
     bot: &'a str,
     watch: Option<&'a Watch>,
+    /// The one case it is for; every open case of the bot that has the subject when absent.
+    only: Option<i64>,
 }
 
 /// Stores an event and routes it. `identity` is the kind of identity its connector reports
@@ -112,6 +114,10 @@ pub fn route(
     let mut deliveries = Vec::new();
     let followers = cases::followers(conn, &event.subject)?;
     for target in targets {
+        if let Some(case) = target.only {
+            deliveries.push(deliver(conn, repo, id, event, origin, &target, Some(case), now)?);
+            continue;
+        }
         let mut open = followers.iter().filter(|(bot, _)| bot == target.bot).peekable();
         if open.peek().is_none() {
             deliveries.push(deliver(conn, repo, id, event, origin, &target, None, now)?);
@@ -135,7 +141,7 @@ fn targets<'a>(
     let bot = |name: &str| {
         repo.bots
             .get_key_value(name)
-            .map(|(bot, _)| Target { bot, watch: None })
+            .map(|(bot, _)| Target { bot, watch: None, only: None })
     };
     if origin == Origin::Owner {
         if let Some(to) = event.to.as_deref() {
@@ -163,6 +169,7 @@ fn targets<'a>(
             Some(Target {
                 bot,
                 watch: Some(watch),
+                only: None,
             })
         })
         .collect();
@@ -175,12 +182,15 @@ fn targets<'a>(
     // Another bot waits to hear that the issue closed which this one filed for it, also when this
     // one has no watch on the board.
     if event.kind == crate::board::follow::CLOSED {
+        let mut asked = Vec::new();
         for (name, case) in cases::followers(conn, &event.subject)? {
             let known = watched.iter().any(|target| target.bot == name);
             if !known && crate::talks::of_case(conn, case)?.is_some() {
-                watched.extend(bot(&name).map(|to| Target { watch: Some(&ASKED_ABOUT), ..to }));
+                let only = Some(case);
+                asked.extend(bot(&name).map(|to| Target { watch: Some(&ASKED_ABOUT), only, ..to }));
             }
         }
+        watched.extend(asked);
     }
     Ok(watched)
 }
@@ -414,6 +424,7 @@ pub fn route_schedule(
     let target = Target {
         bot: due.bot,
         watch: Some(watch),
+        only: None,
     };
     deliver(conn, repo, id, &event, Origin::Machine, &target, None, now).map(Some)
 }
@@ -446,7 +457,7 @@ pub fn introduce(
         body: String::new(),
         data: serde_json::json!({}),
     };
-    let target = Target { bot, watch: None };
+    let target = Target { bot, watch: None, only: None };
     if let Some(id) = insert_event(conn, &event, Origin::Machine, now)? {
         deliver(conn, repo, id, &event, Origin::Machine, &target, None, now)?;
     }
