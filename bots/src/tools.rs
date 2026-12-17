@@ -209,9 +209,16 @@ pub fn catalog() -> Value {
                                         "description": "The action's id, from your actions." },
                             "input": { "type": "object",
                                        "additionalProperties": { "type": "string" },
-                                       "description": "Each of the action's inputs, by name." }
+                                       "description": "Each of the action's inputs, by name." },
+                            "inputs": {
+                                "type": "array", "minItems": 2, "maxItems": proposals::ITEMS_MAX,
+                                "items": { "type": "object",
+                                           "additionalProperties": { "type": "string" } },
+                                "description": "Instead of input: a list of the same change of \
+                                    a connected service, such as ten bookings. Your owner sees \
+                                    each with a tick, and approves those they leave ticked." }
                         },
-                        "required": ["option", "action", "input"],
+                        "required": ["option", "action"],
                         "additionalProperties": false
                     },
                     "expires_in_minutes": { "type": "integer", "minimum": SHORTEST_EXPIRY_MINUTES,
@@ -856,10 +863,20 @@ struct ProposeArgs {
 struct ProposalArgs {
     option: String,
     action: String,
-    input: Value,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    inputs: Option<Vec<Value>>,
 }
 
-/// An action resolved for one option of the ask about to open.
+/// What an action's input resolved into.
+pub(crate) enum What {
+    /// One thing to carry out.
+    One(Box<Resolved>),
+    /// A list: the same action for each, all of one connection's change.
+    List(Vec<Resolved>),
+}
+
 /// A proposal to put on an ask: the action, resolved, on one option.
 pub(crate) struct Proposed<'a> {
     /// The option it rides on.
@@ -867,7 +884,7 @@ pub(crate) struct Proposed<'a> {
     /// The action.
     pub action: &'a Action,
     /// Its input, resolved into what the runner executes.
-    pub resolved: Resolved,
+    pub resolved: What,
     /// The bots repo's commit, for the policy.
     pub bots_commit: Option<&'a str>,
     /// For an `ansible` action: its repository, as `host.json` names it.
@@ -936,13 +953,11 @@ pub(crate) fn put_proposal(
     proposed: &Proposed,
     now: Millis,
 ) -> Result<Put> {
-    let mut draft = proposals::draft(
-        proposed.action,
-        &proposed.resolved,
-        &proposed.option,
-        proposed.bots_commit,
-        now,
-    );
+    let (action, option, commit) = (proposed.action, &proposed.option, proposed.bots_commit);
+    let mut draft = match &proposed.resolved {
+        What::One(resolved) => proposals::draft(action, resolved, option, commit, now),
+        What::List(items) => proposals::draft_list(action, items, option, commit, now),
+    };
     if let Some(mail) = &proposed.mail {
         draft.body["mail"] = mail.clone();
         draft.hash = proposals::hash(&draft.body);
@@ -1008,17 +1023,44 @@ fn propose(
             listed()
         )));
     };
-    let resolved = checked!(action.resolve(&args.proposal.input).map_err(refusal));
     let case = checked!(held_case(conn, caller, false)?);
-    let decision = actions::decide(&bot.config, action, &resolved, case.tainted);
-    if decision.policy == Policy::Never {
-        return Ok(refusal(format!("{}, so it is never proposed", decision.why)));
-    }
-    let made = crate::connection::call::made_before(conn, action, &resolved, caller.case, now)?;
-    checked!(made.map_err(refusal));
-    let mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
-    let ticket =
-        checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
+    let resolve = |input: &Value| -> Result<Checked<Resolved>> {
+        let resolved = match action.resolve(input) {
+            Ok(resolved) => resolved,
+            Err(why) => return Ok(Err(refusal(why))),
+        };
+        let decision = actions::decide(&bot.config, action, &resolved, case.tainted);
+        if decision.policy == Policy::Never {
+            let why = format!("{}, so it is never proposed", decision.why);
+            return Ok(Err(refusal(why)));
+        }
+        let made = crate::connection::call::made_before(conn, action, &resolved, case.id, now)?;
+        Ok(made.map_err(refusal).map(|()| resolved))
+    };
+    let (mut mail, mut ticket) = (None, None);
+    let resolved = match (&args.proposal.input, &args.proposal.inputs) {
+        (Some(input), None) => {
+            let resolved = checked!(resolve(input)?);
+            mail = checked!(mail_of(conn, repo, action, caller.case, now)?.map_err(refusal));
+            ticket =
+                checked!(ticket_of(conn, repo, action, &resolved, caller.case)?.map_err(refusal));
+            What::One(Box::new(resolved))
+        }
+        (None, Some(inputs)) => {
+            checked!(may_be_listed(action, inputs.len()).map_err(refusal));
+            let mut items = Vec::new();
+            for (at, input) in inputs.iter().enumerate() {
+                let item = match resolve(input)? {
+                    Ok(item) => item,
+                    Err(why) => return Ok(refusal(format!("Item {}: {}", at + 1, why.text))),
+                };
+                items.push(item);
+            }
+            checked!(fits_a_list(action, &items).map_err(refusal));
+            What::List(items)
+        }
+        _ => return Ok(refusal("proposal takes input, or inputs for a list, not both".into())),
+    };
     let ask = AskArgs {
         question: args.question,
         options: args.options,
@@ -1035,6 +1077,52 @@ fn propose(
         ticket,
     };
     open_bot_ask(conn, caller, ask, Some(proposed), now)
+}
+
+/// Whether `count` inputs of `action` can be one list; `Err` says why not.
+pub(crate) fn may_be_listed(action: &Action, count: usize) -> std::result::Result<(), String> {
+    if !matches!(action.runner, crate::actions::Runner::Api { .. }) {
+        return Err(format!(
+            "{} is no change of a connected service, so it can't be a list: propose one at a time",
+            action.id
+        ));
+    }
+    if action.effect == crate::actions::Effect::Irreversible {
+        return Err(format!(
+            "{} can't be undone, so your owner approves each by itself",
+            action.id
+        ));
+    }
+    if !(2..=proposals::ITEMS_MAX).contains(&count) {
+        return Err(format!(
+            "A list has 2 to {} inputs, not {count}: propose the rest after it",
+            proposals::ITEMS_MAX
+        ));
+    }
+    Ok(())
+}
+
+/// Whether no two of `items` are the same change of `action`, and all of them can be shown; `Err`
+/// says what is wrong.
+fn fits_a_list(action: &Action, items: &[Resolved]) -> std::result::Result<(), String> {
+    let crate::actions::Runner::Api { request, .. } = &action.runner else { return Ok(()) };
+    let (mut seen, mut size) = (std::collections::BTreeMap::new(), 0);
+    for (at, item) in items.iter().enumerate() {
+        let same = request.identity(&item.input);
+        let same = same.unwrap_or_else(|| json!(item.input).to_string());
+        if let Some(first) = seen.insert(same, at + 1) {
+            return Err(format!("Items {first} and {} are the same change", at + 1));
+        }
+        size += json!([item.input, item.request]).to_string().len();
+    }
+    if size > proposals::LIST_MAX {
+        return Err(format!(
+            "The list is {} KB and can be {} KB: propose it in parts",
+            size.div_ceil(1024),
+            proposals::LIST_MAX / 1024
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1262,14 +1350,17 @@ fn open_bot_ask(
             } else {
                 format!("pins {name}'s commit")
             };
+            let argv = match &proposed.resolved {
+                What::One(resolved) => resolved.argv.join(" "),
+                What::List(_) => String::new(),
+            };
             return Ok(ToolResult::done(format!(
-                "Asked the owner as {}, with {} on option {}: {}. Before anyone can approve it, \
-                 the host {what} ({}); the ask shows the result, and you hear only if it fails. \
+                "Asked the owner as {}, with {} on option {}: {argv}. Before anyone can approve \
+                 it, the host {what} ({}); the ask shows the result, and you hear only if it fails. \
                  Asking ends the wake: stop here. Their answer wakes you again.",
                 ask_ref(id),
                 proposals::proposal_ref(proposal),
                 proposed.option,
-                proposed.resolved.argv.join(" "),
                 crate::runs::run_ref(check)
             )));
         }
@@ -1295,7 +1386,16 @@ fn open_bot_ask(
                 };
                 (format!("{}{to} on {on}", proposed.action.id), posted)
             }
-            (None, None) => (proposed.resolved.argv.join(" "), "that command"),
+            (None, None) => match &proposed.resolved {
+                What::One(one) if one.request.is_some() => {
+                    (proposed.action.id.clone(), "that request")
+                }
+                What::One(one) => (one.argv.join(" "), "that command"),
+                What::List(items) => (
+                    format!("{}, a list of {}", proposed.action.id, items.len()),
+                    "the items your owner leaves ticked",
+                ),
+            },
         };
         return Ok(ToolResult::done(format!(
             "Asked the owner as {}, with {} on option {}: {what}. Choosing it approves {approves} \

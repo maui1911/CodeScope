@@ -109,6 +109,21 @@ left; five wrong in a row, and this device approves nothing irreversible until y
 A bot can also propose who it is itself, with a tick for each right it asks for; see
 [Read what it proposes](make-a-bot.md#read-what-it-proposes).
 
+### Approve a list
+
+A bot can propose the same change of a connected service up to 20 times at once, such as a booking
+for each invoice. The card shows them as a table: a row for each, with the values that differ, and
+below it *The same in each*. Together that is all that goes out.
+
+Every row is ticked. Click a row to take its tick away, and again to put it back. The option's
+button says *approves 9 of 10*, and only what is ticked goes out. The bot hears which rows you left
+out, so write to it when something in them was wrong. A list has no *Edit*, and its button is dimmed
+when nothing is ticked.
+
+The host makes the changes one after the other. A row the service refuses doesn't stop the rest.
+When nobody knows whether one was done, such as after a lost connection, the rest doesn't go out
+and the host asks you about that one. A phone can't show a list yet: approve it in CodeScope.
+
 ### Edit a proposal
 
 *Edit p_2…* opens the proposal's input, a field per value, such as `host` and `container`. Change

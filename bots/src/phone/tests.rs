@@ -1090,6 +1090,29 @@ async fn an_approval_takes_a_fingerprint_for_that_very_answer() {
 }
 
 #[tokio::test]
+async fn a_phone_approves_no_list_as_its_page_shows_none() {
+    let host = Host::new();
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    let (ask, _) = ask_with(&host, Some("change")).await;
+    let (id, now) = (parse_ref("a", &ask).unwrap(), host.state.now());
+    let put = host.state.db.write(move |tx| {
+        let action = crate::proposals::tests::restart("change");
+        let item = action.resolve(&json!({ "host": "web-1", "container": "api" })).unwrap();
+        let items = [item.clone(), item];
+        let draft = crate::proposals::draft_list(&action, &items, "A", None, now);
+        crate::proposals::insert(tx, id, &action.id, &draft, now)?;
+        Ok(draft.hash)
+    });
+    let answer = json!({ "option": "A", "hash": put.await.unwrap(), "items": [1] });
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, body) = host.sealed(&path, &phone, &finger, answer).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "at_desk"), "{body}");
+    let (_, shown) = host.get("/v1/asks", &phone).await;
+    assert!(shown.to_string().contains(&ask), "still open: {shown}");
+}
+
+#[tokio::test]
 async fn an_answer_that_throws_the_hosts_commits_away_takes_a_fingerprint_too() {
     let host = Host::new();
     let finger = finger();

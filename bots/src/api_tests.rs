@@ -1143,6 +1143,22 @@ impl Api {
             .unwrap()
     }
 
+    /// Puts a list of three restarts on option A of `ask`; returns its hash.
+    async fn propose_list(&self, ask: &str) -> String {
+        let (ask, now) = (parse_ref("a", ask).unwrap(), self.state.now());
+        let put = self.state.db.write(move |tx| {
+            let action = crate::proposals::tests::restart("change");
+            let item = |container| {
+                action.resolve(&json!({ "host": "web-1", "container": container })).unwrap()
+            };
+            let items = [item("api"), item("api"), item("api")];
+            let draft = crate::proposals::draft_list(&action, &items, "A", Some("a71f3d2"), now);
+            crate::proposals::insert(tx, ask, &action.id, &draft, now)?;
+            Ok(draft.hash)
+        });
+        put.await.unwrap()
+    }
+
     async fn ask_status(&self, token: &str, case: &str, status: &str) -> Value {
         let path = format!("/v1/asks?status={status}&case={case}");
         let (_, asks) = self.get(&path, token).await;
@@ -1192,6 +1208,55 @@ async fn an_option_with_a_proposal_is_approved_only_with_the_scope_and_the_hash_
         .unwrap();
     assert_eq!((approval.0.as_str(), approval.1.as_str()), (hash.as_str(), "codescope"));
     assert!(approval.2.starts_with("codescope:d_"), "{}", approval.2);
+}
+
+#[tokio::test]
+async fn the_answer_to_a_list_says_which_of_it_goes_out() {
+    let api = Api::new();
+    let approve = api.token("read,chat,approve").await;
+    let (case, _) = api.chat(&approve, "Hello").await;
+    let ask = api.ask(&case).await;
+    let hash = api.propose_list(&ask).await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let (status, error) = api
+        .post(&format!("/v1/asks/{ask}/revise"), &approve, json!({ "input": { "host": "web-1" } }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.to_string().contains("a list is not edited"), "{error}");
+    let wrong = [None, Some(json!([])), Some(json!([0, 1])), Some(json!([4])), Some(json!([2, 2]))];
+    for items in wrong {
+        let mut answer = json!({ "option": "A", "hash": hash });
+        if let Some(items) = &items {
+            answer["items"] = items.clone();
+        }
+        let (status, error) = api.post(&path, &approve, answer).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{items:?}: {error}");
+        assert!(error.to_string().contains("from 1 to 3"), "{error}");
+    }
+    let (status, _) = api.post(&path, &approve, json!({ "option": "B", "items": [1] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "another option takes no items");
+    let answer = json!({ "option": "A", "hash": hash, "items": [3, 1] });
+    assert_eq!(api.post(&path, &approve, answer).await.0, StatusCode::NO_CONTENT);
+    let answered = api.ask_status(&approve, &case, "answered").await;
+    assert_eq!(
+        answered["answer"],
+        json!({ "option": "A", "approved": "p_1", "items": [1, 3], "runs": ["r_1", "r_2"],
+                "left_out": [2] })
+    );
+    let noted = api.state.db.read(|conn| {
+        let sql = "SELECT data FROM timeline WHERE kind = 'approval'";
+        Ok(conn.query_row(sql, [], |row| row.get::<_, String>(0))?)
+    });
+    let noted: Value = serde_json::from_str(&noted.await.unwrap()).unwrap();
+    assert_eq!((&noted["items"], &noted["of"]), (&json!([1, 3]), &json!(3)));
+
+    // One thing has no items to pick.
+    let (case, _) = api.chat(&approve, "Again").await;
+    let ask = api.ask(&case).await;
+    let hash = api.propose(&ask, "change").await;
+    let answer = json!({ "option": "A", "hash": hash, "items": [1] });
+    let (status, _) = api.post(&format!("/v1/asks/{ask}/answer"), &approve, answer).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1525,7 +1590,7 @@ impl Api {
                 let proposed = crate::tools::Proposed {
                     option: "A".into(),
                     action,
-                    resolved,
+                    resolved: crate::tools::What::One(Box::new(resolved)),
                     bots_commit: repo.commit.as_deref(),
                     source: None,
                     mail,

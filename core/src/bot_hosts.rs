@@ -378,6 +378,8 @@ pub struct Approval {
     /// The rights the owner ticked, for one on which a bot proposes itself; `Some` of none gives
     /// none.
     pub rights: Option<Vec<String>>,
+    /// The numbers of the items the owner left ticked, from 1, for a list.
+    pub items: Option<Vec<usize>>,
     /// The key the owner typed, for one that connects a service.
     pub key: Option<Typed>,
 }
@@ -396,6 +398,7 @@ pub fn answer(
         text: None,
         hash: approval.map(|approval| approval.hash.clone()),
         rights: approval.and_then(|approval| approval.rights.clone()),
+        items: approval.and_then(|approval| approval.items.clone()),
         pin: approval.and_then(|approval| approval.pin.clone()),
         key: approval.and_then(|approval| approval.key.clone()),
     };

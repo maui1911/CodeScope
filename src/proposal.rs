@@ -9,6 +9,7 @@ use codescope_bots_proto::hides;
 use serde_json::{Map, Value};
 
 use crate::bot_connect::{self, ConnectView};
+use crate::bot_list::ListView;
 use crate::bot_mailbox::{self, MailboxView};
 use crate::bot_self::{self, SelfView};
 use crate::bots::clip;
@@ -198,7 +199,7 @@ pub(crate) struct RequestView {
 impl RequestView {
     /// `None` when it holds what this does not know, or text that hides or turns around: the
     /// card could show something else than what goes out.
-    fn read(data: &Value) -> Option<RequestView> {
+    pub fn read(data: &Value) -> Option<RequestView> {
         let fields = data.as_object()?;
         let known = ["title", "method", "url", "headers", "body", "form"];
         let field = |key: &str| {
@@ -238,7 +239,7 @@ impl RequestView {
 
 const ADDRESSES_SHOWN: usize = 20;
 
-const PROPOSAL_KEYS: [&str; 17] = [
+const PROPOSAL_KEYS: [&str; 18] = [
     "id",
     "hash",
     "status",
@@ -256,6 +257,7 @@ const PROPOSAL_KEYS: [&str; 17] = [
     "mail",
     "ticket",
     "request",
+    "items",
 ];
 
 /// A proposal, read for drawing.
@@ -290,6 +292,8 @@ pub(crate) struct ProposalView {
     pub issue: Option<IssueView>,
     /// What it sends to a connected service.
     pub request: Option<RequestView>,
+    /// The requests of a list, which the owner ticks.
+    pub list: Option<Arc<ListView>>,
     /// Who a bot proposes to be, for a `~self`.
     pub itself: Option<Arc<SelfView>>,
     /// The service it connects, for a `~connect`.
@@ -352,6 +356,11 @@ impl ProposalView {
             && data.get("request").is_none();
         let issue = data.get("input").filter(|_| files).and_then(IssueView::read);
         let request = data.get("request").and_then(RequestView::read);
+        let lists = data.get("items").is_some();
+        // It has no other thing to carry out, which this would not show.
+        let alone = ["input", "argv", "request", "mail", "ticket", "host", "repo", "check"];
+        let alone = alone.iter().all(|key| data.get(key).is_none());
+        let list = data.get("items").filter(|_| alone).and_then(ListView::read).map(Arc::new);
         let becomes = text(data, "action") == bot_self::ACTION;
         let itself = SelfView::read(data).filter(|_| becomes).map(Arc::new);
         let is_form = text(data, "action") == bot_connect::ACTION;
@@ -386,12 +395,14 @@ impl ProposalView {
                 (sends && mail.is_none())
                     || (posts && ticket.is_none())
                     || (files && issue.is_none())
+                    || (lists && list.is_none())
                     || (data.get("request").is_some() && (request.is_none() || !argv.is_empty()))
                     || (argv.is_empty()
                         && mail.is_none()
                         && ticket.is_none()
                         && issue.is_none()
-                        && request.is_none())
+                        && request.is_none()
+                        && list.is_none())
                     || data.as_object().is_some_and(|keys| {
                         keys.keys().any(|key| !PROPOSAL_KEYS.contains(&key.as_str()))
                     })
@@ -403,6 +414,7 @@ impl ProposalView {
             ticket,
             issue,
             request,
+            list,
         })
     }
 
@@ -417,7 +429,8 @@ impl ProposalView {
         let none = self.mail.is_none() && self.ticket.is_none() && self.issue.is_none();
         let form =
             self.itself.is_some() || self.connects.is_some() || self.mailbox.is_some();
-        none && self.request.is_none() && !form && !self.unreadable
+        let asks = self.request.is_some() || self.list.is_some();
+        none && !asks && !form && !self.unreadable
     }
 
     /// Whether the owner can still edit it.

@@ -54,6 +54,15 @@ pub struct Started {
     pub kind: String,
 }
 
+/// The most characters the bot is told of what came of one item of a list, and of its input; its
+/// entry on the case holds the rest. The first of these with which the event stays within
+/// [`LIST_TOLD_MAX`] counts.
+const TOLD_MAX: [usize; 4] = [240, 120, 60, 30];
+
+/// The most bytes of the event that ends a list, as the bot reads it. Less than what a wake
+/// shows of one event, so that no item falls off its end.
+const LIST_TOLD_MAX: usize = 12 * 1024;
+
 /// What a runner returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ran {
@@ -164,7 +173,10 @@ fn put(
     if let Some(proposal) = proposal {
         entry["proposal"] = json!(crate::proposals::proposal_ref(proposal));
     }
-    cases::timeline(conn, case, "action", entry, now)?;
+    // The approval says what of a list goes out, so only what came of each item follows.
+    if body.get("list").is_none() {
+        cases::timeline(conn, case, "action", entry, now)?;
+    }
     store::log(
         conn,
         now,
@@ -207,6 +219,10 @@ fn summary(id: i64, kind: &str, body: &Value, status: &str) -> Value {
     if let Some(request) = body.get("request") {
         entry["service"] = request["title"].clone();
     }
+    if let Some(list) = body.get("list") {
+        entry["item"] = list["item"].clone();
+        entry["of"] = list["of"].clone();
+    }
     if kind == "check" {
         entry["check"] = json!(true);
     }
@@ -220,7 +236,11 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
     loop {
         let row = conn
             .query_row(
+                // Not the next of a list while one of it has no outcome on record: that one may
+                // end as unknown, which stops the list. A restart settles it.
                 "SELECT id, case_id, body, runner, kind FROM runs WHERE status = 'queued'
+                 AND NOT EXISTS (SELECT 1 FROM runs AS other WHERE other.status = 'running'
+                                 AND other.proposal_id = runs.proposal_id)
                  ORDER BY id LIMIT 1",
                 [],
                 |row| {
@@ -254,7 +274,9 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
              WHERE id = ?1",
             params![id, now],
         )?;
-        cases::timeline(conn, case, "action", summary(id, &kind, &body, "running"), now)?;
+        if body.get("list").is_none() {
+            cases::timeline(conn, case, "action", summary(id, &kind, &body, "running"), now)?;
+        }
         store::log(
             conn,
             now,
@@ -371,6 +393,9 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
         json!({ "run": run_ref(id), "case": case_ref(case), "status": status,
                 "exit_code": exit_code }),
     )?;
+    if let (Some(_), Some(list)) = (body.get("list"), proposal) {
+        return item_ended(conn, (case, &bot), (id, status), list, now);
+    }
     let external_id = format!("run/{}/{status}", run_ref(id));
     // The next wake reads its history against instructions written after it: the wake that
     // queued the run tells the bot this result is of its own act, not of a second one.
@@ -379,6 +404,80 @@ fn end(conn: &Connection, id: i64, status: &str, ran: &Ran, now: Millis) -> Resu
         event["queued_by"] = json!(store::wake_ref(wake));
     }
     wake_with(conn, case, &bot, &external_id, "action.finished", event, now)
+}
+
+/// Run `id`, of an item of the list `list`, ended as `status`. After an unknown outcome the rest
+/// of the list does not go out: the service may be in trouble, and the owner settles one at a
+/// time. The bot hears of a list once, when all of it ended.
+fn item_ended(
+    conn: &Connection,
+    (case, bot): (i64, &str),
+    (id, status): (i64, &str),
+    list: i64,
+    now: Millis,
+) -> Result<()> {
+    let waiting = || -> Result<Vec<i64>> {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM runs WHERE proposal_id = ?1 AND status IN ('queued', 'running')
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([list], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let rest = waiting()?;
+    if status == "unknown" && !rest.is_empty() {
+        // The last of these tells the bot.
+        for run in rest {
+            let why = format!(
+                "whether {}, before it on the list, was done is unknown, so the host stopped there",
+                run_ref(id)
+            );
+            end(conn, run, "stale", &refused(why), now)?;
+        }
+        return Ok(());
+    }
+    if !rest.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, body, status, output, error FROM runs WHERE proposal_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt.query_map([list], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    })?;
+    let runs: Vec<Row> = rows.collect::<rusqlite::Result<_>>()?;
+    let proposal = crate::proposals::proposal_ref(list);
+    let mut data = Value::Null;
+    for most in TOLD_MAX {
+        data = list_told(&runs, &proposal, most)?;
+        if serde_json::to_string_pretty(&data)?.len() <= LIST_TOLD_MAX {
+            break;
+        }
+    }
+    wake_with(conn, case, bot, &format!("list/{proposal}"), "list.finished", data, now)
+}
+
+/// A run of a list: its id, body, status, output and error.
+type Row = (i64, String, String, Option<String>, Option<String>);
+
+/// What the bot is told of a list that ended, with `most` characters of each text.
+fn list_told(runs: &[Row], proposal: &str, most: usize) -> Result<Value> {
+    let (mut items, mut action) = (Vec::new(), Value::Null);
+    for (run, body, status, output, error) in runs {
+        let body: Value = serde_json::from_str(body)?;
+        let input = body["input"].as_object().into_iter().flatten();
+        let input: Vec<String> = input
+            .map(|(name, value)| format!("{name}: {}", value.as_str().unwrap_or_default()))
+            .collect();
+        let came = error.as_deref().or(output.as_deref()).unwrap_or_default();
+        items.push(json!({ "item": body["list"]["item"], "run": run_ref(*run), "status": status,
+                           "input": clip(&input.join(", "), most),
+                           "came": clip(came, most) }));
+        action = body["action"].clone();
+    }
+    let done = runs.iter().filter(|(_, _, status, ..)| status == "done").count();
+    Ok(json!({ "action": action, "approved": runs.len(), "done": done, "items": items,
+               "proposal": proposal }))
 }
 
 pub(crate) fn wake_with(

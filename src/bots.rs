@@ -51,8 +51,8 @@ pub(crate) struct LiveHost {
     pub error: Option<HostError>,
     /// By ask id.
     pub answering: HashMap<String, Answering>,
-    /// The rights ticked so far on a bot's proposal of itself, by ask id, with the hash of the
-    /// proposal they were ticked on.
+    /// The rights ticked so far on a bot's proposal of itself, or the items of a list whose tick
+    /// was taken away, by ask id, with the hash of the proposal it was done on.
     pub ticks: HashMap<String, (String, BTreeSet<String>)>,
     /// Tells this host's news from a stopped follower's.
     pub follow: u64,
@@ -93,6 +93,13 @@ impl LiveHost {
     pub fn ticked(&self, ask: &str, hash: &str) -> BTreeSet<String> {
         let ticks = self.ticks.get(ask).filter(|(on, _)| on == hash);
         ticks.map(|(_, ticked)| ticked.clone()).unwrap_or_default()
+    }
+
+    /// The numbers of the items ticked on ask `ask`, a list of `of` whose proposal has `hash`: all
+    /// of them, but for those whose tick was taken away.
+    pub fn ticked_items(&self, ask: &str, hash: &str, of: usize) -> Vec<usize> {
+        let out = self.ticked(ask, hash);
+        (1..=of).filter(|number| !out.contains(&number.to_string())).collect()
     }
 
     fn tick(&mut self, ask: &str, hash: &str, key: &str) {
@@ -665,8 +672,8 @@ impl AppShell {
         .detach();
     }
 
-    /// Ticks right `key` on ask `ask`, or takes its tick away.
-    pub(crate) fn tick_right(
+    /// Ticks `key`, a right or an item of a list, on ask `ask`, or takes its tick away.
+    pub(crate) fn tick(
         &mut self,
         follow: u64,
         ask: &str,
@@ -749,6 +756,10 @@ mod tests {
         assert!(live.ticked("a_2", "sha256:ab").is_empty());
         live.tick("a_1", "sha256:cd", "read:docker-ps");
         assert_eq!(live.ticked("a_1", "sha256:cd").len(), 1, "the old tick does not come along");
+        assert_eq!(live.ticked_items("a_3", "sha256:ef", 3), [1, 2, 3], "all of a list is ticked");
+        live.tick("a_3", "sha256:ef", "2");
+        assert_eq!(live.ticked_items("a_3", "sha256:ef", 3), [1, 3]);
+        assert_eq!(live.ticked_items("a_3", "sha256:01", 3), [1, 2, 3], "another list");
     }
 
     fn change(kind: &str) -> Change {

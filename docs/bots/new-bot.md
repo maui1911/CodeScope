@@ -249,6 +249,8 @@ you. `"worked_out": true` in `connectors.json` says so.
 - **Every change asks first** at the start. You can let one go without
   asking later, such as making a draft, with its `policy` in
   `connectors.json`. A request that can not be undone always asks.
+- **Many at once**: a bot can put the same change for up to 20 invoices
+  in one list, and you untick what should not go out.
 - **What makes a change the same one**, such as supplier and invoice
   number: the host refuses to do it twice.
 - **Files**: an attachment of a mail can go into a request. The host

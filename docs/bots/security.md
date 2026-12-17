@@ -175,6 +175,11 @@ A proposal can be approved for an hour after it was made for `change`
 and `outward`, ten minutes for `irreversible`. The option an ask falls
 back to when it expires never carries a proposal.
 
+A list of the same change is one proposal with one hash. An approval
+names the items the owner left ticked, at least one, and an answer that
+does not say which is refused. The phone page can't show a list yet, so
+the host takes no approval of one from a phone.
+
 Not every channel may approve everything. A channel's **trust** says
 what an answer on it is worth:
 

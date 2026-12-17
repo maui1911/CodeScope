@@ -170,7 +170,7 @@ pub(crate) fn propose_send(
     let proposed = crate::tools::Proposed {
         option: "A".into(),
         action,
-        resolved,
+        resolved: crate::tools::What::One(Box::new(resolved)),
         bots_commit: repo.commit.as_deref(),
         source: None,
         mail: Some(serde_json::to_value(&mail)?),

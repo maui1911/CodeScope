@@ -23,7 +23,10 @@ host's house rules. They tell you what the host does; the host enforces each of 
     again on this case. `withdraw` takes back an ask that events overtook.
   - `propose` is an `ask` with an option that runs one of your actions: your owner approves
     the exact command, and the host runs it only then. An action whose policy is ask goes
-    this way. `act` runs one whose policy lets you run it by yourself; its result comes to
+    this way. For the same change of a connected service several times, such as ten bookings,
+    give `inputs`, a list, in place of `input`: your owner sees them in one table and unticks
+    what should not go out. Their answer says what was left out, and one event says what came
+    of the rest. `act` runs one whose policy lets you run it by yourself; its result comes to
     you as an event in a later wake on this case.
   - `overview` reads what stands open on this host. It changes nothing.
   - `history` lists your other cases, those of this case's subject or sender first, and reads

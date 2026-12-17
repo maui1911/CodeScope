@@ -75,6 +75,11 @@ test('a request to a service is shown whole, and one that hides something is not
   assert.deepEqual(board.rows[2], ['Headers', 'X-Tenant: main']);
 });
 
+test('a list is not approved on the page, which cannot show it', () => {
+  const list = proposal({ id: 'p_1', hash: 'sha256:ab', status: 'open', option: 'A', action: 'books.draft', effect: 'change', items: [] });
+  assert.match(list.refusal, /Answer it in CodeScope/);
+});
+
 test('a timeline says who did what', () => {
   const mine = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_1' }, body: 'Hi' });
   assert.deepEqual([mine.kind, mine.who, mine.mine, mine.text], ['said', 'You', true, 'Hi']);
@@ -85,6 +90,8 @@ test('a timeline says who did what', () => {
   assert.equal(one('answer', { via: 'phone:d_1', answer: { option: 'A' }, label: 'Restart' }).text, 'You chose “Restart”');
   assert.equal(one('answer', { expired: { option: 'C' } }).text, 'No answer in time, so C counts');
   assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1' }).text, 'You in CodeScope approved p_1');
+  assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1', items: [1, 3], of: 3 }).text, 'You in CodeScope approved 2 of the 3 in p_1');
+  assert.equal(one('action', { run: 'r_1', action: 'books.draft', status: 'done', item: 3, of: 3 }).text, 'books.draft · 3 of 3: done');
   assert.equal(one('status', { status: 'resolved', by: 'sentinel' }).text, 'Resolved by Sentinel');
   assert.equal(byWhom('phone:d_3', 'd_1', name), 'you on another phone');
   assert.equal(one('wake', { bot: 'sentinel', events: 1 }).routine, true);

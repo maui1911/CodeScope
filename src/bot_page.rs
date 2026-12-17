@@ -494,7 +494,10 @@ pub(crate) fn lines(
                     }
                     _ => format!("you on {}", clip(text(data, "channel"), LABEL_MAX)),
                 };
-                note(format!("{} approved {}", capital(&who), text(data, "proposal")), Tone::Good)
+                let some = data["items"].as_array().map(Vec::len).zip(data["of"].as_u64());
+                let some = some.map(|(some, of)| format!("{some} of the {of} in "));
+                let what = format!("{}{}", some.unwrap_or_default(), text(data, "proposal"));
+                note(format!("{} approved {what}", capital(&who)), Tone::Good)
             }
             "revision" => {
                 let who = capital(&by_whom(text(data, "via"), device, bot_name));
@@ -583,6 +586,10 @@ fn run_line(data: &Value) -> Line {
     let place = match text(data, "conversation") {
         "" => place,
         conversation => format!("{place} on {}", clip(conversation, LABEL_MAX)),
+    };
+    let place = match (data["item"].as_u64(), data["of"].as_u64()) {
+        (Some(item), Some(of)) => format!("{place} · {item} of {of}"),
+        _ => place,
     };
     let error = text(data, "error");
     let said = (!error.is_empty()).then(|| {
@@ -1588,6 +1595,15 @@ mod tests {
             entry(3, "approval", json!({ "proposal": "p_5", "channel": "phone",
                 "via": "phone:d_9" })),
         ]);
+        let list = self::read(&[
+            entry(1, "approval", json!({ "proposal": "p_5", "channel": "codescope",
+                "via": "codescope:d_1", "items": [1, 3], "of": 3 })),
+            entry(2, "action", json!({ "run": "r_8", "action": "books.draft-booking",
+                "argv": [], "status": "done", "exit_code": 0, "output": "", "item": 3, "of": 3 })),
+        ]);
+        assert_eq!(list[0], note("You approved 2 of the 3 in p_5", Tone::Good));
+        assert!(matches!(&list[1], Line::Run { title, .. }
+            if title == "r_8 · books.draft-booking · 3 of 3 · exit 0"), "{list:?}");
         let accepted = "You accepted m_3, to remember \"the portal is slow\"";
         assert_eq!(memory[0], note(accepted, Tone::Good));
         let rejected = "You rejected m_4, to forget \"web-3 is retired\"";

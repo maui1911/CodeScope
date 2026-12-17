@@ -823,6 +823,11 @@ and how it runs. The effect says how far it reaches:
   approved for an hour after it was made, ten minutes for
   `irreversible`; a later tap says it expired and wakes the bot to look
   again.
+- **A list has a tick for each.** The same change of a connected service
+  can be proposed for up to 20 inputs at once. The hash covers all of
+  them, and the answer names the ones left ticked: only those run, each
+  as a run of its own, in order. An unknown outcome stops the rest. An
+  `irreversible` action is never on a list.
 - **Intent before effect.** The host records *going to run X* before it
   runs it and *X returned Y* after. An intent with no result after a
   crash is an *unknown outcome*, and the case asks you rather than
