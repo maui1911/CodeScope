@@ -19,6 +19,9 @@ app from a store is in
 - **The rest of the cockpit:** editing a draft before it goes, a bot's
   memory and its files, pausing a bot, connectors, the plan's usage and
   the log.
+- **Bots:** making one, approving who it will be with a tick for each
+  right it asks for ([new-bot.md §3](new-bot.md#3-what-you-approve)),
+  and removing one.
 
 It carries CodeScope's logo and name, with the host's name beside them.
 
@@ -43,6 +46,11 @@ you read it again.
 A list of changes shows each with its tick and the values that differ, and
 below them what is the same in each. The button says how many it
 approves, and the fingerprint is for exactly those.
+
+Who a bot will be shows as in CodeScope: its soul whole, or the lines that
+change, its times in words, its skills, and a tick for each right, none of
+them set beforehand. A new proposal in its place starts without ticks. One
+that holds what the page does not know is not approved on it.
 
 An edit of a proposal is saved as a new one in its place, which you then
 approve like any other. Saving and approving each take a fingerprint.
@@ -161,7 +169,8 @@ that check. There are two locks:
   nothing and the stream ends. Open, it reads, chats, answers an ask,
   resolves a case and pauses a bot.
 - **A heavy change** takes it again, each time: approving a proposal,
-  changing a bot's memory or a file of it, and an answer of which the
+  making a bot or removing one, changing a bot's memory or a file of it,
+  and an answer of which the
   host says that it throws something away: *Take the remote's* for a bots
   repo that cannot sync, *I'll look myself* for a wake the plan stops, and *It
   did* for a run whose outcome is unknown, as the host then deletes a
@@ -268,9 +277,9 @@ What changes with `"public": true`:
   body is at most 64 KiB, headers have 10 seconds, and connections are
   capped; a request of a paired phone moves to one of 64 places that
   strangers cannot take.
-- `irreversible` approvals, memory and files stay at the desk, and so
-  does an answer that throws something away (§4): a mistake in the host's
-  code then costs less.
+- `irreversible` approvals, memory and files stay at the desk, and so do
+  making a bot, approving who it is and removing it, and an answer that
+  throws something away (§4): a mistake in the host's code then costs less.
 - The host case notes it, also when it ends, and a host that cannot
   write that down does not serve the page. The Control room shows
   *The phone page is public.*
@@ -290,7 +299,7 @@ nobody's login in front of it. That is the price of not needing a VPN.
 | the address, private | nothing | — |
 | the address, public | see that a server answers | tell what it is, pair, read |
 | a stolen session, closed | nothing | open it without your finger |
-| a stolen session, or the phone itself, within 30 minutes of your fingerprint | read, answer asks without a proposal, and chat: have a bot look up what it may read, remember something, or run an `auto` action | approve, change memory or files themselves, throw something away |
+| a stolen session, or the phone itself, within 30 minutes of your fingerprint | read, answer asks without a proposal, and chat: have a bot look up what it may read, remember something, or run an `auto` action | approve, make or remove a bot, change memory or files themselves, throw something away |
 | the phone and its screen lock | everything you can, until you sign the phone out | pair another device |
 | text in a customer's mail | be shown as text | run as a script: the page builds no HTML from data, and its content policy allows its own script files only |
 

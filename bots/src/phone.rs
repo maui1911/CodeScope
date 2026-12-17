@@ -63,8 +63,10 @@ pub const FINGERPRINT: &str = "codescope-fingerprint";
 /// stranger sends off first.
 const FUNNEL: &str = "tailscale-funnel-request";
 
-/// What stays at the desk while the internet reaches the page: every route under it.
+/// What stays at the desk while the internet reaches the page: every route under `MEMORY`, and
+/// making a bot or removing one.
 const MEMORY: &str = "/v1/bots/{bot}/memory";
+const BOTS: [&str; 2] = ["/v1/bots", "/v1/bots/{bot}"];
 
 /// The close code of a stream whose page closed, 30 minutes after the fingerprint.
 pub const CLOSED: u16 = 4403;
@@ -493,7 +495,8 @@ fn only(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 pub fn router(phones: Phones) -> Router {
     let mut cockpit = Router::new();
     for (path, how, on_phone) in api::routes() {
-        let at_desk = phones.url.public && path.starts_with(MEMORY);
+        let of_bots = on_phone == OnPhone::Fingerprint && BOTS.contains(&path);
+        let at_desk = phones.url.public && (of_bots || path.starts_with(MEMORY));
         if on_phone != OnPhone::Never && !at_desk {
             let gate = middleware::from_fn_with_state((phones.clone(), on_phone), gate);
             cockpit = cockpit.route(path, how.layer(gate));

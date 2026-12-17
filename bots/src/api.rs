@@ -266,9 +266,9 @@ pub(crate) fn routes() -> Vec<(&'static str, MethodRouter<AppState>, OnPhone)> {
         // The phone has `GET /v1/phone` for what it needs of this.
         ("/v1/host", get(host), OnPhone::Never),
         ("/v1/bots", get(bots), OnPhone::Open),
-        ("/v1/bots", post(new_bot), OnPhone::Never),
+        ("/v1/bots", post(new_bot), OnPhone::Fingerprint),
         ("/v1/bots/{bot}", get(bot), OnPhone::Open),
-        ("/v1/bots/{bot}", delete(remove_bot), OnPhone::Never),
+        ("/v1/bots/{bot}", delete(remove_bot), OnPhone::Fingerprint),
         ("/v1/bots/{bot}/pause", post(pause), OnPhone::Open),
         ("/v1/bots/{bot}/resume", post(resume), OnPhone::Open),
         ("/v1/bots/{bot}/memory", get(memory_view), OnPhone::Open),
@@ -1666,7 +1666,8 @@ async fn give_answer(
     let typed_key = request.key.map(|typed| typed.0);
     let (pin, device_id) = (request.pin, device.id.clone());
     let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
-    // What cannot be taken back is not answered over a page the internet reaches.
+    // What cannot be taken back, and who a bot is, is not answered over a page the internet
+    // reaches.
     let in_public = on_phone && state.0.phone.get().is_some_and(PhoneUrl::is_public);
     let repo = state.repo();
     let answer = match (request.option, request.text) {
@@ -1720,7 +1721,9 @@ async fn give_answer(
                     if hash.as_deref() != Some(proposal.hash.as_str()) {
                         return Ok(Answering::NotShown);
                     }
-                    if in_public && proposal.effect == Effect::Irreversible {
+                    let body = proposals::body(tx, proposal.id)?;
+                    let makes_a_bot = body["action"] == character::ACTION;
+                    if in_public && (makes_a_bot || proposal.effect == Effect::Irreversible) {
                         return Ok(Answering::AtDesk);
                     }
                     if on_phone && !fingerprint {
@@ -1740,7 +1743,6 @@ async fn give_answer(
                         cases::answer_ask_noting(tx, id, &answer, Some(note), &via, now)?;
                         return Ok(Answering::Expired(name));
                     }
-                    let body = proposals::body(tx, proposal.id)?;
                     let is_form = crate::connection::is_form(&body["action"]);
                     if typed_key.is_some() && !is_form {
                         return Ok(Answering::NoKey);
@@ -1754,7 +1756,7 @@ async fn give_answer(
                             None => return Ok(Answering::WhichItems(of)),
                         },
                     };
-                    if body["action"] == character::ACTION {
+                    if makes_a_bot {
                         let Some(rights) = &rights else {
                             return Ok(Answering::Unticked);
                         };
@@ -1900,8 +1902,8 @@ async fn give_answer(
         Answering::AtDesk => Err(Failure::new(
             StatusCode::FORBIDDEN,
             "at_desk",
-            "That cannot be taken back, so answer it in CodeScope: the internet reaches this page. \
-             Nothing was changed.",
+            "That is answered in CodeScope while the internet reaches this page. Nothing was \
+             changed.",
         )),
         Answering::NotShown => Err(Failure::conflict(
             "proposal_changed",

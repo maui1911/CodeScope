@@ -6,7 +6,8 @@ You read that, tick what it may reach, and it starts. The words *bot*, *case* an
 [a new bot](../../bots/new-bot.md).
 
 This needs a [paired host](pair-a-bot-host.md) that can make bots, and a pairing with `approve`.
-Without either, *New bot* and *Remove…* don't show.
+Without either, *New bot* and *Remove…* don't show. A [paired phone](pair-a-phone.md) does the same,
+as [the end of this page](#on-your-phone) says.
 
 ## Make one
 
@@ -129,3 +130,16 @@ Click *Remove…* on its page and confirm. The host takes its folder, with its s
 memory, out of the bots repo, and closes its open cases. Git's history keeps the folder. The host
 refuses while the bot works, and for the bot `owner.json` names as the default one; a message says
 so.
+
+## On your phone
+
+- **Make one:** open *Bots* and tap *New bot*. Type a name, and what you want from it if you know,
+  then tap *Make it* and give your fingerprint. The bot's chat opens.
+- **Read what it proposes:** the question is under *Needs you*, with the same parts as the table
+  above. Tap the rights you want it to have. The button says how many it gets, and *Start* takes
+  your fingerprint.
+- **Remove one:** open the bot, tap *Cases* and then *Remove* with its name. Read what goes, confirm
+  and give your fingerprint.
+
+Connecting a service or a mailbox still takes CodeScope. While the phone page is
+[on the internet](pair-a-phone.md#open-it-without-tailscale-on-the-phone), so does all of the above.

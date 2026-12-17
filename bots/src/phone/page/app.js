@@ -15,7 +15,7 @@ const el = (tag, props = {}, ...kids) => {
     if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
     else if (value !== false && value != null) node.setAttribute(key, value === true ? '' : value);
   }
-  node.append(...kids.flat(2).filter((kid) => kid != null && kid !== false && kid !== ''));
+  node.append(...kids.flat(Infinity).filter((kid) => kid != null && kid !== false && kid !== ''));
   return node;
 };
 
@@ -75,8 +75,11 @@ const state = {
   shown: new Set(),
   /** The proposal someone reads, by its ask: its id and its hash. */
   seen: new Map(),
-  /** The rows of a list that someone left out, by its ask, with the hash of that list. */
-  left: new Map(),
+  /**
+   * The ticks someone turned on a proposal, by its ask, with the hash of that proposal: the rows
+   * they left out of a list, or the rights they give a bot.
+   */
+  turned: new Map(),
   /** The edit of a proposal, by its ask, from *Edit it* until it is saved or dropped. */
   edits: new Map(),
   /** The memory of the bot on show, and its history. */
@@ -143,7 +146,8 @@ async function askOnce(method, path, body, headers) {
       body,
       headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
       // The first question of every read: without Tailscale it would hang, not fail.
-      signal: AbortSignal.timeout(path === '/v1/phone' ? 6000 : 15000),
+      // A change that took a finger can have the host push to the bots repo first.
+      signal: AbortSignal.timeout(path === '/v1/phone' ? 6000 : headers ? 75000 : 15000),
     });
     const date = Date.parse(answer.headers.get('date') ?? '');
     if (date) state.skew = date - Date.now();
@@ -316,7 +320,7 @@ let signedOut = false;
 /** Drops all that the host said and all that was typed: the next pairing starts empty. */
 function forget() {
   Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null, memory: null, usage: null, connectors: [], log: null, push: null });
-  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'left', 'edits']) state[kept].clear();
+  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'turned', 'edits']) state[kept].clear();
   if (!pairing()) history.replaceState(null, '', '/');
 }
 
@@ -682,9 +686,48 @@ function listCard({ same, rows }, on, flip) {
   ];
 }
 
+/** What a bot wrote, in a box: outside one the card itself speaks, so a bot can't write a line of the card's. */
+const words = (said) => el('div', { class: 'words' }, said);
+
+/** A text of a bot's whole, or line by line where it changes; as it is written, as Markdown could hide some of it. */
+function wholeOrChanged({ text, changes }) {
+  if (!changes) return words(text);
+  if (changes.every(([sign]) => sign === '…')) return el('p', { class: 'note' }, 'It stays as it is.');
+  const tone = { '+': 'add', '-': 'del', '…': 'note', '': 'stays' };
+  return words(changes.map(([sign, line]) => el('div', { class: `change ${tone[sign]}` }, el('span', {}, sign === '-' ? '−' : sign), el('span', {}, line))));
+}
+
+/** Who a bot will be, and a tick for each right it asks for. */
+function selfCard(bot, on, flip) {
+  const part = (title, ...more) => el('div', { class: 'part' }, el('h2', {}, title), more);
+  const was = (said, text) => text !== null && [el('p', { class: 'note' }, said), el('div', { class: 'words was' }, text)];
+  const stay = bot.wakes.length === 0 ? 'As it does now.' : bot.wakesStay === 1 ? 'One other stays as it is.' : `${bot.wakesStay} others stay as they are.`;
+  return [
+    bot.purpose !== null && part('What I am for', words(bot.purpose), was('It was:', bot.purposeWas)),
+    bot.soul && part('Who I am', wholeOrChanged(bot.soul)),
+    (bot.wakes.length > 0 || bot.wakesStay > 0) && part('When I wake',
+      bot.wakes.map((wake) => [
+        el('p', {}, wake.when, wake.needsRight && el('b', {}, ' · only with its tick below')),
+        wake.was !== null && el('p', { class: 'note' }, `Was: ${wake.was}`),
+        words(wake.prompt), was('It was told:', wake.promptWas)]),
+      bot.wakesStay > 0 && el('p', { class: 'note' }, stay)),
+    bot.skills.length > 0 && part('What I can do', bot.skills.map((skill) => [el('p', {}, `skill: ${skill.name}`), wholeOrChanged(skill)])),
+    bot.drops.length > 0 && part('What I give up', bot.drops.map((drop) => el('p', {}, drop))),
+    bot.rights.length > 0 && part('I would like to reach', el('p', { class: 'note' }, 'Of these it gets only what you tick.')),
+    bot.rights.length > 0 && el('div', { class: 'picks' }, bot.rights.map((right) => el('button', {
+      class: 'pick right', type: 'button', role: 'checkbox', 'aria-checked': String(on.includes(right.key)), onclick: () => flip(right.key),
+    }, el('i', { 'aria-hidden': 'true' }, on.includes(right.key) && '✓'), el('span', { class: 'grow' }, el('span', {}, right.title), el('small', {}, right.says))))),
+    bot.notPossible.length > 0 && part('Not possible yet', words(bot.notPossible.join('\n'))),
+  ];
+}
+
 function proposalCard(view, on, flip) {
+  const bot = view.itself;
   return el('section', { class: 'prop', 'aria-label': 'Proposal' },
-    el('div', { class: 'head' }, el('b', {}, view.action), el('span', {}, view.effect)),
+    view.action === '~self'
+      ? el('div', { class: 'head' }, el('b', {}, bot?.name ?? 'Who it is'), bot && el('span', {}, bot.new ? 'New bot' : 'Change'))
+      : el('div', { class: 'head' }, el('b', {}, view.action), el('span', {}, view.effect)),
+    bot && selfCard(bot, on, flip),
     (view.rows.length > 0 || view.validUntil) && el('dl', {},
       view.rows.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
       view.validUntil && [el('dt', {}, 'Valid until'), el('dd', {}, until(view.validUntil))]),
@@ -714,25 +757,34 @@ function askScreen(id) {
   if (edit) return editScreen(one, view, edit);
   const own = state.shown.has(`own/${id}`);
   // The host refuses it too.
-  const atDesk = state.me.public && one.proposal?.effect === 'irreversible';
-  // What was left out of another list says nothing of this one.
-  const kept = state.left.get(id);
-  const left = kept && kept.hash === view?.hash ? kept.rows : new Set();
-  const on = view?.list ? ticked(view.list.rows.length, left) : null;
-  const flip = (number) => {
+  const isSelf = view?.action === '~self';
+  const atDesk = state.me.public && (isSelf || one.proposal?.effect === 'irreversible');
+  // What was turned on another proposal says nothing of this one.
+  const kept = state.turned.get(id);
+  const turned = kept && kept.hash === view?.hash ? kept.ticks : new Set();
+  // Of a list every row starts with a tick, and of a bot no right does.
+  const rights = view?.itself?.rights.map((right) => right.key);
+  const on = view?.list ? ticked(view.list.rows.length, turned) : rights ? rights.filter((right) => turned.has(right)) : null;
+  const flip = (tick) => {
     // While an approval waits for the finger, the ticks on show are the ones it is for.
     if (state.busy) return;
-    const rows = new Set(left);
-    if (!rows.delete(number)) rows.add(number);
-    state.left.set(id, { hash: view.hash, rows });
+    const ticks = new Set(turned);
+    if (!ticks.delete(tick)) ticks.add(tick);
+    state.turned.set(id, { hash: view.hash, ticks });
     draw();
+  };
+  const gives = () => {
+    if (view.list) return `Approves ${on.length} of ${view.list.rows.length}`;
+    if (!rights.length) return 'It asks for no new right';
+    return on.length ? `With ${on.length} of the ${rights.length} rights it asks for` : 'Without any of the rights it asks for';
   };
   const choose = (option) => {
     const approves = view?.option === option.key;
-    const blocked = approves && (view.refusal !== '' || changed || atDesk || on?.length === 0);
-    const some = approves && on && `Approves ${on.length} of ${view.list.rows.length}`;
+    const blocked = approves && (view.refusal !== '' || changed || atDesk || (view.list && on.length === 0));
+    const some = approves && on && gives();
+    const picked = on && (view.list ? { items: on } : { rights: on });
     const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail), some && el('small', {}, some)],
-      () => answer(one, { option: option.key, ...(approves ? { hash: view.hash, ...(on ? { items: on } : {}) } : {}) }, approves), approves);
+      () => answer(one, { option: option.key, ...(approves ? { hash: view.hash, ...picked } : {}) }, approves), approves);
     node.disabled = blocked;
     return node;
   };
@@ -744,7 +796,7 @@ function askScreen(id) {
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view, on, flip),
-      atDesk && el('p', { class: 'note' }, 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
+      atDesk && el('p', { class: 'note' }, isSelf ? 'Approve who a bot is in CodeScope: the internet reaches this page.' : 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
       changed && button('', 'I read the change', () => {
         state.seen.set(id, markOf(view));
         draw();
@@ -904,21 +956,87 @@ function caseScreen(id) {
 }
 
 function bots() {
+  const doing = (bot) => (bot.paused ? 'Paused' : bot.working ? 'Working' : bot.new ? 'Not finished' : bot.purpose);
   return [
     header(),
     el('main', {}, el('h1', {}, 'Bots'),
       el('div', { class: 'rows' }, state.bots.map((bot) => el('button', { class: 'row', type: 'button', onclick: () => go(`bot/${bot.id}`) },
         badge(bot.id),
-        el('span', { class: 'grow' }, el('b', {}, bot.name), el('small', {}, bot.paused ? 'Paused' : bot.working ? 'Working' : bot.purpose)),
-        icon('go', 20))))),
+        el('span', { class: 'grow' }, el('b', {}, bot.name), el('small', {}, doing(bot))),
+        icon('go', 20)))),
+      !state.me.public && button('', 'New bot', () => go('new'))),
     tabs('bots'),
+  ];
+}
+
+/** What an owner can begin with; each only opens the conversation. CodeScope has the same ones. */
+const SENTENCES = [
+  'Watch something, and tell me when it is wrong.',
+  'Take in what arrives, and sort it out.',
+  'Tell me regularly how things are.',
+  'Do a chore I keep putting off.',
+];
+
+/** Makes a bot that knows nothing yet; it then asks what it is for, in its chat. */
+function newBot() {
+  const draft = () => state.drafts.get('new') ?? { name: '', note: '' };
+  const type = (field, said) => {
+    const typed = { ...draft(), [field]: said };
+    if (typed.name || typed.note) state.drafts.set('new', typed);
+    else state.drafts.delete('new');
+  };
+  const box = (tag, field, label, more) => {
+    const node = el(tag, { ...more, oninput: () => type(field, node.value) });
+    node.value = draft()[field];
+    node.readOnly = state.busy;
+    return [node, el('label', {}, el('span', {}, label), node)];
+  };
+  const [, name] = box('input', 'name', 'Its name', { id: 'name', maxlength: 40, autocomplete: 'off', autocapitalize: 'words' });
+  // Half of what a message may hold: the fingerprint's challenge has the request in it as JSON, escaped twice.
+  const [note, wants] = box('textarea', 'note', 'What do you want from it? You can leave this empty.', { id: 'note', rows: 4, maxlength: 10000 });
+  const begin = (sentence) => button('', sentence, () => {
+    if (state.busy) return;
+    note.value = sentence;
+    type('note', sentence);
+  });
+  const make = () => act(async () => {
+    const typed = { name: draft().name.trim(), note: draft().note.trim() };
+    if (!typed.name) {
+      toast('Give it a name first.');
+      return;
+    }
+    // The same again finishes the one of which the answer got lost, and makes no second bot.
+    const said = JSON.stringify(typed);
+    const kept = draft();
+    const id = kept.said === said ? kept.id : `b_${crypto.randomUUID().replaceAll('-', '')}`;
+    state.drafts.set('new', { ...kept, said, id });
+    const made = await call('POST', '/v1/bots', { name: typed.name, ...(typed.note ? { note: typed.note } : {}), client_id: id }).catch((error) => {
+      if (error instanceof Away) toast('The host’s answer got lost. Make it again: that makes no second bot.');
+      throw error;
+    });
+    sent('new');
+    state.chats.set(made.bot, made.case);
+    state.botTab.set(made.bot, 'Chat');
+    // On show at once, also when the next read of the host fails.
+    if (!state.bots.some((bot) => bot.id === made.bot)) state.bots = [...state.bots, { id: made.bot, name: typed.name, purpose: '', new: true }];
+    if (hash() === 'new') go(`bot/${made.bot}`);
+  });
+  if (state.me.public) return [header('New bot', 'bots'), el('main', {}, el('p', { class: 'empty' }, 'Make a bot in CodeScope: the internet reaches this page.')), tabs('bots')];
+  return [
+    header('New bot', 'bots'),
+    el('main', { 'data-key': `new/${state.sent.get('new')}` },
+      el('p', { class: 'sub' }, 'It starts empty and can reach nothing. It asks what it is for, and then you say who it will be.'),
+      el('div', { class: 'fields' }, name, wants),
+      el('div', { class: 'acts begin' }, SENTENCES.map(begin))),
+    el('footer', { 'data-key': 'new/make' }, button('main', 'Make it', make, true)),
   ];
 }
 
 function botScreen(id) {
   const bot = state.bots.find((one) => one.id === id);
+  if (!bot) return [header('Gone', 'bots'), el('main', {}, el('h1', {}, 'This bot is gone'), el('p', { class: 'sub' }, 'It was removed. Its cases are still there to read.'), button('', 'See your bots', () => go('bots'))), tabs('bots')];
   const list = state.botCases?.bot === id && state.botCases;
-  if (!bot || !list) return wait(botName(id), 'bots');
+  if (!list) return wait(bot.name, 'bots');
   const tab = state.botTab.get(id) ?? 'Chat';
   const turn = (what, done) => act(async () => {
     await call('POST', `/v1/bots/${encodeURIComponent(id)}/${what}`);
@@ -935,10 +1053,26 @@ function botScreen(id) {
     bot.paused && el('div', { class: 'bar' }, el('span', {}, 'Paused. What comes in waits.'),
       button('', 'Resume', () => turn('resume', `${bot.name} goes on.`))),
   ];
+  const remove = () => act(async () => {
+    state.shown.delete(`remove/${id}`);
+    await call('DELETE', `/v1/bots/${encodeURIComponent(id)}`);
+    state.chats.delete(id);
+    toast(`${bot.name} is removed.`);
+    if (hash() === `bot/${id}`) go('bots');
+  });
+  const removing = state.shown.has(`remove/${id}`)
+    ? [el('p', { class: 'sub' }, `Nothing wakes ${bot.name} any more, and its open cases are closed. Its soul, skills and memory go out of the bots repo, and stay in git’s history.`),
+      button('bad', `Yes, remove ${bot.name}`, remove, true)]
+    : button('text', `Remove ${bot.name}`, () => {
+      state.shown.add(`remove/${id}`);
+      state.bottom = true;
+      draw();
+    });
   if (tab === 'Cases') {
     return [header(bot.name, 'bots'),
       el('main', {}, pick, el('div', { class: 'rows' }, list.cases.map(caseRow)), !list.cases.length && el('p', { class: 'empty' }, 'No cases yet.'),
-        !bot.paused && button('text', `Pause ${bot.name}`, () => turn('pause', `${bot.name} is paused. What runs now still finishes.`))),
+        !bot.paused && button('text', `Pause ${bot.name}`, () => turn('pause', `${bot.name} is paused. What runs now still finishes.`)),
+        !state.me.public && removing),
       tabs('bots')];
   }
   if (tab === 'Memory') {
@@ -956,7 +1090,8 @@ function botScreen(id) {
     el('main', { class: 'talk' }, pick, detail && earlier(on),
       el('div', { class: 'chat' },
         detail ? timeline(detail, true) : el('p', { class: 'empty' }, `Ask ${bot.name} anything. ${bot.purpose}`),
-        bot.working && el('p', { class: 'note' }, `${bot.name} is working…`)),
+        bot.working && el('p', { class: 'note' }, `${bot.name} is working…`),
+        bot.new && !bot.working && !bot.needs_you && el('p', { class: 'note' }, `${bot.name} is not finished: go on with the conversation, and it proposes who it will be.`)),
       detail && button('text', 'Start a new conversation', fresh)),
     compose(`bot/${id}/${on}`, `Message ${bot.name}`, () => {
       const landed = (made) => state.chats.set(id, made);
@@ -1147,7 +1282,7 @@ function screen() {
   if (kind === 'ask' && id) return askScreen(id);
   if (kind === 'case' && id) return caseScreen(id);
   if (kind === 'bot' && id) return botScreen(id);
-  return ({ cases, bots, host: hostScreen, log: logScreen }[kind] ?? needs)();
+  return ({ cases, bots, new: newBot, host: hostScreen, log: logScreen }[kind] ?? needs)();
 }
 
 let drawn = '';
