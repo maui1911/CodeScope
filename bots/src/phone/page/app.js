@@ -992,7 +992,8 @@ function newBot() {
     return [node, el('label', {}, el('span', {}, label), node)];
   };
   const [, name] = box('input', 'name', 'Its name', { id: 'name', maxlength: 40, autocomplete: 'off', autocapitalize: 'words' });
-  const [note, wants] = box('textarea', 'note', 'What do you want from it? You can leave this empty.', { id: 'note', rows: 4, maxlength: 20000 });
+  // Half of what a message may hold: the fingerprint's challenge has the request in it as JSON, escaped twice.
+  const [note, wants] = box('textarea', 'note', 'What do you want from it? You can leave this empty.', { id: 'note', rows: 4, maxlength: 10000 });
   const begin = (sentence) => button('', sentence, () => {
     if (state.busy) return;
     note.value = sentence;
@@ -1016,7 +1017,8 @@ function newBot() {
     sent('new');
     state.chats.set(made.bot, made.case);
     state.botTab.set(made.bot, 'Chat');
-    state.bots = (await ask('GET', '/v1/bots')).bots;
+    // On show at once, also when the next read of the host fails.
+    if (!state.bots.some((bot) => bot.id === made.bot)) state.bots = [...state.bots, { id: made.bot, name: typed.name, purpose: '', new: true }];
     if (hash() === 'new') go(`bot/${made.bot}`);
   });
   if (state.me.public) return [header('New bot', 'bots'), el('main', {}, el('p', { class: 'empty' }, 'Make a bot in CodeScope: the internet reaches this page.')), tabs('bots')];
