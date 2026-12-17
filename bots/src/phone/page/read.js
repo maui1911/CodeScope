@@ -2,6 +2,8 @@
 // touches neither the page nor the network, so `node --test` covers it (read.test.mjs). The words
 // are those of CodeScope's own bot page (src/bot_page.rs, src/proposal.rs).
 
+import { HIDES, rightsLine, selfOf } from './self.js';
+
 const text = (value) => (typeof value === 'string' ? value : '');
 const capital = (said) => said.charAt(0).toUpperCase() + said.slice(1);
 
@@ -31,15 +33,6 @@ const KNOWN = new Set([
 ]);
 
 const REQUEST = new Set(['title', 'method', 'url', 'headers', 'body', 'form']);
-// What draws nothing or turns the text around it, as `hides` of bots-proto has it: a page that
-// shows it shows something else than what goes out.
-const HIDES = new RegExp(
-  '[\\p{Cc}\\u{ad}\\u{34f}\\u{61c}\\u{115f}\\u{1160}\\u{17b4}\\u{17b5}\\u{180b}-\\u{180f}\\u{200b}-\\u{200f}'
-  + '\\u{2028}-\\u{202e}\\u{2060}-\\u{206f}\\u{2800}\\u{3164}\\u{feff}\\u{ffa0}\\u{fff9}-\\u{fffb}'
-  + '\\u{1bca0}-\\u{1bca3}\\u{1d173}-\\u{1d17a}\\u{e0000}-\\u{e0fff}]',
-  'u',
-);
-
 /** Whether this page holds every number in `value` as the host sent it. */
 const safe = (value) => {
   if (typeof value === 'number') return !Number.isInteger(value) || Number.isSafeInteger(value);
@@ -130,7 +123,10 @@ export function proposal(data) {
   let list = null;
   let readable = Object.keys(data).every((key) => KNOWN.has(key));
   const command = commandLine(data.argv);
-  if (data.items !== undefined) {
+  const itself = data.action === '~self' ? selfOf(data) : null;
+  if (data.action === '~self') {
+    readable = itself !== null;
+  } else if (data.items !== undefined) {
     list = listOf(data.items);
     readable &&= list !== null && ['argv', 'input', 'request', 'mail', 'ticket'].every((key) => data[key] === undefined);
     if (list) rows.push(['Service', list.service], ['Asks', 'once for each that is ticked']);
@@ -175,6 +171,7 @@ export function proposal(data) {
   let refusal = '';
   if (status === 'checking') refusal = 'The host is still checking this.';
   else if (status === 'check_failed') refusal = 'Its check failed. The bot looks again.';
+  else if (status === 'applying') refusal = 'The host is making it now.';
   else if (status !== 'open' || !text(data.hash)) refusal = `This proposal is ${status || 'closed'}.`;
   else if (!readable) refusal = 'This page can’t show all of it. Answer it in CodeScope.';
   return {
@@ -188,6 +185,7 @@ export function proposal(data) {
     command,
     body,
     list,
+    itself,
     check: text(data.check?.output),
     checkCut: data.check?.clipped === true,
     validUntil: text(data.valid_until),
@@ -243,7 +241,11 @@ function verifyLine(data) {
 function answerLine(data, me, botName) {
   const who = capital(byWhom(data.via, me, botName));
   const label = (key) => (text(data.label) ? `“${data.label}”` : key);
-  if (text(data.answer?.option)) return { kind: 'note', text: `${who} chose ${label(data.answer.option)}`, tone: 'good' };
+  if (text(data.answer?.option)) {
+    const chose = `${who} chose ${label(data.answer.option)}`;
+    if (data.answer.outdated !== undefined) return { kind: 'note', text: `${chose}; its files had changed, so nothing did and it looks again`, tone: 'quiet' };
+    return { kind: 'note', text: `${chose}${rightsLine(data.answer)}`, tone: 'good' };
+  }
   if (text(data.answer?.text)) return { kind: 'note', text: `${who} answered: ${data.answer.text}`, tone: 'good' };
   if (text(data.expired?.option)) return { kind: 'note', text: `No answer in time, so ${label(data.expired.option)} counts`, tone: 'quiet' };
   if (data.withdrawn_by !== undefined) return { kind: 'note', text: `The question was withdrawn by ${byWhom(data.withdrawn_by, me, botName)}`, tone: 'quiet' };

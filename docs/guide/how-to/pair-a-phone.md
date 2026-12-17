@@ -1,7 +1,8 @@
 # Pair a phone with a bot host
 
 A phone opens a page of the host's own: what needs you, the cases, each bot's chat and memory. You
-open it with your fingerprint or screen lock, and approve with it. The page works as an app from
+open it with your fingerprint or screen lock, approve with it, and can [make a
+bot](make-a-bot.md#on-your-phone) there. The page works as an app from
 your home screen. A question that waits too long at your desk rings the phone, when you turn its
 notifications on.
 
@@ -119,8 +120,8 @@ internet reaches the host's own code, with nothing in front of it. Notifications
    sudo tailscale funnel --bg --https=8443 http://127.0.0.1:7343
    ```
 
-Approving what can't be undone, and a bot's memory, then stay in CodeScope. The Control room shows
-*The phone page is public.* under the host.
+Approving what can't be undone, a bot's memory, and making, changing or removing a bot then stay in
+CodeScope. The Control room shows *The phone page is public.* under the host.
 
 To go back, run the `tailscale serve` command from above again, which turns Funnel off. Then take
 `"public": true` out, push, wait a minute and restart the host. From then on it answers nothing

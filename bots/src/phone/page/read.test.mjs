@@ -1,13 +1,8 @@
 // node --test bots/src/phone/page/
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-// The page serves it as a module; node takes a .js file without a package.json for one only
-// when it is told so.
-const source = readFileSync(new URL('./read.js', import.meta.url));
-const read = await import(`data:text/javascript;base64,${source.toString('base64')}`);
-const { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, proposal, ticked } = read;
+import { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, proposal, ticked } from './read.js';
 
 const name = (id) => ({ sentinel: 'Sentinel' })[id] ?? id;
 const one = (kind, data) => lines([{ id: 1, at: '2026-12-15T10:00:00Z', kind, data }], 'd_1', name)[0];
@@ -137,6 +132,9 @@ test('a timeline says who did what', () => {
   const outside = one('event', { origin: 'outsider', connector: 'mail', kind: 'mail.received', title: 'Invoice', body: 'Wrong VAT' });
   assert.deepEqual([outside.source, outside.text, outside.outside], ['mail · mail.received', 'Invoice', true]);
   assert.equal(one('answer', { via: 'phone:d_1', answer: { option: 'A' }, label: 'Restart' }).text, 'You chose “Restart”');
+  const start = (more) => one('answer', { via: 'phone:d_1', answer: { option: 'A', ...more }, label: 'Start' }).text;
+  assert.equal(start({ approved: 'p_1', rights: ['read:a'], not_given: ['web:b'] }), 'You chose “Start”, with read:a and without web:b');
+  assert.equal(start({ outdated: 'p_1' }), 'You chose “Start”; its files had changed, so nothing did and it looks again');
   assert.equal(one('answer', { expired: { option: 'C' } }).text, 'No answer in time, so C counts');
   assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1' }).text, 'You in CodeScope approved p_1');
   assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1', items: [1, 3], of: 3 }).text, 'You in CodeScope approved 2 of the 3 in p_1');

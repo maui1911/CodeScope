@@ -218,6 +218,25 @@ async fn what_cannot_be_taken_back_and_memory_stay_at_the_desk_while_public() {
         let status = host.state.db.read(move |conn| cases::ask_status(conn, id)).await.unwrap();
         assert_eq!(status.as_deref(), Some("open"));
     }
+    // Who a bot is, and whether there is one.
+    let (status, _) =
+        host.sealed("/v1/bots", &phone, &finger, json!({ "name": "Herald" })).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _) = host.delete("/v1/bots/sentinel", &phone, Some(&finger)).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (ask, hash) = ask_with(&host, Some("change")).await;
+    let id = parse_ref("a", &ask).unwrap();
+    let itself = host.state.db.write(move |tx| {
+        let sql = "UPDATE proposals SET body = json_set(body, '$.action', '~self')
+                   WHERE ask_id = ?1";
+        Ok(tx.execute(sql, [id])?)
+    });
+    assert_eq!(itself.await.unwrap(), 1);
+    let path = format!("/v1/asks/{ask}/answer");
+    let answer = json!({ "option": "A", "hash": hash, "rights": [] });
+    let (status, body) = host.sealed(&path, &phone, &finger, answer).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "at_desk"), "{body}");
+
     let (ask, hash) = ask_with(&host, Some("change")).await;
     let path = format!("/v1/asks/{ask}/answer");
     let answer = json!({ "option": "A", "hash": hash });

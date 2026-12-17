@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use axum::body::Body as Sent;
 use axum::http::request::Builder;
 use futures_util::StreamExt;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tower::ServiceExt;
 
@@ -171,6 +172,23 @@ impl Host {
         let mut client = client("webauthn.get", b"", URL);
         client["challenge"] = json!(challenge);
         finger.sign(client)
+    }
+
+    /// Asks `DELETE path`, with a fingerprint for it when there is a `finger`.
+    async fn delete(
+        &self,
+        path: &str,
+        session: &str,
+        finger: Option<&Finger>,
+    ) -> (StatusCode, Value) {
+        let mut request = from_page("DELETE", path).header("cookie", format!("{COOKIE}={session}"));
+        if let Some(finger) = finger {
+            let change = json!({ "method": "DELETE", "path": path });
+            let signed = self.sign(session, finger, Some(change)).await;
+            request = request.header(FINGERPRINT, sent(&signed).to_string());
+        }
+        let (status, _, body) = self.send(request, Value::Null).await;
+        (status, body)
     }
 
     /// Posts `body` with a fingerprint for it.
@@ -789,6 +807,93 @@ async fn a_phone_settles_memory_and_edits_a_proposal_with_a_fingerprint_for_each
     assert!(status.is_success(), "{body}");
 }
 
+/// Has the host make the commits it is asked for, until what this returns is dropped.
+async fn commits(host: &Host) -> watch::Sender<bool> {
+    let head = crate::git::Git::new(&host.state.repo().root).head().unwrap();
+    let described = host.state.db.write(move |tx| crate::sync::describe_from(tx, &head));
+    described.await.unwrap();
+    let access = crate::remote::Access::default();
+    let places = crate::sync::Places { access, secrets: host._dir.path().join("secrets") };
+    let (stop, stopping) = watch::channel(false);
+    tokio::spawn(crate::sync::run(host.state.clone(), places, None, stopping));
+    stop
+}
+
+/// Has `bot` propose `asked` in chat `case`, as its wake there would.
+async fn proposes(host: &Host, case: &str, bot: &'static str, asked: Value) {
+    let (case, repo) = (parse_ref("c", case).unwrap(), host.state.repo());
+    let now = host.state.now();
+    let said = host.state.db.write(move |tx| {
+        let first = "SELECT id FROM wakes WHERE case_id = ?1 ORDER BY id LIMIT 1";
+        let wake = tx.query_row(first, [case], |row| row.get(0))?;
+        let caller = crate::tools::Caller { wake, case, bot };
+        crate::tools::run(tx, &repo, caller, crate::character::TOOL, &asked, None, now)
+    });
+    let said = said.await.unwrap();
+    assert!(!said.is_error, "{}", said.text);
+}
+
+/// Who Herald is to be.
+fn herald() -> Value {
+    json!({ "summary": "I tell you every morning how the servers are.",
+            "purpose": "Tells every weekday morning how the servers are.",
+            "soul": "# Herald\n\nI look at the servers and tell what I see, in five lines at most.\n\n\
+                     ## Never\n\n- Guess.\n- Restart something without asking.\n",
+            "skills": [{ "name": "write-the-briefing",
+                         "text": "# When it is morning\n\nRead `docker-ps` and say what is down.\n" }],
+            "watches": [
+                { "id": "morning", "cron": "0 7 * * 1-5", "tz": "Europe/Amsterdam",
+                  "prompt": "Write the briefing." },
+                { "id": "down", "connector": "uptime", "event": "monitor.down",
+                  "prompt": "Say what is down, and since when." }
+            ],
+            "reads": ["docker-ps"], "actions": ["docker.restart"],
+            "not_possible": ["The updates of your NAS: the host has no way to see them."] })
+}
+
+#[tokio::test]
+async fn a_phone_makes_a_bot_gives_it_the_rights_that_are_ticked_and_removes_it() {
+    let host = Host::with(a_full_repo);
+    let _committing = commits(&host).await;
+    let finger = finger();
+    let phone = host.phone_of(&finger).await;
+    let asked = json!({ "name": "Herald", "note": "How are the servers?", "client_id": "n-1" });
+    let (status, body) = host.post("/v1/bots", &phone, asked.clone()).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+    assert!(!host.state.repo().bots.contains_key("herald"));
+    let (status, made) = host.sealed("/v1/bots", &phone, &finger, asked.clone()).await;
+    assert_eq!((status, &made["bot"]), (StatusCode::CREATED, &json!("herald")), "{made}");
+    let again = host.sealed("/v1/bots", &phone, &finger, asked).await;
+    assert_eq!(again, (StatusCode::CREATED, made.clone()), "its answer got lost");
+    let (_, listed) = host.get("/v1/bots", &phone).await;
+    assert_eq!(listed["bots"].as_array().unwrap().len(), 2, "{listed}");
+
+    proposes(&host, made["case"].as_str().unwrap(), "herald", herald()).await;
+    let (_, asks) = host.get("/v1/asks", &phone).await;
+    let (ask, proposal) = (&asks["asks"][0], &asks["asks"][0]["proposal"]);
+    let path = format!("/v1/asks/{}/answer", ask["id"].as_str().unwrap());
+    let yes = json!({ "option": proposal["option"], "hash": proposal["hash"],
+                      "rights": ["read:docker-ps"] });
+    let (status, body) = host.post(&path, &phone, yes.clone()).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+    let (status, body) = host.sealed(&path, &phone, &finger, yes).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let repo = host.state.repo();
+    let bot = &repo.bots["herald"];
+    assert!(bot.soul && bot.config.actions.is_empty(), "the action had no tick");
+    assert_eq!(bot.config.reach.reads, ["docker-ps"]);
+    let by = crate::git::Git::new(&repo.root).info(repo.commit.as_ref().unwrap()).unwrap();
+    assert!(by.message.contains("Accepted-By: phone:"), "{}", by.message);
+
+    let at = "/v1/bots/herald";
+    let (status, body) = host.delete(at, &phone, None).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+    assert!(host.state.repo().bots.contains_key("herald"));
+    let (status, body) = host.delete(at, &phone, Some(&finger)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!host.state.repo().bots.contains_key("herald"));
+}
+
 /// `cargo test -p codescope-bots --lib a_host_for_a_browser -- --ignored --nocapture`; with
 /// `PUBLIC_ONCE_PAIRED` set, it starts again as a public page when a phone has paired.
 #[tokio::test]
@@ -829,6 +934,35 @@ async fn a_host_for_a_browser() {
     ask_with(&host, Some("irreversible")).await;
     ask_with(&host, None).await;
     ask_with_a_list(&host).await;
+    let _committing = commits(&host).await;
+    // One that asks who it may be, and one that wants to change.
+    for (name, bot) in [("Courier", "courier"), ("Herald", "herald")] {
+        let wants = json!({ "name": name, "note": "Tell me every morning how the servers are." });
+        let (status, made) = host.api("POST", "/v1/bots", Some(&desk), wants).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let case = made["case"].as_str().unwrap();
+        proposes(&host, case, bot, herald()).await;
+        if bot == "herald" {
+            continue;
+        }
+        let (_, asks) = host.api("GET", "/v1/asks", Some(&desk), Value::Null).await;
+        let ask = asks["asks"].as_array().unwrap().iter().find(|ask| ask["asker"] == bot).unwrap();
+        let path = format!("/v1/asks/{}/answer", ask["id"].as_str().unwrap());
+        let yes = json!({ "option": "A", "hash": ask["proposal"]["hash"],
+                          "rights": ["read:docker-ps"] });
+        let (status, body) = host.api("POST", &path, Some(&desk), yes).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let mut change = herald();
+        let soul = change["soul"].as_str().unwrap().replace("five lines", "three lines");
+        change["summary"] = json!("I keep it shorter, and come an hour later.");
+        change["purpose"] = json!("Tells every morning at eight how the servers are.");
+        change["soul"] = json!(format!("{soul}- Repeat what I said yesterday.\n"));
+        change["watches"] = json!([{ "id": "morning", "cron": "0 8 * * *",
+            "tz": "Europe/Amsterdam", "prompt": "Write the briefing, in three lines." }]);
+        change["drop"] = json!(["read:docker-ps"]);
+        change["reads"] = json!([]);
+        proposes(&host, case, bot, change).await;
+    }
     let code = host.phone_code(Some("Browser")).await;
     println!("{}", url.pairing_link(&code));
     // For a CodeScope next to it.
@@ -870,6 +1004,8 @@ fn each_route_says_what_a_phone_may_do_with_it() {
     assert_eq!(
         marked(OnPhone::Fingerprint),
         [
+            "/v1/bots",
+            "/v1/bots/{bot}",
             "/v1/bots/{bot}/memory/revert",
             "/v1/bots/{bot}/memory/accept",
             "/v1/bots/{bot}/memory/reject",
@@ -881,8 +1017,6 @@ fn each_route_says_what_a_phone_may_do_with_it() {
         [
             "/v1/pair",
             "/v1/host",
-            "/v1/bots",
-            "/v1/bots/{bot}",
             "/v1/phones",
             "/v1/phones/code",
             "/v1/phones/{device}/sign-out",

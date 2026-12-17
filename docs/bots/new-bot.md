@@ -349,7 +349,7 @@ host with.
 | 4, built | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
 | 5, built | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
 | 6, built | Looking through a mailbox, attachments, approving a list at once | the chore of §8 works from mail to draft booking |
-| 7 | The phone: all of the above | walked through in a browser |
+| 7, partly built | The phone: approving a list, making and removing a bot and ticking its rights; connecting a service or a mailbox is still to come | walked through in a browser |
 | 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
 
 **Later: signing in with an account.** Microsoft 365 and Outlook take no
