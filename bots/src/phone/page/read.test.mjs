@@ -127,6 +127,9 @@ test('a list the page cannot show whole is not approved on it', () => {
 test('a timeline says who did what', () => {
   const mine = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_1' }, body: 'Hi' });
   assert.deepEqual([mine.kind, mine.who, mine.mine, mine.text], ['said', 'You', true, 'Hi']);
+  const closed = one('event', { origin: 'owner', connector: 'board', kind: 'issue.closed', title: 'acme/portal#17 was closed', body: '' });
+  assert.equal(closed.kind, 'event');
+  assert.equal(closed.text, 'acme/portal#17 was closed');
   const desk = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_2', device: 'Desk' }, body: 'Hi' });
   assert.equal(desk.who, 'You, Desk');
   const outside = one('event', { origin: 'outsider', connector: 'mail', kind: 'mail.received', title: 'Invoice', body: 'Wrong VAT' });

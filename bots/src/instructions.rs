@@ -250,10 +250,10 @@ fn event_of(conn: &Connection, wake: i64, id: i64) -> Result<Arrived> {
 }
 
 /// The last [`BEFORE_MAX`] messages of the owner, as many from outside and as many of other bots
-/// that earlier wakes of `wake`'s bot on `case` carried, oldest first. A wake's instructions replace the last wake's, so
-/// without them a bot found no trace of what its owner had told it, and doubted it (#648). The three
-/// are counted apart: a pile of mail cannot push out what the owner said. A wake still queued is
-/// left out: it answers its own.
+/// that earlier wakes of `wake`'s bot on `case` carried, oldest first. A wake's instructions
+/// replace the last wake's, so without them a bot found no trace of what its owner had told it,
+/// and doubted it (#648). The three are counted apart: a pile of mail cannot push out what the
+/// owner said. A wake still queued is left out: it answers its own.
 fn messages_before(conn: &Connection, wake: i64, case: i64) -> Result<Vec<Before>> {
     let mut stmt = conn.prepare(
         "SELECT ce.wake_id, w.status = 'finished' AND w.outcome != 'overran its budget',

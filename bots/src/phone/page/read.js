@@ -262,7 +262,8 @@ function wakeLine(data, botName) {
 }
 
 function eventLine(data, me) {
-  if (data.origin === 'owner') {
+  // What the owner did without a word, such as closing an issue, reads as what happened.
+  if (data.origin === 'owner' && text(data.body).trim()) {
     const mine = data.actor?.codescope === me;
     return { kind: 'said', mine: true, who: mine ? 'You' : `You, ${text(data.actor?.device) || text(data.connector)}`, text: text(data.body) };
   }

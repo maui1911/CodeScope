@@ -194,6 +194,16 @@ fn a_customers_question_goes_by_the_product_manager_and_comes_back() {
 }
 
 #[test]
+fn a_question_is_no_conversation_with_the_owner() {
+    let crew = Crew::new();
+    let (ticket, product) = crew.asked();
+    for (id, background) in [(product.case, true), (ticket, false)] {
+        let seen = crate::views::case(crew.conn(), id).unwrap().unwrap();
+        assert_eq!(seen.background, background, "{seen:?}");
+    }
+}
+
+#[test]
 fn the_last_message_is_the_answer_when_the_tool_was_not_used() {
     let crew = Crew::new();
     let (_, product) = crew.asked();

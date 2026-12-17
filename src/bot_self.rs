@@ -1050,7 +1050,7 @@ mod tests {
         let view = shown.itself.clone().unwrap();
         let said = |ticked| standing(&shown, &view, ticked, now);
         assert!(said(0).starts_with("Nothing is ticked: it gets no new right. Choosing A"));
-        assert!(said(2).starts_with("It gets 2 of the 3 rights it asks for."));
+        assert!(said(2).starts_with("It gets 2 of the 4 rights it asks for."));
         let mut data = herald();
         data["status"] = json!("applying");
         let applying = ProposalView::read(&data).unwrap();

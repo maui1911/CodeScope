@@ -728,7 +728,8 @@ fn event_line(data: &Value, device: &str) -> Line {
     let connector = text(data, "connector");
     let origin = text(data, "origin");
     let body = clip(text(data, "body"), TEXT_MAX);
-    if origin == "owner" {
+    // What the owner did without a word, such as closing an issue, reads as what happened.
+    if origin == "owner" && !body.trim().is_empty() {
         let from = data.pointer("/actor/codescope").and_then(Value::as_str);
         let who = match from {
             Some(id) if id == device => Who::You,
@@ -1434,6 +1435,18 @@ mod tests {
     }
 
     #[test]
+    fn what_the_owner_did_without_a_word_reads_as_what_happened() {
+        let closed = json!({ "connector": "board", "kind": "issue.closed", "origin": "owner",
+            "actor": { "git": "git:me" }, "title": "acme/portal#17 was closed", "body": "" });
+        let Line::Event { source, title, outside, .. } = &read(&[entry(1, "event", closed)])[0]
+        else {
+            panic!("a message without words");
+        };
+        assert_eq!((source.as_str(), *outside), ("board · issue.closed", false));
+        assert_eq!(title, "acme/portal#17 was closed");
+    }
+
+    #[test]
     fn an_event_names_its_source_and_says_when_outside_text_wrote_it() {
         let down = json!({ "connector": "kuma", "kind": "monitor.down", "origin": "machine",
             "title": "web-1 is down", "body": "ECONNREFUSED" });
@@ -1462,11 +1475,17 @@ mod tests {
             entry(1, "talk", json!({ "what": what, "from": from, "to": to, "text": text,
                                      "other": "c_12" }))
         };
-        let lines = read(&[
+        let names = |id: &str| match id {
+            "support" => "Support".to_string(),
+            _ => "Product".to_string(),
+        };
+        let timeline = [
             talk("question", "support", "product", "Known?"),
             talk("answer", "product", "support", "Yes, issue 12"),
             talk("none", "product", "support", "product is done with it and gave no answer."),
-        ]);
+        ];
+        let lines = lines(&timeline, "d_1", &names);
+        let lines: Vec<Line> = lines.into_iter().map(|entry| entry.line).collect();
         let said = |source: &str, body: &str| Line::Event {
             source: source.into(),
             title: String::new(),

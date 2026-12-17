@@ -224,7 +224,8 @@ pub fn case(conn: &Connection, id: i64) -> Result<Option<CaseView>> {
     // Asked of the closed ones too, so a resolved case stays what it was.
     let background = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM case_subjects WHERE case_id = ?1
-                        AND (subject LIKE 'host:tidy/%' OR subject LIKE 'connect:%'))",
+                        AND (subject LIKE 'host:tidy/%' OR subject LIKE 'connect:%'
+                             OR subject LIKE 'host:talk/%'))",
         [id],
         |row| row.get(0),
     )?;

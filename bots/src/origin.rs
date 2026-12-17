@@ -1,5 +1,5 @@
-//! Who caused an event: the owner, a machine, a bot, or someone outside. The host decides it from the
-//! connector's identity kind and `owner.json`; a connector never does. See `security.md` §3.
+//! Who caused an event: the owner, a machine, a bot, or someone outside. The host decides it from
+//! the connector's identity kind and `owner.json`; a connector never does. See `security.md` §3.
 
 use serde_json::Value;
 

@@ -273,7 +273,8 @@ A case:
 ```
 
 `background` is true on a `chat` case the host opened for work of its own,
-a memory tidy-up or a connection to work out; it is left out otherwise.
+a memory tidy-up, a connection to work out or another bot's question; it
+is left out otherwise.
 `kind` is `incident`, `support` or `chat`, or `host` for the host's own
 case: events no bot took, changes of policy, sign-in trouble. That case
 is one per host and never closes. The host reports on it as the
