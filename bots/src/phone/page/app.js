@@ -598,6 +598,7 @@ const connect = (asked, option, shown, typed) => act(async () => {
     state.trying = null;
   }
   state.keys.delete(asked.id);
+  sent(`ask/${asked.id}`);
   toast('The host tried it. The case says how that went.');
   if (hash() === `ask/${asked.id}`) go(`case/${asked.case}`);
 });
@@ -1420,10 +1421,9 @@ function draw() {
   const read = askById(hash().replace(/^ask\//, ''))?.proposal;
   // A check that came in is read from the top too.
   const edits = state.edits.has(hash().slice(4));
-  // A key that was typed goes with its screen, and when the page closes.
-  for (const id of state.keys.keys()) {
-    if (hash() !== `ask/${id}` || !['open', 'away'].includes(state.at) || (state.at === 'open' && !askById(id))) state.keys.delete(id);
-  }
+  // A key that was typed goes with its screen, and when the page closes, also out of reach of the host.
+  const over = !['open', 'away'].includes(state.at) || now() >= state.openUntil;
+  for (const id of state.keys.keys()) if (over || hash() !== `ask/${id}` || !askById(id)) state.keys.delete(id);
   const types = state.keys.has(hash().slice(4));
   const reads = read && !edits && !types ? `${read.id}/${read.hash}/${read.status}` : '';
   const place = `${state.at}/${hash()}/${state.botTab.get(hash().slice(4)) ?? ''}/${reads}/${edits}/${types}`;
@@ -1482,6 +1482,7 @@ document.addEventListener('visibilitychange', () => {
 });
 addEventListener('online', refresh);
 setInterval(() => {
+  if (state.keys.size && now() >= state.openUntil) draw();
   if (state.at !== 'open' || document.hidden) return;
   if (now() >= state.openUntil) refresh();
   const left = document.getElementById('left');
