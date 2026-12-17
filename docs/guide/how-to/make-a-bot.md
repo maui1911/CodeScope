@@ -106,7 +106,12 @@ When the host can't find the servers, the bot asks you for them. Write them in t
 program has them, such as `imap.example.org` and `smtp.example.org:587`.
 
 The bot gets no mail yet. It asks for that next, in its own proposal, where you tick *be woken at
-"mail.received"*. From then on new mail wakes it; what was there before it doesn't see.
+"mail.received"*. From then on new mail wakes it.
+
+To have it look through the mail you have already, tick the read named after the mailbox, such as
+*read: ann.mail*. The bot can then search every folder and read each mail, and it changes nothing
+there. It sees the names of attached files, but can't open them yet. When it works on something
+someone outside wrote, it can look up mail from that person only.
 
 Outlook and Microsoft 365 take only a sign-in with an account, which doesn't work yet.
 

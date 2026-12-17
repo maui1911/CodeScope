@@ -370,6 +370,31 @@ How the intake reads:
 - **A change** to the mailbox in `connectors.json` restarts its intake
   within 10 seconds, and a removed mailbox's intake stops.
 
+How a bot looks through it:
+
+- **The read `<mailbox>.mail` comes with the mailbox**, such as
+  `support.mail`. A bot that may look through it lists it in its
+  `reach.reads`, with a tick of yours, and makes it with `look_up`. It
+  covers every folder and all mail that is there, also from before the
+  mailbox was connected.
+- **It lists** the 30 newest mails of a folder that fit what the bot
+  gives: `from`, `to`, `subject`, `words` (each somewhere in the mail),
+  `since` and `before` (days), and `folder`. Each has a name there, such
+  as `7/1841`: the folder's UIDVALIDITY and the mail's UID. With that
+  name in `mail` the bot gets the one mail, its text and the names of
+  the files with it. A bot can't open such a file yet.
+- **Nothing changes in the mailbox.** The host opens the folder with
+  `EXAMINE` and fetches with `BODY.PEEK`, so a mail stays unread.
+- **What it gives is outside text**: it comes fenced and taints the case.
+- **On a case someone outside wrote on**, it gives only mail of that one
+  person, and only mail your server vouches for. With a second person, or
+  one nobody vouches for, it gives none, and without `authserv_id` nobody
+  is vouched for ([security.md R2](security.md#r2--outside-text-is-data)).
+  In a chat with you, or on a schedule, it gives all.
+- **The server does the searching.** One that refuses a search, as some
+  do with letters outside ASCII, makes the read fail and say so. A read
+  takes 20 seconds at most.
+
 How a draft is made:
 
 - **`mail.draft` comes with the mailbox.** When `connectors.json` has a

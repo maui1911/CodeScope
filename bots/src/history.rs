@@ -99,6 +99,44 @@ pub fn read(
     }
 }
 
+/// What a case may be given about other people than the one it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sight {
+    /// Anything: nobody outside wrote on it.
+    All,
+    /// Only what is of this mail address, whose owner is the one person outside on it.
+    Of(String),
+    /// Nothing: more than one person outside wrote on it, or one that has no address the owner's
+    /// server vouches for.
+    Nothing,
+}
+
+/// What mail `case` may be given: an answer on it could reach whoever wrote on it.
+pub fn sight(conn: &Connection, case: i64) -> Result<Sight> {
+    let actors = outsiders(conn, case)?;
+    if actors.is_empty() {
+        return Ok(Sight::All);
+    }
+    let mut mails = actors.iter().flatten().filter_map(|actor| {
+        let actor: Value = serde_json::from_str(actor).ok()?;
+        actor["email"].as_str().map(str::to_string)
+    });
+    Ok(match the_one(&actors) {
+        Some(person) if mails.any(|mail| mail == person) => Sight::Of(person),
+        _ => Sight::Nothing,
+    })
+}
+
+/// Who wrote each event from outside on `case`.
+fn outsiders(conn: &Connection, case: i64) -> Result<Vec<Option<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.actor FROM case_events ce JOIN events e ON e.id = ce.event_id
+         WHERE ce.case_id = ?1 AND e.origin = 'outsider'",
+    )?;
+    let actors = stmt.query_map([case], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(actors)
+}
+
 /// How another case of the bot is related to the one that reads, and whether only those count.
 struct Kin {
     /// The cases that held a subject of this one.
@@ -119,12 +157,7 @@ impl Kin {
                AND ours.subject NOT IN (SELECT subject FROM followed)",
         )?;
         let subject = stmt.query_map([case.id], |row| row.get(0))?.collect::<Result<_, _>>()?;
-        let mut stmt = conn.prepare(
-            "SELECT e.actor FROM case_events ce JOIN events e ON e.id = ce.event_id
-             WHERE ce.case_id = ?1 AND e.origin = 'outsider'",
-        )?;
-        let actors: Vec<Option<String>> =
-            stmt.query_map([case.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let actors = outsiders(conn, case.id)?;
         let sender = match the_one(&actors) {
             Some(person) => written_by(conn, &case.bot, &person)?,
             None => BTreeSet::new(),

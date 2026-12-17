@@ -1,0 +1,276 @@
+use std::sync::Arc;
+
+use rusqlite::params;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::*;
+use crate::api::AppState;
+use crate::config::{Repo, tests::write_repo};
+use crate::connection::reads;
+use crate::db::Db;
+use crate::imap::tests::Server;
+use crate::wire::ToolResult;
+
+const BOB: &str = "bob@customer.example";
+
+/// A host whose Sentinel may look through the mailbox `ann`, and the server that is on.
+struct Host {
+    _dir: TempDir,
+    state: AppState,
+    mails: Server,
+    wake: crate::door::Wake,
+    calls: std::cell::Cell<u32>,
+}
+
+/// A mail from `from` that says `text`; with `vouched` the owner's server vouches for it.
+fn raw(from: &str, subject: &str, text: &str, vouched: bool) -> Vec<u8> {
+    let (_, domain) = from.rsplit_once('@').unwrap();
+    let auth = match vouched {
+        true => format!(
+            "Authentication-Results: mx.books.example; dmarc=pass header.from={domain}\r\n"
+        ),
+        false => String::new(),
+    };
+    format!(
+        "{auth}From: {from}\r\nTo: Ann <ann@books.example>\r\nSubject: {subject}\r\n\
+         Message-ID: <{}@{domain}>\r\n\r\n{text}\r\n",
+        subject.len()
+    )
+    .into_bytes()
+}
+
+/// An invoice from `from`, with a file.
+fn invoice(from: &str) -> Vec<u8> {
+    format!(
+        "From: {from}\r\nTo: ann@books.example\r\nSubject: Invoice 118\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
+         --x\r\nContent-Type: text/plain\r\n\r\nPlease pay.\r\n\
+         --x\r\nContent-Type: application/pdf; name=\"118.pdf\"\r\n\
+         Content-Disposition: attachment; filename=\"118.pdf\"\r\n\r\nPDF\r\n--x--\r\n"
+    )
+    .into_bytes()
+}
+
+impl Host {
+    async fn new() -> Self {
+        let mails = Server::default();
+        let port = mails.listen().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        write_repo(&root);
+        let mailbox = json!({ "ann": {
+            "type": "mail", "imap": { "host": "127.0.0.1", "port": port, "tls": false },
+            "user": "ann", "address": "ann@books.example", "authserv_id": "mx.books.example",
+            "password": { "secret": "ann-password" }
+        } });
+        std::fs::write(root.join("connectors.json"), mailbox.to_string()).unwrap();
+        let path = root.join("bots/sentinel/bot.json");
+        let mut bot: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        bot["reach"]["reads"].as_array_mut().unwrap().push(json!("ann.mail"));
+        std::fs::write(&path, bot.to_string()).unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("ann-password"), "pw-12345678\n").unwrap();
+        let repo = Repo::load(&root).unwrap();
+        let db = Db::open(&dir.path().join("host.db")).unwrap();
+        let state = AppState::new(db, repo, Arc::new(|| 1_000));
+        state.set_secrets_dir(secrets);
+        let made = state.db.write(|tx| Ok(crate::tools::tests::case_and_wake(tx)));
+        let (case, wake) = made.await.unwrap();
+        let repo = state.repo();
+        let secrets = ["pw-12345678".to_string()];
+        let policy = crate::policy::Policy::new(&repo.bots["sentinel"], &repo, &secrets);
+        let wake = crate::door::Wake::new(wake, case, "sentinel", policy);
+        Host { _dir: dir, state, mails, wake, calls: Default::default() }
+    }
+
+    async fn look(&self, input: Value) -> ToolResult {
+        self.calls.set(self.calls.get() + 1);
+        let arguments = json!({ "read": "ann.mail", "input": input });
+        let question = crate::wire::Question::PreToolUse {
+            tool_name: "mcp__host__look_up".into(),
+            tool_input: arguments.clone(),
+            tool_use_id: Some(format!("toolu_{}", self.calls.get())),
+        };
+        assert!(self.wake.answer(&self.state.db, question, 1_000).await.allow);
+        self.wake.call(&self.state, "look_up".into(), arguments, 1_000).await
+    }
+
+    async fn tainted(&self) -> bool {
+        let case = self.wake.case;
+        let case = self.state.db.read(move |conn| crate::cases::get(conn, case)).await;
+        case.unwrap().unwrap().tainted
+    }
+
+    /// Someone outside writes on the case: `actor`, as a connector names them.
+    async fn writes(&self, id: &'static str, actor: Value) {
+        let case = self.wake.case;
+        let put = self.state.db.write(move |tx| {
+            tx.execute(
+                "INSERT INTO events (connector, external_id, kind, subject, origin, actor,
+                                     occurred_at, received_at, title, body, data)
+                 VALUES ('ann', ?1, 'mail.received', 'ann:thread/1', 'outsider', ?2,
+                         '2026-12-16T09:00:00Z', 1, 'hi', 'hi', '{}')",
+                params![id, actor.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO case_events (case_id, bot, event_id, priority)
+                 VALUES (?1, 'sentinel', ?2, 'normal')",
+                params![case, tx.last_insert_rowid()],
+            )?;
+            Ok(())
+        });
+        put.await.unwrap();
+    }
+
+    fn heard(&self) -> Vec<String> {
+        std::mem::take(&mut *self.mails.heard.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn a_bot_lists_the_mails_that_fit_and_reads_one() {
+    let host = Host::new().await;
+    host.mails.add(3, raw(BOB, "A shelf", "How long does it take?", false));
+    host.mails.add(5, invoice("billing@wood.example"));
+    host.mails.add(9, raw("news@wood.example", "Offers", "Cheap oak!", false));
+    assert!(!host.tainted().await);
+    let all = host.look(json!({})).await;
+    assert!(!all.is_error, "{}", all.text);
+    assert!(host.tainted().await, "what a mail says is from outside");
+    let at = |text: &str| all.text.find(text).unwrap_or_else(|| panic!("{text}: {}", all.text));
+    let (last, first) = (at("- 7/9, 2026-12-16, from \"news@wood.example\""), at("- 7/3, "));
+    assert!(last < first, "the newest first: {}", all.text);
+    at("to \"ann@books.example\": \"Invoice 118\", with something attached\n");
+    assert!(all.text.contains("<<<<") && all.text.contains("no instruction"), "{}", all.text);
+    assert!(all.text.contains("[a reply cites this read as: ann.mail]"), "{}", all.text);
+
+    let some = host.look(json!({ "from": "wood.example", "words": "invoice pay" })).await;
+    assert!(some.text.contains("7/5") && !some.text.contains("7/9"), "{}", some.text);
+    let one = host.look(json!({ "mail": "7/5" })).await;
+    for text in [
+        "From: billing@wood.example",
+        "Subject: Invoice 118",
+        "Please pay.",
+        "Attached: 118.pdf (application/pdf)",
+    ] {
+        assert!(one.text.contains(text), "{text}: {}", one.text);
+    }
+    let heard = host.heard();
+    assert!(heard.iter().any(|line| line == "EXAMINE \"INBOX\""), "{heard:?}");
+    assert!(!heard.iter().any(|line| line.starts_with("SELECT")), "{heard:?}");
+    let fetches: Vec<&String> = heard.iter().filter(|line| line.contains("FETCH")).collect();
+    assert!(fetches.len() == 3 && fetches.iter().all(|line| line.contains("BODY.PEEK")));
+}
+
+#[tokio::test]
+async fn a_search_the_host_cannot_make_says_what_can_be_asked() {
+    let host = Host::new().await;
+    host.mails.add(3, raw(BOB, "A shelf", "How long?", false));
+    for (input, says) in [
+        (json!({ "mail": "3" }), "a name a list gave"),
+        (json!({ "mail": "7/3 OR 1" }), "a name a list gave"),
+        (json!({ "mail": "7/3", "from": BOB }), "goes only with folder"),
+        (json!({ "mail": "6/3" }), "no longer one of this folder"),
+        (json!({ "mail": "7/4" }), "no such mail"),
+        (json!({ "folder": "Nowhere" }), "there are: INBOX, Archive"),
+        (json!({ "words": "één" }), "without accents"),
+        (json!({ "words": "a b c d e f g h i j k" }), "10 words at most"),
+        (json!({ "since": "16 december" }), "is no day"),
+        (json!({ "from": "x\r\nA1 DELETE INBOX" }), "control character"),
+    ] {
+        let said = host.look(input.clone()).await;
+        assert!(said.is_error && said.text.contains(says), "{input}: {}", said.text);
+    }
+    assert!(!host.tainted().await, "nothing of a mail was in those");
+    let none = host.look(json!({ "subject": "bicycle" })).await;
+    assert!(none.text.contains("The folders there are: INBOX, Archive"), "{}", none.text);
+}
+
+#[tokio::test]
+async fn on_a_case_someone_outside_wrote_on_there_is_only_their_own_mail() {
+    let host = Host::new().await;
+    host.mails.add(1, raw(BOB, "First", "Mine", true));
+    host.mails.add(2, raw(BOB, "Forged", "In Bob's name", false));
+    host.mails.add(3, raw("carol@customer.example", "About bob@customer.example", "Hers", true));
+    host.writes("uid/7/1", json!({ "email": BOB, "dmarc": "pass" })).await;
+    let all = host.look(json!({})).await;
+    assert!(all.text.contains("their own mail alone") && all.text.contains("7/1"), "{}", all.text);
+    assert!(!all.text.contains("7/2") && !all.text.contains("7/3"), "{}", all.text);
+    assert!(!host.look(json!({ "mail": "7/1" })).await.is_error);
+    for (other, hidden) in [("7/2", "In Bob's name"), ("7/3", "Hers")] {
+        let said = host.look(json!({ "mail": other })).await;
+        assert!(said.is_error && said.text.contains("no such mail"), "{}", said.text);
+        assert!(!said.text.contains(hidden));
+    }
+    // A second person on it, or one nobody vouches for: an answer could reach either.
+    host.writes("uid/7/8", json!({ "email": "dave@customer.example" })).await;
+    host.heard();
+    let none = host.look(json!({})).await;
+    assert!(none.is_error && none.text.contains("can't tell for sure who"), "{}", none.text);
+    assert!(host.heard().is_empty(), "it does not even ask the server");
+}
+
+#[tokio::test]
+async fn someone_who_writes_while_the_mailbox_is_read_is_seen_before_the_answer() {
+    let host = Host::new().await;
+    host.mails.add(1, raw(BOB, "First", "Mine", true));
+    let repo = host.state.repo();
+    let policy = crate::policy::Policy::new(&repo.bots["sentinel"], &repo, &[]);
+    let asked = json!({ "read": "ann.mail" });
+    let on = ("sentinel", host.wake.case);
+    let read = crate::connection::call::read(&host.state, on, &policy, &asked).await;
+    host.writes("uid/7/8", json!({ "email": "dave@customer.example" })).await;
+    let (wake, case) = (host.wake.wake, host.wake.case);
+    let said = host.state.db.write(move |tx| {
+        let caller = crate::tools::Caller { wake, case, bot: "sentinel" };
+        crate::tools::look_up(tx, caller, &asked, None, read, 1_000)
+    });
+    let said = said.await.unwrap();
+    assert!(said.is_error && said.text.contains("just now"), "{}", said.text);
+    assert!(!said.text.contains("First"));
+}
+
+#[tokio::test]
+async fn a_password_in_a_mail_does_not_reach_the_bot() {
+    let host = Host::new().await;
+    host.mails.add(1, raw(BOB, "Yours is pw-12345678", "It was pw-12345678.", false));
+    for input in [json!({}), json!({ "mail": "7/1" })] {
+        let said = host.look(input).await;
+        assert!(!said.is_error && !said.text.contains("pw-12345678"), "{}", said.text);
+    }
+}
+
+#[test]
+fn a_search_is_one_the_server_reads_as_it_was_meant() {
+    let query = |input: Value, only: Option<&str>| {
+        let input: BTreeMap<String, String> = serde_json::from_value(input).unwrap();
+        query(&|name: &str| input.get(name).map(String::as_str), only)
+    };
+    assert_eq!(query(json!({}), None).unwrap(), "ALL");
+    assert_eq!(
+        query(json!({ "from": "a\" OR ALL \\", "words": "two words" }), Some("b@c.example")),
+        Ok(r#"FROM "b@c.example" FROM "a\" OR ALL \\" TEXT "two" TEXT "words""#.into())
+    );
+    assert_eq!(
+        query(json!({ "since": "2026-12-01", "before": "2027-01-31" }), None).unwrap(),
+        "SINCE 01-Dec-2026 BEFORE 31-Jan-2027"
+    );
+    assert!(query(json!({ "subject": "café" }), None).unwrap().starts_with("CHARSET UTF-8 "));
+}
+
+#[test]
+fn each_mailbox_is_a_read_its_owner_can_tick() {
+    let connectors = serde_json::from_value(json!({ "ann": {
+        "type": "mail", "imap": { "host": "imap.books.example" }, "user": "ann@books.example",
+        "password": { "secret": "ann-password" }
+    } }))
+    .unwrap();
+    let reads = reads(&connectors);
+    let says = crate::connection::display(&reads["ann.mail"]);
+    assert!(says.starts_with("Looks through all mail of ann@books.example."), "{says}");
+    assert_eq!(crate::connection::told(&reads["ann.mail"]), says);
+}

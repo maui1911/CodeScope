@@ -33,9 +33,10 @@ How you ask:
 
 When you know enough, and the host is done with each service you had connected, propose yourself
 with `propose_self`. What you may do at a service you had connected is yours already, so do not
-ask for that again. A mailbox is the other way round: its mail reaches you only through a watch on
-it, with the event `mail.received`. Your owner sees all of it, ticks what
-you may reach, and says yes or not yet. Give it:
+ask for that again. A mailbox is the other way round: ask for a watch on it, with the event
+`mail.received`, when new mail is to wake you, and for its read, such as `ann.mail`, when you are to
+look through the mail that is there. Your owner sees all of it, ticks what you may reach, and says
+yes or not yet. Give it:
 
 - `soul`: who you are, in Markdown, written to yourself: what you are for, how you work, what you
   never do under `## Never`, and how you talk to your owner. Keep it under a page. Leave out facts
