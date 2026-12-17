@@ -294,6 +294,9 @@ fn an_answer_waits_for_what_the_bot_waits_for() {
     let options = json!([{ "label": "Yes" }, { "label": "No" }]);
     let asked = crew.call(&product, "ask", json!({ "question": "Fix it?", "options": options }));
     assert!(!asked.is_error, "{}", asked.text);
+    let words = "I asked my owner";
+    let sent = last_words(crew.conn(), product.wake, product.case, words, crew.tick()).unwrap();
+    assert!(!sent, "the owner's answer comes first");
     crew.end(&product);
     crew.nobody_wakes();
     assert_ne!(crew.case(product.case).status, CaseStatus::Resolved);
@@ -338,6 +341,12 @@ fn news_comes_later_while_the_bot_follows_an_issue() {
     cases::resolve(conn, ticket, "support, on r_4", crew.tick()).unwrap();
     assert_eq!(crew.case(product.case).status, CaseStatus::Open, "still follows it");
 
+    // A bot that follows it for itself, without a watch on the board, does not hear of its close.
+    let own = crew.owner("developer", "Keep an eye on 12");
+    let developer = crew.wake("developer");
+    cases::hold_subject(conn, own, subject, crew.tick()).unwrap();
+    crew.end(&developer);
+
     // A colleague closes it. The product manager has no watch on the board, and hears it.
     let now = crew.tick();
     let closed = |kind: &str| Event {
@@ -357,6 +366,7 @@ fn news_comes_later_while_the_bot_follows_an_issue() {
     conn.execute("UPDATE followed SET closed_at = 5", []).unwrap();
     router::route(conn, &crew.repo, &closed("issue.closed"), Some("git"), now).unwrap();
     let product = crew.wake("product");
+    crew.nobody_wakes();
     assert_eq!(crew.answer(&product, "It is fixed").text, "Sent to support, which wakes with it.");
     crew.end(&product);
     assert_eq!(crew.case(product.case).status, CaseStatus::Resolved);
@@ -484,6 +494,24 @@ fn two_bots_do_not_go_on_for_ever() {
 }
 
 #[test]
+fn the_most_of_a_day_holds_for_answers_too() {
+    let crew = Crew::new();
+    let (_, product) = crew.asked();
+    for sent in 2..=A_DAY {
+        let said = crew.answer(&product, &format!("Part {sent}"));
+        assert!(!said.is_error, "{}", said.text);
+    }
+    no(crew.answer(&product, "More"), "20 messages about this in a day");
+    // Nor does its last message go along, were the question still open.
+    crew.conn().execute("UPDATE talks SET open = 1", []).unwrap();
+    let last = last_words(crew.conn(), product.wake, product.case, "More", crew.tick());
+    assert!(!last.unwrap());
+    crew.now.set(crew.now.get() + DAY);
+    let last = last_words(crew.conn(), product.wake, product.case, "More", crew.tick());
+    assert!(last.unwrap(), "a day later it may again");
+}
+
+#[test]
 fn how_pressing_it_is_goes_along() {
     let crew = Crew::new();
     crew.owner("support", "Ask Pam");
@@ -496,4 +524,19 @@ fn how_pressing_it_is_goes_along() {
     crew.answer(&product, "Nothing");
     crew.end(&product);
     assert_eq!(crew.wake("support").priority, Priority::Urgent);
+}
+
+#[test]
+fn a_more_pressing_question_raises_the_case_it_goes_on_in() {
+    let crew = Crew::new();
+    let (ticket, product) = crew.asked();
+    assert_eq!(crew.case(product.case).priority, Priority::Normal);
+    crew.answer(&product, "It is");
+    crew.end(&product);
+    let support = crew.wake("support");
+    let urgent = "UPDATE wakes SET priority = 'urgent' WHERE id = ?1";
+    crew.conn().execute(urgent, [support.wake]).unwrap();
+    assert_eq!(support.case, ticket);
+    crew.ask(&support, "product", "Since when?");
+    assert_eq!(crew.case(product.case).priority, Priority::Urgent);
 }
