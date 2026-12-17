@@ -1037,8 +1037,8 @@ function timeline(detail, chat) {
         ? [el('p', { class: 'note' }, line.source, line.outside && ' · from outside'), el('span', {}, line.text), line.body && line.body !== line.text && folded(`e/${line.id}`, 'Read it', el('div', { class: 'mail' }, line.body), 'plain')]
         : line.kind === 'ask'
           ? [el('span', {}, line.text), open && button('main', 'Answer', () => go(`ask/${line.id}`))]
-          : line.kind === 'said' && !chat
-            ? [el('p', { class: 'note' }, line.who), el('span', { class: 'pre' }, line.text)]
+          : line.kind === 'talk' || (line.kind === 'said' && !chat)
+            ? [el('p', { class: 'note' }, line.source ?? line.who), el('span', { class: 'pre' }, line.text)]
             : line.text;
     if (chat && line.kind === 'said') rows.push(el('div', { class: `say ${line.mine ? 'me' : ''}` }, line.who.startsWith('You,') && el('p', { class: 'note' }, line.who), line.text));
     else rows.push(el('div', { class: `line ${line.kind} ${line.tone ?? ''}` }, el('time', {}, clock(line.at)), el('div', {}, what)));

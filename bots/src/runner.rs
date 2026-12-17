@@ -835,6 +835,12 @@ fn prepare(
         .iter()
         .filter_map(|id| Some((id.clone(), crate::connection::told(repo.actions.get(id)?))))
         .collect();
+    let bots: Vec<(String, String)> = crate::talks::may_ask(repo, bot)
+        .into_iter()
+        .map(|other| {
+            (other.id.clone(), format!("{}. {}", other.config.name, other.config.purpose))
+        })
+        .collect();
     let text = if let Some(shown) = tidy {
         nightly::instructions(&git, shown, &bot.id, &bot.config.name, nonce)?
     } else {
@@ -852,6 +858,7 @@ fn prepare(
                 reach: &bot.config.reach,
                 skills: &skills,
                 actions: &actions,
+                bots: &bots,
             },
             facts,
         )
@@ -1400,7 +1407,14 @@ fn record_end(
         params![case, wake_ref(wake)],
         |row| row.get(0),
     )?;
-    if let Some(text) = ended.message.as_ref().filter(|_| !replied) {
+    // To a question of another bot's it is the answer, when the wake gave none.
+    let answered = match &ended.message {
+        Some(text) if ended.outcome == Outcome::Done => {
+            crate::talks::last_words(conn, wake, case, text, now)?
+        }
+        _ => false,
+    };
+    if let Some(text) = ended.message.as_ref().filter(|_| !replied && !answered) {
         cases::timeline(
             conn,
             case,

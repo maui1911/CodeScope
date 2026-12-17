@@ -634,6 +634,7 @@ pub(crate) fn answered(conn: &Connection, wake: i64, answer: &Value, now: Millis
         Some("C") => {
             crate::wakes::drop_wake(conn, wake, case, "dropped by the owner", now)?;
             crate::connection::working::given_up(conn, case, now)?;
+            crate::talks::dropped(conn, case, now)?;
         }
         _ => {}
     }

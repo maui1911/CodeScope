@@ -506,12 +506,17 @@ fn keep(
     if changed != 1 {
         return Err(anyhow!("followed issue {} is gone", issue.id));
     }
+    let named = format!("{}#{}", issue.repo, issue.number);
+    let subject = format!("{connector}:{named}");
     if let Some(why) = read.gone {
-        let named = format!("{}#{}", issue.repo, issue.number);
         let data = json!({ "issue": named, "gone": true, "why": crate::reads::clip(&why, 300) });
-        let subject = format!("{connector}:{named}");
         for case in crate::cases::that_held(conn, &subject)? {
             crate::cases::timeline(conn, case, "handoff", data.clone(), now)?;
+        }
+    }
+    if read.closed {
+        for case in crate::cases::that_held(conn, &subject)? {
+            crate::talks::unfollowed(conn, case, now)?;
         }
     }
     Ok(shown)
@@ -540,5 +545,53 @@ mod tests {
         assert_eq!(next.since, rfc3339(5), "what was read before is read again");
         keep(conn, &repo, "board", &next, read(), 20).unwrap();
         assert!(followed(conn, "board").unwrap().is_empty());
+    }
+
+    /// No word of a close comes for an issue that was deleted, so nothing wakes the bot.
+    #[test]
+    fn a_case_that_answers_another_bot_closes_with_the_issue_that_is_gone() {
+        use crate::cases::{self, NewCase};
+        use codescope_bots_proto::{CaseKind, CaseStatus, Priority};
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::config::tests::write_repo(dir.path());
+        let repo = crate::config::Repo::load(dir.path()).unwrap();
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let subject = "board:github/acme/portal#11";
+        let open = |on: &str| {
+            let new = NewCase {
+                bot: "sentinel",
+                kind: CaseKind::Chat,
+                title: "Known?",
+                priority: Priority::Normal,
+                subject: on,
+                follows: None,
+            };
+            let case = cases::open(conn, &new, 1).unwrap();
+            cases::hold_subject(conn, case, subject, 2).unwrap();
+            case
+        };
+        let (asking, answering) = (open("desk:ticket/7"), open("host:talk/1"));
+        conn.execute(
+            "INSERT INTO talks (id, asking, asker, answering, bot, open, priority)
+             VALUES (1, ?1, 'support', ?2, 'sentinel', 0, 'normal')",
+            [asking, answering],
+        )
+        .unwrap();
+        start(conn, "board", "github/acme/portal", 11, 5).unwrap();
+        let round = followed(conn, "board").unwrap().remove(0);
+        let gone = |closed: bool| Read {
+            events: Vec::new(),
+            since: rfc3339(7),
+            closed,
+            gone: closed.then(|| "404".to_string()),
+        };
+        let status = |case| cases::get(conn, case).unwrap().unwrap().status;
+        keep(conn, &repo, "board", &round, gone(false), 10).unwrap();
+        assert_eq!(status(answering), CaseStatus::Open);
+        keep(conn, &repo, "board", &round, gone(true), 20).unwrap();
+        assert_eq!(status(answering), CaseStatus::Resolved);
+        assert_eq!(status(asking), CaseStatus::Open, "it is the owner's to close");
     }
 }

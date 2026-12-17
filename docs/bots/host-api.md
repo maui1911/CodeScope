@@ -273,7 +273,8 @@ A case:
 ```
 
 `background` is true on a `chat` case the host opened for work of its own,
-a memory tidy-up or a connection to work out; it is left out otherwise.
+a memory tidy-up, a connection to work out or another bot's question; it
+is left out otherwise.
 `kind` is `incident`, `support` or `chat`, or `host` for the host's own
 case: events no bot took, changes of policy, sign-in trouble. That case
 is one per host and never closes. The host reports on it as the
@@ -301,7 +302,8 @@ A timeline entry is one of:
 | `action` | one entry per step of a run `r_N` (`"check": true` for a proposal's check run, `repo` for an `ansible` action, and `pinned`, the commit it ran from, on its last entry): `queued` (with the `proposal` it carries out, if any), `running` (the intent, recorded before the runner starts), then `done`, `failed`, `stale` (the bots repo moved on since it was queued, or the draft a `mail.send` was to send changed or went already, or a ticket action's conversation, or a reply's customer, copies or blind copies, are no longer the approved ones, or the same reply is on the conversation already, so it did not run) or `unknown` (the host stopped between intent and result, or a sent message's or posted reply's answer was lost). Each names the `action`, its `argv` and `host`, a `mail.send` the address it goes `to` and its `message_id`, and a ticket action the `conversation` it posts on (`#1017`) and a reply's `to`; the last carries `exit_code`, `output` (secrets as `[secret]`, cut to 16 000 characters), `clipped` and `error`. A run for an item of a list has its number as `item`, out of `of`, and only its last entry: the approval says what goes out |
 | `verify` | one entry per step of a verify `v_N` of run `r_N`: `waiting` with the `monitor`, how many `readings` and `first_at`/`last_at`; each reading with `reading` and `of`, its `status` (`up`, `down`, `pending`, `maintenance`, `missing` or `unreadable`, with `why`); then the verdict `held`, `failed` or `unverified` with all `readings`. A case with no monitor of the probe's connector gets one entry, `unverified` with `why`. The verdict reaches the bot as an event `verify.held`, `verify.failed` or `verify.unverified`, unless `held` closed the case its bot asked to close |
 | `wake` | start, end, outcome, cost, refusals |
-| `handoff` | to which bot or which board issue |
+| `handoff` | to which board issue |
+| `talk` | what one bot wrote another, on the case of each: `what` (`question`, `answer`, or `none` when no answer comes), `from` and `to` (the bots' ids), `text`, and `other`, the case the other end of it is on |
 | `device` | on the host case: a device paired, with its scopes, or revoked |
 
 An ask with a proposal:

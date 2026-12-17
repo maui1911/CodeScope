@@ -4,10 +4,10 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Of the parts in [§10](#10-the-parts), the first five are built: the host makes and removes a bot, the bot
-interviews you, has the services it needs connected and proposes itself,
-and CodeScope does all of that with you
-([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
+Of the parts in [§10](#10-the-parts), all but Chief are built: the host
+makes and removes a bot, the bot interviews you, has the services it needs
+connected and proposes itself, and CodeScope and the phone do all of that
+with you ([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
 ## 1. How it goes
@@ -76,8 +76,8 @@ NOT POSSIBLE YET  the updates of your NAS: the host has no way to see them
 
 - **Every right has a tick of its own, and none is ticked beforehand.**
   Without any, the bot starts and can only talk.
-- A right is: a read command, a server, a web address, an action, and an
-  event that wakes it. A watch on a mailbox hands the bot every mail in
+- A right is: a read command, a server, a web address, an action, another
+  bot it may ask things, and an event that wakes it. A watch on a mailbox hands the bot every mail in
   it, so that is a right too.
 - *Not yet* keeps the chat open. Say what should be different, and the
   bot makes a new proposal.
@@ -140,7 +140,11 @@ Chief is the bot that takes a message that names no other, the
 `default_bot` of `owner.json`. It is made like any other bot. When a
 host has no bots yet, *New bot* offers to start with it.
 
-It has three tools that other bots lack:
+Bots don't need Chief to work together: each asks another one directly,
+with `ask_bot`, when you gave it that right
+([README §5.8](README.md#58-handing-off)).
+
+Chief has three tools that other bots lack:
 
 | Tool | What it does |
 |---|---|
@@ -350,7 +354,8 @@ host with.
 | 5, built | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
 | 6, built | Looking through a mailbox, attachments, approving a list at once | the chore of §8 works from mail to draft booking |
 | 7, built | The phone: approving a list, making and removing a bot and ticking its rights, connecting a service or a mailbox | walked through in a browser |
-| 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
+| 8a, built | Bots ask each other: `ask_bot`, `answer_bot`, and the right to | a customer's question goes by a second bot and comes back as a draft |
+| 8b | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
 
 **Later: signing in with an account.** Microsoft 365 and Outlook take no
 password for IMAP, and some services only take OAuth. For Microsoft the

@@ -533,6 +533,7 @@ pub(crate) fn lines(
                 let issue = text(data, "issue");
                 note(format!("Follows {issue}, which is on the board already"), Tone::Quiet)
             }
+            "talk" => talk_line(data, bot_name),
             "attach" => match text(data, "outcome") {
                 "started" => note("You opened this case in a terminal".to_string(), Tone::Quiet),
                 _ => note(format!("The terminal closed: {}", text(data, "why")), Tone::Quiet),
@@ -700,11 +701,35 @@ fn verify_line(data: &Value) -> Line {
     }
 }
 
+/// What one bot wrote another through the host, with the case the other end of it is on.
+fn talk_line(data: &Value, bot_name: &dyn Fn(&str) -> String) -> Line {
+    let name = |key: &str| clip(&bot_name(text(data, key)), LABEL_MAX);
+    let (from, to, other) = (name("from"), name("to"), clip(text(data, "other"), LABEL_MAX));
+    let verb = match text(data, "what") {
+        "question" => "asks",
+        "answer" => "answers",
+        _ => {
+            let why = clip(text(data, "text"), NOTE_MAX);
+            return Line::Note {
+                text: format!("{to} gets no answer from {from} · {other}: {why}"),
+                tone: Tone::Bad,
+            };
+        }
+    };
+    Line::Event {
+        source: format!("{from} {verb} {to} · {other}"),
+        title: String::new(),
+        body: clip(text(data, "text"), TEXT_MAX),
+        outside: false,
+    }
+}
+
 fn event_line(data: &Value, device: &str) -> Line {
     let connector = text(data, "connector");
     let origin = text(data, "origin");
     let body = clip(text(data, "body"), TEXT_MAX);
-    if origin == "owner" {
+    // What the owner did without a word, such as closing an issue, reads as what happened.
+    if origin == "owner" && !body.trim().is_empty() {
         let from = data.pointer("/actor/codescope").and_then(Value::as_str);
         let who = match from {
             Some(id) if id == device => Who::You,
@@ -1410,6 +1435,18 @@ mod tests {
     }
 
     #[test]
+    fn what_the_owner_did_without_a_word_reads_as_what_happened() {
+        let closed = json!({ "connector": "board", "kind": "issue.closed", "origin": "owner",
+            "actor": { "git": "git:me" }, "title": "acme/portal#17 was closed", "body": "" });
+        let Line::Event { source, title, outside, .. } = &read(&[entry(1, "event", closed)])[0]
+        else {
+            panic!("a message without words");
+        };
+        assert_eq!((source.as_str(), *outside), ("board · issue.closed", false));
+        assert_eq!(title, "acme/portal#17 was closed");
+    }
+
+    #[test]
     fn an_event_names_its_source_and_says_when_outside_text_wrote_it() {
         let down = json!({ "connector": "kuma", "kind": "monitor.down", "origin": "machine",
             "title": "web-1 is down", "body": "ECONNREFUSED" });
@@ -1430,6 +1467,43 @@ mod tests {
         let Line::Event { body, outside, .. } = outside else { panic!() };
         assert!(outside);
         assert_eq!(body.chars().count(), TEXT_MAX, "outside text is clipped");
+    }
+
+    #[test]
+    fn what_bots_write_each_other_names_both_and_the_other_case() {
+        let talk = |what: &str, from: &str, to: &str, text: &str| {
+            entry(1, "talk", json!({ "what": what, "from": from, "to": to, "text": text,
+                                     "other": "c_12" }))
+        };
+        let names = |id: &str| match id {
+            "support" => "Support".to_string(),
+            _ => "Product".to_string(),
+        };
+        let timeline = [
+            talk("question", "support", "product", "Known?"),
+            talk("answer", "product", "support", "Yes, issue 12"),
+            talk("none", "product", "support", "product is done with it and gave no answer."),
+        ];
+        let lines = lines(&timeline, "d_1", &names);
+        let lines: Vec<Line> = lines.into_iter().map(|entry| entry.line).collect();
+        let said = |source: &str, body: &str| Line::Event {
+            source: source.into(),
+            title: String::new(),
+            body: body.into(),
+            outside: false,
+        };
+        let why = "product is done with it and gave no answer.";
+        assert_eq!(
+            lines,
+            [
+                said("Support asks Product · c_12", "Known?"),
+                said("Product answers Support · c_12", "Yes, issue 12"),
+                Line::Note {
+                    text: format!("Support gets no answer from Product · c_12: {why}"),
+                    tone: Tone::Bad,
+                },
+            ]
+        );
     }
 
     #[test]

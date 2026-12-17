@@ -158,11 +158,14 @@ pub fn own_mail(
     Ok(own.optional()?.flatten())
 }
 
-/// Who wrote each event from outside on `case`.
+/// Who wrote each event from outside on `case`, and on the case another bot asked it from: what
+/// this one answers there can reach whoever wrote there.
 fn outsiders(conn: &Connection, case: i64) -> Result<Vec<Option<String>>> {
     let mut stmt = conn.prepare(
-        "SELECT e.actor FROM case_events ce JOIN events e ON e.id = ce.event_id
-         WHERE ce.case_id = ?1 AND e.origin = 'outsider'",
+        "WITH RECURSIVE up (id) AS (
+             SELECT ?1 UNION SELECT t.asking FROM talks t JOIN up ON t.answering = up.id)
+         SELECT e.actor FROM case_events ce JOIN events e ON e.id = ce.event_id
+         WHERE ce.case_id IN (SELECT id FROM up) AND e.origin = 'outsider'",
     )?;
     let actors = stmt.query_map([case], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(actors)
@@ -534,6 +537,7 @@ fn entry(conn: &Connection, kind: &str, data: &Value) -> Result<Option<String>> 
             }
         }
         "evidence" => Some(format!("read, as evidence: {}", text("command"))),
+        "talk" => Some(format!("{} to {}: {}", text("from"), text("to"), text("text"))),
         "action" if matches!(data["status"].as_str(), Some("done" | "failed" | "unknown")) => {
             run(conn, data)?
         }

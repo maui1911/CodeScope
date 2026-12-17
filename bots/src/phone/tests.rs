@@ -919,6 +919,19 @@ async fn a_host_for_a_browser() {
         let read = json!({ "read": "docker-ps", "command": "ssh web-1 docker ps",
                            "output": "api   Restarting (137)   web-1", "clipped": false });
         cases::timeline(tx, case, "evidence", read, now)?;
+        let talk = |what: &str, from: &str, to: &str, text: &str| {
+            json!({ "what": what, "from": from, "to": to, "text": text, "other": "c_9" })
+        };
+        for entry in [
+            talk("question", "sentinel", "herald", "Is web-1 known to run full?"),
+            talk("answer", "herald", "sentinel", "Yes, issue 12 is about it."),
+            talk("none", "herald", "sentinel", "herald is done with it and gave no answer."),
+        ] {
+            cases::timeline(tx, case, "talk", entry, now)?;
+        }
+        let closed = json!({ "connector": "board", "kind": "issue.closed", "origin": "owner",
+                             "title": "git/acme/portal#12 was closed", "body": "" });
+        cases::timeline(tx, case, "event", closed, now)?;
         let window = |percent, hours| json!({ "percent": percent,
                                               "resets_at": now + hours * crate::time::HOUR });
         let plan = json!({ "reading": { "five_hour": window(88.0, 2), "seven_day": window(31.0, 80),

@@ -127,6 +127,9 @@ test('a list the page cannot show whole is not approved on it', () => {
 test('a timeline says who did what', () => {
   const mine = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_1' }, body: 'Hi' });
   assert.deepEqual([mine.kind, mine.who, mine.mine, mine.text], ['said', 'You', true, 'Hi']);
+  const closed = one('event', { origin: 'owner', connector: 'board', kind: 'issue.closed', title: 'acme/portal#17 was closed', body: '' });
+  assert.equal(closed.kind, 'event');
+  assert.equal(closed.text, 'acme/portal#17 was closed');
   const desk = one('event', { origin: 'owner', connector: 'codescope', actor: { codescope: 'd_2', device: 'Desk' }, body: 'Hi' });
   assert.equal(desk.who, 'You, Desk');
   const outside = one('event', { origin: 'outsider', connector: 'mail', kind: 'mail.received', title: 'Invoice', body: 'Wrong VAT' });
@@ -145,6 +148,10 @@ test('a timeline says who did what', () => {
   assert.equal(one('wake', { bot: 'sentinel', outcome: 'failed: exit 1', retrying: true }).text, 'Sentinel’s wake failed: exit 1, trying again');
   const run = one('action', { run: 'r_1', action: 'docker.restart', host: 'web-1', status: 'failed', exit_code: 1, argv: ['docker'], output: 'no', error: 'it ended' });
   assert.deepEqual([run.text, run.tone, run.why, run.output], ['docker.restart on web-1: failed, exit 1', 'bad', 'It ended', 'no']);
+  const talk = (what) => one('talk', { what, from: 'sentinel', to: 'pam', text: 'Known?\nOr not?', other: 'c_12' });
+  assert.deepEqual([talk('question').kind, talk('question').source, talk('question').text], ['talk', 'Sentinel asks pam, c_12', 'Known?\nOr not?']);
+  assert.equal(talk('answer').source, 'Sentinel answers pam, c_12');
+  assert.deepEqual([talk('none').text, talk('none').tone], ['pam gets no answer from Sentinel, c_12: Known?\nOr not?', 'bad']);
   assert.equal(one('something.new', undefined).text, 'something.new');
 });
 

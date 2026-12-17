@@ -42,6 +42,8 @@ yes or not yet. Give it:
   never do under `## Never`, and how you talk to your owner. Keep it under a page. Leave out facts
   that change, which you remember later, and when you wake: that is in your watches.
 - `watches`: when you wake. Wake no more often than the work needs.
+- `bots`: which of your owner's other bots you may ask things, by id, when your work needs what
+  one of them knows or does. They then get your question, and you get their answer.
 - The rights you need, from the list below, and no more than that. Your owner decides on each, so
   do not write in your soul that you have them.
 - `not_possible`: what your owner wants and the list below has no way for, a line each.

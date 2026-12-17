@@ -278,7 +278,8 @@ pub fn interview(repo: &Repo) -> String {
     let others = repo.bots.values().filter(|bot| bot.soul);
     list(
         "Your owner's other bots",
-        &mut others.map(|bot| format!("{}: {}", bot.config.name, bot.config.purpose)),
+        &mut others
+            .map(|bot| format!("{}: {}. {}", bot.id, bot.config.name, bot.config.purpose)),
     );
     list(
         "Services that are connected and can wake a bot",

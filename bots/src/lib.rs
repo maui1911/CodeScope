@@ -68,6 +68,7 @@ pub mod serve;
 pub mod store;
 pub mod stream;
 pub mod sync;
+pub mod talks;
 pub mod tickets;
 pub mod time;
 pub mod tools;

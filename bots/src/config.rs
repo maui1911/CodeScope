@@ -286,6 +286,10 @@ pub struct BotReach {
     /// Names of read templates in `reads.json`.
     #[serde(default)]
     pub reads: Vec<String>,
+    /// The bots it may put a question to, by id. One that is not there any more is passed over,
+    /// so that removing a bot touches no other.
+    #[serde(default)]
+    pub bots: Vec<String>,
 }
 
 /// A bot's limits.
@@ -633,6 +637,9 @@ fn load_bot(id: &str, root: &Path, backends: &[&str]) -> Result<Bot> {
     if config.budgets.turns == 0 || config.budgets.wake_minutes == 0 {
         bail!("bots/{id}/bot.json: budgets.turns and budgets.wake_minutes must be at least 1");
     }
+    if let Some(bad) = config.reach.bots.iter().find(|other| !is_bot_id(other) || *other == id) {
+        bail!("bots/{id}/bot.json: reach.bots holds {bad:?}, which is not the id of another bot");
+    }
     let named = std::iter::once(&config.backend.agent).chain(config.backend.fallback.as_ref());
     for backend in named {
         if !backends.contains(&backend.as_str()) {
@@ -852,6 +859,26 @@ pub(crate) mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("codescope-bots-"))
             .count();
         assert_eq!(left, 0, "the exported tree is removed");
+    }
+
+    #[test]
+    fn a_bot_that_may_be_asked_can_go_without_stopping_the_repo_from_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        let with = |bots: &str| {
+            let text = format!(
+                r#"{{ "name": "Pam", "purpose": "P", "backend": {{ "agent": "claude" }},
+                      "reach": {{ "bots": {bots} }} }}"#
+            );
+            fs::create_dir_all(dir.path().join("bots/product")).unwrap();
+            fs::write(dir.path().join("bots/product/bot.json"), text).unwrap();
+            Repo::load(dir.path()).map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        assert_eq!(with(r#"["sentinel", "gone"]"#), Ok(()));
+        for bad in [r#"["product"]"#, r#"["Sentinel"]"#, r#"["host"]"#] {
+            let error = with(bad).unwrap_err();
+            assert!(error.contains("which is not the id of another bot"), "{error}");
+        }
     }
 
     #[test]

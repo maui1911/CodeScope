@@ -1,5 +1,5 @@
-//! Who caused an event: the owner, a machine, or someone outside. The host decides it from the
-//! connector's identity kind and `owner.json`; a connector never does. See `security.md` §3.
+//! Who caused an event: the owner, a machine, a bot, or someone outside. The host decides it from
+//! the connector's identity kind and `owner.json`; a connector never does. See `security.md` §3.
 
 use serde_json::Value;
 
@@ -12,6 +12,9 @@ pub enum Origin {
     Owner,
     /// A service the owner runs, with no person behind the event; taints nothing.
     Machine,
+    /// Another of the owner's bots, through the host: it asks or answers, and steers nothing. It
+    /// taints what it writes on when its own case is tainted.
+    Bot,
     /// Anyone else. Can open or join a case through a watch, and taints it.
     Outsider,
 }
@@ -22,6 +25,7 @@ impl Origin {
         match self {
             Origin::Owner => "owner",
             Origin::Machine => "machine",
+            Origin::Bot => "bot",
             Origin::Outsider => "outsider",
         }
     }
@@ -31,6 +35,7 @@ impl Origin {
         match text {
             "owner" => Some(Origin::Owner),
             "machine" => Some(Origin::Machine),
+            "bot" => Some(Origin::Bot),
             "outsider" => Some(Origin::Outsider),
             _ => None,
         }

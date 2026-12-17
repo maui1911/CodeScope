@@ -133,7 +133,7 @@ export function rightOf(data) {
     must(['read', 'change', 'outward', 'irreversible'].includes(data.effect));
     right = { title: `action: ${name} (${data.effect})`, says: `${what.replace(/\.+$/, '')}. ${policyText(data)}.` };
   } else {
-    const words = { read: 'read', server: 'server', web: 'web address' };
+    const words = { read: 'read', server: 'server', web: 'web address', bot: 'bot' };
     must(Object.hasOwn(words, kind));
     right = { title: `${words[kind]}: ${name}`, says: what };
   }

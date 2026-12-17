@@ -313,7 +313,8 @@ pub fn resolve(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> 
         "case.resolved",
         json!({ "case": case_ref(id), "by": by }),
     )?;
-    crate::connection::working::closed(conn, id, now)
+    crate::connection::working::closed(conn, id, now)?;
+    crate::talks::closed(conn, id, by, now)
 }
 
 /// Marks a case tainted, for good; returns whether it was not already.
@@ -978,6 +979,7 @@ fn follow_answer(
                 wakes::retry_failed(conn, wake, now)?;
             } else {
                 crate::connection::working::ended(conn, case.id, now)?;
+                crate::talks::ended(conn, case.id, now)?;
             }
             again
         }

@@ -262,7 +262,8 @@ function wakeLine(data, botName) {
 }
 
 function eventLine(data, me) {
-  if (data.origin === 'owner') {
+  // What the owner did without a word, such as closing an issue, reads as what happened.
+  if (data.origin === 'owner' && text(data.body).trim()) {
     const mine = data.actor?.codescope === me;
     return { kind: 'said', mine: true, who: mine ? 'You' : `You, ${text(data.actor?.device) || text(data.connector)}`, text: text(data.body) };
   }
@@ -273,6 +274,13 @@ function eventLine(data, me) {
     body: text(data.body),
     outside: data.origin === 'outsider',
   };
+}
+
+/** What one bot wrote another through the host, with the case the other end of it is on. */
+function talkLine(data, botName) {
+  const [from, to, on] = [botName(text(data.from)), botName(text(data.to)), text(data.other)];
+  if (data.what !== 'question' && data.what !== 'answer') return { kind: 'note', text: `${to} gets no answer from ${from}, ${on}: ${text(data.text)}`, tone: 'bad' };
+  return { kind: 'talk', source: `${from} ${data.what === 'question' ? 'asks' : 'answers'} ${to}, ${on}`, text: text(data.text) };
 }
 
 function oneLine({ kind, data }, me, botName) {
@@ -300,6 +308,7 @@ function oneLine({ kind, data }, me, botName) {
     case 'governor': return note(`${botName(text(data.bot))} ${text(data.text)}`, ['plan_limit', 'signed_out'].includes(data.why) ? 'bad' : 'quiet');
     case 'handoff': return data.gone === true ? note(`${text(data.issue)} is gone; the host follows it no further`) : note(`Filed ${text(data.issue)} for the board: “${text(data.title)}”`, 'good');
     case 'follow': return note(`Follows ${text(data.issue)}, which is on the board already`);
+    case 'talk': return talkLine(data, botName);
     case 'attach': return data.outcome === 'started' ? note('You opened this case in a terminal') : note(`The terminal closed: ${text(data.why)}`);
     case 'device': return data.revoked !== undefined ? note(`Device ${text(data.device)} was signed out`) : note(`${text(data.name)} was paired`);
     case 'tidy': return data.outcome === 'done' ? note(`${botName(text(data.bot))} tidied its memory`, 'good') : data.outcome === 'nothing' ? note(`${botName(text(data.bot))}’s memory needed no tidying`) : note(`${botName(text(data.bot))}’s tidy-up was refused: ${text(data.why)}`, 'bad');

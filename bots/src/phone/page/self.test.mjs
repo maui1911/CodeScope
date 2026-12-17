@@ -18,6 +18,7 @@ const herald = (change = () => {}) => {
       { key: 'read:docker-ps', kind: 'read', name: 'docker-ps', says: 'ssh {host} docker ps' },
       { key: 'action:restart', kind: 'action', name: 'restart', says: 'Restarts a service.', effect: 'change', policy: 'ask' },
       { key: 'event:kuma/monitor.down', kind: 'event', name: 'kuma', event: 'monitor.down', says: 'every monitor.down of kuma (kuma)' },
+      { key: 'bot:sentinel', kind: 'bot', name: 'sentinel', says: 'ask Sentinel things' },
     ],
     drops: [], drop_files: [], not_possible: ['Your NAS.'],
     was: { purpose: 'New', soul: null }, config: {}, base: {}, commits: { bots: 'abc' }, valid_until: '2027-01-08T07:00:00Z',
@@ -39,6 +40,7 @@ test('a first proposal reads whole, with its times in words and every right', ()
     ['read: docker-ps', 'ssh {host} docker ps'],
     ['action: restart (change)', 'Restarts a service. It asks you first, each time.'],
     ['be woken at "monitor.down" of kuma', 'It opens a case, or goes on the one that is open.'],
+    ['bot: sentinel', 'ask Sentinel things'],
   ]);
   const shown = proposal(herald());
   assert.equal(shown.refusal, '');

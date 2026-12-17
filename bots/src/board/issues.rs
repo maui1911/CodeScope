@@ -124,7 +124,10 @@ fn reach<'a>(
 ) -> Result<Reach<'a>, String> {
     let files = |id: &String| id == BOARD_FILE;
     if !repo.bots.get(bot).is_some_and(|bot| bot.config.actions.iter().any(files)) {
-        return Err(format!("Your bot.json does not list {BOARD_FILE}, so you read no issues"));
+        return Err(format!(
+            "Your bot.json does not list {BOARD_FILE}, so you read and follow no issues. A bot \
+             that files one for you hears when it closes, and tells you"
+        ));
     }
     let Some((connector, board)) = the_board(&repo.connectors) else {
         return Err("connectors.json has no board".into());
