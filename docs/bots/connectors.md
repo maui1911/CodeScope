@@ -409,10 +409,11 @@ How a bot looks through it:
   one nobody vouches for, it gives none, and without `authserv_id` nobody
   is vouched for ([security.md R2](security.md#r2--outside-text-is-data)).
   The mails that came in on the case itself it always gives, with their
-  files: the bot has their text already. It names no folder there but those of the mails it lists, as a folder
-  can bear somebody else's name. It looks at 300 mails of a folder at
-  most, forged ones included, so it always says there may be more.
-  In a chat with you, or on a schedule, it gives all.
+  files: the bot has their text already. It names no folder there but
+  those of the mails it lists, as a folder can bear somebody else's
+  name. It looks at 300 mails of a folder at most, forged ones included,
+  so it always says there may be more. In a chat with you, or on a
+  schedule, it gives all.
 - **The server does the searching.** One that refuses a search, as some
   do with letters outside ASCII, makes the read fail and say so. A read
   takes 20 seconds at most.
