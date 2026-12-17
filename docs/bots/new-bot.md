@@ -266,7 +266,7 @@ tick it there.
 | Kind | Needs |
 |---|---|
 | a mailbox | its address and password; the host knows most providers' servers |
-| a service with an HTTP API | a key, or signing in with your account at the service |
+| a service with an HTTP API | a key; signing in with your account at the service comes later (§10) |
 | a service that calls you (webhook) | the host gives an address and a token to fill in there |
 | a server | one command to run there, which the bot gives you |
 | a service that takes mail, such as a package's mail-in address | a mailbox, and that address as the only one it may send to |
@@ -319,7 +319,7 @@ with another one; adding `smtp` in `connectors.json` gives it one.
 - **A provider with an app password**, such as Google or Apple, refuses
   your own one. The form says where to make it.
 - **Microsoft 365 and Outlook** take only a sign-in with an account,
-  which comes in part 6. The bot says so.
+  which the host can't do yet (§10). The bot says so.
 - **No mail there counts as yours** until you put your receiving server's
   `authserv_id` in `connectors.json`
   ([security.md §3](security.md#3-who-can-ask)). The host can't tell which
@@ -348,9 +348,16 @@ host with.
 | 3, built | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
 | 4, built | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
 | 5, built | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
-| 6 | Looking through a mailbox, attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
+| 6, built | Looking through a mailbox, attachments, approving a list at once | the chore of §8 works from mail to draft booking |
 | 7 | The phone: all of the above | walked through in a browser |
 | 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
+
+**Later: signing in with an account.** Microsoft 365 and Outlook take no
+password for IMAP, and some services only take OAuth. For Microsoft the
+way is the device code flow with `XOAUTH2`: the owner types a code on
+Microsoft's page, and the host keeps the refresh token. It needs an app
+registered at Microsoft, by the CodeScope project or by each owner, and a
+company can block the flow. Google's mail works with an app password.
 
 The trial of the whole is one conversation: *"do my bookkeeping"*, said
 to an empty bot, with nothing in the host that knows what bookkeeping is.

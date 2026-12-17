@@ -177,8 +177,8 @@ back to when it expires never carries a proposal.
 
 A list of the same change is one proposal with one hash. An approval
 names the items the owner left ticked, at least one, and an answer that
-does not say which is refused. The phone page can't show a list yet, so
-the host takes no approval of one from a phone.
+does not say which is refused. On a phone the passkey signs the items
+along with the hash.
 
 Not every channel may approve everything. A channel's **trust** says
 what an answer on it is worth:

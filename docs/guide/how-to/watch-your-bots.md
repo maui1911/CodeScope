@@ -122,7 +122,10 @@ when nothing is ticked.
 
 The host makes the changes one after the other. A row the service refuses doesn't stop the rest.
 When nobody knows whether one was done, such as after a lost connection, the rest doesn't go out
-and the host asks you about that one. A phone can't show a list yet: approve it in CodeScope.
+and the host asks you about that one.
+
+On [a phone](pair-a-phone.md) the rows stand below each other, each with its tick, and your
+fingerprint approves the ones that are ticked.
 
 ### Edit a proposal
 

@@ -70,7 +70,16 @@ dl { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 
 dt { color: var(--faint); }
 dd { margin: 0; overflow-wrap: anywhere; }
 /* What someone accepts or approves shows its spaces as they are. */
-dd, .card p, .facts li, .mail, .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+dt, dd, .card p, .facts li, .mail, .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.prop > .picks { padding: 0; }
+.pick { display: flex; gap: 12px; width: 100%; padding: 12px 16px; }
+.pick + .pick { border-top: 1px solid var(--line); }
+.pick i { width: 24px; height: 24px; border: 2px solid var(--faint); border-radius: 7px; flex: none; display: grid; place-items: center; font: 700 15px/1 system-ui; }
+.pick[aria-checked=true] i { background: var(--blue); border-color: var(--blue); color: #000; }
+.pick[aria-checked=false] dl { opacity: .5; }
+.pick small { color: var(--faint); font-size: 13px; }
+dd.none { color: var(--faint); font-style: italic; }
 
 .acts { display: grid; gap: 8px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

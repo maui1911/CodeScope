@@ -828,6 +828,7 @@ async fn a_host_for_a_browser() {
     ask_with(&host, Some("change")).await;
     ask_with(&host, Some("irreversible")).await;
     ask_with(&host, None).await;
+    ask_with_a_list(&host).await;
     let code = host.phone_code(Some("Browser")).await;
     println!("{}", url.pairing_link(&code));
     // For a CodeScope next to it.
@@ -1044,6 +1045,35 @@ pub(super) async fn ask_with(host: &Host, effect: Option<&'static str>) -> (Stri
     made.await.unwrap()
 }
 
+/// An ask with a list of three bookings on its option A, and the hash of it.
+async fn ask_with_a_list(host: &Host) -> (String, String) {
+    let (ask, _) = ask_with(host, Some("change")).await;
+    let (id, now) = (parse_ref("a", &ask).unwrap(), host.state.now());
+    let booking = |supplier: &str, number: &str, amount: f64| {
+        let body = json!({ "status": "draft", "supplier_id": supplier,
+                           "reference": format!("Invoice {number}"),
+                           "lines": [{ "amount": amount }] });
+        json!({ "input": { "supplier": supplier, "number": number },
+                "request": { "title": "Example Books", "method": "POST", "body": body,
+                             "url": "https://api.books.example/v1/bookings" } })
+    };
+    let items = [
+        booking("Oakwood Ltd", "2026-044", 271.4),
+        booking("Beech Brothers", "B-9", 1184.0),
+        booking("Screws Inc", "F-9001", 38.95),
+    ];
+    let put = host.state.db.write(move |tx| {
+        let action = crate::proposals::tests::restart("change");
+        let mut draft = crate::proposals::draft_list(&action, &[], "A", None, now);
+        draft.body["items"] = json!(items);
+        draft.hash = crate::proposals::hash(&draft.body);
+        tx.execute("DELETE FROM proposals WHERE ask_id = ?1", [id])?;
+        crate::proposals::insert(tx, id, &action.id, &draft, now)?;
+        Ok(draft.hash)
+    });
+    (ask, put.await.unwrap())
+}
+
 #[tokio::test]
 async fn an_approval_takes_a_fingerprint_for_that_very_answer() {
     let host = Host::new();
@@ -1090,26 +1120,28 @@ async fn an_approval_takes_a_fingerprint_for_that_very_answer() {
 }
 
 #[tokio::test]
-async fn a_phone_approves_no_list_as_its_page_shows_none() {
+async fn a_phone_approves_the_ticked_items_of_a_list_with_a_fingerprint_for_those() {
     let host = Host::new();
     let finger = finger();
     let phone = host.phone_of(&finger).await;
-    let (ask, _) = ask_with(&host, Some("change")).await;
-    let (id, now) = (parse_ref("a", &ask).unwrap(), host.state.now());
-    let put = host.state.db.write(move |tx| {
-        let action = crate::proposals::tests::restart("change");
-        let item = action.resolve(&json!({ "host": "web-1", "container": "api" })).unwrap();
-        let items = [item.clone(), item];
-        let draft = crate::proposals::draft_list(&action, &items, "A", None, now);
-        crate::proposals::insert(tx, id, &action.id, &draft, now)?;
-        Ok(draft.hash)
-    });
-    let answer = json!({ "option": "A", "hash": put.await.unwrap(), "items": [1] });
+    let (ask, hash) = ask_with_a_list(&host).await;
     let path = format!("/v1/asks/{ask}/answer");
-    let (status, body) = host.sealed(&path, &phone, &finger, answer).await;
-    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "at_desk"), "{body}");
-    let (_, shown) = host.get("/v1/asks", &phone).await;
-    assert!(shown.to_string().contains(&ask), "still open: {shown}");
+    let answer = |items: Value| json!({ "option": "A", "hash": hash, "items": items });
+    let (status, body) = host.post(&path, &phone, answer(json!([1, 3]))).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+    let all = answer(json!([1, 2, 3])).to_string();
+    let all = json!({ "method": "POST", "path": path, "body": all });
+    let signed = host.sign(&phone, &finger, Some(all)).await;
+    let (status, body) =
+        host.post_with(&path, &phone, answer(json!([1, 3])), Some(&signed)).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "fingerprint"), "{body}");
+    let (status, body) = host.sealed(&path, &phone, &finger, answer(json!([1, 3]))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let runs = host.state.db.read(|conn| {
+        let mut stmt = conn.prepare("SELECT json_extract(body, '$.list.item') FROM runs")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?)
+    });
+    assert_eq!(runs.await.unwrap(), [1, 3]);
 }
 
 #[tokio::test]

@@ -40,6 +40,10 @@ A proposal that changes while you read it, because someone edited it in
 CodeScope, is marked as changed and cannot be approved until you say that
 you read it again.
 
+A list of changes shows each with its tick and the values that differ, and
+below them what is the same in each. The button says how many it
+approves, and the fingerprint is for exactly those.
+
 An edit of a proposal is saved as a new one in its place, which you then
 approve like any other. Saving and approving each take a fingerprint.
 
