@@ -417,14 +417,81 @@ fn who_asked_hears_it_when_the_owner_drops_the_question() {
     crew.ask(&support, "product", "Is it known?");
     crew.end(&support);
     let on = of_case_of(&crew, "product");
-    let sql = "SELECT id FROM wakes WHERE case_id = ?1 AND status = 'queued'";
-    let wake = store::optional_i64(crew.conn(), sql, [on]).unwrap().unwrap();
-    let answer = json!({ "option": "C" });
-    crate::governor::answered(crew.conn(), wake, &answer, crew.tick()).unwrap();
+    drop_queued(&crew, on);
     assert_eq!(crew.case(on).status, CaseStatus::Resolved);
     let told = crew.told(&crew.wake("support"));
     assert!(told.contains("product is done with it and gave no answer."), "{told}");
     crew.nobody_wakes();
+}
+
+/// Support asks once more while the product manager is at work on the first question.
+fn asked_twice(crew: &Crew) -> (Started, Started) {
+    crew.customer("ann@example.com", "The export gives an empty file");
+    let support = crew.wake("support");
+    crew.ask(&support, "product", "Is it known?");
+    let product = crew.wake("product");
+    assert!(!crew.ask(&support, "product", "And since when?").is_error);
+    (support, product)
+}
+
+fn drop_queued(crew: &Crew, case: i64) {
+    let sql = "SELECT id FROM wakes WHERE case_id = ?1 AND status = 'queued'";
+    let wake = store::optional_i64(crew.conn(), sql, [case]).unwrap().unwrap();
+    let answer = json!({ "option": "C" });
+    crate::governor::answered(crew.conn(), wake, &answer, crew.tick()).unwrap();
+}
+
+#[test]
+fn dropping_the_next_question_leaves_the_running_wake_its_case() {
+    let crew = Crew::new();
+    let (support, product) = asked_twice(&crew);
+    crew.end(&support);
+    drop_queued(&crew, product.case);
+    assert_eq!(crew.case(product.case).status, CaseStatus::Open);
+    crew.answer(&product, "It is known");
+    crew.end(&product);
+    assert_eq!(crew.case(product.case).status, CaseStatus::Resolved);
+    let support = crew.wake("support");
+    let told = crew.told(&support);
+    assert!(told.contains("It is known") && told.contains("gave no answer"), "{told}");
+
+    // What was dropped is no work left undone when a next question comes.
+    crew.ask(&support, "product", "Who found it?");
+    crew.end(&support);
+    let product = crew.wake("product");
+    let told = crew.told(&product);
+    assert!(told.contains("Who found it?") && !told.contains("did not finish"), "{told}");
+}
+
+#[test]
+fn a_late_answer_leaves_no_question_on_a_closed_case() {
+    let crew = Crew::new();
+    let (support, product) = asked_twice(&crew);
+    cases::resolve(crew.conn(), product.case, "codescope:d_1", crew.tick()).unwrap();
+    crew.answer(&product, "It is known");
+    crew.end(&product);
+    crew.end(&support);
+    let open: bool =
+        crew.conn().query_row("SELECT max(open) FROM talks", [], |row| row.get(0)).unwrap();
+    assert!(!open);
+    assert!(crew.told(&crew.wake("support")).contains("It is known"));
+}
+
+#[test]
+fn the_end_of_an_attached_session_closes_what_is_done() {
+    let crew = Crew::new();
+    let (_, product) = crew.asked();
+    follow(&crew, product.case);
+    crew.answer(&product, "Filed");
+    crew.end(&product);
+    let now = crew.tick();
+    let attached =
+        wakes::start_attach(crew.conn(), &crew.repo, "product", Some(product.case), now).unwrap();
+    crew.conn().execute("UPDATE followed SET closed_at = 5", []).unwrap();
+    unfollowed(crew.conn(), product.case, crew.tick()).unwrap();
+    assert_eq!(crew.case(product.case).status, CaseStatus::Open);
+    wakes::end_attach(crew.conn(), attached.wake, "you detached", crew.tick()).unwrap();
+    assert_eq!(crew.case(product.case).status, CaseStatus::Resolved);
 }
 
 #[test]

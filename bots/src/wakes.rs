@@ -757,6 +757,9 @@ pub fn end_attach(conn: &Connection, wake: i64, why: &str, now: Millis) -> Resul
         "attach.ended",
         json!({ "wake": wake_ref(wake), "case": case_ref(row.case), "why": why }),
     )?;
+    if !case_is_resolved(conn, row.case)? {
+        crate::talks::ended(conn, row.case, now)?;
+    }
     queue_left_over(conn, row.case, &row.bot, now)
 }
 
