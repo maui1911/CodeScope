@@ -475,7 +475,8 @@ async fn list(
         if older > 0 {
             write!(more, " {older} older ones fit too: ask for those before a day.")?;
         }
-        let unread: usize = found.iter().map(|one| one.fit.min(LISTED).saturating_sub(one.mails.len())).sum();
+        let unread = found.iter().map(|one| one.fit.min(LISTED).saturating_sub(one.mails.len()));
+        let unread: usize = unread.sum();
         if unread > 0 {
             write!(more, " The host could not read {unread} that fit.")?;
         }
