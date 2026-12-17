@@ -982,8 +982,14 @@ pub(crate) mod tests {
                         Content-Type: multipart/mixed; boundary=x\r\n\r\n";
             format!("{head}{one}{two}--x--\r\n").into_bytes()
         };
-        for (uid, size) in [(1, 3), (2, FETCH_MAX as usize)] {
-            let (repo, mut raw) = (host.state.repo(), mail(size));
+        let many = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n{}--x--\r\n",
+            file("a.pdf", 1).repeat(31)
+        );
+        for (uid, mut raw) in
+            [(1, mail(3)), (2, mail(FETCH_MAX as usize)), (3, many.into_bytes())]
+        {
+            let repo = host.state.repo();
             raw.truncate(FETCH_MAX as usize);
             let took = host.state.db.write(move |tx| {
                 take(tx, &repo, "support", &mailbox(1), 7, uid, Some(&raw), 1)
@@ -1000,6 +1006,8 @@ pub(crate) mod tests {
         let (one, two) = ("1. one.pdf (application/pdf)", "2. two.pdf (application/pdf)");
         assert_eq!((&data[0]["files"], &data[0]["more"]), (&json!([one, two]), &json!(false)));
         assert_eq!((&data[1]["files"], &data[1]["more"]), (&json!([one]), &json!(true)));
+        assert_eq!(data[2]["files"].as_array().unwrap().len(), 30);
+        assert_eq!(data[2]["more"], json!(true));
     }
 
     /// Reaches a public server, so it runs only when asked: `cargo test -- --ignored imap`.

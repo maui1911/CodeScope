@@ -390,6 +390,47 @@ async fn a_file_is_not_there_before_the_last_check() {
 }
 
 #[tokio::test]
+async fn a_call_the_host_refuses_after_the_read_leaves_no_file() {
+    let host = Host::new().await;
+    host.mails.add(5, invoice("billing@wood.example"));
+    // The case went to another bot meanwhile.
+    let gone = host.state.db.write(|tx| {
+        Ok(tx.execute("UPDATE cases SET bot = 'other'", [])?)
+    });
+    gone.await.unwrap();
+    let said = host.look(json!({ "mail": "7/5", "folder": "INBOX", "file": "1" })).await;
+    assert!(said.is_error, "{}", said.text);
+    assert!(host.heard().iter().any(|line| line.contains("FETCH")), "the host had read it");
+    assert_eq!(std::fs::read_dir(host._dir.path().join("files")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_mail_the_host_cannot_read_whole_gives_no_file() {
+    let host = Host::new().await;
+    let mail = [invoice("billing@wood.example"), vec![b'x'; MAIL_MAX]].concat();
+    host.mails.add(5, mail);
+    let said = host.look(json!({ "mail": "7/5", "folder": "INBOX", "file": "1" })).await;
+    assert!(said.is_error && said.text.contains("over 25 MB"), "{}", said.text);
+    let said = host.look(json!({ "mail": "7/5", "folder": "INBOX" })).await;
+    assert!(!said.is_error && said.text.contains("read its start only"), "{}", said.text);
+}
+
+#[tokio::test]
+async fn a_mail_is_the_cases_own_by_its_case_and_its_mailbox() {
+    let host = Host::new().await;
+    host.writes("uid/7/5", json!({ "email": BOB })).await;
+    host.it_is(b"x").await;
+    let case = host.wake.case;
+    let own = host.state.db.read(move |conn| {
+        let own = |case, connector| crate::history::own_mail(conn, case, connector, "7/5");
+        Ok((own(case, "ann")?, own(case + 1, "ann")?, own(case, "bea")?))
+    });
+    let (own, of_another_case, of_another_mailbox) = own.await.unwrap();
+    assert_eq!(own.unwrap().folder, "INBOX");
+    assert_eq!((of_another_case, of_another_mailbox), (None, None));
+}
+
+#[tokio::test]
 async fn a_mail_with_many_files_says_how_many_and_gives_each() {
     let host = Host::new().await;
     let mut mail = "From: a@wood.example\r\nMIME-Version: 1.0\r\n\
