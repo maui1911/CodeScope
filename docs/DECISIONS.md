@@ -2416,3 +2416,41 @@ and that answer wakes the first bot on the case it asked from
 * A question costs at least two more wakes.
 * Names and facts a bot puts in a question reach the other bot's session
   and can end in its memory, after the owner accepted them there.
+
+---
+
+## ADR-0046 — A bot looks in source code through the host's own copy
+
+**Status:** Accepted (2026-12-17)
+
+**Context:** A bot that answers for a product has to see how it works. In a
+wake it has the `Read` tool on three folders and the read commands of
+`reads.json`, and no network.
+
+**Decision:** one host tool, `code`, that searches, reads a file or lists a
+folder. The host keeps a bare copy of the newest commit and has `git grep`,
+`git ls-tree` and `git cat-file` do it
+([README §5.3](bots/README.md#source-code)).
+
+* **The repositories are those the host knows already**: the board's, with
+  the board's token, and `host.json`'s `repos`. Each is a right of its own,
+  `reach.code`.
+* **The newest commit alone.** It keeps the copy small. A bot sees no
+  history, and is told that what it sees need not be what runs.
+* **Code is outside text.** A look taints the case.
+
+**Alternatives:**
+
+* **The Git host's API**, as a connection a bot works out: it needs no new
+  tool, but each host searches code in its own way or not at all, and a
+  path with a slash does not go into a request's slot.
+* **A checkout in the sandbox**: the bot then needs `Grep` and `Glob`, which
+  the hook refuses today, every wake waits for the files, and a repository
+  can hold links and a `CLAUDE.md` that an agent loads by itself.
+* **A read command in `reads.json`** that runs `git` on a server: it works
+  today for who has such a server, and stays possible.
+
+**Consequences:**
+
+* The host holds copies of private code in its state folder.
+* Looking is slower for the first bot that asks for a large repository.

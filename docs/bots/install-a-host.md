@@ -380,7 +380,8 @@ The file holds your secrets, so keep it as one.
 - The host does not serve TLS itself; the API stays on loopback behind a proxy or tunnel.
 - The host trusts the certificate authorities its image and its libraries come with, so a git
   server or Kuma behind a private one needs a public certificate.
-- `host.json`'s `repos`, for Ansible, go over SSH only.
+- `host.json`'s `repos` go over SSH only for Ansible. A bot that reads their code also gets them
+  over HTTPS, with the token `repo-<name>-token`.
 - The example's Sentinel has no actions; step 8 gives a bot one.
 - Concierge finds a customer's older cases by the address the mail server vouches for, or by the
   customer in FreeScout. Two addresses of one customer are two people to it.

@@ -172,6 +172,11 @@ impl HostPaths {
         self.state_dir.join("repos")
     }
 
+    /// Where the host keeps its copies of the code bots may read.
+    pub fn code_dir(&self) -> PathBuf {
+        self.state_dir.join("code")
+    }
+
     /// The host keys of the servers bots may read, as `ssh` takes them.
     pub fn known_hosts_file(&self) -> PathBuf {
         self.config_dir.join("known_hosts")

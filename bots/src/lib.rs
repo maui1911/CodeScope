@@ -18,6 +18,7 @@ pub mod cases;
 pub mod character;
 pub mod cron;
 pub mod claude;
+pub mod code;
 pub mod config;
 pub mod connection;
 pub mod connectors;

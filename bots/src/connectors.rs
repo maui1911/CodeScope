@@ -91,6 +91,16 @@ impl GitHost {
         };
         url.trim_end_matches('/').to_string()
     }
+
+    /// Where its pages and its repositories are.
+    pub fn web(&self) -> String {
+        let api = self.api();
+        match self.kind {
+            GitKind::GitHub if api == "https://api.github.com" => "https://github.com".into(),
+            GitKind::GitHub => api.strip_suffix("/api/v3").unwrap_or(&api).to_string(),
+            GitKind::Gitea => api,
+        }
+    }
 }
 
 /// Which Git host it is.

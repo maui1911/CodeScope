@@ -581,6 +581,7 @@ fn the_interview_says_what_this_host_has() {
     assert!(text.contains("can wake a bot:\n- none\n"), "{text}");
     assert!(text.contains("- docker-ps: ssh {host} docker ps\n"), "{text}");
     assert!(text.contains("Actions a bot can be given:\n- none\n"), "{text}");
+    assert!(text.contains("source code a bot can be let read:\n- none\n"), "{text}");
 
     let mut repo = Repo::load(dir.path()).unwrap();
     let mut bot = repo.bots["sentinel"].clone();

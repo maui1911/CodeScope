@@ -290,6 +290,9 @@ pub struct BotReach {
     /// so that removing a bot touches no other.
     #[serde(default)]
     pub bots: Vec<String>,
+    /// The repositories whose code it may read, by a name of [`crate::code::sources`].
+    #[serde(default)]
+    pub code: Vec<String>,
 }
 
 /// A bot's limits.
@@ -543,6 +546,7 @@ impl Repo {
         let reads = reads::load(root)?;
         let connectors = connectors::load(root)?;
         let look_ups = crate::connection::reads(&connectors);
+        let code = crate::code::sources(&host, &connectors);
         if let Some(twice) = look_ups.keys().find(|id| reads.contains_key(*id)) {
             bail!("reads.json: {twice:?} is a read of a connection in connectors.json already");
         }
@@ -593,6 +597,12 @@ impl Repo {
                     );
                 }
                 let reach = &bot.config.reach;
+                if let Some(missing) = reach.code.iter().find(|name| !code.contains_key(*name)) {
+                    bail!(
+                        "bots/{id}/bot.json: reach.code names {missing:?}, which is neither a \
+                         repository of the board in connectors.json nor one of host.json's repos"
+                    );
+                }
                 for (field, patterns) in [("ssh", &reach.ssh), ("http", &reach.http)] {
                     if let Some(bad) = patterns.iter().find(|p| !reads::is_host_pattern(p)) {
                         bail!(

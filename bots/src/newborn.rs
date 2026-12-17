@@ -299,6 +299,10 @@ pub fn interview(repo: &Repo) -> String {
         &mut look_ups.map(|(id, read)| format!("{id}: {}", crate::connection::told(read))),
     );
     list(
+        "Repositories whose source code a bot can be let read",
+        &mut crate::code::sources(&repo.host, &repo.connectors).into_keys(),
+    );
+    list(
         "Actions a bot can be given",
         &mut repo
             .actions

@@ -258,6 +258,31 @@ async fn which_bots_it_may_ask_is_a_right_for_each() {
 }
 
 #[tokio::test]
+async fn whose_code_it_may_read_is_a_right_for_each_repository() {
+    let (host, case) = herald().await;
+    let wants = |names: Value| first(json!({ "code": names }));
+    let why = propose(&host, case, wants(json!(["portal"]))).await.unwrap_err();
+    assert!(why.contains("The host has no \"portal\"; it has nothing"), "{why}");
+    let mut config: Value =
+        serde_json::from_str(&host.at_remote("host.json").unwrap()).unwrap();
+    config["repos"] = json!({ "portal": { "url": "git@git.example.com:acme/portal.git" },
+                              "infra": { "url": "git@git.example.com:acme/infra.git" } });
+    push(&host, &[("host.json", Some(&config.to_string()))]).await;
+
+    propose(&host, case, wants(json!(["portal", "infra"]))).await.unwrap();
+    let proposal = asked(&host).await["proposal"].clone();
+    assert_eq!(keys(&proposal), ["code:portal", "code:infra"]);
+    assert_eq!(proposal["rights"][0]["says"], "read all its source code, at the newest commit");
+    assert_eq!(approve(&host, &["code:portal"]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(host.state.repo().bots["herald"].config.reach.code, ["portal"]);
+
+    let drop = json!({ "summary": "I read no code", "drop": ["code:portal"] });
+    propose(&host, case, drop).await.unwrap();
+    assert_eq!(approve(&host, &[]).await.0, StatusCode::NO_CONTENT);
+    assert!(host.state.repo().bots["herald"].config.reach.code.is_empty());
+}
+
+#[tokio::test]
 async fn a_bot_without_a_right_can_only_talk_and_not_yet_changes_nothing() {
     let (host, case) = herald().await;
     let wants = first(json!({ "reads": ["docker-ps"],

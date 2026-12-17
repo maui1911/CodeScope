@@ -588,6 +588,11 @@ pub(super) fn fits(text: &str) -> usize {
 fn cited(resolved: &Resolved) -> Option<String> {
     let mut words = vec![resolved.action.clone()];
     words.extend(resolved.input.iter().map(|(name, value)| format!("{name}={value}")));
+    one_command(&words)
+}
+
+/// `words` as one command that reads back as them, when they can be said so and it is not long.
+pub fn one_command(words: &[String]) -> Option<String> {
     let quoted = words.iter().map(|word| match word.chars().all(reads::is_plain) {
         true => word.clone(),
         false => format!("'{word}'"),

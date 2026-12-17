@@ -355,6 +355,7 @@ host with.
 | 6, built | Looking through a mailbox, attachments, approving a list at once | the chore of §8 works from mail to draft booking |
 | 7, built | The phone: approving a list, making and removing a bot and ticking its rights, connecting a service or a mailbox | walked through in a browser |
 | 8a, built | Bots ask each other: `ask_bot`, `answer_bot`, and the right to | a customer's question goes by a second bot and comes back as a draft |
+| 8a+, built | A bot looks in source code: `code`, and the right to | that second bot finds the bug in the code |
 | 8b | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
 
 **Later: signing in with an account.** Microsoft 365 and Outlook take no

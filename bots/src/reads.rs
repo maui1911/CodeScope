@@ -522,6 +522,7 @@ mod tests {
             http: vec!["*.example.com".into()],
             reads: Vec::new(),
             bots: Vec::new(),
+            code: Vec::new(),
         }
     }
 
