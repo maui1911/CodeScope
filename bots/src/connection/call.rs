@@ -416,7 +416,7 @@ pub struct Looked {
     pub outside: bool,
     /// What the case could be given when a mailbox was read for it.
     pub sight: Option<Sight>,
-    /// The file it asked for, which the bot gets once the answer is recorded.
+    /// The file it asked for, which the bot gets with the answer.
     pub file: Option<File>,
 }
 

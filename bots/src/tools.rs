@@ -462,6 +462,7 @@ pub fn look_up(
     arguments: &Value,
     call: Option<&str>,
     read: std::result::Result<crate::connection::call::Looked, String>,
+    files: &crate::files::Files,
     now: Millis,
 ) -> Result<ToolResult> {
     let name = crate::connection::call::TOOL;
@@ -480,6 +481,11 @@ pub fn look_up(
         }
         if looked.failed {
             return Ok(refusal(looked.text));
+        }
+        // Only now, and not for a call that has its answer already: the case may have it, and is
+        // marked as one with outside text.
+        if let Some(file) = &looked.file {
+            checked!(files.put(file)?.map_err(refusal));
         }
         let mut text = looked.text;
         if let (Some(call), Some(command)) = (call, &looked.command) {

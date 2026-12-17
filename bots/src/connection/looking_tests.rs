@@ -365,7 +365,7 @@ async fn someone_who_writes_while_the_mailbox_is_read_is_seen_before_the_answer(
     let (wake, case) = (host.wake.wake, host.wake.case);
     let said = host.state.db.write(move |tx| {
         let caller = crate::tools::Caller { wake, case, bot: "sentinel" };
-        crate::tools::look_up(tx, caller, &asked, None, read, 1_000)
+        crate::tools::look_up(tx, caller, &asked, None, read, &Default::default(), 1_000)
     });
     let said = said.await.unwrap();
     assert!(said.is_error && said.text.contains("just now"), "{}", said.text);
@@ -402,6 +402,39 @@ async fn a_call_the_host_refuses_after_the_read_leaves_no_file() {
     assert!(said.is_error, "{}", said.text);
     assert!(host.heard().iter().any(|line| line.contains("FETCH")), "the host had read it");
     assert_eq!(std::fs::read_dir(host._dir.path().join("files")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_repeated_call_has_its_answer_and_brings_no_other_file() {
+    let host = Host::new().await;
+    host.mails.add(5, invoice("billing@wood.example"));
+    let case = host.wake.case;
+    let call = |id: &'static str, file: &'static str| {
+        let (files, wake) = (host.wake.files.clone(), host.wake.wake);
+        let looked = crate::connection::call::Looked {
+            read: "ann.mail".into(),
+            command: None,
+            text: format!("it is {file}"),
+            failed: false,
+            outside: true,
+            sight: None,
+            file: Some(File::new("a.txt", file.as_bytes(), str::to_string).unwrap()),
+        };
+        host.state.db.write(move |tx| {
+            let caller = crate::tools::Caller { wake, case, bot: "sentinel" };
+            crate::tools::look_up(tx, caller, &json!({}), Some(id), Ok(looked), &files, 1)
+        })
+    };
+    let there = || std::fs::read_dir(host._dir.path().join("files")).unwrap().count();
+    assert_eq!(call("toolu_8", "one").await.unwrap().text, "it is one");
+    let again = call("toolu_8", "two").await.unwrap();
+    assert_eq!((again.text.as_str(), there()), ("it is one", 1));
+    // One that can't be put there is refused, and stays so.
+    host.wake.files.close();
+    for _ in 0..2 {
+        let said = call("toolu_9", "three").await.unwrap();
+        assert!(said.is_error && said.text.contains("takes no files"), "{}", said.text);
+    }
 }
 
 #[tokio::test]

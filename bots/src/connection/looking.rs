@@ -1,7 +1,7 @@
 //! Looking through a mailbox its owner connected: the read `<mailbox>.mail` lists what it holds,
 //! or gives one mail. It opens folders for reading only, so nothing in them changes, a mail's
 //! *seen* mark included. On a case someone outside wrote on it gives only their own mail, as
-//! `history` gives only their own cases. See `docs/bots/connectors.md` §7.
+//! `history` gives only their own cases, and the mails that came in on the case. See `docs/bots/connectors.md` §7.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -184,7 +184,10 @@ pub async fn look(
         },
         None => list(&mut session, mailbox, folder, &query, only, redact).await?,
     };
-    let _ = imap::within(session.logout()).await;
+    // A file can be large, so it does not wait in memory for the server's goodbye.
+    if file.is_none() {
+        let _ = imap::within(session.logout()).await;
+    }
     Ok(came)
 }
 
