@@ -33,7 +33,8 @@ pub(crate) struct ListView {
     pub same: Vec<(String, String)>,
     /// The names of what differs.
     pub columns: Vec<String>,
-    /// For each item, its value in each column; `None` where it sends none.
+    /// For each item, its value in each column; `None` where it sends none. A text reads as it
+    /// is, also one that could be a number: which of the two a field is, the connection says.
     pub rows: Vec<Vec<Option<String>>>,
 }
 
@@ -76,8 +77,14 @@ impl ListView {
         };
         let (mut same, mut columns, mut rows) =
             (Vec::new(), Vec::new(), vec![Vec::new(); requests.len()]);
+        let mut named: Vec<String> = Vec::new();
         for at in &places {
-            let name = name_of(at, &places);
+            let mut name = name_of(at, &places);
+            // A last name can still read as the whole of another.
+            if named.contains(&name) {
+                name = format!("{at:?}");
+            }
+            named.push(name.clone());
             let values: Vec<Option<String>> = requests.iter().map(|it| value(it, at)).collect();
             match &values[0] {
                 Some(first) if values.iter().all(|value| value.as_ref() == Some(first)) => {
@@ -108,8 +115,8 @@ fn leaves_of(view: &RequestView, request: &Value) -> Vec<Leaf> {
             Value::Array(items) if !items.is_empty() => {
                 items.iter().enumerate().for_each(|(i, value)| each((i + 1).to_string(), value));
             }
-            Value::String(text) if !text.is_empty() => leaves.push((at.clone(), text.clone())),
-            // An empty text, list or object too, as JSON writes it.
+            Value::String(text) => leaves.push((at.clone(), text.clone())),
+            // An empty list or object too, as JSON writes it.
             other => leaves.push((at.clone(), other.to_string())),
         }
     }
@@ -129,13 +136,15 @@ fn leaves_of(view: &RequestView, request: &Value) -> Vec<Leaf> {
 
 /// What the place `at` is called: its last name, or all of it where another one ends the same.
 fn name_of(at: &[String], places: &[&Vec<String>]) -> String {
-    let last = |at: &[String]| at.last().cloned().unwrap_or_default();
-    let name = last(at);
-    let number = name.chars().all(|c| c.is_ascii_digit());
-    if !number && places.iter().filter(|other| last(other) == name).count() == 1 {
-        return name;
-    }
-    at.join(" ")
+    let alone = |name: &dyn Fn(&[String]) -> String| {
+        let mine = name(at);
+        (places.iter().filter(|other| name(other) == mine).count() == 1).then_some(mine)
+    };
+    let number = |name: &String| name.chars().all(|c| c.is_ascii_digit());
+    alone(&|at| at.last().cloned().unwrap_or_default())
+        .filter(|name| !number(name))
+        .or_else(|| alone(&|at| at.join(" ")))
+        .unwrap_or_else(|| format!("{at:?}"))
 }
 
 /// What choosing its option does now, with so many of its items ticked.
@@ -182,23 +191,27 @@ impl AppShell {
             Effect::Irreversible => ("IRREVERSIBLE", theme::danger()),
             Effect::Change | Effect::Read => ("CHANGE", theme::accent(theme)),
         };
-        let pair = |name: &str, value: &str| {
+        // What is no value is in the host's own words, and looks it.
+        let shown = |value: Option<&String>| {
+            let (text, color) = match value.map(String::as_str) {
+                None => ("not sent", faint),
+                Some("") => ("empty", faint),
+                Some(text) => (text, ink),
+            };
+            div().min_w(px(0.0)).text_color(color).child(SharedString::from(text.to_string()))
+        };
+        let pair = |name: &str, value: Option<&String>| {
             div()
                 .flex()
                 .flex_row()
                 .gap(px(5.0))
                 .text_size(px(12.0))
                 .child(div().flex_shrink_0().text_color(faint).child(name.to_string()))
-                .child(div().min_w(px(0.0)).text_color(ink).child(value.to_string()))
+                .child(shown(value))
         };
         let pairs = || div().flex().flex_row().flex_wrap().gap_x(px(16.0)).gap_y(px(3.0));
         let table = view.columns.len() <= COLUMNS_MAX;
-        let cells = |texts: Vec<String>| {
-            let cell = |text| div().flex_1().min_w(px(0.0)).child(SharedString::from(text));
-            div().flex_1().min_w(px(0.0)).flex().flex_row().gap(px(10.0)).children(
-                texts.into_iter().map(cell),
-            )
-        };
+        let cells = || div().flex_1().min_w(px(0.0)).flex().flex_row().gap(px(10.0));
         let row = || {
             div().flex().flex_row().items_start().gap(px(8.0)).px(px(6.0)).py(px(4.0))
         };
@@ -208,23 +221,23 @@ impl AppShell {
         };
         let mut items = div().flex().flex_col();
         if table {
-            let names = view.columns.clone();
+            let names = view.columns.iter().map(|name| div().flex_1().child(name.clone()));
             let head = row().child(div().w(px(14.0)).flex_shrink_0()).child(number(String::new()));
             items = items.child(
-                head.text_size(px(11.0)).text_color(faint).child(cells(names)),
+                head.text_size(px(11.0)).text_color(faint).child(cells().children(names)),
             );
         }
         for (at, values) in view.rows.iter().enumerate() {
             let on = ticked.contains(&(at + 1));
             let line = match table {
                 true => {
-                    let text = |value: &Option<String>| value.clone().unwrap_or("—".into());
-                    cells(values.iter().map(text).collect()).text_size(px(12.5)).text_color(ink)
+                    let each = values.iter().map(|value| shown(value.as_ref()).flex_1());
+                    cells().text_size(px(12.5)).children(each)
                 }
                 false => {
                     let named = view.columns.iter().zip(values);
-                    let named = named.filter_map(|(name, value)| Some((name, value.as_ref()?)));
-                    pairs().flex_1().children(named.map(|(name, value)| pair(name, value)))
+                    let named = named.map(|(name, value)| pair(name, value.as_ref()));
+                    pairs().flex_1().min_w(px(0.0)).children(named)
                 }
             };
             let id = SharedString::from(format!("list-{}-{ask}-{at}", live.follow));
@@ -278,7 +291,7 @@ impl AppShell {
             ))
             .child(items)
             .when(!view.same.is_empty(), |s| {
-                let same = view.same.iter().map(|(name, value)| pair(name, value));
+                let same = view.same.iter().map(|(name, value)| pair(name, Some(value)));
                 s.child(quiet_line("The same in each:", dim)).child(pairs().children(same))
             })
             .child(quiet_line(standing(proposal, ticked.len(), of, now_secs()), dim))
@@ -324,7 +337,7 @@ mod tests {
         paid["request"]["body"]["note"] = json!("");
         let view = ListView::read(&json!([paid, booking("Oak", 12.5)])).unwrap();
         assert_eq!(view.columns, ["note"]);
-        assert_eq!(view.rows, [vec![Some("\"\"".to_string())], vec![None]]);
+        assert_eq!(view.rows, [vec![Some(String::new())], vec![None]]);
         let mut elsewhere = booking("Oak", 12.5);
         elsewhere["request"]["url"] = json!("https://api.books.example/v1/bookings/7");
         let view = ListView::read(&json!([booking("Oak", 12.5), elsewhere])).unwrap();
@@ -340,6 +353,16 @@ mod tests {
         two["request"]["body"]["tags"] = json!(["a"]);
         let view = ListView::read(&json!([two])).unwrap();
         let names: Vec<&str> = view.same.iter().map(|(name, _)| name.as_str()).collect();
+        let mut nested = booking("Oak", 1.0);
+        nested["request"]["body"] = json!({
+            "billing address": { "id": 1 }, "billing": { "address": { "id": 2 } }, "header": 3
+        });
+        let view = ListView::read(&json!([nested])).unwrap();
+        let mut unlike: Vec<&String> = view.same.iter().map(|(name, _)| name).collect();
+        let all = unlike.len();
+        unlike.sort();
+        unlike.dedup();
+        assert_eq!((unlike.len(), all), (5, 5), "{unlike:?}");
         for name in ["body lines 1 amount", "body lines 2 amount", "body tags 1", "supplier"] {
             assert!(names.contains(&name), "{names:?}");
         }

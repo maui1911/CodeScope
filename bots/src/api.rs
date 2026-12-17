@@ -1246,6 +1246,8 @@ enum Answering {
     /// The proposal is a list of so many, and the approval does not say which of them, or names
     /// one that is not there.
     WhichItems(usize),
+    /// A phone answers with a list, which its page can't show.
+    ListOnPhone,
     /// The answer picks items of what is no list.
     NoList,
     /// The owner approved who the bot is; the host commits that next.
@@ -1746,6 +1748,9 @@ async fn give_answer(
                         return Ok(Answering::NoKey);
                     }
                     let of = proposals::items_in(&body);
+                    if on_phone && of.is_some() {
+                        return Ok(Answering::ListOnPhone);
+                    }
                     let ticked = match (of, items) {
                         (None, None) => None,
                         (None, Some(_)) => return Ok(Answering::NoList),
@@ -1870,6 +1875,11 @@ async fn give_answer(
             "That option approves a list, so the answer says which of it in items: the number of \
              each, from 1 to {of}, once and at least one. Nothing was approved."
         ))),
+        Answering::ListOnPhone => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            "at_desk",
+            "A phone can't show a list yet, so approve it in CodeScope. Nothing was changed.",
+        )),
         Answering::NoList => Err(Failure::bad("That answer takes no items; nothing was changed.")),
         Answering::OtherRight(right) => Err(Failure::bad(format!(
             "The proposal on ask {text} does not ask for the right {right:?}."
