@@ -2452,5 +2452,6 @@ folder. The host keeps a bare copy of the newest commit and has `git grep`,
 
 **Consequences:**
 
-* The host holds copies of private code in its state folder.
+* The host holds copies of private code in its state folder, as large as
+  the repositories are: it sets no limit on what the owner lets a bot read.
 * Looking is slower for the first bot that asks for a large repository.

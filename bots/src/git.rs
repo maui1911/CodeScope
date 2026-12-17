@@ -658,6 +658,11 @@ impl Git {
         if more || !matches!(read, Ok(Ok(_))) {
             let _ = child.kill();
         }
+        // It can close its output and go on.
+        while child.try_wait().context("waiting for git")?.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = child.kill();
         let code = child.wait().context("waiting for git")?.code();
         let what = args.iter().find(|arg| !arg.starts_with('-')).copied().unwrap_or_default();
         let mut bytes = read

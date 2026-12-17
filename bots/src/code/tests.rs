@@ -197,6 +197,34 @@ async fn no_line_of_a_private_key_gets_out() {
     assert_eq!(found.matches(": after\n").count(), 3, "{found}");
 }
 
+#[test]
+fn a_line_break_in_a_name_hides_no_file_from_what_is_held_back() {
+    let found = "c0:cert\nprod.pem\x002\0MIIE\nc0:b.txt\x007\0one\0two\n".to_string();
+    let seen = std::cell::RefCell::new(vec![]);
+    let mut page = Page::new(String::new());
+    let held = |path: &str, number: usize, _: &str| {
+        seen.borrow_mut().push((path.to_string(), number));
+        path.ends_with(".pem")
+    };
+    assert!(found_lines(&mut page, "c0", &(found, false), false, &held));
+    assert_eq!(*seen.borrow(), [("cert\nprod.pem".to_string(), 2), ("b.txt".to_string(), 7)]);
+    assert!(page.text.starts_with("b.txt:7: one"), "{}", page.text);
+}
+
+#[tokio::test]
+async fn what_git_could_not_write_whole_or_show_whole_stays_out() {
+    let many = "a needle in a line of some length, over and over\n".repeat(TAKEN_MAX / 60);
+    let key = format!("-----BEGIN PRIVATE KEY-----\nkeyed\n{many}{many}");
+    let cut = format!("needle {SECRET}\n").repeat(TAKEN_MAX / 20);
+    let trial = host(&[("large.txt", &key), ("secret.txt", &cut), ("z.txt", "here\n")]);
+    let looks = [("keyed", "large.txt"), ("nowhere", "large.txt"), ("needle", "secret.txt")];
+    for (search, path) in looks {
+        let text = trial.text(json!({ "repo": "portal", "search": search, "path": path })).await;
+        assert!(text.starts_with("Nothing in portal matches"), "{text}");
+    }
+    assert!(trial.text(json!({ "repo": "portal", "search": "here" })).await.contains("z.txt:1:"));
+}
+
 #[tokio::test]
 async fn a_long_file_goes_on_from_where_it_stopped_and_a_large_folder_goes_by_level() {
     let long: String = (1..=2_000).map(|n| format!("line \"{n}\"\n")).collect();

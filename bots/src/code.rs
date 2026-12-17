@@ -197,7 +197,7 @@ pub async fn read(
     let repo = state.repo();
     let may = repo.bots.get(bot).map(|bot| bot.config.reach.code.as_slice()).unwrap_or_default();
     if !may.contains(&asked.repo) {
-        let may = if may.is_empty() { "none".to_string() } else { may.join(", ") };
+        let may = if may.is_empty() { "none".into() } else { clip(&may.join(", "), LINE_MAX) };
         return Err(format!(
             "{:?} is no repository whose code you may read; those are: {may}. Your owner gives \
              you that right, which you ask for with propose_self, under code",
@@ -364,7 +364,10 @@ fn fetch(place: &Place, kept: &[String], source: &Source, secrets: &Path) -> Res
     git.run(&["init", "-q", "--bare"], None, &[])?;
     let refspec = format!("+{from}:{COPY}");
     let args = ["fetch", "--quiet", "--no-tags", "--depth", "1", "--", &source.url, &refspec];
-    git.network(&args, &env, FETCHING)?;
+    if let Err(error) = git.network(&args, &env, FETCHING) {
+        remove(&part);
+        return Err(error);
+    }
     let commit = git.run(&["rev-parse", "--verify", COPY], None, &[])?;
     let (copy, before) = (place.at(&commit), place.all());
     if !copy.is_dir() {
@@ -380,7 +383,8 @@ fn is_commit(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// What a look gives: the text, and whether it holds what the repository says.
+/// What a look gives: the text, and whether it holds what the repository says. That a path is not
+/// there, or how many lines a file has, is no text anyone could write to the bot in.
 type Seen = std::result::Result<(String, bool), String>;
 
 fn look(git: &Git, asked: &Asked, old: bool, policy: &Policy, until: Instant) -> Result<Seen> {
@@ -405,15 +409,18 @@ fn look(git: &Git, asked: &Asked, old: bool, policy: &Policy, until: Instant) ->
     let clean = |line: &str| without_secret_shapes(&policy.redact(line));
     let mut page = Page::new(head);
     if let Some(search) = &asked.search {
+        // First, so a search that fails on them does so whether it matches or not.
+        let keys = with_keys(git, commit, &asked.path, until)?;
         let Some(found) = search_in(git, commit, search, &asked.path, until)? else {
             return Ok(Ok((format!("Nothing in {repo} matches {search:?}."), false)));
         };
-        let keys = with_keys(git, commit, &asked.path, until)?;
         // A line with something to hold back matches nothing, or the bot could guess it bit by bit.
         let held = |path: &str, number: usize, text: &str| {
             clean(text) != text
                 || clean(path) != path
-                || keys.get(path).is_some_and(|lines| lines.contains(&number))
+                || keys.get(path).is_some_and(|lines| {
+                    lines.as_ref().is_none_or(|lines| lines.contains(&number))
+                })
         };
         let alone = matches!(entry, Entry::File(_));
         if !found_lines(&mut page, commit, &found, alone, &held) {
@@ -512,7 +519,9 @@ fn search_in(
         }
         let found = git.take(&args, TAKEN_MAX, until)?;
         if found.more || found.code == Some(0) {
-            let text = String::from_utf8_lossy(&found.bytes).into_owned();
+            // Half a line can hold half a secret, which nothing knows for one.
+            let whole = found.bytes.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+            let text = String::from_utf8_lossy(&found.bytes[..whole]).into_owned();
             return Ok(Some((text, found.more)));
         }
         if found.code == Some(1) {
@@ -522,13 +531,14 @@ fn search_in(
     bail!("git grep takes {search:?} neither as a pattern nor as text")
 }
 
-/// The files below `path` with a private key in them, each with the numbers of the key's lines.
+/// The files below `path` with a private key in them, each with the numbers of the key's lines;
+/// `None` for all of a file too large to look through.
 fn with_keys(
     git: &Git,
     commit: &str,
     path: &str,
     until: Instant,
-) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>> {
     let mut args = vec!["--literal-pathspecs", "grep", "-l", "-I", "-z", "-F", "-e", KEY, commit];
     if !path.is_empty() {
         args.extend(["--", path]);
@@ -541,10 +551,10 @@ fn with_keys(
     let mut all = BTreeMap::new();
     for name in listed.split_terminator('\0') {
         let held = git.take(&["cat-file", "blob", name], TAKEN_MAX, until)?;
-        if held.more || held.code != Some(0) {
+        if !held.more && held.code != Some(0) {
             bail!("git cat-file of a file with a key ended with {:?}", held.code);
         }
-        let lines = key_lines(&String::from_utf8_lossy(&held.bytes));
+        let lines = (!held.more).then(|| key_lines(&String::from_utf8_lossy(&held.bytes)));
         all.insert(below(name, commit).to_string(), lines);
     }
     Ok(all)
@@ -582,6 +592,14 @@ fn key_lines(text: &str) -> BTreeSet<usize> {
     held
 }
 
+/// The first match in what `git grep -n -z` lists: its file, number and text, and what comes after.
+fn first_match(found: &str) -> Option<(&str, &str, &str, &str)> {
+    let (path, rest) = found.split_once('\0')?;
+    let (number, rest) = rest.split_once('\0')?;
+    let (text, rest) = rest.split_once('\n')?;
+    Some((path, number, text, rest))
+}
+
 /// Adds the matches to `page`, but for those `held` keeps back, and says whether there were any.
 /// With `alone` they are of one file.
 fn found_lines(
@@ -593,10 +611,10 @@ fn found_lines(
 ) -> bool {
     let (mut shown, mut of_file) = (0, (String::new(), 0));
     let in_one_file = if alone { MATCHES_MAX } else { IN_ONE_FILE };
-    let mut more = *more;
-    for line in found.split('\n') {
-        let parts: Vec<&str> = line.splitn(3, '\0').collect();
-        let [path, number, text] = parts[..] else { continue };
+    let (mut more, mut rest) = (*more, found.as_str());
+    // A name can hold a line break, so a match ends with the first one after its number.
+    while let Some((path, number, text, after)) = first_match(rest) {
+        rest = after;
         let path = below(path, commit);
         if of_file.0 != path {
             of_file = (path.to_string(), 0);
