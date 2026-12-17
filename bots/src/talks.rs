@@ -97,8 +97,8 @@ fn asked_from(conn: &Connection, case: i64) -> Result<Vec<Talk>> {
 /// The bots `bot` may put a question to: those its `reach.bots` names, that are there and have a
 /// soul.
 pub fn may_ask<'a>(repo: &'a Repo, bot: &Bot) -> Vec<&'a Bot> {
-    let named = bot.config.reach.bots.iter().filter(|id| **id != bot.id);
-    named.filter_map(|id| repo.bots.get(id)).filter(|other| other.soul).collect()
+    let named = bot.config.reach.bots.iter().filter_map(|id| repo.bots.get(id));
+    named.filter(|other| other.soul).collect()
 }
 
 /// `ask_bot` as MCP lists it.
