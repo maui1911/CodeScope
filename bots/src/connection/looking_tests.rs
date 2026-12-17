@@ -365,7 +365,8 @@ async fn someone_who_writes_while_the_mailbox_is_read_is_seen_before_the_answer(
     let (wake, case) = (host.wake.wake, host.wake.case);
     let said = host.state.db.write(move |tx| {
         let caller = crate::tools::Caller { wake, case, bot: "sentinel" };
-        crate::tools::look_up(tx, caller, ("look_up", &asked), None, read, &Default::default(), 1_000)
+        let asked = ("look_up", &asked);
+        crate::tools::look_up(tx, caller, asked, None, read, &Default::default(), 1_000)
     });
     let said = said.await.unwrap();
     assert!(said.is_error && said.text.contains("just now"), "{}", said.text);
@@ -422,7 +423,8 @@ async fn a_repeated_call_has_its_answer_and_brings_no_other_file() {
         };
         host.state.db.write(move |tx| {
             let caller = crate::tools::Caller { wake, case, bot: "sentinel" };
-            crate::tools::look_up(tx, caller, ("look_up", &json!({})), Some(id), Ok(looked), &files, 1)
+            let asked = ("look_up", &json!({}));
+            crate::tools::look_up(tx, caller, asked, Some(id), Ok(looked), &files, 1)
         })
     };
     let there = || std::fs::read_dir(host._dir.path().join("files")).unwrap().count();

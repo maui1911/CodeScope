@@ -633,7 +633,18 @@ impl Git {
     /// Runs `git` with `args` and takes up to `most` bytes of what it writes; it is stopped when it
     /// writes more, or is not done by `until`, which is an error.
     pub(crate) fn take(&self, args: &[&str], most: usize, until: Instant) -> Result<Taken> {
-        let mut command = self.command(args, false, &[])?;
+        self.take_with(args, &[], most, until)
+    }
+
+    /// [`Git::take`] with `env` set.
+    pub(crate) fn take_with(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        most: usize,
+        until: Instant,
+    ) -> Result<Taken> {
+        let mut command = self.command(args, false, env)?;
         let mut child = command.stderr(Stdio::null()).spawn().context("starting git")?;
         let out = child.stdout.take().context("git's stdout")?;
         let (sender, done) = std::sync::mpsc::channel();

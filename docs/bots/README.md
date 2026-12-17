@@ -729,12 +729,18 @@ repositories, each a right you tick ([ADR-0046](../DECISIONS.md)):
   HTTPS, when its secret store holds one.
 
 The host keeps a bare copy of the newest commit alone, in `code` in its
-state folder, and fetches it again for a look when it is two minutes old.
-A first fetch that takes long goes on, and the bot is told to try again. A
-copy the host could not fetch again is used, and says that it can be old.
+state folder. For a look more than two minutes after the last one it asks
+for the newest commit, and fetches that whole into a copy of its own; the
+copy before stays until the next. A first fetch that takes long goes on,
+and the bot is told to try again. When a fetch fails, the copy that is
+there is used, and the answer says that it can be old.
 A repository that leaves the configuration loses its copy at the next
 fetch. Git does the searching and reading in that copy: nothing is checked
 out, nothing of it runs, and a wake gets only the lines it asked for.
+
+A private key, a secret of the host's and whatever has the shape of one are
+held back from a file. In a search, a line with one of them matches
+nothing, so a bot cannot guess it character by character.
 
 ### 5.4 Actions: the host's hands
 
