@@ -519,7 +519,9 @@ pub(crate) async fn signs_in(
     let mut connection = connect(smtp, from, wait).await?;
     let came = match log_in(&mut connection, user, password, wait).await? {
         Ok(_) => Ok(()),
-        Err(refused) if refused.is_permanent() => Err(refused.to_string()),
+        // Its source is what the server said, without the library's words around it.
+        Err(refused) if refused.is_permanent() => Err(std::error::Error::source(&refused)
+            .map_or_else(|| refused.to_string(), |said| said.to_string())),
         Err(error) => return Err(error.into()),
     };
     let _ = limited(wait, connection.quit()).await;

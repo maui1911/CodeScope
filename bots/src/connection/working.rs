@@ -321,20 +321,37 @@ pub(super) enum Written {
 impl Written {
     /// Whether `text` holds it as a whole, and not as a piece of something longer.
     fn is_in(&self, text: &str) -> bool {
-        // Signs a name or an address may hold, but for those people put around one.
+        // Signs a name or an address may hold. `sales/ann` is one name, so a name with a slash
+        // and something else behind it is to be written apart.
         const IN_NAMES: &str = ".+@!#$%&/=?^{|}~";
+        // Those people put around one too. Inside a word they are part of it, as in `o'connor`.
+        const AROUND: &str = "'`*";
         let one = |one: &String| vec![one.clone()];
         let (text, ways, before, after) = match self {
             Written::Host(ways) => (text.to_ascii_lowercase(), ways.clone(), ".+@", ".:"),
             Written::Address(at) => (text.to_ascii_lowercase(), one(at), IN_NAMES, ".:"),
-            Written::Name(name) => (text.to_string(), one(name), IN_NAMES, ".:+!#$%&/=?^{|}~"),
+            Written::Name(name) => (text.to_string(), one(name), IN_NAMES, ".:+!#$%&/=?^{|}~'`*"),
         };
+        let host = matches!(self, Written::Host(_));
         let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
         let whole = |(at, found): (usize, &str)| {
-            let front = text[..at].chars().next_back();
-            let mut rest = text[at + found.len()..].chars();
+            let (until, rest) = (&text[..at], &text[at + found.len()..]);
+            let around = |c: char| !host && AROUND.contains(c);
+            let front = until.trim_end_matches(around).chars().next_back();
+            // What stands before an @ is a name there, also when it looks like a server.
+            let in_url = until.ends_with("://");
+            let in_name = |c: char| {
+                if in_url {
+                    !c.is_whitespace() && !"/?#@".contains(c)
+                } else {
+                    c != '@' && (part(c) || IN_NAMES.contains(c) || AROUND.contains(c))
+                }
+            };
+            let names = host && rest.trim_start_matches(in_name).starts_with('@');
+            let mut rest = rest.chars();
             let (next, then) = (rest.next(), rest.next());
-            !front.is_some_and(|c| part(c) || before.contains(c))
+            !names
+                && !front.is_some_and(|c| part(c) || before.contains(c))
                 && !next.is_some_and(|c| {
                     part(c) || c == '@' || after.contains(c) && then.is_some_and(part)
                 })

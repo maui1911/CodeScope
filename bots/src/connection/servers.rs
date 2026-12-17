@@ -148,19 +148,19 @@ fn by_taker(host: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|one| one.takes.iter().any(|end| under(host, end)))
 }
 
-/// Looks for the servers of `address`, a mail address in lowercase.
-pub async fn find(address: &str) -> Result<Servers, NoServers> {
-    tokio::time::timeout(ALL, look(address)).await.unwrap_or(Err(NoServers::Unknown))
+/// Looks for the servers of `address`, a mail address in lowercase, to send from too with `sends`.
+pub async fn find(address: &str, sends: bool) -> Result<Servers, NoServers> {
+    tokio::time::timeout(ALL, look(address, sends)).await.unwrap_or(Err(NoServers::Unknown))
 }
 
-async fn look(address: &str) -> Result<Servers, NoServers> {
+async fn look(address: &str, sends: bool) -> Result<Servers, NoServers> {
     let domain = address.rsplit_once('@').map_or("", |(_, domain)| domain);
     if let Some(provider) = by_domain(domain) {
         return provider.servers(address, "The host knows this provider.".into());
     }
     let looked = async |url: String| {
         let file = tokio::time::timeout(LOOK, page::file(&url, FILE_MAX)).await.ok()?.ok()?;
-        in_settings(&file, address)
+        in_settings(&file, address, sends)
     };
     let own = async {
         let at = format!("https://autoconfig.{domain}/mail/config-v1.1.xml");
@@ -211,8 +211,9 @@ fn above(host: &str) -> Vec<&str> {
 }
 
 /// What a settings file in Thunderbird's format gives for `address`; `None` when it is none, or
-/// names no mailbox that is read in a way the host can.
-fn in_settings(file: &str, address: &str) -> Option<Result<Servers, NoServers>> {
+/// names no mailbox that is read in a way the host can. Without `sends` the server for outgoing
+/// mail is left out, and its user name with it.
+fn in_settings(file: &str, address: &str, sends: bool) -> Option<Result<Servers, NoServers>> {
     let (name, domain) = address.rsplit_once('@')?;
     let document = roxmltree::Document::parse(file).ok()?;
     let filled = |text: &str| {
@@ -262,7 +263,7 @@ fn in_settings(file: &str, address: &str) -> Option<Result<Servers, NoServers>> 
     out.retain(|one| one.password);
     // TLS from the first byte when there is a choice.
     out.sort_by_key(|one| one.starttls);
-    let out = out.into_iter().next();
+    let out = out.into_iter().next().filter(|_| sends);
     let same = out.as_ref().is_none_or(|out| out.user == read.user);
     Some(Ok(Servers {
         imap: Imap { host: read.host.clone(), port: Some(read.port), tls: true },
@@ -447,9 +448,11 @@ mod tests {
             out("late.host.example", "STARTTLS", WHOLE),
             out("smtp.host.example", "SSL", WHOLE),
         ));
-        let found = in_settings(&file, "ann@books.example").unwrap().unwrap();
+        let found = in_settings(&file, "ann@books.example", true).unwrap().unwrap();
         assert_eq!(found.imap, Imap {
-            host: "imap.books.example".into(), port: Some(11), tls: true,
+            host: "imap.books.example".into(),
+            port: Some(11),
+            tls: true,
         });
         let smtp = found.smtp.unwrap();
         assert_eq!((smtp.host.as_str(), smtp.port()), ("smtp.host.example", 11));
@@ -462,20 +465,23 @@ mod tests {
             server("incomingServer", "imap", "i.example", "SSL", "%EMAILLOCALPART%", password),
             out("s.example", "STARTTLS", WHOLE)
         ));
-        let found = in_settings(&file, "ann@books.example").unwrap().unwrap();
+        let found = in_settings(&file, "ann@books.example", true).unwrap().unwrap();
         assert_eq!(found.user, "ann@books.example");
         assert!(found.smtp.unwrap().starttls);
+        // A mailbox that only reads has nothing to do with the name for sending.
+        let found = in_settings(&file, "ann@books.example", false).unwrap().unwrap();
+        assert_eq!((found.user.as_str(), found.smtp), ("ann", None));
         let file = settings(&server(
             "incomingServer", "imap", "i.example", "SSL", "%EMAILLOCALPART%", password,
         ));
-        let found = in_settings(&file, "ann@books.example").unwrap().unwrap();
+        let found = in_settings(&file, "ann@books.example", true).unwrap().unwrap();
         assert_eq!((found.user.as_str(), found.smtp), ("ann", None));
     }
 
     #[test]
     fn a_provider_that_takes_only_an_account_is_told_from_one_the_host_cannot_read() {
         let only = settings(&server("incomingServer", "imap", "i.example", "SSL", WHOLE, "OAuth2"));
-        assert_eq!(in_settings(&only, "a@b.example"), Some(Err(NoServers::Account)));
+        assert_eq!(in_settings(&only, "a@b.example", true), Some(Err(NoServers::Account)));
         let password = "password-cleartext";
         for none in [
             settings(&server("incomingServer", "pop3", "p.example", "SSL", WHOLE, password)),
@@ -484,19 +490,19 @@ mod tests {
             "<html><body>Not here</body></html>".to_string(),
             "no file".to_string(),
         ] {
-            assert_eq!(in_settings(&none, "a@b.example"), None, "{none}");
+            assert_eq!(in_settings(&none, "a@b.example", true), None, "{none}");
         }
     }
 
     #[tokio::test]
     async fn a_known_provider_takes_no_look_and_says_which_password_it_wants() {
-        let gmail = find("ann@gmail.com").await.unwrap();
+        let gmail = find("ann@gmail.com", true).await.unwrap();
         assert_eq!((gmail.imap.host.as_str(), gmail.imap.port()), ("imap.gmail.com", 993));
         assert!(gmail.help.contains("app password"));
-        let icloud = find("ann@me.com").await.unwrap().smtp.unwrap();
+        let icloud = find("ann@me.com", true).await.unwrap().smtp.unwrap();
         assert_eq!((icloud.port(), icloud.starttls), (587, true));
-        assert_eq!(find("ann@hotmail.com").await, Err(NoServers::Account));
-        assert_eq!(find("ann@proton.me").await, Err(NoServers::Closed));
+        assert_eq!(find("ann@hotmail.com", true).await, Err(NoServers::Account));
+        assert_eq!(find("ann@proton.me", true).await, Err(NoServers::Closed));
     }
 
     #[test]
@@ -519,7 +525,7 @@ mod tests {
         let domains = std::env::var("MAIL_DOMAINS").unwrap_or_default();
         for domain in domains.split_whitespace() {
             let started = std::time::Instant::now();
-            let found = find(&format!("ann@{domain}")).await;
+            let found = find(&format!("ann@{domain}"), true).await;
             println!("{domain}, {:?}: {found:?}\n", started.elapsed());
         }
     }

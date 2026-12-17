@@ -173,10 +173,27 @@ async fn a_mailbox_that_answers_mail_is_tried_where_it_sends_too() {
         } else {
             assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "key_refused"));
             assert!(said.to_string().contains("which the replies go out through"), "{said}");
+            assert!(said.to_string().contains("(5.7.8 bad credentials)"), "{said}");
             assert!(repo.connectors.is_empty() && trial.kept().is_empty());
             assert_eq!(trial.forms().await.len(), 1, "the form waits");
         }
     }
+}
+
+#[tokio::test]
+async fn a_mailbox_that_only_reads_has_no_server_to_send_on() {
+    let trial = Trial::new("It sends on 127.0.0.1:2525.").await;
+    let mut asked = trial.asked();
+    asked["smtp"] = json!("127.0.0.1:2525");
+    trial.call(asked).await.unwrap();
+    let form = trial.forms().await.pop().unwrap();
+    assert!(form["proposal"]["sends_at"].is_null(), "{form}");
+    let (status, said) = trial.approve(Some(PASSWORD)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+    let repo = trial.host.state.repo();
+    let Connector::Mail(mailbox) = &repo.connectors["ann"] else { panic!() };
+    assert!(mailbox.smtp.is_none());
+    assert!(repo.bots["sentinel"].config.actions.is_empty());
 }
 
 #[tokio::test]

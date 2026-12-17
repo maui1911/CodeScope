@@ -107,7 +107,8 @@ impl Asked {
 
     /// The servers the host finds for it; `Err` says why there are none, for the bot.
     pub async fn servers(&self) -> Result<Servers, String> {
-        super::servers::find(&self.address).await.map_err(|why| no_servers(&self.address, why))
+        let found = super::servers::find(&self.address, self.sends).await;
+        found.map_err(|why| no_servers(&self.address, why))
     }
 
     /// The servers its owner named; `None` when the host is to find them.

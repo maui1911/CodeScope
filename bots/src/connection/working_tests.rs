@@ -568,6 +568,12 @@ fn what_an_owner_wrote_counts_as_a_whole_only() {
         (host("mail.books.example"), "on Mail.Books.Example."),
         (name("AccountOne"), "sign in as `AccountOne`, please"),
         (name("ann+work"), "as ann+work."),
+        (name("ann"), "as 'ann', or **ann**"),
+        (address(), "**ann@books.example**"),
+        (host("mail.books.example"), "`mail.books.example`, for ann@books.example"),
+        (host("git.books.example"), "https://git.books.example/@ann"),
+        (host("mail.books.example"), "dell'mail.books.example"),
+        (host("mail.books.example"), "mail.books.example/smtp.books.example"),
     ] {
         assert!(what.is_in(text), "{text}");
     }
@@ -580,6 +586,14 @@ fn what_an_owner_wrote_counts_as_a_whole_only() {
         (host("books.example"), "ann@books.example"),
         (host("books.example"), "www.books.example"),
         (host("books.example"), "books.example:8443"),
+        (address(), "o'ann@books.example"),
+        (address(), "o*ann@books.example and o`ann@books.example"),
+        (host("imap.example.org"), "imap.example.org+sales@books.example"),
+        (host("imap.example.org"), "imap.example.org'sales@books.example"),
+        (host("imap.example.org"), "https://imap.example.org,sales@books.example/"),
+        (name("o"), "as o'connor"),
+        (name("connor"), "as o'connor"),
+        (name("ann"), "as ann/sales"),
         (name("accountone"), "as AccountOne"),
         (name("ann"), "ann@books.example"),
         (name("ann"), "ann+work"),

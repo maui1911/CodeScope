@@ -324,7 +324,9 @@ pub(crate) async fn login_with(
 /// `code: None, info: Some("Wrong password")`.
 fn said(why: &str) -> String {
     let words = why.split_once("info: Some(\"").and_then(|(_, rest)| rest.strip_suffix("\")"));
-    words.unwrap_or(why).to_string()
+    let Some(words) = words else { return why.to_string() };
+    // The quotes in it are written as JSON writes them.
+    serde_json::from_str(&format!("\"{words}\"")).unwrap_or_else(|_| words.to_string())
 }
 
 async fn known(state: &AppState, name: &str, folder: &str) -> Result<Option<(u32, u32)>> {
@@ -819,6 +821,18 @@ pub(crate) mod tests {
         assert_eq!(taken.2, Taken::Skipped);
         assert_eq!(host.events().await.len(), 1);
         assert_eq!(host.position().await, Some((7, 9)));
+    }
+
+    #[test]
+    fn a_refusal_is_told_in_the_servers_own_words() {
+        for (info, told) in [
+            (Some("Wrong password"), "Wrong password"),
+            (Some("No login for \"Ann\" in C:\\mail"), "No login for \"Ann\" in C:\\mail"),
+            (None, "code: None, info: None"),
+        ] {
+            assert_eq!(said(&format!("code: None, info: {info:?}")), told);
+        }
+        assert_eq!(said("something else"), "something else");
     }
 
     #[test]
