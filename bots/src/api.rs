@@ -1243,6 +1243,11 @@ enum Answering {
     Unticked,
     /// It names a right that the proposal does not ask for, or the option takes none.
     OtherRight(String),
+    /// The proposal is a list of so many, and the approval does not say which of them, or names
+    /// one that is not there.
+    WhichItems(usize),
+    /// The answer picks items of what is no list.
+    NoList,
     /// The owner approved who the bot is; the host commits that next.
     Become(Box<Becoming>),
 }
@@ -1318,6 +1323,12 @@ async fn revise(
             let name = proposals::proposal_ref(old);
             if !matches!(status.as_str(), "open" | "checking" | "check_failed") {
                 return Ok(Revising::Settled(name, status));
+            }
+            let body = proposals::body(tx, old)?;
+            if proposals::items_in(&body).is_some() {
+                return Ok(Revising::Refused(
+                    "a list is not edited: leave out what is wrong, and tell the bot".to_string(),
+                ));
             }
             let Some(action) = repo.actions.get(&action_id) else {
                 return Ok(Revising::Gone(action_id));
@@ -1402,7 +1413,7 @@ async fn revise(
             let proposed = crate::tools::Proposed {
                 option,
                 action,
-                resolved,
+                resolved: crate::tools::What::One(Box::new(resolved)),
                 bots_commit: repo.commit.as_deref(),
                 source: crate::tools::source_of(&repo, action).map(|(n, s, _)| (n, s)),
                 mail,
@@ -1634,6 +1645,15 @@ async fn answer(
     to_the_end(give_answer(device, state, text, request)).await
 }
 
+/// The numbers of the items an answer ticks of a list of `of`, in order; `None` when it names
+/// none, one twice, or one that is not there.
+fn ticked_items(items: Option<Vec<usize>>, of: usize) -> Option<Vec<usize>> {
+    let mut items = items.filter(|items| !items.is_empty())?;
+    items.sort_unstable();
+    let once = items.windows(2).all(|two| two[0] != two[1]);
+    (once && items.iter().all(|number| (1..=of).contains(number))).then_some(items)
+}
+
 async fn give_answer(
     device: Device,
     state: AppState,
@@ -1642,7 +1662,7 @@ async fn give_answer(
 ) -> Answered<StatusCode> {
     let id = parse_ref("a", &text).ok_or_else(|| Failure::not_found(&format!("ask {text}")))?;
     let (hash, approves) = (request.hash, device.scopes.contains(&Scope::Approve));
-    let rights = request.rights;
+    let (rights, items) = (request.rights, request.items);
     let typed_key = request.key.map(|typed| typed.0);
     let (pin, device_id) = (request.pin, device.id.clone());
     let (on_phone, fingerprint) = (device.kind == Kind::Phone, device.fingerprint);
@@ -1725,6 +1745,15 @@ async fn give_answer(
                     if typed_key.is_some() && !is_form {
                         return Ok(Answering::NoKey);
                     }
+                    let of = proposals::items_in(&body);
+                    let ticked = match (of, items) {
+                        (None, None) => None,
+                        (None, Some(_)) => return Ok(Answering::NoList),
+                        (Some(of), items) => match ticked_items(items, of) {
+                            Some(ticked) => Some(ticked),
+                            None => return Ok(Answering::WhichItems(of)),
+                        },
+                    };
                     if body["action"] == character::ACTION {
                         let Some(rights) = &rights else {
                             return Ok(Answering::Unticked);
@@ -1760,7 +1789,8 @@ async fn give_answer(
                         let named = rights.first().cloned().unwrap_or_default();
                         return Ok(Answering::OtherRight(named));
                     }
-                    proposals::approve(tx, &proposal, channel, &via, now)?;
+                    let picked = ticked.as_deref().zip(of);
+                    proposals::approve_items(tx, &proposal, picked, channel, &via, now)?;
                     let action = body["action"].as_str().and_then(|id| repo.actions.get(id));
                     let (runner, idempotent) =
                         action.map_or(("unknown", false), |a| (a.runner.kind(), a.idempotent));
@@ -1770,18 +1800,24 @@ async fn give_answer(
                         [id],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
-                    let run = crate::runs::queue(
-                        tx,
-                        case,
-                        &bot,
-                        None,
-                        Some(proposal.id),
-                        &body,
-                        runner,
-                        idempotent,
-                        now,
-                    )?;
-                    let mut note = json!({ "approved": name, "run": crate::runs::run_ref(run) });
+                    let queue = |body: &serde_json::Value| {
+                        let proposal = Some(proposal.id);
+                        let run = crate::runs::queue(
+                            tx, case, &bot, None, proposal, body, runner, idempotent, now,
+                        )?;
+                        Ok::<_, anyhow::Error>(crate::runs::run_ref(run))
+                    };
+                    let mut note = match picked {
+                        None => json!({ "approved": name, "run": queue(&body)? }),
+                        Some((ticked, of)) => {
+                            let runs = proposals::runs_of(&body, ticked);
+                            let runs = runs.iter().map(queue).collect::<anyhow::Result<Vec<_>>>()?;
+                            let left: Vec<usize> =
+                                (1..=of).filter(|number| !ticked.contains(number)).collect();
+                            json!({ "approved": name, "items": ticked, "runs": runs,
+                                    "left_out": left })
+                        }
+                    };
                     // What the owner approved after an edit is their words: the bot is told
                     // which of its proposals they edited, so it does not take the result for
                     // something of its own.
@@ -1806,6 +1842,9 @@ async fn give_answer(
             if typed_key.is_some() {
                 return Ok(Answering::NoKey);
             }
+            if items.is_some() {
+                return Ok(Answering::NoList);
+            }
             cases::answer_ask(tx, id, &answer, &via, now)?;
             Ok(Answering::Done)
         })
@@ -1827,6 +1866,11 @@ async fn give_answer(
             "That option gives a bot rights, so the answer says which in rights: an empty list \
              gives none.",
         )),
+        Answering::WhichItems(of) => Err(Failure::bad(format!(
+            "That option approves a list, so the answer says which of it in items: the number of \
+             each, from 1 to {of}, once and at least one. Nothing was approved."
+        ))),
+        Answering::NoList => Err(Failure::bad("That answer takes no items; nothing was changed.")),
         Answering::OtherRight(right) => Err(Failure::bad(format!(
             "The proposal on ask {text} does not ask for the right {right:?}."
         ))),

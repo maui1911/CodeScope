@@ -18,6 +18,9 @@ use crate::db::Db;
 use crate::runs::{Ran, Runner as _, Started};
 use crate::wire::ToolResult;
 
+#[path = "list_tests.rs"]
+mod list;
+
 const KEY: &str = "k-9f2e7c";
 
 /// A made-up bookkeeping package, which answers what a test gave it, or an empty list.

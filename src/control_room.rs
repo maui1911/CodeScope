@@ -430,9 +430,12 @@ impl AppShell {
         if let Some(proposal) = &proposal {
             details.push(match &proposal.itself {
                 Some(view) => self.self_block(live, ask, (proposal, view), sending, theme, cx),
-                None => match (&proposal.connects, &proposal.mailbox) {
-                    (Some(view), _) => connect_block(proposal, view, now_secs(), theme),
-                    (_, Some(view)) => mailbox_block(proposal, view, now_secs(), theme),
+                None => match (&proposal.connects, &proposal.mailbox, &proposal.list) {
+                    (Some(view), ..) => connect_block(proposal, view, now_secs(), theme),
+                    (_, Some(view), _) => mailbox_block(proposal, view, now_secs(), theme),
+                    (.., Some(view)) if !proposal.unreadable => {
+                        self.list_block(live, ask, (proposal, view), sending, theme, cx)
+                    }
                     _ => proposal_block(proposal, now_secs(), theme).into_any_element(),
                 },
             });
@@ -441,7 +444,17 @@ impl AppShell {
             .iter()
             .map(|option| {
                 let carried = proposal.as_ref().filter(|p| p.option == option.key);
+                let items = carried.and_then(|proposal| {
+                    let of = proposal.list.as_ref()?.rows.len();
+                    Some((live.ticked_items(ask, &proposal.hash, of), of))
+                });
+                let none_ticked = items.as_ref().is_some_and(|(ticked, _)| ticked.is_empty());
+                let approves = match &items {
+                    Some((ticked, of)) => format!("approves {} of {of}", ticked.len()),
+                    None => "approves".to_string(),
+                };
                 let enabled = !sending
+                    && !none_ticked
                     && match carried {
                         Some(proposal) => live.can_approve() && proposal.approvable(),
                         None => can_answer,
@@ -451,6 +464,7 @@ impl AppShell {
                     let approval = Approval {
                         hash: proposal.hash.clone(),
                         rights: proposal.itself.is_some().then_some(ticked),
+                        items: items.map(|(ticked, _)| ticked),
                         ..Default::default()
                     };
                     (approval, proposal.effect == Effect::Irreversible)
@@ -514,7 +528,7 @@ impl AppShell {
                     )
                     .child(option.label.clone())
                     .when(carried.is_some(), |s| {
-                        s.child(div().text_size(px(10.0)).opacity(0.8).child("approves"))
+                        s.child(div().text_size(px(10.0)).opacity(0.8).child(approves))
                     })
                     .into_any_element()
             })

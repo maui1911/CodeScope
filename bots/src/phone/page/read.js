@@ -139,7 +139,8 @@ export function diffLines(output) {
 function runLine(data) {
   const place = text(data.repo) ? ` from ${data.repo}` : text(data.host) ? ` on ${data.host}` : text(data.to) ? ` to ${data.to}` : '';
   const on = text(data.conversation) ? ` on ${data.conversation}` : '';
-  const what = `${data.check === true ? 'Check of ' : ''}${text(data.action)}${place}${on}`;
+  const one = data.item && data.of ? ` · ${data.item} of ${data.of}` : '';
+  const what = `${data.check === true ? 'Check of ' : ''}${text(data.action)}${place}${on}${one}`;
   const why = capital(text(data.error));
   const ended = (said, tone, more) => ({
     kind: 'output', text: `${what}: ${said}`, tone, why: more ?? why,
@@ -223,7 +224,7 @@ function oneLine({ kind, data }, me, botName) {
       return data.status === 'resolved' ? note(`Resolved by ${by}`, 'good') : data.status === 'open' ? note(`Reopened by ${by}`) : note(`Now ${text(data.status)}, by ${by}`);
     }
     case 'wake': return wakeLine(data, botName);
-    case 'approval': return note(`${who()} approved ${text(data.proposal)}`, 'good');
+    case 'approval': return note(`${who()} approved ${Array.isArray(data.items) ? `${data.items.length} of the ${data.of} in ` : ''}${text(data.proposal)}`, 'good');
     case 'revision': return note(`${who()} edited ${text(data.from)}; ${text(data.to)} takes its place`);
     case 'memory': return note(`${who()} ${data.accepted === true ? 'accepted' : 'rejected'}: ${data.change === 'forget' ? 'forget' : 'remember'} “${text(data.fact)}”`, data.accepted === true ? 'good' : 'quiet');
     case 'action': return runLine(data);

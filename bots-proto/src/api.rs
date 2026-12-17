@@ -446,8 +446,8 @@ pub struct AskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_expiry: Option<String>,
     /// The action on one of its options: `option`, `action`, `effect`, `input`, `host`, `argv`,
-    /// `commits`, `valid_until`, then `id`, `hash` and `status` (`open`, `approved`, `expired`,
-    /// `closed`). See `docs/bots/host-api.md` §5.
+    /// `commits`, `valid_until`, a list's `items` in place of `input` and `argv`, then `id`, `hash`
+    /// and `status` (`open`, `approved`, `expired`, `closed`). See `docs/bots/host-api.md` §5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<Value>,
 }
@@ -587,6 +587,9 @@ pub struct AnswerRequest {
     /// an empty list gives none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rights: Option<Vec<String>>,
+    /// For an option that carries a list: the number of each item the owner left ticked, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<usize>>,
     /// For an `irreversible` proposal: the PIN set when the device was paired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,

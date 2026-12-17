@@ -656,7 +656,7 @@ impl AppShell {
                     s.cursor_pointer().hover(move |s| s.bg(hover)).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.tick_right(follow, &ask, &hash, &key, cx);
+                            this.tick(follow, &ask, &hash, &key, cx);
                         }),
                     )
                 }));
@@ -700,14 +700,10 @@ fn standing(proposal: &ProposalView, view: &SelfView, ticked: usize, now: f64) -
     }
 }
 
-fn right_row(
-    id: String,
-    right: &RightView,
-    on: bool,
-    theme: &Arc<Theme>,
-) -> gpui::Stateful<gpui::Div> {
+/// The box of a tick.
+pub(crate) fn tick_box(on: bool, theme: &Arc<Theme>) -> gpui::Div {
     let accent = theme::accent(theme);
-    let tick = div()
+    div()
         .flex_shrink_0()
         .mt(px(2.0))
         .size(px(14.0))
@@ -720,7 +716,15 @@ fn right_row(
         .when(on, |s| s.bg(accent))
         .text_size(px(10.0))
         .text_color(theme::canvas(theme))
-        .children(on.then_some("✓"));
+        .children(on.then_some("✓"))
+}
+
+fn right_row(
+    id: String,
+    right: &RightView,
+    on: bool,
+    theme: &Arc<Theme>,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .flex()
@@ -730,7 +734,7 @@ fn right_row(
         .px(px(6.0))
         .py(px(4.0))
         .rounded(px(4.0))
-        .child(tick)
+        .child(tick_box(on, theme))
         .child(
             div()
                 .flex()

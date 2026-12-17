@@ -65,6 +65,56 @@ pub fn draft(
     }
 }
 
+/// The most items of a list: its owner has to read them all.
+pub const ITEMS_MAX: usize = 20;
+
+/// Makes the proposal for `option` of an ask to carry out `action` for each of `items`, of which
+/// the owner approves those they leave ticked.
+pub fn draft_list(
+    action: &Action,
+    items: &[Resolved],
+    option: &str,
+    bots_commit: Option<&str>,
+    now: Millis,
+) -> Draft {
+    let valid_until = now + validity(action.effect);
+    let items: Vec<Value> =
+        items.iter().map(|it| json!({ "input": it.input, "request": it.request })).collect();
+    let body = json!({
+        "option": option,
+        "action": action.id,
+        "effect": action.effect,
+        "items": items,
+        "commits": { "bots": bots_commit },
+        "valid_until": rfc3339(valid_until),
+    });
+    Draft { hash: hash(&body), body, effect: action.effect, valid_until }
+}
+
+/// How many items the list in `body` has; `None` for a proposal of one thing.
+pub fn items_in(body: &Value) -> Option<usize> {
+    body["items"].as_array().map(Vec::len)
+}
+
+/// What each of the `ticked` items of the list in `body` runs, as if it was proposed by itself.
+/// An item goes by its number, from 1.
+pub fn runs_of(body: &Value, ticked: &[usize]) -> Vec<Value> {
+    let items = body["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let run = |number: &usize| {
+        let item = items.get(number.checked_sub(1)?)?;
+        Some(json!({
+            "action": body["action"],
+            "effect": body["effect"],
+            "input": item["input"],
+            "request": item["request"],
+            "argv": [],
+            "commits": body["commits"],
+            "list": { "item": number, "of": items.len() },
+        }))
+    };
+    ticked.iter().filter_map(run).collect()
+}
+
 /// The hash of a proposal's body: of its [`canonical`] text, so the same body always gives the
 /// same hash.
 pub fn hash(body: &Value) -> String {
@@ -327,6 +377,18 @@ pub fn approve(
     via: &str,
     now: Millis,
 ) -> Result<()> {
+    approve_items(conn, proposal, None, channel, via, now)
+}
+
+/// [`approve`], for a list of the items with the numbers in `ticked` only, out of so many.
+pub fn approve_items(
+    conn: &Connection,
+    proposal: &Open,
+    ticked: Option<(&[usize], usize)>,
+    channel: &str,
+    via: &str,
+    now: Millis,
+) -> Result<()> {
     conn.execute(
         "UPDATE proposals SET status = 'approved'
          WHERE id = ?1 AND status IN ('open', 'applying')",
@@ -342,21 +404,14 @@ pub fn approve(
         [proposal.id],
         |row| row.get(0),
     )?;
-    crate::cases::timeline(
-        conn,
-        case,
-        "approval",
-        json!({ "proposal": proposal_ref(proposal.id), "hash": proposal.hash,
-                "channel": channel, "via": via }),
-        now,
-    )?;
-    store::log(
-        conn,
-        now,
-        "proposal.approved",
-        json!({ "proposal": proposal_ref(proposal.id), "hash": proposal.hash,
-                "channel": channel, "via": via }),
-    )?;
+    let mut entry = json!({ "proposal": proposal_ref(proposal.id), "hash": proposal.hash,
+                            "channel": channel, "via": via });
+    if let Some((ticked, of)) = ticked {
+        entry["items"] = json!(ticked);
+        entry["of"] = json!(of);
+    }
+    crate::cases::timeline(conn, case, "approval", entry.clone(), now)?;
+    store::log(conn, now, "proposal.approved", entry)?;
     Ok(())
 }
 
