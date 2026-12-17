@@ -501,7 +501,8 @@ pub fn ended(conn: &Connection, case: i64, now: Millis) -> Result<()> {
 }
 
 /// The owner dropped a wake on `case` before it started. When the case answers another bot, what
-/// the wake was to read wakes nobody any more, and that bot hears that no answer comes.
+/// the wake was to read wakes nobody any more, and that bot hears that no answer comes. As on any
+/// case, a next wake still reads it: with a next question, it is what was asked before.
 pub fn dropped(conn: &Connection, case: i64, now: Millis) -> Result<()> {
     if of_case(conn, case)?.is_none() {
         return Ok(());
