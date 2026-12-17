@@ -295,11 +295,14 @@ pub fn interview(repo: &Repo) -> String {
     let look_ups = repo.look_ups.iter();
     list(
         "Reads of a connected service a bot can be given",
-        &mut look_ups.map(|(id, read)| format!("{id}: {}", crate::connection::display(read))),
+        &mut look_ups.map(|(id, read)| format!("{id}: {}", crate::connection::told(read))),
     );
     list(
         "Actions a bot can be given",
-        &mut repo.actions.iter().map(|(id, action)| format!("{id}: {}", action.summary())),
+        &mut repo
+            .actions
+            .iter()
+            .map(|(id, action)| format!("{id}: {}", crate::connection::told(action))),
     );
     out
 }

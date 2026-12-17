@@ -13,12 +13,18 @@ use crate::actions::{self, Action, Effect, Input, Policy, Runner};
 use crate::connectors::{Connector, SecretRef};
 
 pub mod call;
+pub mod keys;
+pub mod page;
+pub mod working;
 
 const TITLE_MAX: usize = 60;
 const WHAT_MAX: usize = 200;
 const REQUESTS_MAX: usize = 60;
 /// With the connector's name and a dot before it, a request's name makes an action's id.
 const NAME_MAX: usize = 31;
+const WORD_MAX: usize = 32;
+/// The most words of a `one_of` that was worked out: a bot's instructions list them.
+const WORDS_MAX: usize = 12;
 /// The headers the host sets by itself, which a connection may not.
 const OWN_HEADERS: [&str; 10] = [
     "authorization",
@@ -49,6 +55,10 @@ pub struct Connection {
     pub headers: BTreeMap<String, String>,
     /// The requests that may be made, by name.
     pub requests: BTreeMap<String, Request>,
+    /// Whether a wake worked it out from pages of the web: a bot then reads none of its words,
+    /// only the names of its requests and their inputs.
+    #[serde(default)]
+    pub worked_out: bool,
 }
 
 /// How the host signs in: where it puts the key.
@@ -286,6 +296,11 @@ impl Request {
     /// Its inputs, as an action takes them.
     pub fn inputs(&self) -> BTreeMap<String, Input> {
         self.input.iter().map(|(name, takes)| (name.clone(), takes.input())).collect()
+    }
+
+    /// Whether it can be made without any input.
+    pub fn needs_nothing(&self) -> bool {
+        self.input.values().all(|takes| matches!(takes.input(), Input::Optional(_)))
     }
 
     /// What `text` becomes with `values`; `None` when an input in it was left out.
@@ -598,9 +613,23 @@ impl Connection {
                 ));
             }
             request.check().map_err(|why| format!("request {name}: {why}"))?;
+            let odd = |takes: &Takes| matches!(takes, Takes::OneOf(words)
+                if words.one_of.len() > WORDS_MAX
+                    || !words.one_of.iter().all(|word| is_plain_word(word)));
+            if self.worked_out && request.input.values().any(odd) {
+                return Err(format!(
+                    "request {name}: one_of has {WORDS_MAX} words at most, each of letters, \
+                     digits, '.', '_' and '-', without a space, {WORD_MAX} characters at most"
+                ));
+            }
         }
         Ok(())
     }
+}
+
+fn is_plain_word(word: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    !word.is_empty() && word.len() <= WORD_MAX && word.bytes().all(plain)
 }
 
 /// Every request of the connections in `connectors` as an action, by `<connection>.<request>`:
@@ -653,6 +682,20 @@ pub fn display(read: &Action) -> String {
     let base = connection.url.trim_end_matches('/');
     let takes = read.takes();
     format!("{}: GET {base}{}; input {takes}", read.description, request.path)
+}
+
+/// `action` as a bot's instructions say it. What was worked out from the web says nothing of its
+/// own there: no page may write a bot's instructions.
+pub fn told(action: &Action) -> String {
+    match &action.runner {
+        Runner::Api { connection, .. } if connection.worked_out => {
+            let effect = serde_json::to_value(action.effect).unwrap_or_default();
+            let effect = effect.as_str().unwrap_or_default();
+            format!("{effect}, at {}; input {}", connection.title, action.takes())
+        }
+        Runner::Api { .. } if action.effect == Effect::Read => display(action),
+        _ => action.summary(),
+    }
 }
 
 #[cfg(test)]

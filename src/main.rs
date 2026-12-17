@@ -30,6 +30,7 @@ mod bot_hosts;
 mod bot_memory;
 mod bot_message;
 mod bot_page;
+mod bot_connect;
 mod bot_self;
 mod bot_view;
 mod bots;

@@ -132,7 +132,7 @@ POST /v1/pair
 | `POST /v1/cases/{case}/messages` | chat | `{text, client_id}`: write on a case; wakes the bot. 202 with the case that took it, a new one that follows a case resolved more than a day ago |
 | `POST /v1/cases/{case}/resolve` · `/reopen` · `/handoff` | chat | the owner's own moves on a case |
 | `GET /v1/asks?status=&case=&before=&limit=` | read | asks, newest first, paged: `limit` 100 by default and at most 500, `next` for `before`; the open ones unless `status` says otherwise (`all` for every one) |
-| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and `pin` for `irreversible`: 403 `pin` for a device paired without one, `pin_wrong` (saying how many tries are left) and `pin_locked`, and the ask stays open. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. A proposal still checked answers 409 `proposal_checking`, one whose check failed 409 `proposal_check_failed`. For an option on which a bot proposes itself, `rights` names the `key` of each right the owner ticked, and `[]` gives none; without it, or with one the proposal does not ask for, 400. The answer comes when the bots repo's remote has the commit, and the codes below say when it was not made |
+| `POST /v1/asks/{ask}/answer` | chat; approve for a proposal | `{option}` or `{text}`; for an option with a proposal, `hash`: the one shown, so an approval can only be of what was shown (409 `proposal_changed` otherwise), and `pin` for `irreversible`: 403 `pin` for a device paired without one, `pin_wrong` (saying how many tries are left) and `pin_locked`, and the ask stays open. A proposal past `valid_until` is not approved: 409 `proposal_expired`, the ask is answered with `expired` and the bot looks again. A proposal still checked answers 409 `proposal_checking`, one whose check failed 409 `proposal_check_failed`. For an option on which a bot proposes itself, `rights` names the `key` of each right the owner ticked, and `[]` gives none; without it, or with one the proposal does not ask for, 400. For the form that connects a service, `key` is the key the owner typed; without one the host takes the key it was given for the form before, if it goes to the same place, or else answers 400. The host tries the reads first: 409 `key_refused` or `no_answer` leaves the ask open with nothing kept, and `key_not_kept` says what the secret store did not take. Any other answer takes no `key`: 400. The answer comes when the bots repo's remote has the commit, and the codes below say when it was not made |
 | `POST /v1/asks/{ask}/revise` | approve | `{input}`: the owner's edit of the newest proposal on an open ask, such as another container name; or, for a `mail.send`, `{text}`: the draft it sends, which the host keeps as the case's next draft, to the address and thread the one before went to, and puts in the mailbox's Drafts in place of the one before, as `mail.draft` does (a copy that fails leaves the draft saved, and the host's log says why). Not both; `{text}` for any other action is 400, as is a `mail.send` without it, one whose draft the bot has replaced since the proposal (the edit would answer whoever the newer one does), and one whose send is on its way or has an unknown outcome not settled as unsent. A refused edit changes no draft. The input is checked and resolved as the bot's was, and the action's policy for it on this case must not be `never` (400 with why otherwise). The host makes it a new proposal on the same option, with its own hash and hour, checked first again for an `ansible` action; the old one becomes `revised`, so only the new hash approves. Answers 200 `{proposal}`, as the ask shows it. 409 `ask_closed`, `no_proposal`, `proposal_settled` (approved, expired, closed or revised) or `action_gone` |
 | `GET /v1/wakes/{wake}` | read | one wake: the events, tool calls, refusals, cost |
 | `GET /v1/connectors` | read | each connector of `connectors.json`: its `type`, whether it is `ok`, each problem by the part it is on (`hook`, `reconcile`, `intake` for a mailbox, or `calls` for a connected service), when its last event arrived and when its last reconcile finished. Health is kept in memory: a restart starts healthy and finds out again |
@@ -272,6 +272,8 @@ A case:
 }
 ```
 
+`background` is true on a `chat` case the host opened for work of its own,
+a memory tidy-up or a connection to work out; it is left out otherwise.
 `kind` is `incident`, `support` or `chat`, or `host` for the host's own
 case: events no bot took, changes of policy, sign-in trouble. That case
 is one per host and never closes. The host reports on it as the
@@ -404,6 +406,37 @@ against; the hash covers them with the rest. `status` is `open`,
 one leaves out `soul`, `skills`, `was`, `config` and `base`. The answer
 the bot gets carries `approved`, `rights` and `not_given`, or `outdated`.
 
+The form that connects a service
+([new-bot.md §8](new-bot.md#8-a-connection-made-in-the-conversation)) is
+on option `A` of an ask of the host's, with the `action` `~connect`:
+
+```json
+{
+  "id": "p_15", "option": "A", "action": "~connect", "effect": "change",
+  "bot": "penny", "bot_name": "Penny", "name": "books",
+  "title": "Example Books", "url": "https://api.books.example/v1",
+  "headers": {}, "sources": ["docs.books.example"], "again": false,
+  "key": { "goes": "Authorization: Bearer <key>", "help": "Settings, API, New key." },
+  "requests": [
+    { "id": "books.suppliers", "effect": "read", "what": "Suppliers whose name holds a text",
+      "asks": "GET /suppliers?search={name}", "input": "name; name one line",
+      "tried_with": { "name": "a" } },
+    { "id": "books.draft-booking", "effect": "change", "what": "Makes a draft booking",
+      "asks": "POST /bookings", "input": "supplier; supplier one line",
+      "body": { "supplier_id": "{supplier}" }, "form": false, "same": ["supplier"] }
+  ],
+  "valid_until": "2027-01-08T07:00:00Z", "hash": "sha256:5b1e…", "status": "open"
+}
+```
+
+`key` is null for a service that asks for none. `what`, `help` and the
+paths come from pages of the web; `title` is the bot's. `sources` are the
+hosts whose pages were read. `again` says that a form for it was approved
+before. `hash` also covers `connection` and `tries`, which the host
+writes and tries and the view leaves out, as they say the same. The answer
+the bot gets carries `approved`, `connected`, `reads`, `actions` and
+`reads_tried`, or `mending`, or `outdated`.
+
 ## 6. What the host keeps
 
 SQLite in WAL mode, one file under the host's state directory
@@ -443,6 +476,7 @@ the database file (0600).
 | `devices` | paired devices: scopes, token hash, PIN hash, last use | insert, revoke |
 | `pairing_codes` | the hash of each code, its scopes and expiry, and whether it was used or withdrawn | insert, then used or burned once |
 | `host_meta` | the host's `host_id` | insert once |
+| `workings` | each connection a bot asked for: the case it is worked out on, the chat, the service and what is wanted, the form's ask, what was handed in last, the hosts whose pages were read, and where it stands; never a key | insert, then its form and its state |
 | `memory_pending` | what a wake on a tainted case remembered or forgot, waiting for the owner | insert; then accepted or rejected once |
 
 The bots repo holds what bots *are*; this database holds what *happened*.

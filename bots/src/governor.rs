@@ -631,7 +631,10 @@ pub(crate) fn answered(conn: &Connection, wake: i64, answer: &Value, now: Millis
                 json!({ "wake": wake_ref(wake), "case": case_ref(case) }),
             )?;
         }
-        Some("C") => crate::wakes::drop_wake(conn, wake, case, "dropped by the owner", now)?,
+        Some("C") => {
+            crate::wakes::drop_wake(conn, wake, case, "dropped by the owner", now)?;
+            crate::connection::working::given_up(conn, case, now)?;
+        }
         _ => {}
     }
     Ok(())

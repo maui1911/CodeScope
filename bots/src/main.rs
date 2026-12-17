@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use codescope_bots::paths::HostPaths;
-use codescope_bots::{attach, ctl, hook, mcp, serve, wire};
+use codescope_bots::{attach, claude, connection, ctl, hook, mcp, serve, tools, wire};
 #[cfg(unix)]
 use codescope_bots::{egress, sandbox, slots};
 
@@ -77,8 +77,11 @@ fn main() -> Result<()> {
                 hook::output(&wire::Verdict::deny(hook::MISCONFIGURED))
             )
         }
-        ["mcp"] => mcp::run(Path::new(wire::SOCKET))?,
-        ["mcp", "--socket", socket] => mcp::run(Path::new(socket))?,
+        ["mcp"] => mcp::run(Path::new(wire::SOCKET), &tools::catalog())?,
+        ["mcp", "--socket", socket] => mcp::run(Path::new(socket), &tools::catalog())?,
+        ["mcp", "--socket", socket, claude::WORKING_OUT] => {
+            mcp::run(Path::new(socket), &connection::working::catalog())?
+        }
         #[cfg(unix)]
         ["sandbox", "--", program, args @ ..] => {
             return Err(sandbox::start(Path::new(egress::SOCKET), program, args));

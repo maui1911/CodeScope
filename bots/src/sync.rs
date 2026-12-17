@@ -847,6 +847,7 @@ impl Syncing {
         let Some(_turn) = state.bots_turn_now() else {
             return Ok(());
         };
+        state.settle_keys().await?;
         let newest = self.refused.is_none() && (self.failed.is_none() || !git.has_remote()?);
         let stay = if newest { leaving } else { BTreeSet::new() };
         let (repo, now) = (state.repo(), state.now());

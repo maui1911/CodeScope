@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::api::AppState;
+use crate::connection::{page, working};
 use crate::db::Db;
 use crate::evidence;
 use crate::policy::{Decision, HOST_TOOLS, Policy};
@@ -34,6 +35,12 @@ const LOGGED_NAME: usize = 100;
 const VERDICT_REASON: usize = 8_000;
 const PASSES_KEPT: usize = 16;
 const PASS_LASTS: Millis = 60_000;
+
+/// The names of the secrets in the store at `dir`.
+fn secret_names(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+}
 
 /// The wake behind a door.
 #[derive(Debug)]
@@ -169,6 +176,9 @@ impl Wake {
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
         let (mut issues, mut found, mut looked) = (None, None, None);
+        if pass.is_some() && self.policy.is_working_out() {
+            return self.work_out(state, name, arguments, pass, now).await;
+        }
         match (&pass, name.as_str()) {
             (Some(_), "issues") => {
                 let read = crate::board::issues::read(state, &bot, &self.policy, &arguments).await;
@@ -235,6 +245,40 @@ impl Wake {
             state.sync_now();
         }
         result
+    }
+
+    /// [`Wake::call`] for a wake that works a connection out.
+    async fn work_out(
+        &self,
+        state: &AppState,
+        name: String,
+        arguments: Value,
+        pass: Option<Option<String>>,
+        now: Millis,
+    ) -> ToolResult {
+        let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
+        let page = if name == page::TOOL {
+            let it = state.db.read(move |conn| working::of_case(conn, case)).await;
+            let address = it.ok().flatten().and_then(|it| it.address);
+            let read = page::read(&arguments, address.as_deref()).await;
+            // A page could hold what is a secret of the host's, as any text may.
+            Some(read.map(|read| page::Page { text: self.policy.redact(&read.text), ..read }))
+        } else {
+            None
+        };
+        let secrets = state.secrets_dir().map(|dir| secret_names(&dir)).unwrap_or_default();
+        let (repo, call) = (state.repo(), pass.flatten());
+        let ran = state.db.write(move |tx| {
+            let caller = Caller { wake, case, bot: &bot };
+            let (call, name) = (call.as_deref(), name.as_str());
+            tools::working_out(tx, &repo, caller, name, &arguments, call, page, &secrets, now)
+        });
+        ran.await.unwrap_or_else(|error| {
+            eprintln!("codescope-bots: a tool of {}: {error:#}", wake_ref(self.wake));
+            ToolResult::refused(
+                "The host could not carry out this call, so nothing was changed. Try again.",
+            )
+        })
     }
 
     fn take_pass(&self, tool: &str, input: &Value, now: Millis) -> Option<Option<String>> {
@@ -339,6 +383,7 @@ impl Wake {
         let field = match tool {
             "Bash" => "command",
             "NotebookEdit" => "notebook_path",
+            "WebSearch" => "query",
             _ => "file_path",
         };
         let text = input.get(field)?.as_str()?;

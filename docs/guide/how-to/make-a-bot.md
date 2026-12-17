@@ -52,6 +52,38 @@ The proposal holds for 30 days. After that, or when the bot's files changed in t
 looks again instead. As for any proposal, CodeScope doesn't approve one it can't show whole; update
 CodeScope when it says so.
 
+## Connect a service
+
+When a bot needs an online service, such as a bookkeeping package, tell it which one you use, in a
+chat you start. If you run the service yourself, say at which address. You need a key of that
+service; don't give it in the chat.
+
+1. The bot asks the host to find out how the service works. That takes some minutes, on a case of
+   its own called *Working out how to connect …*, and you can go on with the chat.
+2. A form comes in the chat, with *CONNECT* and the name of the service. Check these parts. What
+   comes from the service's own pages stands in dark boxes.
+
+   | Part | Shows |
+   | --- | --- |
+   | *ADDRESS* | Where every request goes, and whose pages the host read. |
+   | *IT READS* | What the bot can look up, with the exact request. |
+   | *IT CHANGES* | What it can change there. It asks you first, each time. |
+   | *KEY* | Where the key goes in a request, and where you make one. |
+
+3. Click *Connect*, paste the key and press `Enter`. Give the key no more rights than the form needs.
+
+The host tries the reads with your key first. When they work it keeps the key, and the bot goes on.
+Otherwise the card says why:
+
+- The service doesn't take the key, or doesn't answer: the form stays, so check the key and click
+  *Connect* again. When you are sure the key is right, send the same one once more. The host then
+  looks again at how the service works.
+- A read doesn't work: the host mends the connection by itself, and a new form comes. You can leave
+  the key empty then, to use the one you gave before.
+
+*Not yet* connects nothing. A mailbox, files and signing in with an account can't be connected this
+way yet.
+
 ## Change it
 
 Tell the bot what should be different, in a chat you start. It proposes the change the same way,

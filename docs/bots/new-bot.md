@@ -4,9 +4,10 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Of the parts in [§10](#10-the-parts), the first three are built: the host
-makes and removes a bot, the bot interviews you and proposes itself, and
-CodeScope does all of that with you
+Of the parts in [§10](#10-the-parts), the first four are built, and of the
+fifth all but the mailbox: the host makes and removes a bot, the bot
+interviews you, has the services it needs connected and proposes itself,
+and CodeScope does all of that with you
 ([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
@@ -193,34 +194,51 @@ one program that carries out such a list, for any service with an HTTP
 API.
 
 ```
-A CONNECTION WITH  Example Books    api.books.example
+CONNECT  Example Books
 
-IT READS                               IT CHANGES
-  suppliers                              make a draft booking    [asks me v]
-  bookings of a supplier                 add a file to a booking [asks me v]
-
-KEY  [ ••••••••••••••• ]   made under Settings > API in Example Books
+ADDRESS     https://api.books.example/v1
+IT READS    books.suppliers        GET /suppliers?search={name}
+IT CHANGES  books.draft-booking    POST /bookings { … }     asks you first, each time
+KEY         Authorization: Bearer <key>      made under Settings > API
 
 [ Connect ]   [ Not yet ]
 ```
 
+*Connect* asks for the key.
+
 ### 8.1 How the bot gets there
 
 1. The bot tells the host which service it needs and what it wants to do
-   there.
-2. The host starts **a separate wake to work it out**. It searches and
-   reads the service's own documentation, through the host, and can reach
-   nothing else. Its answer is the connection as fields, and no prose.
-3. The host checks the fields and shows them to you as above. You type
-   the key in that form. It goes to the host's secret store; no bot,
-   case or log sees it, and no request gives it back.
-4. The separate wake tries the reads, and mends what is wrong. The chat
-   hears only that it works, or what you have to do.
+   there, with the tool `connect`. It can do so only in a chat you
+   started that holds nothing from outside, for one service at a time. The
+   address of a service you run yourself counts only as you wrote it in
+   that chat.
+2. The host starts **a separate wake to work it out**, on a case of its
+   own. That wake has nothing of the bot's: no soul, memory, files or
+   reads. It searches the web, reads public pages through the host, and
+   hands in the connection as fields. The chat goes on meanwhile.
+3. The host checks the fields and shows them to you as above. *Connect*
+   asks for the key. No bot, case or log sees it, and no request gives it
+   back.
+4. The host tries the reads with the key: those that need no input, and
+   those the wake gave an input for. Only when they work does it commit
+   the connection, with all of its requests for this bot. The key waits
+   in the secret store under a name nothing reads, and gets its own once
+   the host serves the connection. Without one it goes after a day.
+5. When a read does not work, the separate wake hears what came back and
+   mends the connection, and you get the form again. The host holds your
+   key in memory meanwhile, for that address only, so you can leave the
+   field empty. A key that the service refuses leaves the form open; the
+   same key twice counts as a connection that is wrong.
+
+The chat hears that it works and the names of the requests, that it is
+being mended, or why it can not be done, in the host's words.
 
 The wake is separate because documentation is text from outside. In the
 chat it would end the bot's right to propose its soul (§5). Of what the
-wake found, the bot in the chat gets the names of the requests and their
-inputs, in letters, digits and `-`; the descriptions are for you.
+wake found, the bots get the names of the requests and their inputs, in
+letters, digits, `-` and `_`, then and later; the descriptions are for
+you. `"worked_out": true` in `connectors.json` says so.
 
 ### 8.2 What a connection holds
 
@@ -230,8 +248,8 @@ inputs, in letters, digits and `-`; the descriptions are for you.
   it reads or changes. What is not on the list can not be done. Without
   a request that pays, no bot can pay.
 - **Every change asks first** at the start. You can let one go without
-  asking, such as making a draft, on this form or later. A request that
-  can not be undone always asks.
+  asking later, such as making a draft, with its `policy` in
+  `connectors.json`. A request that can not be undone always asks.
 - **What makes a change the same one**, such as supplier and invoice
   number: the host refuses to do it twice.
 - **Files**: an attachment of a mail can go into a request. The host
@@ -275,7 +293,7 @@ host with.
 | 2, built | Host: the proposal, its checks, the ticks, the commit | each rule of §5 has a test that tries to get around it |
 | 3, built | CodeScope: *New bot*, the ask of §3, *not finished*, *Remove* | live-tested in a dev slot, with a real model |
 | 4, built | Host: connections as data, reads and changes, with a key | a made-up service is connected by hand-written fields |
-| 5 | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
+| 5, built but for the mailbox | Host and CodeScope: working a connection out, the form, a mailbox the same way | a real model connects a service it was never told about |
 | 6 | Attachments, approving a list at once, signing in with an account | the chore of §8 works from mail to draft booking |
 | 7 | The phone: all of the above | walked through in a browser |
 | 8 | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |

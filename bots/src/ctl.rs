@@ -217,7 +217,8 @@ fn typed(name: &str) -> Result<String> {
     Ok(format!("{}\n", text.trim().replace("\r\n", "\n")))
 }
 
-fn keep(file: &Path, text: &str) -> Result<()> {
+/// Writes `text` to the secret `file`, whole or not at all, for the host's user alone.
+pub(crate) fn keep(file: &Path, text: &str) -> Result<()> {
     let new = file.with_file_name(format!(
         ".{}.new",
         file.file_name().unwrap_or_default().to_string_lossy()

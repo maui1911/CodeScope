@@ -313,7 +313,7 @@ pub fn resolve(conn: &Connection, id: i64, by: &str, now: Millis) -> Result<()> 
         "case.resolved",
         json!({ "case": case_ref(id), "by": by }),
     )?;
-    Ok(())
+    crate::connection::working::closed(conn, id, now)
 }
 
 /// Marks a case tainted, for good; returns whether it was not already.
@@ -401,6 +401,9 @@ pub enum HostPurpose {
     },
     /// The subscription is signed out; the governor reads the answer itself.
     SignedOut,
+    /// A connection is worked out; option A connects it, any other leaves it. The bot wakes with
+    /// the answer.
+    Connect,
 }
 
 impl HostPurpose {
@@ -416,7 +419,8 @@ impl HostPurpose {
             HostPurpose::UnknownOutcome { .. } => option == "A",
             HostPurpose::RetryWake { .. }
             | HostPurpose::ConfirmResolved
-            | HostPurpose::SignedOut => false,
+            | HostPurpose::SignedOut
+            | HostPurpose::Connect => false,
         }
     }
 
@@ -428,6 +432,7 @@ impl HostPurpose {
             HostPurpose::UnknownOutcome { .. } => "unknown_outcome",
             HostPurpose::PlanWait { .. } => "plan_wait",
             HostPurpose::SignedOut => "signed_out",
+            HostPurpose::Connect => "connect",
         }
     }
 
@@ -437,7 +442,8 @@ impl HostPurpose {
             HostPurpose::ConfirmResolved
             | HostPurpose::SyncStopped
             | HostPurpose::UnknownOutcome { .. }
-            | HostPurpose::SignedOut => None,
+            | HostPurpose::SignedOut
+            | HostPurpose::Connect => None,
         }
     }
 
@@ -456,6 +462,7 @@ impl HostPurpose {
             ("unknown_outcome", None) => Some(HostPurpose::UnknownOutcome { run }),
             ("plan_wait", Some(wake)) => Some(HostPurpose::PlanWait { wake }),
             ("signed_out", None) => Some(HostPurpose::SignedOut),
+            ("connect", None) => Some(HostPurpose::Connect),
             _ => None,
         }
     }
@@ -969,6 +976,8 @@ fn follow_answer(
             let again = answer["option"] == "A";
             if again {
                 wakes::retry_failed(conn, wake, now)?;
+            } else {
+                crate::connection::working::ended(conn, case.id, now)?;
             }
             again
         }
@@ -991,6 +1000,10 @@ fn follow_answer(
         }
         Some(HostPurpose::PlanWait { wake }) => {
             return crate::governor::answered(conn, wake, &answer, now);
+        }
+        Some(HostPurpose::Connect) => {
+            crate::connection::working::declined(conn, id, now)?;
+            true
         }
     };
     if !wakes_the_bot {

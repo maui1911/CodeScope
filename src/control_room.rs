@@ -18,6 +18,7 @@ use gpui::{
 };
 
 use crate::app::AppShell;
+use crate::bot_connect::connect_block;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
 use crate::proposal::{
     Effect, IssueView, MailView, ProposalView, RequestView, Standing, TicketView,
@@ -428,7 +429,10 @@ impl AppShell {
         if let Some(proposal) = &proposal {
             details.push(match &proposal.itself {
                 Some(view) => self.self_block(live, ask, (proposal, view), sending, theme, cx),
-                None => proposal_block(proposal, now_secs(), theme).into_any_element(),
+                None => match &proposal.connects {
+                    Some(view) => connect_block(proposal, view, now_secs(), theme),
+                    None => proposal_block(proposal, now_secs(), theme).into_any_element(),
+                },
             });
         }
         let mut buttons: Vec<AnyElement> = options
@@ -444,17 +448,24 @@ impl AppShell {
                     let ticked = live.ticked(ask, &proposal.hash).into_iter().collect();
                     let approval = Approval {
                         hash: proposal.hash.clone(),
-                        pin: None,
                         rights: proposal.itself.is_some().then_some(ticked),
+                        ..Default::default()
                     };
                     (approval, proposal.effect == Effect::Irreversible)
                 });
+                let needs_key = carried
+                    .and_then(|proposal| proposal.connects.as_ref())
+                    .is_some_and(|connects| connects.key.is_some());
                 let (follow, id, key) = (live.follow, ask.to_string(), option.key.clone());
                 let listener = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if event.click_count != 1 {
                         return;
                     }
                     match approval.clone() {
+                        Some((approval, _)) if needs_key => {
+                            let (id, key) = (id.clone(), key.clone());
+                            this.open_key_dialog(follow, id, key, approval.hash, window, cx)
+                        }
                         Some((approval, true)) => {
                             let (id, key) = (id.clone(), key.clone());
                             this.open_pin_dialog(follow, id, key, approval.hash, window, cx)

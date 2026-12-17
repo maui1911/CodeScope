@@ -16,6 +16,7 @@ use codescope_bots_proto::api::{
     PhoneCodeRequest, PhoneList, PhoneView, Posted, RevertRequest, ReviseRequest, ScheduleList,
     ScheduleView, Scope, Usage,
 };
+pub use codescope_bots_proto::api::Typed;
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::{StatusCode, Url};
@@ -377,6 +378,8 @@ pub struct Approval {
     /// The rights the owner ticked, for one on which a bot proposes itself; `Some` of none gives
     /// none.
     pub rights: Option<Vec<String>>,
+    /// The key the owner typed, for one that connects a service.
+    pub key: Option<Typed>,
 }
 
 /// Answers the ask `ask` with the option `key`, which wakes its bot; `approval` for an option
@@ -394,12 +397,14 @@ pub fn answer(
         hash: approval.map(|approval| approval.hash.clone()),
         rights: approval.and_then(|approval| approval.rights.clone()),
         pin: approval.and_then(|approval| approval.pin.clone()),
+        key: approval.and_then(|approval| approval.key.clone()),
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
     let endpoint = endpoint(host, &["v1", "asks", ask, "answer"])?;
     let mut asked = signed(client.post(endpoint), host);
-    if request.rights.is_some() {
+    // The host may try a service and commit before it answers.
+    if approval.is_some() {
         asked = asked.timeout(CHANGE_TIMEOUT);
     }
     send(asked.header(CONTENT_TYPE, "application/json").body(body))?;
@@ -1178,7 +1183,7 @@ mod tests {
     fn an_approval_sends_the_hash_shown_and_the_pin() {
         let (url, heard) = answer_once(reply("204 No Content", "", ""));
         let pin = Some("482913".into());
-        let approval = Approval { hash: "sha256:ab".into(), pin, rights: None };
+        let approval = Approval { hash: "sha256:ab".into(), pin, ..Default::default() };
         let host = BotHost { url, ..ops("h_1", "csb_a") };
         answer(&host, "0.9.5", "a_7", "A", Some(&approval)).unwrap();
         let heard = heard.recv().unwrap();
@@ -1193,7 +1198,7 @@ mod tests {
         ] {
             let (url, heard) = answer_once(reply("204 No Content", "", ""));
             let rights = Some(ticked);
-            let approval = Approval { hash: "sha256:ab".into(), pin: None, rights };
+            let approval = Approval { hash: "sha256:ab".into(), rights, ..Default::default() };
             let host = BotHost { url, ..ops("h_1", "csb_a") };
             answer(&host, "0.9.5", "a_7", "A", Some(&approval)).unwrap();
             let body = heard.recv().unwrap().body;

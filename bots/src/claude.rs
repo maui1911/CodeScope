@@ -223,6 +223,23 @@ pub fn without_tools(invocation: Invocation) -> Invocation {
     Invocation { args, ..invocation }
 }
 
+/// `invocation` for the wake that works a connection out: of the CLI's own tools it has the web
+/// search and no other.
+pub fn searching(invocation: Invocation) -> Invocation {
+    let mut args = Vec::with_capacity(invocation.args.len() + 2);
+    let mut given = invocation.args.into_iter();
+    while let Some(arg) = given.next() {
+        if arg == "--allowedTools" {
+            let allowed = given.next().unwrap_or_default();
+            args.extend(["--tools".to_string(), "WebSearch".to_string()]);
+            args.extend([arg, format!("{allowed},WebSearch")]);
+        } else {
+            args.push(arg);
+        }
+    }
+    Invocation { args, ..invocation }
+}
+
 /// `invocation` as an interactive session, for the owner's `attach`: the same instructions, MCP
 /// server, permissions and session, without print mode, its turn limit or the wake's line.
 pub fn interactive(invocation: Invocation) -> Invocation {
@@ -261,13 +278,19 @@ pub fn past_first_run(state: Option<&str>) -> String {
     Value::Object(state).to_string()
 }
 
-/// The MCP configuration of every wake: the host's tools, over the wake's own socket.
-pub fn mcp_config() -> String {
+/// The word that has `codescope-bots mcp` offer the tools of a wake that works a connection out.
+pub const WORKING_OUT: &str = "--working-out";
+
+/// The MCP configuration of a wake: the host's tools, over the wake's own socket. One that
+/// `works_out` a connection has tools of its own.
+pub fn mcp_config(works_out: bool) -> String {
+    let mut args = vec!["mcp", "--socket", crate::wire::SOCKET];
+    args.extend(works_out.then_some(WORKING_OUT));
     let config = serde_json::json!({
         "mcpServers": {
             "host": {
                 "command": crate::sandbox::BINARY,
-                "args": ["mcp", "--socket", crate::wire::SOCKET],
+                "args": args,
             }
         }
     });
@@ -478,6 +501,10 @@ mod tests {
         assert_eq!(bare.args[at + 1], "", "no built-in tool either");
         assert!(joined.contains("--permission-mode dontAsk"), "{joined}");
         assert_eq!(bare.args.last().unwrap(), "w_5");
+        let looks = searching(invocation(&Session::New("s-3".into()), 80, None, "w_7", tok));
+        let joined = looks.args.join(" ");
+        let tools = "--tools WebSearch --allowedTools mcp__host__*,WebSearch --max-turns 80 w_7";
+        assert!(joined.ends_with(tools), "{joined}");
         let resumed = Session::Resume("s-1".into());
         let attached = interactive(invocation(&resumed, 40, Some("max"), "w_6", tok));
         assert_eq!(
@@ -655,7 +682,7 @@ mod tests {
 
     #[test]
     fn the_mcp_configuration_names_the_host_server_on_the_wakes_socket() {
-        let config: Value = serde_json::from_str(&mcp_config()).unwrap();
+        let config: Value = serde_json::from_str(&mcp_config(false)).unwrap();
         assert_eq!(config["mcpServers"]["host"]["args"][2], "/wake/host.sock");
     }
 }

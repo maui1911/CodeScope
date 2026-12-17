@@ -411,7 +411,7 @@ async function readView() {
     const page = await ask('GET', `/v1/cases?bot=${encodeURIComponent(id)}&limit=50`);
     keep(page.cases);
     const chosen = state.chats.get(id);
-    const newest = page.cases.find((one) => one.kind === 'chat')?.id ?? 'new';
+    const newest = page.cases.find((one) => one.kind === 'chat' && !one.background)?.id ?? 'new';
     const on = chosen ?? newest;
     if (on !== 'new') await readDetail(on);
     state.botCases = { bot: id, cases: page.cases.map((one) => one.id), on };

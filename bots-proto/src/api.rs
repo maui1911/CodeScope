@@ -346,6 +346,10 @@ pub struct CaseView {
     pub priority: Priority,
     /// Whether outside text ever reached it.
     pub tainted: bool,
+    /// Whether it is work the host gave the bot by itself, such as a memory tidy-up or a
+    /// connection to work out, and so no conversation, whatever its kind says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// The subjects it holds now.
     pub subjects: Vec<String>,
     /// The bot's summary; empty until a wake writes one.
@@ -586,6 +590,21 @@ pub struct AnswerRequest {
     /// For an `irreversible` proposal: the PIN set when the device was paired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// For a form that connects a service: the key the owner typed. Without one, the host tries
+    /// the key it was given for the form before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Typed>,
+}
+
+/// A secret the owner typed; printed for debugging, it hides itself.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Typed(pub String);
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(typed)")
+    }
 }
 
 /// The close code that ends the stream of a device the host signed out.

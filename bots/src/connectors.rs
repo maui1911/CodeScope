@@ -15,12 +15,21 @@ use crate::{claude, paths, webhook};
 pub const RESERVED: [&str; 2] = [crate::config::HOST, "codescope"];
 
 /// The secrets the host keeps for itself, which no connector may name.
-pub const HOST_SECRETS: [&str; 4] = [
+pub const HOST_SECRETS: [&str; 7] = [
     claude::TOKEN_SECRET,
+    claude::API_KEY_SECRET,
     paths::DEPLOY_KEY,
     paths::REPO_TOKEN,
     paths::READER_KEY,
+    paths::ACTOR_KEY,
+    paths::ANSIBLE_KEY,
 ];
+
+/// Whether the host keeps the secret `name` for itself, whether it is there yet or not.
+pub fn is_hosts_own(name: &str) -> bool {
+    // `repo-<name>-key` signs in at a repository of `repos.json`.
+    HOST_SECRETS.contains(&name) || name.starts_with("repo-") && name.ends_with("-key")
+}
 
 /// The header a signature comes in when `connectors.json` names none; GitHub, Gitea and
 /// Forgejo all send it.
@@ -393,7 +402,7 @@ impl Connector {
         }
     }
 
-    fn secrets(&self) -> Vec<&str> {
+    pub(crate) fn secrets(&self) -> Vec<&str> {
         let mut names = Vec::new();
         let auth = self.auth();
         names.extend(auth.token.map(|t| t.secret.as_str()));
@@ -543,7 +552,7 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Connector>> {
                      letters, digits, '.', '_' and '-', not starting or ending with '.'"
                 );
             }
-            if HOST_SECRETS.contains(&secret) {
+            if is_hosts_own(secret) {
                 bail!("{at}: {secret:?} is the host's own secret, which no connector may use");
             }
         }
@@ -759,17 +768,27 @@ fn check_freescout(at: &str, freescout: &FreeScout) -> Result<()> {
     Ok(())
 }
 
-fn check_connection(at: &str, connection: &crate::connection::Connection) -> Result<()> {
-    check_url(at, &connection.url)?;
-    let url = reqwest::Url::parse(&connection.url)?;
+/// Checks `connection`, all of it but its key's name; `at` says where it is.
+pub(crate) fn check_connection(
+    at: &str,
+    connection: &crate::connection::Connection,
+) -> Result<()> {
+    check_service_url(at, &connection.url)?;
+    connection.check().map_err(|why| anyhow::anyhow!("{at}: {why}"))
+}
+
+/// Checks that `url` is an address a key may go to.
+pub(crate) fn check_service_url(at: &str, address: &str) -> Result<()> {
+    check_url(at, address)?;
+    let url = reqwest::Url::parse(address)?;
     if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback) {
         bail!(
             "{at}: url {:?} is http: a key goes in the clear only to a service on this machine \
              (localhost, 127.0.0.1 or ::1)",
-            connection.url
+            address
         );
     }
-    connection.check().map_err(|why| anyhow::anyhow!("{at}: {why}"))
+    Ok(())
 }
 
 /// Whether `host` names this machine's loopback.
@@ -801,7 +820,7 @@ fn check_url(at: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     name.len() <= 32
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name

@@ -221,6 +221,13 @@ pub fn case(conn: &Connection, id: i64) -> Result<Option<CaseView>> {
         let rows = stmt.query_map([id], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    // Asked of the closed ones too, so a resolved case stays what it was.
+    let background = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM case_subjects WHERE case_id = ?1
+                        AND (subject LIKE 'host:tidy/%' OR subject LIKE 'connect:%'))",
+        [id],
+        |row| row.get(0),
+    )?;
     let sessions: Vec<CaseSession> = {
         let mut stmt = conn.prepare(
             "SELECT bot, backend, session_id FROM sessions WHERE case_id = ?1
@@ -243,6 +250,7 @@ pub fn case(conn: &Connection, id: i64) -> Result<Option<CaseView>> {
         status: store::decode(&status, CaseStatus::parse, "case status")?,
         priority: store::decode(&priority, Priority::parse, "priority")?,
         tainted,
+        background,
         subjects,
         summary,
         follows: follows.map(case_ref),

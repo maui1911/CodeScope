@@ -393,6 +393,7 @@ impl AppShell {
         let hover = theme::frost_10(theme);
         let id = case.id.clone();
         let kind = match case.kind {
+            _ if case.background => "background",
             CaseKind::Chat => "chat",
             CaseKind::Incident => "incident",
             CaseKind::Support => "support",

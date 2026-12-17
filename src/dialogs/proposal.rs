@@ -1,13 +1,13 @@
-//! The proposal dialog, in one of three modes: the PIN an `irreversible` approval needs, the
-//! owner's edit of a command's input, field by field, or of a whole text: the draft a
-//! `mail.send` sends or what a ticket action posts. The host makes the edit a new proposal with
-//! its own hash (`docs/bots/host-api.md` §3, `POST /v1/asks/{ask}/revise`).
+//! The proposal dialog, in one of four modes: the PIN an `irreversible` approval needs, the key
+//! of a service that is connected, the owner's edit of a command's input, field by field, or of a
+//! whole text: the draft a `mail.send` sends or what a ticket action posts. The host makes the edit
+//! a new proposal with its own hash (`docs/bots/host-api.md` §3, `POST /v1/asks/{ask}/revise`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use codescope_core::Theme;
-use codescope_core::bot_hosts::{self, Approval};
+use codescope_core::bot_hosts::{self, Approval, Typed};
 use gpui::{
     AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement, SharedString, Styled, Window, anchored, deferred,
@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::app::AppShell;
+use crate::bots::Answering;
 use crate::proposal::{Edit, InputField, ProposalView, input_from};
 use crate::text_area::{TextArea, render_text_area};
 use crate::text_field::{TextField, focused_caret_style, render_input_content};
@@ -39,6 +40,9 @@ const TEXT_ROWS: usize = 16;
 pub enum ProposalMode {
     /// Approving option `key` of an `irreversible` proposal, whose `hash` was shown.
     Pin { key: String, hash: String, pin: TextField },
+    /// Approving option `key` of the form that connects a service, whose `hash` was shown, with
+    /// the key that is typed. It `may_be_left`: the host may still have the one given before.
+    Key { key: String, hash: String, typed: TextField, may_be_left: bool },
     /// Editing the proposal's input, field by field.
     Edit { fields: Vec<InputField>, texts: Vec<TextField> },
     /// Editing a whole text: the draft a send sends, when `input` is None, or else `input`'s
@@ -67,6 +71,7 @@ impl ProposalDialogState {
     fn field_mut(&mut self) -> Option<&mut TextField> {
         match &mut self.mode {
             ProposalMode::Pin { pin, .. } => Some(pin),
+            ProposalMode::Key { typed, .. } => Some(typed),
             ProposalMode::Edit { texts, .. } => texts.get_mut(self.focused),
             ProposalMode::Text { .. } => None,
         }
@@ -74,7 +79,7 @@ impl ProposalDialogState {
 
     fn fields(&self) -> usize {
         match &self.mode {
-            ProposalMode::Pin { .. } | ProposalMode::Text { .. } => 1,
+            ProposalMode::Pin { .. } | ProposalMode::Key { .. } | ProposalMode::Text { .. } => 1,
             ProposalMode::Edit { texts, .. } => texts.len(),
         }
     }
@@ -121,6 +126,46 @@ impl AppShell {
                 title: format!("{} · {}", shown.id, shown.action),
                 command: shown.command_shown().then(|| shown.command.clone()),
                 mode: ProposalMode::Pin { key, hash, pin: TextField::new() },
+                focused: 0,
+                error: None,
+                sending: None,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Asks for the service's key before option `key` of ask `ask` approves the form shown with
+    /// `hash`.
+    pub(crate) fn open_key_dialog(
+        &mut self,
+        follow: u64,
+        ask: String,
+        key: String,
+        hash: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self.bots.live(follow);
+        let failed = live
+            .is_some_and(|live| matches!(live.answering.get(&ask), Some(Answering::Failed(_))));
+        let shown = live.and_then(|live| live.proposal(&ask)).filter(|shown| shown.hash == hash);
+        let Some(view) = shown.and_then(|shown| shown.connects) else {
+            return;
+        };
+        self.open_proposal_dialog(
+            |focus_handle| ProposalDialogState {
+                focus_handle,
+                follow,
+                ask,
+                title: format!("{} · {}", view.title, view.url),
+                command: None,
+                mode: ProposalMode::Key {
+                    key,
+                    hash,
+                    typed: TextField::new(),
+                    may_be_left: view.again || failed,
+                },
                 focused: 0,
                 error: None,
                 sending: None,
@@ -199,6 +244,20 @@ impl AppShell {
                 let (follow, ask, key) = (state.follow, state.ask.clone(), key.clone());
                 self.proposal_dialog = None;
                 // Where the answer stands shows on the ask, as for any other answer.
+                self.answer_ask(follow, ask, key, Some(approval), cx);
+                cx.notify();
+            }
+            ProposalMode::Key { key, hash, typed, may_be_left } => {
+                let given = typed.text().trim().to_string();
+                if given.is_empty() && !may_be_left {
+                    state.error = Some("Type or paste the key of this service.".to_string());
+                    cx.notify();
+                    return;
+                }
+                let given = (!given.is_empty()).then_some(Typed(given));
+                let approval = Approval { hash: hash.clone(), key: given, ..Default::default() };
+                let (follow, ask, key) = (state.follow, state.ask.clone(), key.clone());
+                self.proposal_dialog = None;
                 self.answer_ask(follow, ask, key, Some(approval), cx);
                 cx.notify();
             }
@@ -369,6 +428,18 @@ impl AppShell {
                  irreversible until it is paired again.",
                 "Approve",
             ),
+            ProposalMode::Key { may_be_left, .. } => (
+                "CONNECT",
+                "The key",
+                if *may_be_left {
+                    "The host tries the reads with it, and keeps it only when they work. No bot \
+                     sees it. Leave it empty to use the key you gave before."
+                } else {
+                    "The host tries the reads with it, and keeps it only when they work. No bot \
+                     sees it, and it goes to this address only."
+                },
+                "Connect",
+            ),
             ProposalMode::Text { input: None, .. } => (
                 "EDIT",
                 "Edit the draft",
@@ -414,9 +485,9 @@ impl AppShell {
             }
             let dots;
             let shown = if masked {
-                // A PIN is digits, one byte each: the caret keeps its place among the dots.
+                let before = text.text()[..text.caret()].chars().count();
                 let mut masked = TextField::with_text("•".repeat(text.text().chars().count()));
-                masked.set_caret(text.caret() * '•'.len_utf8());
+                masked.set_caret(before * '•'.len_utf8());
                 dots = masked;
                 &dots
             } else {
@@ -458,6 +529,9 @@ impl AppShell {
         match &state.mode {
             ProposalMode::Pin { pin, .. } => {
                 body = body.child(label("PIN".to_string())).child(input(0, pin, true));
+            }
+            ProposalMode::Key { typed, .. } => {
+                body = body.child(label("KEY".to_string())).child(input(0, typed, true));
             }
             ProposalMode::Edit { fields, texts } => {
                 for (index, (field, text)) in fields.iter().zip(texts).enumerate() {

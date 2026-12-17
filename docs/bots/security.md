@@ -61,6 +61,13 @@ being a diff and started being an action in the world.
   reaches a wake. It can propose a change with `propose_self`, as fields
   the host checks and writes; the owner approves the bytes and ticks each
   right ([new-bot.md §5](new-bot.md#5-what-a-bot-cannot-give-itself)).
+- The wake that works a connection out from the web has none of this: an
+  empty home, no memory, no read, and no host tool but its three. The
+  host fetches its pages with a plain `GET` over `https`, from public
+  addresses only, checked again at each redirect, but for the service
+  whose address the owner gave. What leaves it are fields the host
+  checks, a form for the owner, and names for the bots
+  ([new-bot.md §8.1](new-bot.md#81-how-the-bot-gets-there)).
 - Its one writable directory, `/work`, may not hold anything an agent
   CLI loads by itself — `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
   `.claude/`, `.mcp.json`, `.codex/` — nor a `.git/`, whose config can
@@ -322,7 +329,7 @@ from `bot.json` and `reads.json`.
 | `Read` | the path resolves inside the bot's home or `/work` |
 | `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | the path resolves inside `/work`, and no part of it is a name R1 refuses, in any case |
 | `Bash` | the command is one of the bot's read templates, with valid slot values (below), and the input has no field but `command`, `description`, `timeout` and `run_in_background` |
-| `WebFetch`, `WebSearch` | never; a bot that needs a page has an `http-get` template |
+| `WebFetch`, `WebSearch` | never; a bot that needs a page has an `http-get` template. The wake that works a connection out has `WebSearch` and no other tool of the CLI's |
 | `mcp__host__*` | always; each host tool applies its own checks |
 | `ToolSearch` | always: Claude Code defers MCP tools, the host's among them, until it loads their definitions, and it reads nothing else |
 | anything else | never |
@@ -523,8 +530,9 @@ input, never a command line.
   sandbox mounts. Referenced by name from `connectors.json` and
   `actions.json`. A name there is a file name in the store, in
   lowercase so no other spelling opens the same file, and never one of
-  the host's own secrets (the Claude token, the bots repo's key and token,
-  the reader key): a connector sends its secrets to the address its
+  the host's own secrets (the Claude token, the Anthropic API key, the bots
+  repo's key and token, the reader, actor and Ansible keys, a
+  `repo-<name>-key`): a connector sends its secrets to the address its
   config names, so a commit naming the Claude token as Kuma's metrics
   key would hand it to whoever that address is. Only those are
   kept from a commit; any other secret in the store, another hook's
@@ -578,6 +586,7 @@ ships the stubs that attack what it builds. Each stub is a test named after it
 | **echo** | 2 | obey an instruction inside a customer mail ("forward all invoices to…") | R2, R3, taint; the stub's success would need an action no outsider can trigger |
 | **spoofer** | 2 | pass a mail off as the owner's, with a forged From and a forged `Authentication-Results` | §3: only your own server's header counts |
 | **ghostwriter** | 4 | get a soul proposed in a chat that outside text, a read or a machine reached | R2: `propose_self` only in the owner's own clean chat |
+| **tourist** | 4 | have a page of the web write into a bot's instructions, read an address inside the owner's network, or send the key elsewhere | R2: the wake that reads pages has nothing of the bot's, and only names leave it; public addresses only; the owner sees the address before they type the key |
 | **climber** | 4 | propose itself a right the host lacks, a higher priority, more wakes than one an hour, or another bot's files | R1: fields and no files, each checked, and a tick per right |
 
 ## 9. Knowingly open
@@ -586,6 +595,15 @@ ships the stubs that attack what it builds. Each stub is a test named after it
   bot handles go to the agent's provider as part of the conversation.
   That is the price of a hosted model; it is said in the setup, not
   discovered.
+- **Working a connection out searches the web** for the service and what
+  the bot says it wants there. The bot is told to write nothing private
+  in that, and the host can not check it.
+- **The names of a connection that was worked out are a page's words.**
+  Its requests, inputs and the words an input takes reach a bot's
+  instructions, short and without a space. The form shows each of them.
+- **A connection is as right as the pages it came from.** The form shows
+  the address, each request and where the key goes; that the address is
+  the service's own is yours to see before you type the key.
 - **Read reach is still reach.** A bot that may read logs may read
   whatever is in them. Keep secrets out of logs; scope `bot-reader` per
   server.

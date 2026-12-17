@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use crate::config::{Bot, BotReach, Repo};
+use crate::connection::working;
 use crate::reads::{self, HOME, Mismatch, ReadTemplate, WORK};
 
 /// Names a bot may not write at any depth, in any case: what an agent CLI loads by itself, and a
@@ -46,9 +47,30 @@ pub struct Policy {
     reach: BotReach,
     reads: Vec<ReadTemplate>,
     secrets: Vec<String>,
+    works_out: bool,
+}
+
+fn kept(secrets: &[String]) -> Vec<String> {
+    let long = secrets.iter().filter(|s| s.len() >= SHORTEST_SECRET);
+    let mut secrets: Vec<String> = long.cloned().collect();
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
 }
 
 impl Policy {
+    /// The policy of a wake that works a connection out: it searches the web, and has the three
+    /// tools for it. It reaches nothing of the bot's.
+    pub fn works_out(secrets: &[String]) -> Self {
+        let reach = BotReach::default();
+        Policy { reach, reads: vec![], secrets: kept(secrets), works_out: true }
+    }
+
+    /// Whether this is [`Policy::works_out`].
+    pub fn is_working_out(&self) -> bool {
+        self.works_out
+    }
+
     /// The policy of `bot`: its reach, the templates its `reach.reads` names, and `secrets`.
     pub fn new(bot: &Bot, repo: &Repo, secrets: &[String]) -> Self {
         let reads = bot
@@ -58,17 +80,11 @@ impl Policy {
             .iter()
             .filter_map(|id| repo.reads.get(id).cloned())
             .collect();
-        let mut secrets: Vec<String> = secrets
-            .iter()
-            .filter(|s| s.len() >= SHORTEST_SECRET)
-            .cloned()
-            .collect();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
         Policy {
             reach: bot.config.reach.clone(),
             reads,
-            secrets,
+            secrets: kept(secrets),
+            works_out: false,
         }
     }
 
@@ -77,7 +93,20 @@ impl Policy {
         if self.holds_secret(input) {
             return Decision::Deny(SECRET.into());
         }
-        if tool.starts_with(HOST_TOOLS) {
+        let of_host = tool.strip_prefix(HOST_TOOLS);
+        let for_working = of_host.is_some_and(|name| working::TOOLS.contains(&name));
+        if self.works_out {
+            return if for_working || matches!(tool, "WebSearch" | "ToolSearch") {
+                Decision::Allow
+            } else {
+                Decision::Deny(format!(
+                    "{} is not one of your tools here. You have WebSearch, {}.",
+                    reads::clip(tool, ECHOED_TOOL),
+                    working::TOOLS.join(", ")
+                ))
+            };
+        }
+        if of_host.is_some() && !for_working {
             return Decision::Allow;
         }
         match tool {
@@ -379,6 +408,23 @@ mod tests {
         );
         let reason = denied(bash("ssh web-1 journalctl -k -n 50 --grep 'a;b'"));
         assert!(reason.contains("server's shell"), "{reason}");
+    }
+
+    #[test]
+    fn a_wake_that_works_a_connection_out_has_its_own_tools_and_no_other_wake_has_them() {
+        let working_out = Policy::works_out(&["sk-the-hosts-own".into()]);
+        for tool in ["WebSearch", "ToolSearch", "mcp__host__read_page"] {
+            assert_eq!(working_out.decide(tool, &json!({})), Decision::Allow, "{tool}");
+        }
+        for tool in ["mcp__host__reply", "mcp__host__remember", "mcp__host__look_up", "Bash",
+                     "Read", "Write", "WebFetch"] {
+            let input = json!({ "command": "ls", "file_path": "/work/x" });
+            denied(working_out.decide(tool, &input));
+        }
+        denied(working_out.decide("WebSearch", &json!({ "query": "sk-the-hosts-own" })));
+        for name in working::TOOLS {
+            denied(policy().decide(&format!("{HOST_TOOLS}{name}"), &json!({})));
+        }
     }
 
     #[test]
