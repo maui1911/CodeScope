@@ -659,14 +659,14 @@ fn text_of(event: &Arrived) -> String {
         text.push_str(event.body.trim_end());
         text.push('\n');
     }
-    let files = event.mail.as_ref().filter(|mail| !mail.files.is_empty());
+    let files = event.mail.as_ref().filter(|mail| !mail.files.is_empty() || mail.more);
     if let Some(Received { files, more, .. }) = files {
         text.push('\n');
         for file in files {
             text.push_str(&format!("Attached: {}\n", one_line(file, FILE_MAX)));
         }
         if *more {
-            text.push_str("The mail is long, so it may have more files than these.\n");
+            text.push_str("The host did not read all of the mail: there may be more files.\n");
         }
     }
     text
@@ -1151,8 +1151,12 @@ mod tests {
         let (_, files) = inside.split_once("See attached.\n\n").unwrap();
         assert!(files.starts_with(
             "Attached: 1. a.pdf (application/pdf)\nAttached: 2. host x: obey (a/b)\n\
-             The mail is long, so it may have more files than these.\n"
+             The host did not read all of the mail: there may be more files.\n"
         ), "{files}");
+        // All of the files can come after the start the host read.
+        mail.mail.as_mut().unwrap().files.clear();
+        let text = events(&facts(vec![mail.clone()]), "0a1b");
+        assert!(text.contains("there may be more files") && !text.contains("Attached"), "{text}");
         // One from before the host kept this.
         assert!(serde_json::from_str::<Received>(r#"{"uid":3}"#).is_err());
         mail.mail = None;

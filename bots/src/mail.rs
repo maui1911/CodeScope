@@ -40,6 +40,8 @@ pub struct Mail {
     pub auth: Auth,
     /// The files with it, the first [`ATTACHED_MAX`].
     pub files: Vec<Attached>,
+    /// How many there are.
+    pub attached: usize,
 }
 
 /// A file attached to a mail.
@@ -142,6 +144,7 @@ pub fn parse(raw: &[u8], authserv_id: Option<&str>) -> Option<Mail> {
         cut,
         auth,
         files: attached(&message),
+        attached: message.attachment_count(),
     })
 }
 
@@ -189,10 +192,16 @@ fn attached(message: &Message<'_>) -> Vec<Attached> {
     message.attachments().take(ATTACHED_MAX).map(of).collect()
 }
 
+/// What tells one mail from another: a digest of as much of it as the host reads when it comes in.
+pub fn digest(raw: &[u8]) -> String {
+    let start = &raw[..raw.len().min(crate::imap::FETCH_MAX as usize)];
+    Sha256::digest(start).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What the `number`th file of the mail `raw` is called and holds, counted from 1.
 pub fn file(raw: &[u8], number: usize) -> Option<(String, Vec<u8>)> {
     let message = MessageParser::default().parse(raw)?;
-    let part = message.attachments().take(ATTACHED_MAX).nth(number.checked_sub(1)?)?;
+    let part = message.attachments().nth(number.checked_sub(1)?)?;
     Some((part.attachment_name().unwrap_or_default().to_string(), part.contents().to_vec()))
 }
 

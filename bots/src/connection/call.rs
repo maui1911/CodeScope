@@ -4,7 +4,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,7 +16,7 @@ use super::{Connection, Filled, Method, SignIn, looking};
 use crate::actions::{self, Action, Resolved};
 use crate::api::AppState;
 use crate::connectors::{Connector, Mailbox, Part};
-use crate::files::Files;
+use crate::files::File;
 use crate::history::{self, Sight};
 use crate::policy::Policy;
 use crate::reads::{self, clip};
@@ -417,6 +416,8 @@ pub struct Looked {
     pub outside: bool,
     /// What the case could be given when a mailbox was read for it.
     pub sight: Option<Sight>,
+    /// The file it asked for, which the bot gets once the answer is recorded.
+    pub file: Option<File>,
 }
 
 #[derive(Deserialize)]
@@ -432,7 +433,6 @@ pub async fn read(
     state: &AppState,
     (bot, case): (&str, i64),
     policy: &Policy,
-    files: &Arc<Files>,
     arguments: &Value,
 ) -> Result<Looked, String> {
     let asked: Asked = serde_json::from_value(arguments.clone())
@@ -455,7 +455,7 @@ pub async fn read(
     let given = if asked.input.is_null() { json!({}) } else { asked.input };
     let resolved = read.resolve(&given)?;
     if let actions::Runner::Mailbox { connector, mailbox } = &read.runner {
-        return look(state, case, policy, files, (connector, mailbox), &resolved).await;
+        return look(state, case, policy, (connector, mailbox), &resolved).await;
     }
     let (actions::Runner::Api { connector, connection, request }, Some(filled)) =
         (&read.runner, &resolved.request)
@@ -484,6 +484,7 @@ pub async fn read(
         failed,
         outside: said && request.outside,
         sight: None,
+        file: None,
     })
 }
 
@@ -492,7 +493,6 @@ async fn look(
     state: &AppState,
     case: i64,
     policy: &Policy,
-    files: &Arc<Files>,
     (connector, mailbox): (&str, &Mailbox),
     resolved: &Resolved,
 ) -> Result<Looked, String> {
@@ -510,9 +510,13 @@ async fn look(
         "The host could not look up who wrote on this case. Try again.".to_string()
     })?;
     let asked = looking::Asked { input: &resolved.input, sight: &sight, own: own.as_ref() };
-    let looked = looking::look(&secrets, mailbox, asked, policy, files);
+    let looked = looking::look(&secrets, mailbox, asked, policy);
+    let mut file = None;
     let (text, failed, outside) = match tokio::time::timeout(READ_WITHIN, looked).await {
-        Ok(Ok(Ok(seen))) => (seen.text, false, seen.outside),
+        Ok(Ok(Ok(seen))) => {
+            file = seen.file;
+            (seen.text, false, seen.outside)
+        }
         Ok(Ok(Err(why))) => return Err(why),
         Ok(Err(error)) => {
             eprintln!("codescope-bots: {}: {error:#}", resolved.action);
@@ -535,6 +539,7 @@ async fn look(
         failed,
         outside,
         sight: Some(sight),
+        file,
     })
 }
 

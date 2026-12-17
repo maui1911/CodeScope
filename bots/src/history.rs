@@ -131,9 +131,8 @@ pub fn sight(conn: &Connection, case: i64) -> Result<Sight> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Own {
     pub folder: String,
-    /// Its own Message-ID and its sender, by which it is known again.
-    pub message_id: Option<String>,
-    pub from: Option<String>,
+    /// What [`crate::mail::digest`] gives of it, by which it is known again.
+    pub digest: String,
 }
 
 /// `mail`, such as `7/1841`, when it came in through `connector` on `case`. The bot has its text
@@ -145,17 +144,15 @@ pub fn own_mail(
     mail: &str,
 ) -> Result<Option<Own>> {
     let own = conn.query_row(
-        "SELECT json_extract(e.data, '$.folder'), json_extract(e.data, '$.message_id'),
-                json_extract(e.data, '$.from')
+        "SELECT json_extract(e.data, '$.folder'), json_extract(e.data, '$.digest')
          FROM case_events ce
          JOIN events e ON e.id = ce.event_id
          WHERE ce.case_id = ?1 AND e.connector = ?2 AND e.external_id = 'uid/' || ?3",
         params![case, connector, mail],
         |row| {
-            let (message_id, from) = (row.get(1)?, row.get(2)?);
-            // One from before the host kept the folder has none.
-            let folder = row.get::<_, Option<String>>(0)?;
-            Ok(folder.map(|folder| Own { folder, message_id, from }))
+            // One from before the host kept these has neither.
+            let (folder, digest): (Option<String>, Option<String>) = (row.get(0)?, row.get(1)?);
+            Ok(folder.zip(digest).map(|(folder, digest)| Own { folder, digest }))
         },
     );
     Ok(own.optional()?.flatten())

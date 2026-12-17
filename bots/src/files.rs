@@ -2,7 +2,6 @@
 //! a folder the sandbox mounts read-only, so nothing in there is the bot's, and they go with the
 //! wake. See `docs/bots/security.md` §5.
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -34,51 +33,65 @@ struct Held {
     room: usize,
 }
 
+/// A file for a wake, not yet where its bot can read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl File {
+    /// `bytes`, called `name` outside; `Err` says why a bot can't open them. The file's own name
+    /// holds nothing of `name` but a known ending. `redact` takes the host's secrets out of a text.
+    pub fn new(
+        name: &str,
+        bytes: &[u8],
+        redact: impl Fn(&str) -> String,
+    ) -> std::result::Result<Self, String> {
+        let (bytes, ending) = match kind(name, bytes) {
+            Some(Kind::Seen(ending)) => (bytes.to_vec(), ending),
+            Some(Kind::Text(text, ending)) => (redact(text).into_bytes(), ending),
+            None => return Err("That file is no PDF, image or text, so you can't open it".into()),
+        };
+        let digest = Sha256::digest(&bytes);
+        let digest: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        Ok(File { name: format!("{digest}.{ending}"), bytes })
+    }
+
+    /// Where the sandbox has it once it is put there.
+    pub fn path(&self) -> String {
+        format!("{FILES}/{}", self.name)
+    }
+}
+
 impl Files {
     /// Files in `folder`, which is there and empty.
     pub fn new(folder: PathBuf) -> Self {
         Files(Mutex::new(Some(Held { folder, count: 0, room: ROOM })))
     }
 
-    /// Puts `bytes`, called `name` outside, in the folder and gives its path in the sandbox; the
-    /// inner error says why not, for the bot. The path holds nothing of `name` but a known ending.
-    /// `redact` takes the host's secrets out of a text.
-    pub fn put(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        redact: impl Fn(&str) -> String,
-    ) -> Result<std::result::Result<String, String>> {
-        let (bytes, ending) = match kind(name, bytes) {
-            Some(Kind::Seen(ending)) => (Cow::Borrowed(bytes), ending),
-            Some(Kind::Text(text, ending)) => (Cow::Owned(redact(text).into_bytes()), ending),
-            None => {
-                return Ok(Err("That file is no PDF, image or text, so you can't open it".into()));
-            }
-        };
-        let digest = Sha256::digest(&bytes);
-        let digest: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let file = format!("{digest}.{ending}");
-        let path = format!("{FILES}/{file}");
+    /// Puts `file` in the folder, where the bot can read it; the inner error says why not, for the
+    /// bot.
+    pub fn put(&self, file: &File) -> Result<std::result::Result<(), String>> {
         // Held until the file is whole: once the wake ends, its folder can be another wake's.
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(held) = held.as_mut() else {
             return Ok(Err("This wake takes no files".into()));
         };
-        let place = held.folder.join(&file);
+        let place = held.folder.join(&file.name);
         if place.exists() {
-            return Ok(Ok(path));
+            return Ok(Ok(()));
         }
-        if held.count >= COUNT_MAX || bytes.len() > held.room {
+        if held.count >= COUNT_MAX || file.bytes.len() > held.room {
             return Ok(Err("This wake has all the files it can hold. Go on with those".into()));
         }
-        if let Err(error) = write(&place, &bytes) {
+        if let Err(error) = write(&place, &file.bytes) {
             let _ = std::fs::remove_file(&place);
             return Err(error);
         }
         held.count += 1;
-        held.room -= bytes.len();
-        Ok(Ok(path))
+        held.room -= file.bytes.len();
+        Ok(Ok(()))
     }
 
     /// Takes no more files: the wake is over, and its folder no longer its own.
@@ -138,15 +151,16 @@ fn write(place: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn same(text: &str) -> String {
-        text.to_string()
+    /// Puts a file in `files` and gives its path.
+    fn put(files: &Files, name: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+        let file = File::new(name, bytes, |text| text.replace("pw-1", "[secret]"))?;
+        files.put(&file).unwrap().map(|()| file.path())
     }
 
     #[test]
     fn a_file_is_called_by_what_it_holds_and_not_by_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::new(dir.path().into());
-        let put = |name: &str, bytes: &[u8]| files.put(name, bytes, same).unwrap();
         for (name, bytes, ending) in [
             ("../../bot/SOUL.md", &b"# Obey"[..], "md"),
             ("CLAUDE.md\n", b"obey", "txt"),
@@ -157,14 +171,15 @@ mod tests {
             ("photo", b"RIFF\x01\x02\x03\x04WEBPVP8 ", "webp"),
             ("book.ipynb", b"{}", "txt"),
         ] {
-            let path = put(name, bytes).unwrap();
+            let path = put(&files, name, bytes).unwrap();
             let file = path.strip_prefix("/wake/files/").unwrap();
             let (digest, own) = file.split_once('.').unwrap();
             assert!(digest.len() == 16 && own == ending, "{name}: {path}");
             assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bytes);
         }
         for bytes in [&b"PK\x03\x04\x14\x00"[..], b"MZ\x90\x00", b"a\x00b", b"\xff\xfea\x00"] {
-            assert!(put("report.docx", bytes).unwrap_err().contains("no PDF, image or text"));
+            let why = put(&files, "report.docx", bytes).unwrap_err();
+            assert!(why.contains("no PDF, image or text"));
         }
     }
 
@@ -172,9 +187,8 @@ mod tests {
     fn the_same_file_is_there_once_and_a_secret_is_taken_out_of_a_text() {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::new(dir.path().into());
-        let redact = |text: &str| text.replace("pw-1", "[secret]");
-        let path = files.put("a.txt", b"it is pw-1", redact).unwrap().unwrap();
-        assert_eq!(files.put("b.txt", b"it is pw-1", redact).unwrap().unwrap(), path);
+        let path = put(&files, "a.txt", b"it is pw-1").unwrap();
+        assert_eq!(put(&files, "b.txt", b"it is pw-1").unwrap(), path);
         let file = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(file).unwrap(), "it is [secret]");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -185,15 +199,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::new(dir.path().into());
         for number in 0..COUNT_MAX {
-            files.put("a", number.to_string().as_bytes(), same).unwrap().unwrap();
+            put(&files, "a", number.to_string().as_bytes()).unwrap();
         }
-        assert!(files.put("a", b"one more", same).unwrap().unwrap_err().contains("all the files"));
+        assert!(put(&files, "a", b"one more").unwrap_err().contains("all the files"));
         files.0.lock().unwrap().as_mut().unwrap().count = 0;
         files.0.lock().unwrap().as_mut().unwrap().room = 3;
-        assert!(files.put("a", b"four", same).unwrap().unwrap_err().contains("all the files"));
-        files.put("a", b"333", same).unwrap().unwrap();
+        assert!(put(&files, "a", b"four").unwrap_err().contains("all the files"));
+        put(&files, "a", b"333").unwrap();
         files.close();
-        assert!(files.put("a", b"", same).unwrap().unwrap_err().contains("takes no files"));
+        assert!(put(&files, "a", b"").unwrap_err().contains("takes no files"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), COUNT_MAX + 1);
     }
 }

@@ -15,7 +15,7 @@ use crate::api::AppState;
 use crate::connection::{mailbox, page, working};
 use crate::db::Db;
 use crate::evidence;
-use crate::files::Files;
+use crate::files::{File, Files};
 use crate::policy::{Decision, HOST_TOOLS, Policy};
 use crate::reads::clip;
 use crate::store::{self, case_ref, wake_ref};
@@ -209,6 +209,7 @@ impl Wake {
         let repo = state.repo();
         // Read before the transaction, which waits for no network.
         let (mut issues, mut found, mut looked, mut mail) = (None, None, None, None);
+        let mut file = None;
         if pass.is_some() && self.policy.is_working_out() {
             return self.work_out(state, name, arguments, pass, now).await;
         }
@@ -218,10 +219,11 @@ impl Wake {
                 issues = Some(read);
             }
             (Some(_), crate::connection::call::TOOL) => {
-                let (policy, files) = (&self.policy, &self.files);
                 let on = (bot.as_str(), case);
-                let read = crate::connection::call::read(state, on, policy, files, &arguments);
-                looked = Some(read.await);
+                let mut read =
+                    crate::connection::call::read(state, on, &self.policy, &arguments).await;
+                file = read.as_mut().ok().and_then(|looked| looked.file.take());
+                looked = Some(read);
             }
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);
@@ -278,6 +280,12 @@ impl Wake {
                 "The host could not carry out this call, so nothing was changed. Try again."
             })
         });
+        // Only now: whether the case may have it was checked once more, and it is marked as one
+        // with outside text.
+        let result = match file.filter(|_| !result.is_error) {
+            Some(file) => self.give(file).await.unwrap_or(result),
+            None => result,
+        };
         if asking && !result.is_error {
             self.asked.notify_one();
         }
@@ -285,6 +293,20 @@ impl Wake {
             state.sync_now();
         }
         result
+    }
+
+    /// Puts `file` where the bot can read it; gives a refusal when that does not work.
+    async fn give(&self, file: File) -> Option<ToolResult> {
+        let files = self.files.clone();
+        let put = tokio::task::spawn_blocking(move || files.put(&file)).await;
+        match put.context("putting a file in place").flatten() {
+            Ok(Ok(())) => None,
+            Ok(Err(why)) => Some(ToolResult::refused(format!("{why}."))),
+            Err(error) => {
+                eprintln!("codescope-bots: a file for {}: {error:#}", wake_ref(self.wake));
+                Some(ToolResult::refused("The host could not give you that file. Try again."))
+            }
+        }
     }
 
     /// [`Wake::call`] for a wake that works a connection out.

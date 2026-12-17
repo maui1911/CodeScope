@@ -155,8 +155,11 @@ pub fn take(
     let taken = match read {
         Some(Some(mail)) => {
             let mut event = event(name, &mail, (&mailbox.folder, validity, uid), now);
-            // The host read its start only, and files can come after that.
-            event.data["more"] = raw.is_some_and(|raw| raw.len() >= FETCH_MAX as usize).into();
+            let raw = raw.unwrap_or_default();
+            event.data["digest"] = mail::digest(raw).into();
+            // The host may have read its start only, and files can come after that.
+            let more = raw.len() >= FETCH_MAX as usize || mail.attached > mail.files.len();
+            event.data["more"] = more.into();
             Taken::Stored(router::route(conn, repo, &event, Some("email"), now)?)
         }
         _ => {
