@@ -2,6 +2,7 @@
 // touches neither the page nor the network, so `node --test` covers it (read.test.mjs). The words
 // are those of CodeScope's own bot page (src/bot_page.rs, src/proposal.rs).
 
+import { connectLine, connects, formOf, safe } from './connect.js';
 import { HIDES, rightsLine, selfOf } from './self.js';
 
 const text = (value) => (typeof value === 'string' ? value : '');
@@ -33,11 +34,6 @@ const KNOWN = new Set([
 ]);
 
 const REQUEST = new Set(['title', 'method', 'url', 'headers', 'body', 'form']);
-/** Whether this page holds every number in `value` as the host sent it. */
-const safe = (value) => {
-  if (typeof value === 'number') return !Number.isInteger(value) || Number.isSafeInteger(value);
-  return value === null || typeof value !== 'object' || Object.values(value).every(safe);
-};
 
 const EFFECTS = {
   read: 'Only reads',
@@ -124,8 +120,9 @@ export function proposal(data) {
   let readable = Object.keys(data).every((key) => KNOWN.has(key));
   const command = commandLine(data.argv);
   const itself = data.action === '~self' ? selfOf(data) : null;
-  if (data.action === '~self') {
-    readable = itself !== null;
+  const form = connects(data.action) ? formOf(data) : null;
+  if (data.action === '~self' || connects(data.action)) {
+    readable = itself !== null || form !== null;
   } else if (data.items !== undefined) {
     list = listOf(data.items);
     readable &&= list !== null && ['argv', 'input', 'request', 'mail', 'ticket'].every((key) => data[key] === undefined);
@@ -171,7 +168,7 @@ export function proposal(data) {
   let refusal = '';
   if (status === 'checking') refusal = 'The host is still checking this.';
   else if (status === 'check_failed') refusal = 'Its check failed. The bot looks again.';
-  else if (status === 'applying') refusal = 'The host is making it now.';
+  else if (status === 'applying') refusal = connects(data.action) ? 'The host is trying it now.' : 'The host is making it now.';
   else if (status !== 'open' || !text(data.hash)) refusal = `This proposal is ${status || 'closed'}.`;
   else if (!readable) refusal = 'This page can’t show all of it. Answer it in CodeScope.';
   return {
@@ -186,6 +183,7 @@ export function proposal(data) {
     body,
     list,
     itself,
+    form,
     check: text(data.check?.output),
     checkCut: data.check?.clipped === true,
     validUntil: text(data.valid_until),
@@ -244,7 +242,7 @@ function answerLine(data, me, botName) {
   if (text(data.answer?.option)) {
     const chose = `${who} chose ${label(data.answer.option)}`;
     if (data.answer.outdated !== undefined) return { kind: 'note', text: `${chose}; its files had changed, so nothing did and it looks again`, tone: 'quiet' };
-    return { kind: 'note', text: `${chose}${rightsLine(data.answer)}`, tone: 'good' };
+    return { kind: 'note', text: `${chose}${rightsLine(data.answer)}${connectLine(data.answer)}`, tone: 'good' };
   }
   if (text(data.answer?.text)) return { kind: 'note', text: `${who} answered: ${data.answer.text}`, tone: 'good' };
   if (text(data.expired?.option)) return { kind: 'note', text: `No answer in time, so ${label(data.expired.option)} counts`, tone: 'quiet' };

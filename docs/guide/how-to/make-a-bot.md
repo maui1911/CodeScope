@@ -138,8 +138,11 @@ so.
 - **Read what it proposes:** the question is under *Needs you*, with the same parts as the table
   above. Tap the rights you want it to have. The button says how many it gets, and *Start* takes
   your fingerprint.
+- **Connect a service or a mailbox:** the form is under *Needs you*, with the same parts as above. Tap
+  *Connect*, paste the key or the password, tap *Connect* and give your fingerprint. When it isn't
+  taken, the screen says why and keeps what you typed, so you can correct it.
 - **Remove one:** open the bot, tap *Cases* and then *Remove* with its name. Read what goes, confirm
   and give your fingerprint.
 
-Connecting a service or a mailbox still takes CodeScope. While the phone page is
-[on the internet](pair-a-phone.md#open-it-without-tailscale-on-the-phone), so does all of the above.
+While the phone page is [on the internet](pair-a-phone.md#open-it-without-tailscale-on-the-phone), all
+of the above takes CodeScope.

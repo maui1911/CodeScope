@@ -88,6 +88,8 @@ dd.none { color: var(--faint); font-style: italic; }
 .part b { font-weight: 450; color: var(--wait); }
 .words { background: var(--bg); border-radius: 12px; padding: 10px 12px; font-size: 15px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .words.was { color: var(--mute); }
+.sent { font: 13px/1.5 var(--mono); color: var(--mute); white-space: pre-wrap; overflow-wrap: anywhere; }
+.part .request + .request { margin-top: 10px; }
 .change { display: grid; grid-template-columns: 14px minmax(0, 1fr); min-height: 1.5em; }
 .change.stays { color: var(--mute); }
 .pick.right { white-space: pre-wrap; }

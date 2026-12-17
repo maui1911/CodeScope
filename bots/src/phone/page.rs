@@ -18,11 +18,12 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; i
 const SCRIPT: &str = "text/javascript; charset=utf-8";
 const MANIFEST: &str = "application/manifest+json";
 
-pub(super) const FILES: [(&str, &str, &[u8]); 11] = [
+pub(super) const FILES: [(&str, &str, &[u8]); 12] = [
     ("/", "text/html; charset=utf-8", include_bytes!("page/index.html")),
     ("/app.js", SCRIPT, include_bytes!("page/app.js")),
     ("/read.js", SCRIPT, include_bytes!("page/read.js")),
     ("/self.js", SCRIPT, include_bytes!("page/self.js")),
+    ("/connect.js", SCRIPT, include_bytes!("page/connect.js")),
     ("/cockpit.js", SCRIPT, include_bytes!("page/cockpit.js")),
     ("/sw.js", SCRIPT, include_bytes!("page/sw.js")),
     ("/style.css", "text/css; charset=utf-8", include_bytes!("page/style.css")),

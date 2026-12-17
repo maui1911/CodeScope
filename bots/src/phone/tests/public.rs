@@ -8,7 +8,7 @@ use super::*;
 
 impl Host {
     /// The same host after a restart with `public` in its `host.json`, on the same database.
-    fn restarted(self, public: bool) -> Self {
+    pub(super) fn restarted(self, public: bool) -> Self {
         self.restarted_at(PhoneUrl::parse(URL).unwrap().reached_by_all(public))
     }
 
