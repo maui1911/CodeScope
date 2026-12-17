@@ -387,7 +387,9 @@ How a bot looks through it:
   drafts (RFC 6154), and where one folder is marked as holding all mail
   it looks in that one only. It looks in 100 folders at most, and starts
   on no other after 12 seconds. The list says where it looked and where
-  it did not.
+  it did not. Newest is by the day the server took a mail in. In a
+  folder where more than 3,000 fit, the host looks at the 3,000 put there
+  last.
 - **Each mail has a name** in its folder, such as `7/1841`: the folder's
   UIDVALIDITY and the mail's UID. With that name in `mail` and its
   `folder` the bot gets the one mail, its text and the names of the files
@@ -399,6 +401,9 @@ How a bot looks through it:
   person, and only mail your server vouches for. With a second person, or
   one nobody vouches for, it gives none, and without `authserv_id` nobody
   is vouched for ([security.md R2](security.md#r2--outside-text-is-data)).
+  It names no folder there but those of the mails it lists, as a folder
+  can bear somebody else's name. It looks at 300 mails of a folder at
+  most, forged ones included, so it always says there may be more.
   In a chat with you, or on a schedule, it gives all.
 - **The server does the searching.** One that refuses a search, as some
   do with letters outside ASCII, makes the read fail and say so. A read

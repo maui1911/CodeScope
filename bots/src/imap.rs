@@ -732,14 +732,25 @@ pub(crate) mod tests {
                     let messages = open.lock().unwrap().clone();
                     let mut bytes = Vec::new();
                     for (seq, (uid, raw)) in messages.iter().enumerate() {
-                        if wanted.contains(uid) {
+                        let text = String::from_utf8_lossy(raw);
+                        // A mail says itself when it came in, and whether it is gone by now.
+                        if wanted.contains(uid) && !text.contains("X-Gone: yes") {
+                            let day = text.lines().find_map(|line| line.strip_prefix("X-Came: "));
+                            let at = format!(
+                                "INTERNALDATE \"{} 09:00:00 +0100\"",
+                                day.unwrap_or("16-Dec-2026")
+                            );
+                            if !rest.contains("BODY") {
+                                let line = format!("* {} FETCH (UID {uid} {at})\r\n", seq + 1);
+                                bytes.extend_from_slice(line.as_bytes());
+                                continue;
+                            }
                             let end = raw.windows(4).position(|four| four == b"\r\n\r\n");
                             let (raw, part) = match rest.contains("[HEADER]") {
                                 true => (&raw[..end.unwrap() + 4], "BODY[HEADER]"),
                                 false => (&raw[..], "BODY[]<0>"),
                             };
                             let (seq, size) = (seq + 1, raw.len());
-                            let at = "INTERNALDATE \"16-Dec-2026 09:00:00 +0100\"";
                             let head =
                                 format!("* {seq} FETCH (UID {uid} {at} {part} {{{size}}}\r\n");
                             bytes.extend_from_slice(head.as_bytes());
@@ -821,7 +832,9 @@ pub(crate) mod tests {
         let server = Server { vague: true, ..Default::default() };
         server.add(1, raw("ann@customer.example", "1@c", false));
         let port = server.listen().await;
-        let came = start_session(&host, &mailbox(port)).await.await.unwrap();
+        let running = start_session(&host, &mailbox(port)).await;
+        let came = tokio::time::timeout(Duration::from_secs(5), running).await;
+        let came = came.expect("it went on as if the folder were empty").unwrap();
         assert!(came.unwrap_err().to_string().contains("named no message"));
         assert!(host.position().await.is_none() && host.events().await.is_empty());
     }

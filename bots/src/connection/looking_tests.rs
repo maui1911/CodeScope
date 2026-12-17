@@ -201,10 +201,12 @@ fn a_look_leaves_out_junk_and_folders_that_repeat_another() {
         ("Drafts", Some(Drafts)), ("Top", Some(NoSelect)), ("a\r\nb", None),
     ]);
     assert_eq!(plain.looked, ["INBOX", "Sent"]);
-    assert_eq!(plain.left, ["Bin", "Spam", "Drafts"]);
+    assert_eq!(plain.left, ["Bin", "Spam", "Drafts", "a  b"]);
     let whole = folders(&[("INBOX", None), ("All Mail", Some(All)), ("Bin", Some(Trash))]);
     assert_eq!(whole.looked, ["All Mail"]);
     assert_eq!(whole.left, ["INBOX", "Bin"]);
+    let long = folders(&[(&"x".repeat(LINE_MAX + 1), None)]);
+    assert!(long.looked.is_empty() && long.left.len() == 1, "the bot could not name it");
     let many: Vec<_> = (0..=FOLDERS_LOOKED).map(|n| (n.to_string(), Vec::new())).collect();
     assert_eq!(Folders::new(many).left, [FOLDERS_LOOKED.to_string()]);
 }
@@ -253,6 +255,38 @@ async fn a_long_list_says_how_many_more_there_are_and_a_long_mail_is_cut() {
     assert!(serde_json::to_string(&long.text).unwrap().len() < crate::wire::MAX_ANSWER);
 }
 
+/// A mail from Bob that came in on `day`, such as 01-Dec-2026.
+fn came_on(day: &str, subject: &str) -> Vec<u8> {
+    let mail = raw(BOB, subject, "Hello", false);
+    [format!("X-Came: {day}\r\n").into_bytes(), mail].concat()
+}
+
+#[tokio::test]
+async fn the_newest_are_those_that_came_in_last_whatever_their_number_or_folder() {
+    let host = Host::new().await;
+    // Put in the inbox first, though it came in after the others there.
+    host.mails.add(1, came_on("15-Dec-2026", "Last but one"));
+    for uid in 2..=40 {
+        host.mails.add(uid, came_on("01-Dec-2026", "Older"));
+    }
+    host.mails.archive.lock().unwrap().push((1, came_on("16-Dec-2026", "The last")));
+    let all = host.look(json!({})).await;
+    assert!(all.text.contains("- 7/1, 2026-12-15, "), "{}", all.text);
+    assert!(all.text.contains("- 7/1, 2026-12-16, "), "{}", all.text);
+    assert_eq!(all.text.matches("\n- 7/").count(), LISTED);
+    assert!(all.text.contains(" 11 older ones fit too"), "{}", all.text);
+}
+
+#[tokio::test]
+async fn a_mail_that_is_gone_by_the_time_it_is_read_is_told_of() {
+    let host = Host::new().await;
+    host.mails.add(1, raw(BOB, "A shelf", "Hello", false));
+    host.mails.add(2, [b"X-Gone: yes\r\n".to_vec(), raw(BOB, "Gone", "Bye", false)].concat());
+    let all = host.look(json!({})).await;
+    assert!(all.text.contains("A shelf"), "{}", all.text);
+    assert!(all.text.contains("The host could not read 1 that fit."), "{}", all.text);
+}
+
 #[tokio::test]
 async fn mails_forged_in_someones_name_hide_none_of_their_own_and_are_not_counted() {
     let host = Host::new().await;
@@ -264,6 +298,7 @@ async fn mails_forged_in_someones_name_hide_none_of_their_own_and_are_not_counte
     let all = host.look(json!({})).await;
     assert!(all.text.contains("Really Bob") && !all.text.contains("Not Bob"), "{}", all.text);
     assert!(!all.text.contains("older ones"), "{}", all.text);
+    assert!(!all.text.contains("could not read"), "{}", all.text);
 }
 
 #[tokio::test]
@@ -282,6 +317,16 @@ async fn on_a_case_someone_outside_wrote_on_there_is_only_their_own_mail() {
         assert!(said.is_error && said.text.contains("no such mail"), "{}", said.text);
         assert!(!said.text.contains(hidden));
     }
+    // A folder can be named after somebody else, so no answer names one, or says it is there.
+    assert!(!all.text.contains("Archive") && !all.text.contains("Spam"), "{}", all.text);
+    let gone = |input: Value| async { host.look(input).await.text };
+    let here = gone(json!({ "folder": "Archive" })).await;
+    let nowhere = gone(json!({ "folder": "Nowhere" })).await;
+    assert!(here.starts_with("No mail fits. Someone outside wrote"), "{here}");
+    assert_eq!(here.replace("Archive", "Nowhere"), nowhere);
+    let here = gone(json!({ "mail": "6/1", "folder": "Archive" })).await;
+    assert_eq!(here, gone(json!({ "mail": "6/1", "folder": "Nowhere" })).await);
+    assert!(here.contains("no such mail"), "{here}");
     // A second person on it, or one nobody vouches for: an answer could reach either.
     host.writes("uid/7/8", json!({ "email": "dave@customer.example" })).await;
     host.heard();
