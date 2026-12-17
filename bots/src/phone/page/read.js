@@ -27,7 +27,7 @@ export function commandLine(argv) {
 const KNOWN = new Set([
   'id', 'hash', 'status', 'option', 'action', 'effect', 'input', 'argv', 'commits', 'valid_until',
   'host', 'repo', 'check', 'check_first', 'mail', 'ticket',
-  'request',
+  'request', 'items',
 ]);
 
 const REQUEST = new Set(['title', 'method', 'url', 'headers', 'body', 'form']);
@@ -52,6 +52,73 @@ const EFFECTS = {
   outward: 'Goes to someone else',
 };
 
+/** A change of a connected service: what it says, and whether this page shows all of it. */
+function requestOf(data) {
+  const request = data ?? {};
+  const headers = Object.entries(request.headers ?? {});
+  const all = [text(request.title), text(request.method), text(request.url)];
+  const along = headers.map(([name, value]) => `${name}: ${text(value)}`);
+  const body = request.body === undefined ? '' : JSON.stringify(request.body, null, 2);
+  const readable = !all.includes('') && Object.keys(request).every((key) => REQUEST.has(key))
+    && headers.every(([, value]) => typeof value === 'string') && safe(request.body)
+    && [undefined, true, false].includes(request.form)
+    && ![...all, ...along, body.replaceAll('\n', '')].some((said) => HIDES.test(said));
+  return { service: all[0], line: `${all[1]} ${all[2]}`, headers, along, body, form: request.form === true, readable };
+}
+
+/** Every value the request `data` sends: where it is in it, and what it is. */
+function leavesOf(data, view) {
+  const leaves = [[['request'], view.line], ...view.headers.map(([name, value]) => [['header', name], value])];
+  if (view.form) leaves.push([['sent as'], 'a form']);
+  const walk = (value, at) => {
+    const inside = value !== null && typeof value === 'object' ? Object.entries(value) : [];
+    for (const [key, one] of inside) walk(one, [...at, Array.isArray(value) ? String(Number(key) + 1) : key]);
+    if (!inside.length) leaves.push([at, typeof value === 'string' ? value : JSON.stringify(value)]);
+  };
+  if (data.body !== undefined) walk(data.body, ['body']);
+  return leaves;
+}
+
+/** What each of `places` is called: its last name, or all of it where another one ends the same. */
+function namesOf(places) {
+  const named = new Set();
+  const alone = (names, name) => names.filter((other) => other === name).length === 1;
+  const [last, whole] = [places.map((at) => at.at(-1)), places.map((at) => at.join(' '))];
+  return places.map((at, i) => {
+    const short = alone(last, last[i]) && !/^\d*$/.test(last[i]);
+    let name = short ? last[i] : alone(whole, whole[i]) ? whole[i] : JSON.stringify(at);
+    // A last name can still read as the whole of another.
+    while (named.has(name)) name += ` ${JSON.stringify(at)}`;
+    named.add(name);
+    return name;
+  });
+}
+
+/**
+ * The same change of a service for several inputs, as `ListView` of CodeScope (src/bot_list.rs) has
+ * it: what is the `same` in each, and of each of the `rows` what differs, by name. A value is null
+ * where the row sends none. Null for a list this page can't show whole.
+ */
+function listOf(items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  const views = items.map((item) => requestOf(item?.request));
+  const known = (item) => Object.keys(item).every((key) => ['input', 'request'].includes(key));
+  if (!views.every((view, i) => view.readable && known(items[i]) && view.service === views[0].service)) return null;
+  const sent = items.map((item, i) => new Map(leavesOf(item.request, views[i]).map(([at, value]) => [JSON.stringify(at), value])));
+  const places = [...new Set(sent.flatMap((row) => [...row.keys()]))];
+  // Here a text stands as it is, not as JSON writes it, so what hides in it would.
+  const shown = [...places.flatMap((at) => JSON.parse(at)), ...sent.flatMap((row) => [...row.values()])];
+  if (shown.some((said) => HIDES.test(said.replace(/[\n\t]/g, '')))) return null;
+  const names = namesOf(places.map((at) => JSON.parse(at)));
+  const value = (row, at) => row.get(at) ?? null;
+  const isSame = places.map((at) => sent.every((row) => row.has(at) && row.get(at) === sent[0].get(at)));
+  const pick = (row, which) => places.flatMap((at, i) => (isSame[i] === which ? [[names[i], value(row, at)]] : []));
+  return { service: views[0].service, same: pick(sent[0], true), rows: sent.map((row) => pick(row, false)) };
+}
+
+/** The numbers, from 1, of the rows of a list of `of` that are ticked: all but those in `off`. */
+export const ticked = (of, off) => Array.from({ length: of }, (_, i) => i + 1).filter((number) => !off?.has(number));
+
 /**
  * A proposal as its ask shows it. `refusal` says why nobody can approve it here, and is empty for
  * one whose option approves it: a proposal this page cannot show whole is never approved on it.
@@ -60,18 +127,18 @@ export function proposal(data) {
   if (!data || !text(data.id)) return null;
   const rows = [];
   let body = null;
+  let list = null;
   let readable = Object.keys(data).every((key) => KNOWN.has(key));
   const command = commandLine(data.argv);
-  if (data.request !== undefined) {
-    const request = data.request ?? {};
-    const headers = Object.entries(request.headers ?? {});
-    const all = [text(request.title), text(request.method), text(request.url)];
-    const along = headers.map(([name, value]) => `${name}: ${text(value)}`);
-    body = request.body === undefined ? '' : JSON.stringify(request.body, null, 2);
-    readable &&= command === '' && !all.includes('') && Object.keys(request).every((key) => REQUEST.has(key))
-      && headers.every(([, value]) => typeof value === 'string') && safe(request.body)
-      && ![...all, ...along, body.replaceAll('\n', '')].some((said) => HIDES.test(said));
-    rows.push(['Service', all[0]], ['Asks', `${all[1]} ${all[2]}`], ['Headers', along.join(', ')]);
+  if (data.items !== undefined) {
+    list = listOf(data.items);
+    readable &&= list !== null && ['argv', 'input', 'request', 'mail', 'ticket'].every((key) => data[key] === undefined);
+    if (list) rows.push(['Service', list.service], ['Asks', 'once for each that is ticked']);
+  } else if (data.request !== undefined) {
+    const request = requestOf(data.request);
+    body = request.body;
+    readable &&= command === '' && request.readable;
+    rows.push(['Service', request.service], ['Asks', request.line], ['Headers', request.along.join(', ')]);
     if (body) rows.push(['Sends', request.form ? 'this, as a form' : 'this']);
   } else if (data.mail !== undefined || data.action === 'mail.send') {
     const mail = data.mail ?? {};
@@ -120,6 +187,7 @@ export function proposal(data) {
     rows: rows.filter(([, value]) => value),
     command,
     body,
+    list,
     check: text(data.check?.output),
     checkCut: data.check?.clipped === true,
     validUntil: text(data.valid_until),

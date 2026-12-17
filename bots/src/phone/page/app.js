@@ -2,7 +2,7 @@
 // names what changed, and the page reads that again. Every text goes into the page as text.
 
 import { change, commitRow, connector, editOf, edited, factSource, fileTitle, logJoined, plan, settled, waits } from './cockpit.js';
-import { ago, diffLines, inOrder, joined, lines, proposal } from './read.js';
+import { ago, diffLines, inOrder, joined, lines, proposal, ticked } from './read.js';
 
 const app = document.getElementById('app');
 const LATEST = 40;
@@ -75,6 +75,8 @@ const state = {
   shown: new Set(),
   /** The proposal someone reads, by its ask: its id and its hash. */
   seen: new Map(),
+  /** The rows of a list that someone left out, by its ask, with the hash of that list. */
+  left: new Map(),
   /** The edit of a proposal, by its ask, from *Edit it* until it is saved or dropped. */
   edits: new Map(),
   /** The memory of the bot on show, and its history. */
@@ -314,7 +316,7 @@ let signedOut = false;
 /** Drops all that the host said and all that was typed: the next pairing starts empty. */
 function forget() {
   Object.assign(state, { me: null, openUntil: 0, bots: [], asks: [], cases: null, older: null, botCases: null, memory: null, usage: null, connectors: [], log: null, push: null });
-  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'edits']) state[kept].clear();
+  for (const kept of ['known', 'details', 'chats', 'botTab', 'drafts', 'sent', 'shown', 'seen', 'left', 'edits']) state[kept].clear();
   if (!pairing()) history.replaceState(null, '', '/');
 }
 
@@ -668,12 +670,25 @@ const isToday = (at) => new Date(at).toDateString() === new Date(now()).toDateSt
 const until = (at) => (isToday(at) ? clock(at) : `${day(at)}, ${clock(at)}`);
 const day = (at) => new Date(at).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
 
-function proposalCard(view) {
+/** The rows of a list, each with its tick; `flip` takes one away, or puts it back. */
+function listCard({ same, rows }, on, flip) {
+  const said = (value) => el('dd', { class: value ? '' : 'none' }, value ?? 'not sent', value === '' && 'empty');
+  const values = (pairs) => el('dl', {}, pairs.map(([name, value]) => [el('dt', {}, name), said(value)]));
+  return [
+    el('div', { class: 'picks' }, rows.map((row, i) => el('button', {
+      class: 'pick', type: 'button', role: 'checkbox', 'aria-checked': String(on.includes(i + 1)), onclick: () => flip(i + 1),
+    }, el('i', { 'aria-hidden': 'true' }, on.includes(i + 1) && '✓'), el('span', { class: 'grow' }, el('small', {}, `${i + 1} of ${rows.length}`), values(row))))),
+    el('div', {}, el('p', { class: 'note' }, 'The same in each'), values(same)),
+  ];
+}
+
+function proposalCard(view, on, flip) {
   return el('section', { class: 'prop', 'aria-label': 'Proposal' },
     el('div', { class: 'head' }, el('b', {}, view.action), el('span', {}, view.effect)),
     (view.rows.length > 0 || view.validUntil) && el('dl', {},
       view.rows.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
       view.validUntil && [el('dt', {}, 'Valid until'), el('dd', {}, until(view.validUntil))]),
+    view.list && listCard(view.list, on, flip),
     view.command && el('pre', {}, view.command),
     view.body && el('div', { class: 'mail' }, view.body),
     view.check && el('div', {}, el('p', { class: 'note' }, view.checkCut ? 'What the check said, cut short' : 'What the check said'), output(view.check)),
@@ -700,11 +715,22 @@ function askScreen(id) {
   const own = state.shown.has(`own/${id}`);
   // The host refuses it too.
   const atDesk = state.me.public && one.proposal?.effect === 'irreversible';
+  // What was left out of another list says nothing of this one.
+  const kept = state.left.get(id);
+  const left = kept && kept.hash === view?.hash ? kept.rows : new Set();
+  const on = view?.list ? ticked(view.list.rows.length, left) : null;
+  const flip = (number) => {
+    const rows = new Set(left);
+    if (!rows.delete(number)) rows.add(number);
+    state.left.set(id, { hash: view.hash, rows });
+    draw();
+  };
   const choose = (option) => {
     const approves = view?.option === option.key;
-    const blocked = approves && (view.refusal !== '' || changed || atDesk);
-    const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail)],
-      () => answer(one, { option: option.key, ...(approves ? { hash: view.hash } : {}) }, approves), approves);
+    const blocked = approves && (view.refusal !== '' || changed || atDesk || on?.length === 0);
+    const some = approves && on && `Approves ${on.length} of ${view.list.rows.length}`;
+    const node = button(option.recommended ? 'main' : '', [option.label, option.detail && el('small', {}, option.detail), some && el('small', {}, some)],
+      () => answer(one, { option: option.key, ...(approves ? { hash: view.hash, ...(on ? { items: on } : {}) } : {}) }, approves), approves);
     node.disabled = blocked;
     return node;
   };
@@ -715,7 +741,7 @@ function askScreen(id) {
       el('h1', { class: 'asks' }, one.question),
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
-      view && proposalCard(view),
+      view && proposalCard(view, on, flip),
       atDesk && el('p', { class: 'note' }, 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
       changed && button('', 'I read the change', () => {
         state.seen.set(id, markOf(view));
@@ -734,7 +760,7 @@ function askScreen(id) {
           document.getElementById('write')?.focus();
         }))),
     // A change of the proposal draws new buttons, so a tap is always on what is on show.
-    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${changed}/${view?.refusal}/${state.sent.get(key)}` },
+    el('footer', { 'data-key': `${key}/${own}/${view?.hash}/${changed}/${view?.refusal}/${on}/${state.sent.get(key)}` },
       own || !one.options.length
         ? writeBox(key, `Answer ${botName(one.asker)}`, () => {
           const said = state.drafts.get(key)?.text.trim();

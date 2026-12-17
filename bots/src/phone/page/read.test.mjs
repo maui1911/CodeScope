@@ -7,7 +7,7 @@ import test from 'node:test';
 // when it is told so.
 const source = readFileSync(new URL('./read.js', import.meta.url));
 const read = await import(`data:text/javascript;base64,${source.toString('base64')}`);
-const { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, proposal } = read;
+const { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, proposal, ticked } = read;
 
 const name = (id) => ({ sentinel: 'Sentinel' })[id] ?? id;
 const one = (kind, data) => lines([{ id: 1, at: '2026-12-15T10:00:00Z', kind, data }], 'd_1', name)[0];
@@ -75,9 +75,58 @@ test('a request to a service is shown whole, and one that hides something is not
   assert.deepEqual(board.rows[2], ['Headers', 'X-Tenant: main']);
 });
 
-test('a list is not approved on the page, which cannot show it', () => {
-  const list = proposal({ id: 'p_1', hash: 'sha256:ab', status: 'open', option: 'A', action: 'books.draft', effect: 'change', items: [] });
-  assert.match(list.refusal, /Answer it in CodeScope/);
+const booking = (supplier, amount, more = {}) => ({
+  input: { supplier },
+  request: {
+    title: 'Example Books', method: 'POST', url: 'https://api.books.example/v1/bookings', headers: { 'X-Version': '3' },
+    body: { status: 'draft', supplier, lines: [{ amount }], ...more },
+  },
+});
+const list = (items, more = {}) => proposal({
+  id: 'p_1', hash: 'sha256:ab', status: 'open', option: 'A', action: 'books.draft-booking', effect: 'change',
+  commits: { bots: 'a71f3d2' }, valid_until: '2026-12-15T11:00:00Z', items, ...more,
+});
+
+test('a list shows where its rows differ, and once what is the same', () => {
+  const shown = list([booking('Oak', 12.5, { note: '' }), booking('Elm', 7)]);
+  assert.equal(shown.refusal, '');
+  assert.deepEqual(shown.list.rows, [
+    [['supplier', 'Oak'], ['amount', '12.5'], ['note', '']], [['supplier', 'Elm'], ['amount', '7'], ['note', null]],
+  ]);
+  assert.deepEqual(shown.list.same, [['request', 'POST https://api.books.example/v1/bookings'], ['X-Version', '3'], ['status', 'draft']]);
+  const form = booking('Oak', 1);
+  form.request.form = true;
+  assert.deepEqual(list([form, booking('Oak', 1)]).list.rows, [[['sent as', 'a form']], [['sent as', null]]]);
+  assert.deepEqual([ticked(3), ticked(3, new Set([2])), ticked(1, new Set([1]))], [[1, 2, 3], [1, 3], []]);
+});
+
+test('each value of a list has a name of its own', () => {
+  const names = (body) => {
+    const one = booking('Oak', 1);
+    one.request.body = body;
+    return list([one]).list.same.slice(2).map(([said]) => said);
+  };
+  assert.deepEqual(names({ lines: [{ amount: 1 }, { amount: 2 }], tags: ['a'] }), ['body lines 1 amount', 'body lines 2 amount', 'body tags 1']);
+  for (const odd of [{ 'a b': { id: 1 }, a: { b: { id: 2 } } }, { 'body x 1': 'a', x: ['b'] }, { '["body","z"]': 1, 'body z': 2, q: { z: 3 }, z: 4 }]) {
+    const all = names(odd);
+    assert.equal(new Set(all).size, all.length, all.join(' | '));
+  }
+});
+
+test('a list the page cannot show whole is not approved on it', () => {
+  const good = booking('Oak', 1);
+  const other = (change) => list([good, { ...good, ...change }]).refusal;
+  assert.equal(other({}), '');
+  const request = (change) => other({ request: { ...good.request, ...change } });
+  for (const refusal of [
+    list([]).refusal, list('x').refusal, list([null]).refusal, list([good], { argv: ['ls'] }).refusal, list([good], { input: {} }).refusal,
+    list([good], { request: good.request }).refusal, list([good], { mail: { to: 'a@b.example', text: 'Hi' } }).refusal,
+    other({ more: 1 }), request({ more: 1 }), request({ title: 'Other Books' }), request({ url: '' }), request({ form: 'yes' }),
+    request({ body: { a: 'b\u202ec' } }), request({ body: { a: 'b\u0007c' } }), request({ body: { 'a\u200b': 'b' } }), request({ body: { 'a\u0007': 'b' } }),
+    request({ body: { id: 9007199254740993 } }),
+  ]) {
+    assert.match(refusal, /Answer it in CodeScope/);
+  }
 });
 
 test('a timeline says who did what', () => {
