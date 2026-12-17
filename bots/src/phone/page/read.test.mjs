@@ -145,6 +145,10 @@ test('a timeline says who did what', () => {
   assert.equal(one('wake', { bot: 'sentinel', outcome: 'failed: exit 1', retrying: true }).text, 'Sentinel’s wake failed: exit 1, trying again');
   const run = one('action', { run: 'r_1', action: 'docker.restart', host: 'web-1', status: 'failed', exit_code: 1, argv: ['docker'], output: 'no', error: 'it ended' });
   assert.deepEqual([run.text, run.tone, run.why, run.output], ['docker.restart on web-1: failed, exit 1', 'bad', 'It ended', 'no']);
+  const talk = (what) => one('talk', { what, from: 'sentinel', to: 'pam', text: 'Known?\nOr not?', other: 'c_12' });
+  assert.deepEqual([talk('question').kind, talk('question').source, talk('question').text], ['talk', 'Sentinel asks pam, c_12', 'Known?\nOr not?']);
+  assert.equal(talk('answer').source, 'Sentinel answers pam, c_12');
+  assert.deepEqual([talk('none').text, talk('none').tone], ['pam gets no answer from Sentinel, c_12: Known?\nOr not?', 'bad']);
   assert.equal(one('something.new', undefined).text, 'something.new');
 });
 

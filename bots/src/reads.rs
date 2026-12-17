@@ -521,6 +521,7 @@ mod tests {
             ssh: vec!["web-*".into(), "db-1".into()],
             http: vec!["*.example.com".into()],
             reads: Vec::new(),
+            bots: Vec::new(),
         }
     }
 

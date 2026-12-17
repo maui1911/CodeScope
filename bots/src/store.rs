@@ -442,6 +442,21 @@ CREATE TABLE workings (
 );
 CREATE INDEX workings_chat ON workings (chat);
 "#,
+    // What bots ask each other. `asking`: the case a question came from; `answering`: the one
+    // the other bot has for it; `open`: a question still waits for its answer.
+    r#"
+CREATE TABLE talks (
+    id        INTEGER PRIMARY KEY,
+    asking    INTEGER NOT NULL REFERENCES cases (id),
+    asker     TEXT NOT NULL,
+    answering INTEGER NOT NULL UNIQUE REFERENCES cases (id),
+    bot       TEXT NOT NULL,
+    open      INTEGER NOT NULL,
+    priority  TEXT NOT NULL,
+    UNIQUE (asking, bot)
+);
+CREATE INDEX events_by_subject ON events (connector, subject);
+"#,
 ];
 
 /// The host's open database.

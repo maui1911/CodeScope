@@ -22,6 +22,7 @@ use crate::policy::Policy as Rules;
 use crate::proposals;
 use crate::reads::clip;
 use crate::store::{self, ask_ref, case_ref, wake_ref};
+use crate::talks;
 use crate::time::Millis;
 use crate::wire::{self, ToolResult};
 use crate::written;
@@ -31,7 +32,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 16] = [
+pub const NAMES: [&str; 18] = [
     "reply",
     "case_update",
     "ask",
@@ -48,6 +49,8 @@ pub const NAMES: [&str; 16] = [
     crate::character::TOOL,
     working::CONNECT,
     mailbox::TOOL,
+    talks::ASK,
+    talks::ANSWER,
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -311,7 +314,9 @@ pub fn catalog() -> Value {
         crate::connection::call::tool(),
         crate::character::tool(),
         working::connect_tool(),
-        mailbox::tool()
+        mailbox::tool(),
+        talks::ask_tool(),
+        talks::answer_tool()
     ])
 }
 
@@ -344,6 +349,16 @@ pub fn run(
                 let wanted = checked!(parse(working::CONNECT, arguments));
                 let case = checked!(held_case(conn, caller, false)?);
                 said(working::start(conn, caller, &case, &wanted, now)?)
+            }
+            talks::ASK => {
+                let asked = checked!(parse(talks::ASK, arguments));
+                let case = checked!(held_case(conn, caller, false)?);
+                said(talks::ask(conn, repo, caller, &case, &asked, now)?)
+            }
+            talks::ANSWER => {
+                let answer = checked!(parse(talks::ANSWER, arguments));
+                checked!(held_case(conn, caller, true)?);
+                said(talks::answer(conn, caller, &answer, now)?)
             }
             other => ToolResult::refused(format!(
                 "The host has no tool {:?}. Its tools are {}.",
@@ -726,6 +741,13 @@ fn case_update(
         }
     };
     let case = checked!(held_case(conn, caller, false)?);
+    if resolving && let Some(talk) = talks::of_case(conn, case.id)? {
+        return Ok(refusal(format!(
+            "{} asked you this, so the host closes the case by itself once you answered and \
+             nothing is left to wait for",
+            talk.asker
+        )));
+    }
     cases::describe(
         conn,
         case.id,

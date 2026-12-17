@@ -121,8 +121,10 @@ pub fn tool() -> Value {
                 "web": names("Web hosts your read commands may ask, by name; * may stand in the \
                               first label."),
                 "actions": names("Actions you would like, by their ids."),
+                "bots": names("Your owner's other bots you would like to ask things, by their \
+                               ids."),
                 "drop": names("What you give up: read:<id>, server:<name>, web:<name>, \
-                               action:<id>, watch:<id> or skill:<name>."),
+                               action:<id>, bot:<id>, watch:<id> or skill:<name>."),
                 "not_possible": { "type": "array", "maxItems": NOT_POSSIBLE_MAX,
                                   "items": { "type": "string", "maxLength": SUMMARY_MAX },
                                   "description": "What your owner wants and the host has no way \
@@ -155,6 +157,8 @@ pub struct Asked {
     web: Vec<String>,
     #[serde(default)]
     actions: Vec<String>,
+    #[serde(default)]
+    bots: Vec<String>,
     #[serde(default)]
     drop: Vec<String>,
     #[serde(default)]
@@ -196,7 +200,8 @@ const READ: Kind = Kind { kind: "read", list: "/reach/reads" };
 const SERVER: Kind = Kind { kind: "server", list: "/reach/ssh" };
 const WEB: Kind = Kind { kind: "web", list: "/reach/http" };
 const ACT: Kind = Kind { kind: "action", list: "/actions" };
-const KINDS: [Kind; 4] = [READ, SERVER, WEB, ACT];
+const BOT: Kind = Kind { kind: "bot", list: "/reach/bots" };
+const KINDS: [Kind; 5] = [READ, SERVER, WEB, ACT, BOT];
 
 /// Puts what `asked` says to the owner, as an ask on the caller's case. `Err` says why not, for
 /// the bot.
@@ -301,12 +306,16 @@ pub(crate) fn not_clean(conn: &Connection, case: &Case) -> Result<Option<&'stati
                WHERE ce.case_id = ?1 ORDER BY e.id LIMIT 1";
     let owners: Option<bool> = conn.query_row(sql, [case.id], |row| row.get(0)).optional()?;
     let read = "SELECT 1 FROM reads WHERE case_id = ?1 LIMIT 1";
+    let bot = "SELECT 1 FROM case_events ce JOIN events e ON e.id = ce.event_id
+               WHERE ce.case_id = ?1 AND e.origin = 'bot' LIMIT 1";
     let why = if case.kind != CaseKind::Chat || owners != Some(true) {
         "your owner did not start this one"
     } else if case.tainted {
         "this one has had outside text"
     } else if store::optional_i64(conn, read, [case.id])?.is_some() {
         "you made a read in this one"
+    } else if store::optional_i64(conn, bot, [case.id])?.is_some() {
+        "another bot wrote in this one"
     } else {
         return Ok(None);
     };
@@ -363,6 +372,7 @@ fn within(asked: &Asked) -> std::result::Result<(), String> {
         ("servers", asked.servers.len(), RIGHTS_MAX),
         ("web", asked.web.len(), RIGHTS_MAX),
         ("actions", asked.actions.len(), RIGHTS_MAX),
+        ("bots", asked.bots.len(), RIGHTS_MAX),
         ("drop", asked.drop.len(), RIGHTS_MAX),
         ("not_possible", asked.not_possible.len(), NOT_POSSIBLE_MAX),
     ] {
@@ -418,6 +428,7 @@ fn draw_up(
         (SERVER, &asked.servers),
         (WEB, &asked.web),
         (ACT, &asked.actions),
+        (BOT, &asked.bots),
     ] {
         for name in names {
             let has = listed(&config, kind.list).any(|held| held == name);
@@ -425,7 +436,7 @@ fn draw_up(
             if dropped.keys.contains(&key) {
                 return Err(format!("{key:?} is both asked for and dropped"));
             }
-            let mut right = right(repo, &kind, name)?;
+            let mut right = right(repo, &bot.id, &kind, name)?;
             if !has && !rights.iter().any(|known: &Value| known["key"] == json!(key)) {
                 right["key"] = json!(key);
                 rights.push(right);
@@ -501,7 +512,7 @@ fn drops(
         if !there {
             return Err(format!(
                 "You have no {:?} to drop; name it as read:<id>, server:<name>, web:<name>, \
-                 action:<id>, watch:<id> or skill:<name>",
+                 action:<id>, bot:<id>, watch:<id> or skill:<name>",
                 clip(key, 80)
             ));
         }
@@ -567,7 +578,12 @@ fn listed<'a>(config: &'a Value, pointer: &str) -> impl Iterator<Item = &'a str>
 
 /// A right as the ask shows it: what it is called and what it lets the bot do. `Err` when the
 /// host has no such thing.
-fn right(repo: &Repo, kind: &Kind, name: &str) -> std::result::Result<Value, String> {
+fn right(
+    repo: &Repo,
+    bot: &str,
+    kind: &Kind,
+    name: &str,
+) -> std::result::Result<Value, String> {
     let lacks = |file: &str, all: Vec<&String>| {
         let all: Vec<&str> = all.into_iter().map(String::as_str).collect();
         let has = if all.is_empty() { "nothing".to_string() } else { all.join(", ") };
@@ -595,6 +611,16 @@ fn right(repo: &Repo, kind: &Kind, name: &str) -> std::result::Result<Value, Str
             let rules = action.rules.iter();
             right["rules"] =
                 rules.map(|rule| json!({ "when": rule.when, "policy": rule.policy })).collect();
+        }
+        "bot" => {
+            let others = || repo.bots.values().filter(|other| other.soul && other.id != bot);
+            let Some(other) = others().find(|other| other.id == name) else {
+                return Err(lacks("The host", others().map(|other| &other.id).collect()));
+            };
+            right["says"] = json!(format!(
+                "ask {} things, which answers with what it may reach itself: {}",
+                other.config.name, other.config.purpose
+            ));
         }
         _ if !is_host_pattern(name) => {
             return Err(format!(

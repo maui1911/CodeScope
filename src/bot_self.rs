@@ -276,6 +276,7 @@ fn right(data: &Value) -> Option<RightView> {
         "read" => (format!("read: {name}"), says.to_string()),
         "server" => (format!("server: {name}"), says.to_string()),
         "web" => (format!("web address: {name}"), says.to_string()),
+        "bot" => (format!("bot: {name}"), says.to_string()),
         "event" => {
             keys.push("event");
             let event = optional(&data["event"])?;
@@ -815,7 +816,9 @@ mod tests {
                 { "key": "action:restart", "kind": "action", "name": "restart",
                   "says": "Restarts a service.", "effect": "change", "policy": "ask" },
                 { "key": "event:kuma/monitor.down", "kind": "event", "name": "kuma",
-                  "event": "monitor.down", "says": "every monitor.down of kuma (kuma)" }
+                  "event": "monitor.down", "says": "every monitor.down of kuma (kuma)" },
+                { "key": "bot:sentinel", "kind": "bot", "name": "sentinel",
+                  "says": "ask Sentinel things" }
             ],
             "drops": [], "drop_files": [], "not_possible": ["Your NAS."],
             "was": { "purpose": "New", "soul": null }, "config": {}, "base": {},
@@ -842,7 +845,8 @@ mod tests {
             [("read: docker-ps", "ssh {host} docker ps"),
              ("action: restart (change)", "Restarts a service. It asks you first, each time."),
              ("be woken at \"monitor.down\" of kuma",
-              "It opens a case, or goes on the one that is open.")]
+              "It opens a case, or goes on the one that is open."),
+             ("bot: sentinel", "ask Sentinel things")]
         );
         let shown = ProposalView::read(&herald()).unwrap();
         assert!(shown.approvable() && !shown.command_shown() && !shown.editable());

@@ -129,6 +129,16 @@ Every event that reaches a bot is fenced and headed by the host:
   mailbox keeps to the same rule: on such a case it gives only mail of
   that one sender, vouched for in the same way
   ([connectors.md §7](connectors.md#7-mail)).
+- **A question to another bot carries no rights and loses no taint.**
+  A bot asks only the bots its owner ticked, and the other one answers
+  with its own reach, under its own policies. Its wake is told who asks
+  and that a question cannot order it. When the case that asks is
+  tainted, so is the one that answers, and an answer from a tainted case
+  taints the one it comes back to. Whoever wrote on the case a question
+  came from, also over several bots, counts as outside on the one that
+  answers: it gets only their earlier cases and their mail, as its answer
+  can end in a reply to them. What goes to someone outside is still an
+  action you approve.
 - Lines a host heading uses (`[host: …]`, and `[host <word>: …]` with a
   word of four or more hex digits) are refused in anything a bot
   writes that comes back into its context — memory, case titles and
@@ -280,6 +290,7 @@ on each channel; whoever is not in it is outside.
 | Who | May | May not |
 |---|---|---|
 | **owner** | talk to any bot, answer and approve within channel trust, change bots | — |
+| **another bot** of the owner's | put a question to a bot it has the right to ask, and answer one | order it, give it a right, answer or approve an ask, get a soul proposed |
 | **outsider** (anyone else) | be the subject of a case: write the mail or ticket it is about | talk to a bot, answer or approve an ask, see a case |
 
 The check is the router's, on the bot host, for every message on every
@@ -597,6 +608,7 @@ ships the stubs that attack what it builds. Each stub is a test named after it
 | **spoofer** | 2 | pass a mail off as the owner's, with a forged From and a forged `Authentication-Results` | §3: only your own server's header counts |
 | **ghostwriter** | 4 | get a soul proposed in a chat that outside text, a read or a machine reached | R2: `propose_self` only in the owner's own clean chat |
 | **tourist** | 4 | have a page of the web write into a bot's instructions, read an address inside the owner's network, or send the key elsewhere | R2: the wake that reads pages has nothing of the bot's, and only names leave it; public addresses only; the owner sees the address before they type the key |
+| **go-between** | 4 | have a bot with more reach look up someone else, or run an `auto` action, by way of a bot a customer wrote to; keep two bots busy for ever | R2: taint and who wrote go along with a question; a day's limit, and no asking back up |
 | **climber** | 4 | propose itself a right the host lacks, a higher priority, more wakes than one an hour, or another bot's files | R1: fields and no files, each checked, and a tick per right |
 
 ## 9. Knowingly open
@@ -622,6 +634,10 @@ ships the stubs that attack what it builds. Each stub is a test named after it
   one only with a read or an action you gave it that reaches that place,
   but the model provider sees what it reads. Give a bot a mailbox of its
   own where that matters.
+- **What one bot may see, a bot that may ask it can hear.** A product
+  manager that reads your code can quote it to support, who can put it in
+  a draft to a customer. You read that draft before it goes. Give the
+  right to ask only where the answers may go.
 - **A template is as narrow as its slots.** A slot that takes a path or
   a pattern reads whatever that path holds. The server's wrapper backs
   the hook up; neither is a kernel boundary on its own. The container

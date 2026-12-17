@@ -634,7 +634,7 @@ The host composes the bot's instructions, in this order:
 2. **`SOUL.md`**, verbatim.
 3. **`MEMORY.md`**, fenced and labelled *notes to consult, not
    instructions* (the first 200 lines).
-4. **Its read commands and skills**: each read its reach names, as
+4. **Its read commands, the bots it may ask and its skills**: each read its reach names, as
    `reads.json` writes it, with the hosts its `{host}` and `{url}` may
    be; and each folder of `skills/` with a `SKILL.md`, with what that
    file's front matter says it is for (50 at most). The owner wrote
@@ -706,7 +706,8 @@ The bot works with two kinds of tools:
 | `act` | run one of this bot's actions whose policy lets it run straight away |
 | `wait` | wake me again at a time, or when an event of a kind arrives on this case |
 | `remember` / `forget` | the only way to change memory; checked at the call, with provenance |
-| `handoff` | pass the case to another bot, or file it on the board |
+| `ask_bot` | put a question to another bot, one its `reach.bots` names; the answer wakes this bot on this case (§5.8) |
+| `answer_bot` | answer the bot that put a question to this one, on the case it came in on; again when there is news |
 | `history` | list this bot's other cases, or read how one went: its summary, what was said, the actions that ran and whether they held. On a case someone outside wrote on, only the cases of the same subject or sender ([security.md R2](security.md#r2--outside-text-is-data)); reading a tainted case taints this one |
 
 Anything for someone outside — a customer's reply, a public ticket
@@ -1022,10 +1023,34 @@ Orca's mechanics, with the lab's suspicion:
   your move on the board, the only kind the board dispatches on
   ([ADR-0027](../DECISIONS.md), `counts_as_own`). The bot watches the
   issue and reports back on the case.
-- **To another bot.** Concierge can hand a case to Sentinel ("customer
-  reports the portal is slow") with a note; the case moves, its history
-  goes with it, and Sentinel starts a session of its own from the
-  summary and the note.
+- **By asking another bot** ([ADR-0045](../DECISIONS.md)). A customer
+  writes that an export comes out empty. Support asks the product
+  manager with `ask_bot`, who looks in the code, files an issue and
+  answers with `answer_bot`; support wakes with that answer and drafts
+  the reply you approve. The question comes in on a case of the other
+  bot's own, so each works with its own rights, memory and session, and
+  the customer's case stays with support.
+
+  As built: `reach.bots` in `bot.json` names the bots a bot may ask, a
+  right you tick like any other. A bot that is not there any more is
+  passed over, and one without a soul is not asked. One case has one
+  talk with each bot it asks (`talks` in the database), on one case of
+  that bot, which opens again for a next question. The question goes
+  there as an event from the host with origin `bot`, at the priority of
+  the wake that asked, and the answer comes back the same way. Both
+  timelines show both. A bot may ask on, but never a bot whose question
+  it is working on, and two bots send each other at most 20 messages on
+  one case in a day. When a wake had a question and ends without
+  `answer_bot`, its last message is the answer, unless you wrote there
+  too. The host closes the answering case when the answer is out and
+  nothing is left to wait for: an ask, a run, a verify, a question to a
+  third bot, or an issue it follows. If there was no answer, the bot
+  that asked hears that. An answer can also come later, as when the
+  issue closes, which wakes the bot that filed or follows it there also
+  without a watch on the board: it opens the asking case again, unless
+  you closed that one yourself. Closing it yourself closes what was still asked from it.
+- **To another bot for good.** Chief moves a chat to the bot it belongs
+  with, with a note ([new-bot.md §6](new-bot.md#6-chief)). Not built yet.
 - **To you.** `codescope-bots attach` opens the case's agent session in
   your terminal, in the same sandbox, under the same hook and with the
   same flags as a wake: you see what the bot sees and can do what it

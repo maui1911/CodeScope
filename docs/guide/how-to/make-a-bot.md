@@ -117,6 +117,26 @@ mails that work is about.
 
 Outlook and Microsoft 365 take only a sign-in with an account, which doesn't work yet.
 
+## Let bots ask each other
+
+A bot can ask another one for what it knows or does in its line of work. A support bot that gets a
+technical question can ask your product manager bot, which looks in the code, files an issue and
+answers. Support then drafts the reply to the customer, for you to approve.
+
+1. Tell the bot that asks, in a chat you start: *ask Pam when a customer has a technical question*.
+2. It proposes that as a change of itself. Tick *bot: product*, named after the other bot's folder.
+
+Only the bot that asks needs the right. The other one works with what it may reach itself, and can
+ask back in its answer. For both ways, give both the right.
+
+You see what they write each other on the timeline of both cases, as *Support asks Product · c_12*,
+with the case of the other one. The other bot's case closes by itself once it has answered and has
+nothing left to wait for. When an issue it filed closes later, it can tell the first bot, which
+then goes on with its own case. A case you closed yourself stays closed.
+
+What the other bot may see can end up in an answer, so give the right only where that is fine. Two
+bots send each other at most 20 messages on one case in a day.
+
 ## Change it
 
 Tell the bot what should be different, in a chat you start. It proposes the change the same way,

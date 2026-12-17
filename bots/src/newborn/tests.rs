@@ -577,7 +577,7 @@ fn the_interview_says_what_this_host_has() {
     write_repo(dir.path());
     std::fs::write(dir.path().join("bots/sentinel/SOUL.md"), "I watch.").unwrap();
     let text = interview(&Repo::load(dir.path()).unwrap());
-    assert!(text.contains("other bots:\n- Sentinel: Watches uptime.\n"), "{text}");
+    assert!(text.contains("other bots:\n- sentinel: Sentinel. Watches uptime.\n"), "{text}");
     assert!(text.contains("can wake a bot:\n- none\n"), "{text}");
     assert!(text.contains("- docker-ps: ssh {host} docker ps\n"), "{text}");
     assert!(text.contains("Actions a bot can be given:\n- none\n"), "{text}");

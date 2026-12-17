@@ -487,6 +487,7 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
     }
     if status == "finished" {
         crate::connection::working::ended(conn, row.case, now)?;
+        crate::talks::ended(conn, row.case, now)?;
     }
     queue_left_over(conn, row.case, &row.bot, now)
 }

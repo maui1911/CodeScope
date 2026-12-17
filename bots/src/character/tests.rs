@@ -229,6 +229,35 @@ async fn a_bot_asks_for_a_connected_service_request_by_request() {
 }
 
 #[tokio::test]
+async fn which_bots_it_may_ask_is_a_right_for_each() {
+    let (host, case) = herald().await;
+    // Sentinel has no soul yet, so there is nobody to ask.
+    let wants = |names: Value| first(json!({ "bots": names }));
+    let why = propose(&host, case, wants(json!(["sentinel"]))).await.unwrap_err();
+    assert!(why.contains("The host has no \"sentinel\"; it has nothing"), "{why}");
+    push(&host, &[("bots/sentinel/SOUL.md", Some("I watch.\n"))]).await;
+    let why = propose(&host, case, wants(json!(["herald"]))).await.unwrap_err();
+    assert!(why.contains("The host has no \"herald\"; it has sentinel"), "{why}");
+
+    propose(&host, case, wants(json!(["sentinel"]))).await.unwrap();
+    let proposal = asked(&host).await["proposal"].clone();
+    assert_eq!(keys(&proposal), ["bot:sentinel"]);
+    let says = proposal["rights"][0]["says"].as_str().unwrap();
+    assert!(says.starts_with("ask Sentinel things"), "{says}");
+    assert_eq!(approve(&host, &["bot:sentinel"]).await.0, StatusCode::NO_CONTENT);
+    let repo = host.state.repo();
+    let may: Vec<&str> =
+        crate::talks::may_ask(&repo, &repo.bots["herald"]).iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(may, ["sentinel"]);
+
+    // It gives the right up again, which takes no tick.
+    let drop = json!({ "summary": "I ask nobody", "drop": ["bot:sentinel"] });
+    propose(&host, case, drop).await.unwrap();
+    assert_eq!(approve(&host, &[]).await.0, StatusCode::NO_CONTENT);
+    assert!(host.state.repo().bots["herald"].config.reach.bots.is_empty());
+}
+
+#[tokio::test]
 async fn a_bot_without_a_right_can_only_talk_and_not_yet_changes_nothing() {
     let (host, case) = herald().await;
     let wants = first(json!({ "reads": ["docker-ps"],

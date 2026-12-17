@@ -2368,3 +2368,51 @@ and the host commits what the owner approves
 * A service without an HTTP API, mail or SSH stays out of reach.
 * Documentation can be wrong or hostile, so a connection has one address,
   which the owner sees, and each change it makes asks first.
+
+---
+
+## ADR-0045 — Bots ask each other through the host, each on a case of its own
+
+**Date:** 2026-12-17
+**Status:** Accepted
+
+A customer's technical question comes in at the support bot, and the
+answer is with the bot that knows the product: it can look in the code and
+file an issue. The design only had a handoff, in which the case moves to
+the other bot. The customer's thread, and who answers it, would move too.
+
+**Decision:** a bot puts a question to another one with `ask_bot` and goes
+on. The other bot gets it on a case of its own, answers with `answer_bot`,
+and that answer wakes the first bot on the case it asked from
+([README §5.8](bots/README.md#58-handing-off)).
+
+* **Words go along, rights do not.** Each bot works with its own reach and
+  its own policies. Which bots a bot may ask is a right the owner ticks.
+* **Outside text stays outside text.** Taint goes along with a question and
+  comes back with an answer, and so does who wrote on the asking case, so
+  nobody gets at a bot with more reach by way of one with less.
+* **An answer is owed, and can come twice.** The host takes a wake's last
+  message for the answer when the tool was not used, and tells the bot that
+  asked when none comes. News later, such as a closed issue, is one more
+  answer.
+* **It ends.** A bot cannot ask a bot whose question it is working on, and
+  two bots send each other 20 messages on one case in a day at most.
+* **The owner sees it** on the timeline of both cases.
+
+**Alternatives:**
+
+* **Moving the case**: right when a chat started at the wrong bot, which
+  Chief will do. Not for a question, whose answer has to come back.
+* **The other bot answers within the same wake**, as a subagent does: it
+  would hold a wake open for as long as the other one waits for its owner
+  or for an issue. Not chosen.
+* **A chat room for bots**: everyone hears everything, and nobody owes an
+  answer. Not chosen.
+* **Every bot may ask every bot**: simpler, but the bot customers write to
+  would reach all that the others know. Not chosen.
+
+**Consequences:**
+
+* A question costs at least two more wakes.
+* Names and facts a bot puts in a question reach the other bot's session
+  and can end in its memory, after the owner accepted them there.
