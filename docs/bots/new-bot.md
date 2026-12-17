@@ -307,8 +307,9 @@ PASSWORD    Only the host gets it, for these servers; the bot never sees it.
    form stays open and says what the server said.
 
 The mailbox is then there, and the bot gets no mail of it: for that it
-asks for a watch, with a tick of its own (§3), and only mail that comes
-in from then on wakes it. With *drafts answers* it has `mail.draft` and
+asks, with a tick of its own for each (§3). A watch wakes it with mail
+that comes in from then on. The read `<mailbox>.mail` lets it look
+through all mail that is there. With *drafts answers* it has `mail.draft` and
 `mail.send` too ([connectors.md §7](connectors.md#7-mail)). A mailbox
 connected without that has no server to send on, whatever the bot may do
 with another one; adding `smtp` in `connectors.json` gives it one.

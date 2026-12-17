@@ -468,6 +468,13 @@ pub fn look_up(
     once(conn, caller, name, arguments, call, now, || {
         let looked = checked!(read.map_err(refusal));
         checked!(held_case(conn, caller, true)?);
+        // Whoever wrote on the case since the mailbox was read for it could get the answer.
+        if let Some(sight) = &looked.sight
+            && *sight != crate::history::sight(conn, caller.case)?
+        {
+            let why = "Someone wrote on this case just now. Make the call again";
+            return Ok(refusal(why.to_string()));
+        }
         if looked.outside {
             cases::taint(conn, caller.case, now)?;
         }

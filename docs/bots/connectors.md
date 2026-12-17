@@ -370,6 +370,45 @@ How the intake reads:
 - **A change** to the mailbox in `connectors.json` restarts its intake
   within 10 seconds, and a removed mailbox's intake stops.
 
+How a bot looks through it:
+
+- **The read `<mailbox>.mail` comes with the mailbox**, such as
+  `support.mail`. A bot that may look through it lists it in its
+  `reach.reads`, with a tick of yours, and makes it with `look_up`. It
+  covers every folder and all mail that is there, also from before the
+  mailbox was connected.
+- **It lists** the 30 newest mails that fit what the bot gives: `from`,
+  `to`, `subject`, `words` (each of them somewhere in the mail), `any`
+  (one or more of them, such as *invoice factuur*), and `since` and
+  `before` (days). Between commas a word can be more than one, such as
+  *invoice number, factuur*.
+- **It looks in every folder**, or in the one the bot gives as `folder`.
+  Without one it leaves out those the server marks as junk, trash or
+  drafts (RFC 6154), and where one folder is marked as holding all mail
+  it looks in that one only. It looks in 100 folders at most, and starts
+  on no other after 12 seconds. The list says where it looked and where
+  it did not. Newest is by the day the server took a mail in. In a
+  folder where more than 3,000 fit, the host looks at the 3,000 put there
+  last.
+- **Each mail has a name** in its folder, such as `7/1841`: the folder's
+  UIDVALIDITY and the mail's UID. With that name in `mail` and its
+  `folder` the bot gets the one mail, its text and the names of the files
+  with it. A bot can't open such a file yet.
+- **Nothing changes in the mailbox.** The host opens a folder with
+  `EXAMINE` and fetches with `BODY.PEEK`, so a mail stays unread.
+- **What it gives is outside text**: it comes fenced and taints the case.
+- **On a case someone outside wrote on**, it gives only mail of that one
+  person, and only mail your server vouches for. With a second person, or
+  one nobody vouches for, it gives none, and without `authserv_id` nobody
+  is vouched for ([security.md R2](security.md#r2--outside-text-is-data)).
+  It names no folder there but those of the mails it lists, as a folder
+  can bear somebody else's name. It looks at 300 mails of a folder at
+  most, forged ones included, so it always says there may be more.
+  In a chat with you, or on a schedule, it gives all.
+- **The server does the searching.** One that refuses a search, as some
+  do with letters outside ASCII, makes the read fail and say so. A read
+  takes 20 seconds at most.
+
 How a draft is made:
 
 - **`mail.draft` comes with the mailbox.** When `connectors.json` has a

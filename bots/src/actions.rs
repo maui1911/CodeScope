@@ -245,6 +245,13 @@ pub enum Runner {
         /// The request.
         request: Box<connection::Request>,
     },
+    /// A look through a connected mailbox, which changes nothing in it.
+    Mailbox {
+        /// The mailbox's name in `connectors.json`.
+        connector: String,
+        /// The mailbox.
+        mailbox: Box<crate::connectors::Mailbox>,
+    },
 }
 
 /// What the mail runner does.
@@ -275,6 +282,7 @@ impl Runner {
             Runner::FreeScout { .. } => "freescout",
             Runner::Board => "board",
             Runner::Api { .. } => "api",
+            Runner::Mailbox { .. } => "mailbox",
         }
     }
 }
@@ -403,7 +411,8 @@ impl Action {
             Runner::Mail { .. }
             | Runner::FreeScout { .. }
             | Runner::Board
-            | Runner::Api { .. } => (None, Vec::new()),
+            | Runner::Api { .. }
+            | Runner::Mailbox { .. } => (None, Vec::new()),
         };
         let request = match &self.runner {
             Runner::Api { connection, request, .. } => {
@@ -933,7 +942,8 @@ fn check(
         Runner::Mail { .. }
         | Runner::FreeScout { .. }
         | Runner::Board
-        | Runner::Api { .. } => Vec::new(),
+        | Runner::Api { .. }
+        | Runner::Mailbox { .. } => Vec::new(),
     };
     if let Some(unused) = input.keys().find(|name| !used.contains(name)) {
         return Err(format!("input {unused} is never used by the runner"));

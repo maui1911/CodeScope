@@ -14,6 +14,7 @@ use crate::connectors::{Connector, SecretRef};
 
 pub mod call;
 pub mod keys;
+pub mod looking;
 pub mod mailbox;
 pub mod page;
 pub mod servers;
@@ -669,10 +670,15 @@ fn all(connectors: &BTreeMap<String, Connector>) -> impl Iterator<Item = Action>
         })
 }
 
-/// The requests that read, by the id a bot's `reach.reads` names.
+/// What `look_up` reads, by the id a bot's `reach.reads` names: the requests that read, and each
+/// mailbox.
 pub fn reads(connectors: &BTreeMap<String, Connector>) -> BTreeMap<String, Action> {
-    let reads = all(connectors).filter(|action| action.effect == Effect::Read);
-    reads.map(|action| (action.id.clone(), action)).collect()
+    let requests = all(connectors).filter(|action| action.effect == Effect::Read);
+    let mailboxes = connectors.iter().filter_map(|(name, connector)| match connector {
+        Connector::Mail(mailbox) => Some(looking::read(name, mailbox)),
+        _ => None,
+    });
+    requests.chain(mailboxes).map(|action| (action.id.clone(), action)).collect()
 }
 
 /// The requests that change, which are actions of the host's own.
@@ -683,6 +689,9 @@ pub fn changes(connectors: &BTreeMap<String, Connector>) -> Vec<Action> {
 /// A request that reads, as a bot and its owner see it: what it is for, where it asks, and what
 /// it takes.
 pub fn display(read: &Action) -> String {
+    if let Runner::Mailbox { mailbox, .. } = &read.runner {
+        return looking::display(mailbox);
+    }
     let Runner::Api { connection, request, .. } = &read.runner else {
         return read.description.clone();
     };
@@ -701,6 +710,12 @@ pub fn told(action: &Action) -> String {
             format!("{effect}, at {}; input {}", connection.title, action.takes())
         }
         Runner::Api { .. } if action.effect == Effect::Read => display(action),
+        // All it takes may be left out, so saying that of each would fill the line.
+        Runner::Mailbox { .. } => format!(
+            "{}; input, all optional: mail, folder, from, to, subject, words, any; since, before: \
+             a day like 2026-12-31",
+            action.description
+        ),
         _ => action.summary(),
     }
 }

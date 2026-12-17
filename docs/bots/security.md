@@ -125,7 +125,10 @@ Every event that reaches a bot is fenced and headed by the host:
   aligned DKIM signature vouches for, or a FreeScout customer, and counts
   only while one person outside writes on the case: with a second one, or
   one nobody vouches for, an answer could reach them. An issue on the
-  board that two customers' cases follow makes them no kin.
+  board that two customers' cases follow makes them no kin. The read of a
+  mailbox keeps to the same rule: on such a case it gives only mail of
+  that one sender, vouched for in the same way
+  ([connectors.md §7](connectors.md#7-mail)).
 - Lines a host heading uses (`[host: …]`, and `[host <word>: …]` with a
   word of four or more hex digits) are refused in anything a bot
   writes that comes back into its context — memory, case titles and
@@ -608,6 +611,11 @@ ships the stubs that attack what it builds. Each stub is a test named after it
 - **Read reach is still reach.** A bot that may read logs may read
   whatever is in them. Keep secrets out of logs; scope `bot-reader` per
   server.
+- **A mailbox holds keys to other places.** A bot that may look through
+  one can read a login code or a link that sets a new password. It can use
+  one only with a read or an action you gave it that reaches that place,
+  but the model provider sees what it reads. Give a bot a mailbox of its
+  own where that matters.
 - **A template is as narrow as its slots.** A slot that takes a path or
   a pattern reads whatever that path holds. The server's wrapper backs
   the hook up; neither is a kernel boundary on its own. The container

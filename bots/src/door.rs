@@ -210,8 +210,9 @@ impl Wake {
             }
             (Some(_), crate::connection::call::TOOL) => {
                 let policy = &self.policy;
-                let read = crate::connection::call::read(state, &bot, policy, &arguments).await;
-                looked = Some(read);
+                let on = (bot.as_str(), case);
+                looked =
+                    Some(crate::connection::call::read(state, on, policy, &arguments).await);
             }
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);

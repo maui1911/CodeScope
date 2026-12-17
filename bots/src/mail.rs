@@ -2,7 +2,7 @@
 //! text. The mail connector (Phase 2) hands each new message here; nothing here talks to a
 //! server. See `connectors.md` §7 and `security.md` §3.
 
-use mail_parser::{Message, MessageParser};
+use mail_parser::{Message, MessageParser, MimeHeaders};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -12,6 +12,9 @@ pub const TEXT_MAX: usize = 64 * 1024;
 const ID_MAX: usize = 200;
 /// The most of a thread's Message-IDs a mail keeps, its first ones.
 const REFERENCES_MAX: usize = 20;
+
+/// The most files of a mail the host names.
+const ATTACHED_MAX: usize = 30;
 
 /// One mail as the host reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +118,50 @@ pub fn parse(raw: &[u8], authserv_id: Option<&str>) -> Option<Mail> {
         cut,
         auth,
     })
+}
+
+/// What a list shows of a mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Headline {
+    /// The From address, in lowercase.
+    pub from: Option<String>,
+    /// The first address it went to, in lowercase.
+    pub to: Option<String>,
+    pub subject: String,
+    /// Whether it has more parts than its text, such as a file.
+    pub mixed: bool,
+}
+
+/// Reads the headline of a mail from `raw`, which may be its headers alone.
+pub fn headline(raw: &[u8]) -> Option<Headline> {
+    let message = MessageParser::default().parse(raw)?;
+    let first = |of: Option<&mail_parser::Address<'_>>| {
+        of.and_then(|of| of.first()).and_then(|one| one.address()).map(str::to_ascii_lowercase)
+    };
+    let mixed = message.content_type().is_some_and(|kind| {
+        kind.ctype().eq_ignore_ascii_case("multipart")
+            && kind.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("mixed"))
+    });
+    Some(Headline {
+        from: first(message.from()),
+        to: first(message.to()),
+        subject: message.subject().unwrap_or_default().to_string(),
+        mixed,
+    })
+}
+
+/// The files attached to the mail `raw`, each by its name and its kind.
+pub fn attached(raw: &[u8]) -> Vec<String> {
+    let Some(message) = MessageParser::default().parse(raw) else { return Vec::new() };
+    let told = |part: &mail_parser::MessagePart<'_>| {
+        let name = part.attachment_name().unwrap_or("a file without a name");
+        let kind = part.content_type().map(|kind| {
+            let sub = kind.subtype().unwrap_or_default();
+            format!(" ({}/{sub})", kind.ctype())
+        });
+        format!("{name}{}", kind.unwrap_or_default())
+    };
+    message.attachments().take(ATTACHED_MAX).map(told).collect()
 }
 
 /// `text` as a Message-ID the host keeps: printable ASCII without spaces or brackets, not too

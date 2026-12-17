@@ -43,7 +43,7 @@ pub fn tool() -> Value {
         "description": "Have a mailbox connected. The host finds its servers by the address, and \
                         your owner gets a form for the password. You never see the password: do \
                         not ask for one. Works in a chat your owner started that holds nothing \
-                        from outside. What arrives there reaches you only through a watch on it.",
+                        from outside. You get its mail only through a watch on it, or its read.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -303,7 +303,8 @@ fn draw_up(
             }
         };
         return Err(format!(
-            "That mailbox is connected already, as {name}. Ask for a watch on it with {}{rights}",
+            "That mailbox is connected already, as {name}. Ask for a watch on it, or for the read \
+             {name}.mail, with {}{rights}",
             character::TOOL
         ));
     }
@@ -460,8 +461,10 @@ pub async fn try_it(mailbox: &Mailbox, password: &str, sends: bool) -> Tried {
 pub fn told(body: &Value, proposal: &str) -> Value {
     json!({ "approved": proposal, "connected": body["name"], "mailbox": body["title"],
             "events": ["mail.received"], "actions": body["gives"],
-            "next": "No mail of it reaches you yet: for that you need a watch on it, which you \
-                     ask for with propose_self." })
+            "reads": [format!("{}.mail", body["name"].as_str().unwrap_or_default())],
+            "next": "None of its mail reaches you yet. Ask with propose_self for what you need: a \
+                     watch on it to be woken by new mail, the read to look through the mail that \
+                     is there." })
 }
 
 #[cfg(test)]

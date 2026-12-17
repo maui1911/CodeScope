@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use async_imap::imap_proto::{MailboxDatum, Response, Status};
 use async_imap::types::UnsolicitedResponse;
 use codescope_bots_proto::Event;
 use futures_util::StreamExt;
@@ -249,7 +250,7 @@ async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox
     let mut exists = folder.exists;
     let mut last = match known(state, name, &mailbox.folder).await? {
         Some((known, last)) if known == validity => last,
-        _ => start(state, &mut session, name, mailbox, validity, folder.uid_next).await?,
+        _ => start(state, &mut session, name, mailbox, validity, &folder).await?,
     };
     loop {
         last = catch_up(state, &mut session, name, mailbox, validity, last).await?;
@@ -345,13 +346,17 @@ async fn start(
     name: &str,
     mailbox: &Mailbox,
     validity: u32,
-    next: Option<u32>,
+    folder: &async_imap::types::Mailbox,
 ) -> Result<u32> {
-    let last = match next {
+    let last = match folder.uid_next {
         Some(next) => next.saturating_sub(1),
         None => {
-            let all = within(session.uid_search("ALL")).await??;
-            all.into_iter().max().unwrap_or(0)
+            let all = search(session, "ALL").await?;
+            let all = all.map_err(|why| anyhow!("the server refused a search: {why}"))?;
+            let last = all.into_iter().max();
+            // Taken for an empty folder, all that is in it would be news.
+            anyhow::ensure!(last.is_some() || folder.exists == 0, "the server named no message");
+            last.unwrap_or(0)
         }
     };
     let (owned, folder) = (name.to_string(), mailbox.folder.clone());
@@ -411,6 +416,34 @@ async fn catch_up(
         }
     }
     Ok(last)
+}
+
+/// The UIDs in the open folder that fit `query`; the inner error is the server's, when it refuses
+/// to search. The library's own search takes a refusal for nothing found. What else the server
+/// reports meanwhile, such as new mail, is dropped here.
+pub(crate) async fn search(
+    session: &mut Session,
+    query: &str,
+) -> Result<std::result::Result<Vec<u32>, String>> {
+    within(async {
+        let asked = session.run_command(format!("UID SEARCH {query}")).await?;
+        let mut found = Vec::new();
+        loop {
+            let answer = session.read_response().await?.context("the server hung up")?;
+            match answer.parsed() {
+                Response::MailboxData(MailboxDatum::Search(uids)) => found.extend(uids),
+                Response::Done { tag, status, outcome } if *tag == asked => {
+                    if *status == Status::Ok {
+                        return Ok(Ok(found));
+                    }
+                    let why = outcome.information.as_deref().unwrap_or("it did not say why");
+                    return Ok(Err(why.to_string()));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?
 }
 
 /// A connection to `imap`: TLS from the first byte, checked against the web's roots, or plain
@@ -578,7 +611,7 @@ pub(crate) mod tests {
     }
 
     /// The folder's messages, by UID.
-    type Folder = Arc<Mutex<Vec<Message>>>;
+    pub(crate) type Folder = Arc<Mutex<Vec<Message>>>;
     /// A message: its UID and its bytes.
     type Message = (u32, Vec<u8>);
 
@@ -588,10 +621,16 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct Server {
         messages: Folder,
+        /// What the folder `Archive` holds, which has the same UIDVALIDITY.
+        pub archive: Folder,
         added: Arc<Notify>,
         pub logins: Arc<Mutex<Vec<String>>>,
+        /// Every other command it got, without its tag.
+        pub heard: Arc<Mutex<Vec<String>>>,
         /// The password it takes; any when there is none.
         pub takes: Option<&'static str>,
+        /// It tells no next UID, and answers a search for all with no word of what it found.
+        pub vague: bool,
         /// A message that arrives while the server answers the next UID FETCH.
         in_fetch: Arc<Mutex<Option<Message>>>,
         /// A message that arrives as the next IDLE starts, reported before its continuation.
@@ -599,7 +638,7 @@ pub(crate) mod tests {
     }
 
     impl Server {
-        fn add(&self, uid: u32, raw: Vec<u8>) {
+        pub fn add(&self, uid: u32, raw: Vec<u8>) {
             self.messages.lock().unwrap().push((uid, raw));
             self.added.notify_waiters();
         }
@@ -626,10 +665,19 @@ pub(crate) mod tests {
             write.write_all(b"* OK fake ready\r\n").await.unwrap();
             // How many messages this client has been told of.
             let mut told = 0;
+            let mut open = self.messages.clone();
             while let Ok(Some(line)) = lines.next_line().await {
                 let (tag, command) = line.split_once(' ').unwrap();
                 let upper = command.to_ascii_uppercase();
                 let mut out = String::new();
+                if !upper.starts_with("LOGIN") {
+                    self.heard.lock().unwrap().push(command.to_string());
+                }
+                if upper.contains("CHARSET") || upper == "EXAMINE \"NOWHERE\"" {
+                    let no = format!("{tag} NO can't do that\r\n");
+                    write.write_all(no.as_bytes()).await.unwrap();
+                    continue;
+                }
                 if upper.starts_with("LOGIN") {
                     self.logins.lock().unwrap().push(command.to_string());
                     if self.takes.is_some_and(|takes| !command.contains(takes)) {
@@ -639,13 +687,25 @@ pub(crate) mod tests {
                     }
                 } else if upper.starts_with("CAPABILITY") {
                     out.push_str("* CAPABILITY IMAP4rev1 IDLE\r\n");
-                } else if upper.starts_with("SELECT") {
-                    let messages = self.messages.lock().unwrap();
+                } else if upper.starts_with("LIST") {
+                    out.push_str("* LIST () \"/\" INBOX\r\n* LIST () \"/\" Archive\r\n");
+                    out.push_str("* LIST (\\Junk) \"/\" Spam\r\n");
+                } else if upper.starts_with("SELECT") || upper.starts_with("EXAMINE") {
+                    open = match upper.ends_with("\"ARCHIVE\"") {
+                        true => self.archive.clone(),
+                        false => self.messages.clone(),
+                    };
+                    let messages = open.lock().unwrap();
                     let next = messages.iter().map(|m| m.0).max().unwrap_or(0) + 1;
                     told = messages.len();
-                    out.push_str(&format!(
-                        "* {told} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {next}] ok\r\n"
-                    ));
+                    out.push_str(&format!("* {told} EXISTS\r\n"));
+                    if !upper.ends_with("\"NUMBERLESS\"") {
+                        out.push_str("* OK [UIDVALIDITY 7] ok\r\n");
+                    }
+                    if !self.vague {
+                        out.push_str(&format!("* OK [UIDNEXT {next}] ok\r\n"));
+                    }
+                } else if self.vague && upper == "UID SEARCH ALL" {
                 } else if let Some(range) = upper.strip_prefix("UID SEARCH UID ") {
                     let from: u32 = range.trim_end_matches(":*").parse().unwrap();
                     let messages = self.messages.lock().unwrap();
@@ -656,15 +716,43 @@ pub(crate) mod tests {
                         .map(|m| m.0.to_string())
                         .collect();
                     out.push_str(&format!("* SEARCH {}\r\n", found.join(" ")));
+                } else if let Some(keys) = upper.strip_prefix("UID SEARCH ") {
+                    // Each message that holds every quoted text of the search.
+                    let wanted: Vec<&str> = keys.split('"').skip(1).step_by(2).collect();
+                    let messages = open.lock().unwrap();
+                    let fits = messages.iter().filter(|(_, raw)| {
+                        let text = String::from_utf8_lossy(raw).to_ascii_uppercase();
+                        wanted.iter().all(|word| text.contains(word))
+                    });
+                    let found: Vec<String> = fits.map(|m| m.0.to_string()).collect();
+                    out.push_str(&format!("* SEARCH {}\r\n", found.join(" ")));
                 } else if let Some(rest) = upper.strip_prefix("UID FETCH ") {
                     let set = rest.split(' ').next().unwrap();
                     let wanted: Vec<u32> = set.split(',').map(|u| u.parse().unwrap()).collect();
-                    let messages = self.messages.lock().unwrap().clone();
+                    let messages = open.lock().unwrap().clone();
                     let mut bytes = Vec::new();
                     for (seq, (uid, raw)) in messages.iter().enumerate() {
-                        if wanted.contains(uid) {
+                        let text = String::from_utf8_lossy(raw);
+                        // A mail says itself when it came in, and whether it is gone by now.
+                        if wanted.contains(uid) && !text.contains("X-Gone: yes") {
+                            let day = text.lines().find_map(|line| line.strip_prefix("X-Came: "));
+                            let at = format!(
+                                "INTERNALDATE \"{} 09:00:00 +0100\"",
+                                day.unwrap_or("16-Dec-2026")
+                            );
+                            if !rest.contains("BODY") {
+                                let line = format!("* {} FETCH (UID {uid} {at})\r\n", seq + 1);
+                                bytes.extend_from_slice(line.as_bytes());
+                                continue;
+                            }
+                            let end = raw.windows(4).position(|four| four == b"\r\n\r\n");
+                            let (raw, part) = match rest.contains("[HEADER]") {
+                                true => (&raw[..end.unwrap() + 4], "BODY[HEADER]"),
+                                false => (&raw[..], "BODY[]<0>"),
+                            };
                             let (seq, size) = (seq + 1, raw.len());
-                            let head = format!("* {seq} FETCH (UID {uid} BODY[]<0> {{{size}}}\r\n");
+                            let head =
+                                format!("* {seq} FETCH (UID {uid} {at} {part} {{{size}}}\r\n");
                             bytes.extend_from_slice(head.as_bytes());
                             bytes.extend_from_slice(raw);
                             bytes.extend_from_slice(b")\r\n");
@@ -736,6 +824,19 @@ pub(crate) mod tests {
         let ids: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
         assert_eq!(ids, ["uid/7/1", "uid/7/2"]);
         running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_folder_the_server_says_nothing_of_is_not_taken_for_an_empty_one() {
+        let host = Host::new();
+        let server = Server { vague: true, ..Default::default() };
+        server.add(1, raw("ann@customer.example", "1@c", false));
+        let port = server.listen().await;
+        let running = start_session(&host, &mailbox(port)).await;
+        let came = tokio::time::timeout(Duration::from_secs(5), running).await;
+        let came = came.expect("it went on as if the folder were empty").unwrap();
+        assert!(came.unwrap_err().to_string().contains("named no message"));
+        assert!(host.position().await.is_none() && host.events().await.is_empty());
     }
 
     #[tokio::test]
