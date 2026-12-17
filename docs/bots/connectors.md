@@ -296,6 +296,10 @@ Built in. One connector per mailbox (`support@`, `info@`).
     cannot tell whether it saw a message before, so an unknown outcome
     goes to the owner, who can look for that Message-ID in the server's
     log or in Sent.
+- **Connecting one:** tell a bot its address in a chat, and the host
+  finds the servers and gives you a form for the password
+  ([new-bot.md §8.4](new-bot.md#84-a-mailbox)). By hand it is the entry
+  below.
 - **Auth, as of December 2026:**
   - Own mail server: username and password, or a client certificate.
   - Gmail and Google Workspace: OAuth with SASL `XOAUTH2`, or an app
@@ -332,11 +336,14 @@ subjects (`support:thread/<root Message-ID>`):
 - `smtp` is the server a reply goes out through, with the same `user`
   and password. It takes `port` (465 by default, 25 with `"tls": false`)
   and `tls` (true by default), with the same rules as `imap`. The host
-  speaks TLS from the first byte: a server that takes mail only through
-  STARTTLS, on port 587, cannot send for it. Without `smtp` the mailbox
-  drafts but does not send.
+  speaks TLS from the first byte. With `"starttls": true` it starts on
+  port 587 without, turns TLS on before it says anything else, and sends
+  nothing to a server that can't. Without `smtp` the mailbox drafts but
+  does not send.
 - `address` is the address a reply goes out from. Without it the
   mailbox only reads: `mail.draft` refuses to draft for it.
+- `authserv_id` is the name of the server whose word counts on who wrote
+  a mail. Without it every mail is from outside, yours too.
 - The password, or an app password, comes from the secret store. OAuth
   for Gmail and Microsoft 365 follows in a later part.
 - A mailbox has no hook: a post to `/hooks/support` is a 404.

@@ -81,8 +81,34 @@ Otherwise the card says why:
 - A read doesn't work: the host mends the connection by itself, and a new form comes. You can leave
   the key empty then, to use the one you gave before.
 
-*Not yet* connects nothing. A mailbox, files and signing in with an account can't be connected this
-way yet.
+*Not yet* connects nothing. Files and signing in with an account don't work yet.
+
+## Connect a mailbox
+
+When a bot should do something with your mail, tell it the address, in a chat you start. Don't give
+the password there.
+
+1. A form comes in the chat, with *MAILBOX* and the address. Check these parts:
+
+   | Part | Shows |
+   | --- | --- |
+   | *SERVERS* | Where the host signs in, with which name, and how it knows these servers. |
+   | *WHAT THE BOT MAY DO* | Whether it may answer mail. You approve each answer before it is sent. |
+   | *PASSWORD* | Where you make an app password, when your provider wants one. |
+
+2. Click *Connect*, paste the password and press `Enter`.
+
+The host signs in first, without reading or sending anything. When that works it keeps the password.
+Otherwise the card says what the server said, and the form stays: check the password and click
+*Connect* again.
+
+When the host can't find the servers, the bot asks you for them. Write them in the chat as your mail
+program has them, such as `imap.example.org` and `smtp.example.org:587`.
+
+The bot gets no mail yet. It asks for that next, in its own proposal, where you tick *every
+mail.received*. From then on new mail wakes it; what was there before it doesn't see.
+
+Outlook and Microsoft 365 take only a sign-in with an account, which doesn't work yet.
 
 ## Change it
 

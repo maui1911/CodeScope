@@ -289,7 +289,8 @@ once.
 an `Authentication-Results` header: a sender can write one into the
 mail. The mail connector reads only the topmost `Authentication-Results`
 header whose authserv-id is your own receiving server's (`authserv_id`
-in `connectors.json`). That server adds it, and removes copies with its
+in `connectors.json`; without one no header counts, as on a mailbox
+connected from a chat). That server adds it, and removes copies with its
 own ID that a sender brought (RFC 8601 §5; check that yours does). A mail
 counts as the owner's only when that header shows `dmarc=pass`, or a
 DKIM pass whose `header.d` is the domain of the From address; a DMARC

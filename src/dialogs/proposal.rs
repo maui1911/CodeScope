@@ -42,7 +42,8 @@ pub enum ProposalMode {
     Pin { key: String, hash: String, pin: TextField },
     /// Approving option `key` of the form that connects a service, whose `hash` was shown, with
     /// the key that is typed. It `may_be_left`: the host may still have the one given before.
-    Key { key: String, hash: String, typed: TextField, may_be_left: bool },
+    /// For a `mailbox` it is the password.
+    Key { key: String, hash: String, typed: TextField, may_be_left: bool, mailbox: bool },
     /// Editing the proposal's input, field by field.
     Edit { fields: Vec<InputField>, texts: Vec<TextField> },
     /// Editing a whole text: the draft a send sends, when `input` is None, or else `input`'s
@@ -135,8 +136,8 @@ impl AppShell {
         );
     }
 
-    /// Asks for the service's key before option `key` of ask `ask` approves the form shown with
-    /// `hash`.
+    /// Asks for the service's key, or the mailbox's password, before option `key` of ask `ask`
+    /// approves the form shown with `hash`.
     pub(crate) fn open_key_dialog(
         &mut self,
         follow: u64,
@@ -150,21 +151,26 @@ impl AppShell {
         let failed = live
             .is_some_and(|live| matches!(live.answering.get(&ask), Some(Answering::Failed(_))));
         let shown = live.and_then(|live| live.proposal(&ask)).filter(|shown| shown.hash == hash);
-        let Some(view) = shown.and_then(|shown| shown.connects) else {
-            return;
+        let Some(shown) = shown else { return };
+        let (title, again) = match (&shown.connects, &shown.mailbox) {
+            (Some(view), _) => (format!("{} · {}", view.title, view.url), view.again || failed),
+            (_, Some(view)) => (format!("{} · {}", view.address, view.reads_at), false),
+            _ => return,
         };
+        let mailbox = shown.mailbox.is_some();
         self.open_proposal_dialog(
             |focus_handle| ProposalDialogState {
                 focus_handle,
                 follow,
                 ask,
-                title: format!("{} · {}", view.title, view.url),
+                title,
                 command: None,
                 mode: ProposalMode::Key {
                     key,
                     hash,
                     typed: TextField::new(),
-                    may_be_left: view.again || failed,
+                    may_be_left: again,
+                    mailbox,
                 },
                 focused: 0,
                 error: None,
@@ -247,10 +253,15 @@ impl AppShell {
                 self.answer_ask(follow, ask, key, Some(approval), cx);
                 cx.notify();
             }
-            ProposalMode::Key { key, hash, typed, may_be_left } => {
+            ProposalMode::Key { key, hash, typed, may_be_left, mailbox } => {
                 let given = typed.text().trim().to_string();
                 if given.is_empty() && !may_be_left {
-                    state.error = Some("Type or paste the key of this service.".to_string());
+                    let what = if *mailbox {
+                        "Type or paste the password of this mailbox."
+                    } else {
+                        "Type or paste the key of this service."
+                    };
+                    state.error = Some(what.to_string());
                     cx.notify();
                     return;
                 }
@@ -427,6 +438,13 @@ impl AppShell {
                  printed for this device; five wrong in a row and it approves nothing \
                  irreversible until it is paired again.",
                 "Approve",
+            ),
+            ProposalMode::Key { mailbox: true, .. } => (
+                "MAILBOX",
+                "The password",
+                "The host signs in with it, and keeps it only when that works. No bot sees it, \
+                 and it goes to the servers of the form only.",
+                "Connect",
             ),
             ProposalMode::Key { may_be_left, .. } => (
                 "CONNECT",

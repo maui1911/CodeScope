@@ -85,6 +85,8 @@ ask's options. The card then shows the proposal under the options:
   headers, and all that goes along. Your key goes with it and is never shown;
 - for the form that [connects a service](make-a-bot.md#connect-a-service), where it goes, what the
   bot can read and change there, and where the key goes; its option asks for that key;
+- for the form that [connects a mailbox](make-a-bot.md#connect-a-mailbox), the servers the host signs
+  in at and whether the bot may answer mail; its option asks for the password;
 - for a playbook, *What its check says it would change*: the first 60 lines of the dry run the
   host ran before anyone could approve it;
 - how long it can still be approved.

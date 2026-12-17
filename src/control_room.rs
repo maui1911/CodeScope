@@ -19,6 +19,7 @@ use gpui::{
 
 use crate::app::AppShell;
 use crate::bot_connect::connect_block;
+use crate::bot_mailbox::mailbox_block;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
 use crate::proposal::{
     Effect, IssueView, MailView, ProposalView, RequestView, Standing, TicketView,
@@ -429,9 +430,10 @@ impl AppShell {
         if let Some(proposal) = &proposal {
             details.push(match &proposal.itself {
                 Some(view) => self.self_block(live, ask, (proposal, view), sending, theme, cx),
-                None => match &proposal.connects {
-                    Some(view) => connect_block(proposal, view, now_secs(), theme),
-                    None => proposal_block(proposal, now_secs(), theme).into_any_element(),
+                None => match (&proposal.connects, &proposal.mailbox) {
+                    (Some(view), _) => connect_block(proposal, view, now_secs(), theme),
+                    (_, Some(view)) => mailbox_block(proposal, view, now_secs(), theme),
+                    _ => proposal_block(proposal, now_secs(), theme).into_any_element(),
                 },
             });
         }
@@ -453,9 +455,10 @@ impl AppShell {
                     };
                     (approval, proposal.effect == Effect::Irreversible)
                 });
-                let needs_key = carried
-                    .and_then(|proposal| proposal.connects.as_ref())
-                    .is_some_and(|connects| connects.key.is_some());
+                let needs_key = carried.is_some_and(|proposal| {
+                    let connects = proposal.connects.as_ref();
+                    proposal.mailbox.is_some() || connects.is_some_and(|it| it.key.is_some())
+                });
                 let (follow, id, key) = (live.follow, ask.to_string(), option.key.clone());
                 let listener = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if event.click_count != 1 {
