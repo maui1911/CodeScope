@@ -720,6 +720,8 @@ function askScreen(id) {
   const left = kept && kept.hash === view?.hash ? kept.rows : new Set();
   const on = view?.list ? ticked(view.list.rows.length, left) : null;
   const flip = (number) => {
+    // While an approval waits for the finger, the ticks on show are the ones it is for.
+    if (state.busy) return;
     const rows = new Set(left);
     if (!rows.delete(number)) rows.add(number);
     state.left.set(id, { hash: view.hash, rows });

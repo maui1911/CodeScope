@@ -111,7 +111,7 @@ function listOf(items) {
   if (shown.some((said) => HIDES.test(said.replace(/[\n\t]/g, '')))) return null;
   const names = namesOf(places.map((at) => JSON.parse(at)));
   const value = (row, at) => row.get(at) ?? null;
-  const isSame = places.map((at) => sent.every((row) => row.has(at) && row.get(at) === sent[0].get(at)));
+  const isSame = places.map((at) => sent.every((row) => row.get(at) === sent[0].get(at)));
   const pick = (row, which) => places.flatMap((at, i) => (isSame[i] === which ? [[names[i], value(row, at)]] : []));
   return { service: views[0].service, same: pick(sent[0], true), rows: sent.map((row) => pick(row, false)) };
 }
