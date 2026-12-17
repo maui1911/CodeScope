@@ -38,6 +38,30 @@ pub struct Mail {
     pub cut: bool,
     /// What the owner's own server found when it received it.
     pub auth: Auth,
+    /// The files with it, the first [`ATTACHED_MAX`].
+    pub files: Vec<Attached>,
+}
+
+/// A file attached to a mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attached {
+    /// Its name as the sender has it; empty without one.
+    pub name: String,
+    /// Such as `application/pdf`.
+    pub kind: String,
+    /// In bytes.
+    pub size: usize,
+}
+
+impl Attached {
+    /// What a bot reads of it, as the `number`th of its mail.
+    pub fn shown(&self, number: usize) -> String {
+        let name = match self.name.as_str() {
+            "" => "a file without a name",
+            name => name,
+        };
+        format!("{number}. {name} ({})", self.kind)
+    }
 }
 
 /// What the receiving server's `Authentication-Results` says of a mail's From domain.
@@ -117,6 +141,7 @@ pub fn parse(raw: &[u8], authserv_id: Option<&str>) -> Option<Mail> {
         text,
         cut,
         auth,
+        files: attached(&message),
     })
 }
 
@@ -150,18 +175,25 @@ pub fn headline(raw: &[u8]) -> Option<Headline> {
     })
 }
 
-/// The files attached to the mail `raw`, each by its name and its kind.
-pub fn attached(raw: &[u8]) -> Vec<String> {
-    let Some(message) = MessageParser::default().parse(raw) else { return Vec::new() };
-    let told = |part: &mail_parser::MessagePart<'_>| {
-        let name = part.attachment_name().unwrap_or("a file without a name");
+fn attached(message: &Message<'_>) -> Vec<Attached> {
+    let of = |part: &mail_parser::MessagePart<'_>| {
         let kind = part.content_type().map(|kind| {
-            let sub = kind.subtype().unwrap_or_default();
-            format!(" ({}/{sub})", kind.ctype())
+            format!("{}/{}", kind.ctype(), kind.subtype().unwrap_or_default())
         });
-        format!("{name}{}", kind.unwrap_or_default())
+        Attached {
+            name: part.attachment_name().unwrap_or_default().to_string(),
+            kind: kind.unwrap_or_else(|| "of no known kind".into()),
+            size: part.contents().len(),
+        }
     };
-    message.attachments().take(ATTACHED_MAX).map(told).collect()
+    message.attachments().take(ATTACHED_MAX).map(of).collect()
+}
+
+/// What the `number`th file of the mail `raw` is called and holds, counted from 1.
+pub fn file(raw: &[u8], number: usize) -> Option<(String, Vec<u8>)> {
+    let message = MessageParser::default().parse(raw)?;
+    let part = message.attachments().take(ATTACHED_MAX).nth(number.checked_sub(1)?)?;
+    Some((part.attachment_name().unwrap_or_default().to_string(), part.contents().to_vec()))
 }
 
 /// `text` as a Message-ID the host keeps: printable ASCII without spaces or brackets, not too

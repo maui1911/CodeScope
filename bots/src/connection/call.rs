@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -16,6 +17,7 @@ use super::{Connection, Filled, Method, SignIn, looking};
 use crate::actions::{self, Action, Resolved};
 use crate::api::AppState;
 use crate::connectors::{Connector, Mailbox, Part};
+use crate::files::Files;
 use crate::history::{self, Sight};
 use crate::policy::Policy;
 use crate::reads::{self, clip};
@@ -430,6 +432,7 @@ pub async fn read(
     state: &AppState,
     (bot, case): (&str, i64),
     policy: &Policy,
+    files: &Arc<Files>,
     arguments: &Value,
 ) -> Result<Looked, String> {
     let asked: Asked = serde_json::from_value(arguments.clone())
@@ -451,8 +454,8 @@ pub async fn read(
     };
     let given = if asked.input.is_null() { json!({}) } else { asked.input };
     let resolved = read.resolve(&given)?;
-    if let actions::Runner::Mailbox { mailbox, .. } = &read.runner {
-        return look(state, case, policy, mailbox, &resolved).await;
+    if let actions::Runner::Mailbox { connector, mailbox } = &read.runner {
+        return look(state, case, policy, files, (connector, mailbox), &resolved).await;
     }
     let (actions::Runner::Api { connector, connection, request }, Some(filled)) =
         (&read.runner, &resolved.request)
@@ -489,19 +492,25 @@ async fn look(
     state: &AppState,
     case: i64,
     policy: &Policy,
-    mailbox: &Mailbox,
+    files: &Arc<Files>,
+    (connector, mailbox): (&str, &Mailbox),
     resolved: &Resolved,
 ) -> Result<Looked, String> {
     let Some(secrets) = state.secrets_dir() else {
         return Err("The host has no secret store".into());
     };
-    let sight = state.db.read(move |conn| history::sight(conn, case)).await;
-    let sight = sight.map_err(|error| {
+    let mail = resolved.input.get("mail").map(|mail| mail.trim().to_string());
+    let connector = connector.to_string();
+    let known = state.db.read(move |conn| {
+        let own = mail.map(|mail| history::folder_of(conn, case, &connector, &mail)).transpose()?;
+        Ok((history::sight(conn, case)?, own.flatten()))
+    });
+    let (sight, own) = known.await.map_err(|error| {
         eprintln!("codescope-bots: who wrote on {}: {error:#}", case_ref(case));
         "The host could not look up who wrote on this case. Try again.".to_string()
     })?;
-    let redact = |text: &str| policy.redact(text);
-    let looked = looking::look(&secrets, mailbox, &resolved.input, &sight, &redact);
+    let asked = looking::Asked { input: &resolved.input, sight: &sight, own: own.as_deref() };
+    let looked = looking::look(&secrets, mailbox, asked, policy, files);
     let (text, failed, outside) = match tokio::time::timeout(READ_WITHIN, looked).await {
         Ok(Ok(Ok(seen))) => (seen.text, false, seen.outside),
         Ok(Ok(Err(why))) => return Err(why),

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -125,6 +125,24 @@ pub fn sight(conn: &Connection, case: i64) -> Result<Sight> {
         Some(person) if mails.any(|mail| mail == person) => Sight::Of(person),
         _ => Sight::Nothing,
     })
+}
+
+/// The folder of `mail`, such as `7/1841`, when it came in through `connector` on `case`. The bot
+/// has its text already, whoever else wrote there.
+pub fn folder_of(
+    conn: &Connection,
+    case: i64,
+    connector: &str,
+    mail: &str,
+) -> Result<Option<String>> {
+    let folder = conn.query_row(
+        "SELECT json_extract(e.data, '$.folder') FROM case_events ce
+         JOIN events e ON e.id = ce.event_id
+         WHERE ce.case_id = ?1 AND e.connector = ?2 AND e.external_id = 'uid/' || ?3",
+        params![case, connector, mail],
+        |row| row.get::<_, Option<String>>(0),
+    );
+    Ok(folder.optional()?.flatten())
 }
 
 /// Who wrote each event from outside on `case`.

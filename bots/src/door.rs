@@ -4,9 +4,8 @@
 //! `docs/bots/agent-backends.md` §2.3 and §2.4.
 
 use std::collections::VecDeque;
-#[cfg(unix)]
-use std::sync::Arc;
-use std::sync::{Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -16,6 +15,7 @@ use crate::api::AppState;
 use crate::connection::{mailbox, page, working};
 use crate::db::Db;
 use crate::evidence;
+use crate::files::Files;
 use crate::policy::{Decision, HOST_TOOLS, Policy};
 use crate::reads::clip;
 use crate::store::{self, case_ref, wake_ref};
@@ -78,6 +78,8 @@ pub struct Wake {
     pub policy: Policy,
     /// Told when the bot's `ask` opened an ask, which ends the wake.
     pub asked: tokio::sync::Notify,
+    /// The files the host gets it.
+    pub files: Arc<Files>,
     passed: Mutex<Passes>,
 }
 
@@ -106,8 +108,15 @@ impl Wake {
             bot: bot.into(),
             policy,
             asked: tokio::sync::Notify::new(),
+            files: Arc::default(),
             passed: Mutex::new(Passes::default()),
         }
+    }
+
+    /// Has the host put the files it gets the bot in `folder`.
+    pub fn with_files(mut self, folder: PathBuf) -> Self {
+        self.files = Arc::new(Files::new(folder));
+        self
     }
 
     /// Decides a hook's question and records it in the log as `wake.tool`; a call the host
@@ -209,10 +218,10 @@ impl Wake {
                 issues = Some(read);
             }
             (Some(_), crate::connection::call::TOOL) => {
-                let policy = &self.policy;
+                let (policy, files) = (&self.policy, &self.files);
                 let on = (bot.as_str(), case);
-                looked =
-                    Some(crate::connection::call::read(state, on, policy, &arguments).await);
+                let read = crate::connection::call::read(state, on, policy, files, &arguments);
+                looked = Some(read.await);
             }
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);

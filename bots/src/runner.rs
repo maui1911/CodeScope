@@ -21,6 +21,7 @@ use crate::door;
 use crate::egress;
 use crate::governor::{self, Stopped};
 use crate::evidence;
+use crate::files;
 use crate::git::Git;
 use crate::memory::nightly;
 use crate::memory::tidy::{self, Tidied};
@@ -472,7 +473,8 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
         true => Policy::works_out(&values),
         false => Policy::new(&bot, &repo, &values),
     };
-    let door_wake = Arc::new(door::Wake::new(wake, case, bot.id.clone(), policy));
+    let door_wake = door::Wake::new(wake, case, bot.id.clone(), policy);
+    let door_wake = Arc::new(door_wake.with_files(prepared.dir.join(files::FOLDER)));
     let door = open_door(host, &prepared, door_wake.clone())?;
     // It reads the web through the host, so its sandbox reaches no more than the model.
     let no_reach = crate::config::BotReach::default();
@@ -504,6 +506,7 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
     }
     let mut open: Vec<Box<dyn Send>> = vec![Box::new(door), Box::new(egress)];
     open.extend(gateway.map(|gateway| Box::new(gateway) as Box<dyn Send>));
+    open.push(Box::new(NoMoreFiles(door_wake.files.clone())));
     // Last, as it clears the folders the others have their sockets in.
     open.push(Box::new(seat));
     Ok(Ready {
@@ -517,6 +520,16 @@ async fn ready(host: &Host, started: &Started, attach: bool) -> Result<Ready> {
         shown,
         _open: open,
     })
+}
+
+/// Closes a wake's files when the wake is over: a mail still being read then must not end up in
+/// the folder of the sandbox's next wake.
+struct NoMoreFiles(Arc<files::Files>);
+
+impl Drop for NoMoreFiles {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// How long the owner's attached session lasts without a message, and at most, in the host's
@@ -890,6 +903,8 @@ fn seated(
     case: i64,
     bot: &str,
 ) -> Result<Prepared> {
+    let files = dir.join(files::FOLDER);
+    std::fs::create_dir(&files).with_context(|| format!("creating {}", files.display()))?;
     let work = paths.work_dir(&case_ref(case));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     check_work(&work)?;

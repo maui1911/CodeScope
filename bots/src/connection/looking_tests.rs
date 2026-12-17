@@ -47,7 +47,9 @@ fn invoice(from: &str) -> Vec<u8> {
          MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
          --x\r\nContent-Type: text/plain\r\n\r\nPlease pay.\r\n\
          --x\r\nContent-Type: application/pdf; name=\"118.pdf\"\r\n\
-         Content-Disposition: attachment; filename=\"118.pdf\"\r\n\r\nPDF\r\n--x--\r\n"
+         Content-Disposition: attachment; filename=\"118.pdf\"\r\n\r\n%PDF-1.4 118\r\n\
+         --x\r\nContent-Type: application/zip; name=\"all.zip\"\r\n\
+         Content-Disposition: attachment; filename=\"all.zip\"\r\n\r\nPK\x03\x04\r\n--x--\r\n"
     )
     .into_bytes()
 }
@@ -83,7 +85,9 @@ impl Host {
         let repo = state.repo();
         let secrets = ["pw-12345678".to_string()];
         let policy = crate::policy::Policy::new(&repo.bots["sentinel"], &repo, &secrets);
-        let wake = crate::door::Wake::new(wake, case, "sentinel", policy);
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let wake = crate::door::Wake::new(wake, case, "sentinel", policy).with_files(files);
         Host { _dir: dir, state, mails, wake, calls: Default::default() }
     }
 
@@ -113,7 +117,7 @@ impl Host {
                 "INSERT INTO events (connector, external_id, kind, subject, origin, actor,
                                      occurred_at, received_at, title, body, data)
                  VALUES ('ann', ?1, 'mail.received', 'ann:thread/1', 'outsider', ?2,
-                         '2026-12-16T09:00:00Z', 1, 'hi', 'hi', '{}')",
+                         '2026-12-16T09:00:00Z', 1, 'hi', 'hi', '{\"folder\":\"INBOX\"}')",
                 params![id, actor.to_string()],
             )?;
             tx.execute(
@@ -156,7 +160,8 @@ async fn a_bot_lists_the_mails_that_fit_and_reads_one() {
         "From: billing@wood.example",
         "Subject: Invoice 118",
         "Please pay.",
-        "Attached: 118.pdf (application/pdf)",
+        "Attached: 1. 118.pdf (application/pdf), 12 bytes\n",
+        "give the file's number in file too",
     ] {
         assert!(one.text.contains(text), "{text}: {}", one.text);
     }
@@ -219,6 +224,9 @@ async fn a_search_the_host_cannot_make_says_what_can_be_asked() {
         (json!({ "mail": "3" }), "a name a list gave"),
         (json!({ "mail": "7/3 OR 1" }), "a name a list gave"),
         (json!({ "mail": "7/3", "from": BOB }), "goes only with folder"),
+        (json!({ "file": "1", "folder": "INBOX" }), "file goes with the mail it is in"),
+        (json!({ "mail": "7/3", "folder": "INBOX", "file": "1.5" }), "a file's number"),
+        (json!({ "mail": "7/3", "folder": "INBOX", "file": "1" }), "no file 1: it has 0"),
         (json!({ "mail": "6/3", "folder": "INBOX" }), "no longer one of this folder"),
         (json!({ "mail": "7/4", "folder": "INBOX" }), "no such mail"),
         (json!({ "folder": "Nowhere" }), "there are: \"INBOX\", \"Archive\", \"Spam\""),
@@ -341,9 +349,10 @@ async fn someone_who_writes_while_the_mailbox_is_read_is_seen_before_the_answer(
     host.mails.add(1, raw(BOB, "First", "Mine", true));
     let repo = host.state.repo();
     let policy = crate::policy::Policy::new(&repo.bots["sentinel"], &repo, &[]);
+    let files = Arc::default();
     let asked = json!({ "read": "ann.mail" });
     let on = ("sentinel", host.wake.case);
-    let read = crate::connection::call::read(&host.state, on, &policy, &asked).await;
+    let read = crate::connection::call::read(&host.state, on, &policy, &files, &asked).await;
     host.writes("uid/7/8", json!({ "email": "dave@customer.example" })).await;
     let (wake, case) = (host.wake.wake, host.wake.case);
     let said = host.state.db.write(move |tx| {
@@ -353,6 +362,56 @@ async fn someone_who_writes_while_the_mailbox_is_read_is_seen_before_the_answer(
     let said = said.await.unwrap();
     assert!(said.is_error && said.text.contains("just now"), "{}", said.text);
     assert!(!said.text.contains("First"));
+}
+
+#[tokio::test]
+async fn a_file_of_a_mail_is_put_where_the_bot_can_read_it() {
+    let host = Host::new().await;
+    host.mails.add(5, invoice("billing@wood.example"));
+    let file = |number: &str| json!({ "mail": "7/5", "folder": "INBOX", "file": number });
+    let said = host.look(file("1")).await;
+    assert!(!said.is_error && !said.text.contains("118"), "its name is outside text: {said:?}");
+    assert!(host.tainted().await, "the bot reads the file without the host seeing it");
+    let path = said.text.split(' ').find(|word| word.starts_with("/wake/files/")).unwrap();
+    let name = path.trim_end_matches(',').strip_prefix("/wake/files/").unwrap();
+    assert!(name.ends_with(".pdf"), "{name}");
+    let there = host._dir.path().join("files").join(name);
+    assert_eq!(std::fs::read(there).unwrap(), b"%PDF-1.4 118");
+    for (number, why) in [("2", "no PDF, image or text"), ("3", "it has 2"), ("0", "it has 2")] {
+        let said = host.look(file(number)).await;
+        assert!(said.is_error && said.text.contains(why), "{number}: {}", said.text);
+    }
+    host.wake.files.close();
+    assert!(host.look(file("1")).await.text.contains("takes no files"));
+}
+
+#[tokio::test]
+async fn a_mail_of_the_case_itself_is_there_whoever_else_wrote_on_it() {
+    let host = Host::new().await;
+    host.mails.add(5, invoice("billing@wood.example"));
+    host.mails.add(6, raw(BOB, "Bob's", "His own", true));
+    host.mails.archive.lock().unwrap().push((5, raw(BOB, "Another", "Not of this case", true)));
+    // Nobody vouches for it, as where the host knows no name for the owner's mail server.
+    host.writes("uid/7/5", json!({ "email": "billing@wood.example" })).await;
+    let said = host.look(json!({ "mail": "7/5" })).await;
+    assert!(!said.is_error && said.text.contains("Please pay."), "{}", said.text);
+    let said = host.look(json!({ "mail": "7/5", "folder": "INBOX", "file": "1" })).await;
+    assert!(!said.is_error && said.text.contains("/wake/files/"), "{}", said.text);
+    for other in [
+        json!({ "mail": "7/6", "folder": "INBOX" }),
+        json!({ "mail": "7/5", "folder": "Archive" }),
+        json!({}),
+    ] {
+        let said = host.look(other.clone()).await;
+        assert!(said.is_error && said.text.contains("can't tell for sure who"), "{other}");
+    }
+    // Its folder can be gone, and the names of the others are not for this case.
+    let gone = host.state.db.write(|tx| {
+        Ok(tx.execute("UPDATE events SET data = '{\"folder\":\"Nowhere\"}'", [])?)
+    });
+    gone.await.unwrap();
+    let said = host.look(json!({ "mail": "7/5" })).await;
+    assert!(said.is_error && said.text.contains("no such mail"), "{}", said.text);
 }
 
 #[tokio::test]
@@ -402,7 +461,7 @@ fn each_mailbox_is_a_read_its_owner_can_tick() {
     let says = crate::connection::display(&reads["ann.mail"]);
     assert!(says.starts_with("Searches and reads all mail of ann@books.example,"), "{says}");
     let told = crate::connection::told(&reads["ann.mail"]);
-    assert!(told.starts_with("Looks through the mail of ann@books.example."), "{told}");
+    assert!(told.starts_with("Lists the newest mail of ann@books.example that fits"), "{told}");
     for name in reads["ann.mail"].input.keys() {
         assert!(told.contains(name.as_str()), "{name}: {told}");
     }

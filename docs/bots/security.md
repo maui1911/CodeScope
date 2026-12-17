@@ -330,7 +330,7 @@ from `bot.json` and `reads.json`.
 
 | Tool | Allowed when |
 |---|---|
-| `Read` | the path resolves inside the bot's home or `/work` |
+| `Read` | the path resolves inside the bot's home, `/work` or `/wake/files` |
 | `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | the path resolves inside `/work`, and no part of it is a name R1 refuses, in any case |
 | `Bash` | the command is one of the bot's read templates, with valid slot values (below), and the input has no field but `command`, `description`, `timeout` and `run_in_background` |
 | `WebFetch`, `WebSearch` | never; a bot that needs a page has an `http-get` template. The wake that works a connection out has `WebSearch` and no other tool of the CLI's |
@@ -430,7 +430,7 @@ of the old processes.
 | the bot's folder, exported from the commit the host follows (`/bot`) | read-only |
 | the case's scratch directory (`/work`) | read-write; one per case, so two wakes of a bot share nothing the bot writes |
 | the agent CLI's config directory for this bot and case (`/agent`) | read-write for the CLI (the case's session and transcript); checked before every wake; one per case, so a wake never sees another case's transcript |
-| the wake's directory (`/wake`): instructions, MCP config, the wake's two sockets, and, if the bot's reach names servers, a copy of the read-only SSH key and of the servers' host keys | read-only; the sockets take connections |
+| the wake's directory (`/wake`): instructions, MCP config, the wake's two sockets, and, if the bot's reach names servers, a copy of the read-only SSH key and of the servers' host keys; in `/wake/files`, the files the bot asked for, such as one attached to a mail | read-only; the sockets take connections |
 | the sandbox's line to the host (`/job`) | read-only, and open to the sandbox's root process only |
 
 - Each mount is a folder of that one sandbox in the host's volume. The
@@ -482,7 +482,8 @@ Both images are built from `bots/image/Dockerfile` in the CodeScope
 repo, with the repo's root as its context. The sandbox's has Debian's
 Node 22, the pinned Claude Code, `codescope-bots` built with the host's,
 the managed settings with the hook, an SSH client set up for the relay,
-`curl`, `rg`, `openssl`, and no `git`. A sandbox says which build it is
+`curl`, `rg`, `openssl`, `poppler-utils` for the pages of a PDF, and no
+`git`. A sandbox says which build it is
 when it connects, and the host gives none of another build a job:
 `--version` carries a hash of the bots crates and `bots/image`, the
 pinned Claude Code among them. Without a sandbox it can use, the host

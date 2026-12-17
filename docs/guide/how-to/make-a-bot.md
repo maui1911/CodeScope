@@ -110,7 +110,7 @@ The bot gets no mail yet. It asks for that next, in its own proposal, where you 
 
 To have it look through the mail you have already, tick the read named after the mailbox, such as
 *read: ann.mail*. The bot can then search every folder and read each mail, and it changes nothing
-there. It sees the names of attached files, but can't open them yet. When it works on something
+there. It can open the PDFs, images and text files in them, but no Word files or zips. When it works on something
 someone outside wrote, it can look up mail from that person only.
 
 Outlook and Microsoft 365 take only a sign-in with an account, which doesn't work yet.

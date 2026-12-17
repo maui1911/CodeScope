@@ -25,9 +25,10 @@ ENV CODESCOPE_BOTS_LISTEN=0.0.0.0 HOME=/tmp
 CMD ["codescope-bots", "serve"]
 
 FROM node:22-bookworm-slim AS sandbox
+# poppler-utils: Claude Code shows the pages of a PDF of more than ten with it.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
-        ca-certificates curl openssh-client openssl ripgrep \
+        ca-certificates curl openssh-client openssl poppler-utils ripgrep \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install --global @anthropic-ai/claude-code@2.1.341 \
     && npm cache clean --force
