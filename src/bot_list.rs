@@ -81,8 +81,8 @@ impl ListView {
         for at in &places {
             let mut name = name_of(at, &places);
             // A last name can still read as the whole of another.
-            if named.contains(&name) {
-                name = format!("{at:?}");
+            while named.contains(&name) {
+                name = format!("{name} {at:?}");
             }
             named.push(name.clone());
             let values: Vec<Option<String>> = requests.iter().map(|it| value(it, at)).collect();
@@ -372,6 +372,13 @@ mod tests {
         unlike.sort();
         unlike.dedup();
         assert_eq!((unlike.len(), all), (5, 5), "{unlike:?}");
+        let mut odd = booking("Oak", 1.0);
+        odd["request"]["body"] =
+            json!({ "[\"body\", \"z\"]": 1, "body z": 2, "q": { "z": 3 }, "z": 4 });
+        let view = ListView::read(&json!([odd])).unwrap();
+        let unlike = view.same.iter().map(|(name, _)| name);
+        let unlike: std::collections::BTreeSet<_> = unlike.collect();
+        assert_eq!(unlike.len(), view.same.len(), "{unlike:?}");
         // The whole of one place is the last name of another.
         let mut alike = booking("Oak", 1.0);
         alike["request"]["body"] = json!({ "body x 1": "a", "x": ["b"] });

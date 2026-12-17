@@ -140,6 +140,33 @@ async fn a_restart_in_the_middle_of_a_list_stops_it_and_one_at_its_end_tells_the
 }
 
 #[tokio::test]
+async fn a_list_waits_while_one_of_it_has_no_outcome_on_record() {
+    let host = Host::new().await;
+    host.call("propose", list(&invoices(2))).await;
+    host.approves(&[1, 2]).await;
+    let take = async || host.state.db.write(|tx| crate::runs::take(tx, None, 2)).await.unwrap();
+    assert!(take().await.is_some() && take().await.is_none());
+}
+
+#[tokio::test]
+async fn the_bot_hears_of_every_item_of_a_long_list() {
+    let host = Host::new().await;
+    let inputs: Vec<Value> =
+        (10..30).map(|n| invoice(&format!("{n}{}", "票".repeat(190)))).collect();
+    let asked = host.call("propose", list(&inputs)).await;
+    assert!(!asked.is_error, "{asked:?}");
+    host.approves(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]).await;
+    for _ in 0..20 {
+        host.service.answers(201, &"済".repeat(1000));
+    }
+    while host.runs_next().await {}
+    let (told, _) = host.told().await;
+    assert_eq!(told[0]["items"].as_array().unwrap().len(), 20);
+    let size = serde_json::to_string_pretty(&told[0]).unwrap().len();
+    assert!(size <= 12 * 1024, "{size}");
+}
+
+#[tokio::test]
 async fn an_item_the_service_refuses_does_not_hold_up_the_rest() {
     let host = Host::new().await;
     host.call("propose", list(&invoices(2))).await;
@@ -174,11 +201,14 @@ async fn a_list_that_is_none_or_holds_one_thing_twice_is_refused() {
     twice.push(invoice(" N-1 "));
     let mut wrong = invoices(2);
     wrong[1]["amount"] = json!("a lot");
+    let mut long = invoices(8);
+    long.iter_mut().for_each(|one| one["note"] = json!("a".repeat(20_000)));
     for (inputs, why) in [
         (invoices(1), "2 to 20 inputs, not 1"),
         (invoices(21), "2 to 20 inputs, not 21"),
         (twice, "Items 1 and 3 are the same change"),
         (wrong, "Item 2: "),
+        (long, "KB and can be 128 KB: propose it in parts"),
         (vec![invoice("N-1"), invoice("N-9")], "Item 2: books.draft-booking: r_1 made this"),
     ] {
         let said = host.call("propose", list(&inputs)).await;

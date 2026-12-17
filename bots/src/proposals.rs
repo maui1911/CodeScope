@@ -68,6 +68,10 @@ pub fn draft(
 /// The most items of a list: its owner has to read them all.
 pub const ITEMS_MAX: usize = 20;
 
+/// The most bytes of all the requests of a list together: it goes to CodeScope whole, with every
+/// other open ask.
+pub const LIST_MAX: usize = 128 * 1024;
+
 /// Makes the proposal for `option` of an ask to carry out `action` for each of `items`, of which
 /// the owner approves those they leave ticked.
 pub fn draft_list(

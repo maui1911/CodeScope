@@ -55,8 +55,13 @@ pub struct Started {
 }
 
 /// The most characters the bot is told of what came of one item of a list, and of its input; its
-/// entry on the case holds the rest.
-const TOLD_MAX: usize = 240;
+/// entry on the case holds the rest. The first of these with which the event stays within
+/// [`LIST_TOLD_MAX`] counts.
+const TOLD_MAX: [usize; 4] = [240, 120, 60, 30];
+
+/// The most bytes of the event that ends a list, as the bot reads it. Less than what a wake
+/// shows of one event, so that no item falls off its end.
+const LIST_TOLD_MAX: usize = 12 * 1024;
 
 /// What a runner returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,7 +236,11 @@ pub fn take(conn: &Connection, commit: Option<&str>, now: Millis) -> Result<Opti
     loop {
         let row = conn
             .query_row(
+                // Not the next of a list while one of it has no outcome on record: that one may
+                // end as unknown, which stops the list. A restart settles it.
                 "SELECT id, case_id, body, runner, kind FROM runs WHERE status = 'queued'
+                 AND NOT EXISTS (SELECT 1 FROM runs AS other WHERE other.status = 'running'
+                                 AND other.proposal_id = runs.proposal_id)
                  ORDER BY id LIMIT 1",
                 [],
                 |row| {
@@ -433,13 +442,28 @@ fn item_ended(
     let mut stmt = conn.prepare(
         "SELECT id, body, status, output, error FROM runs WHERE proposal_id = ?1 ORDER BY id",
     )?;
-    type Row = (i64, String, String, Option<String>, Option<String>);
     let rows = stmt.query_map([list], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
     })?;
     let runs: Vec<Row> = rows.collect::<rusqlite::Result<_>>()?;
+    let proposal = crate::proposals::proposal_ref(list);
+    let mut data = Value::Null;
+    for most in TOLD_MAX {
+        data = list_told(&runs, &proposal, most)?;
+        if serde_json::to_string_pretty(&data)?.len() <= LIST_TOLD_MAX {
+            break;
+        }
+    }
+    wake_with(conn, case, bot, &format!("list/{proposal}"), "list.finished", data, now)
+}
+
+/// A run of a list: its id, body, status, output and error.
+type Row = (i64, String, String, Option<String>, Option<String>);
+
+/// What the bot is told of a list that ended, with `most` characters of each text.
+fn list_told(runs: &[Row], proposal: &str, most: usize) -> Result<Value> {
     let (mut items, mut action) = (Vec::new(), Value::Null);
-    for (run, body, status, output, error) in &runs {
+    for (run, body, status, output, error) in runs {
         let body: Value = serde_json::from_str(body)?;
         let input = body["input"].as_object().into_iter().flatten();
         let input: Vec<String> = input
@@ -447,15 +471,13 @@ fn item_ended(
             .collect();
         let came = error.as_deref().or(output.as_deref()).unwrap_or_default();
         items.push(json!({ "item": body["list"]["item"], "run": run_ref(*run), "status": status,
-                           "input": clip(&input.join(", "), TOLD_MAX),
-                           "came": clip(came, TOLD_MAX) }));
+                           "input": clip(&input.join(", "), most),
+                           "came": clip(came, most) }));
         action = body["action"].clone();
     }
-    let proposal = crate::proposals::proposal_ref(list);
     let done = runs.iter().filter(|(_, _, status, ..)| status == "done").count();
-    let data = json!({ "action": action, "approved": runs.len(), "done": done, "items": items,
-                       "proposal": proposal });
-    wake_with(conn, case, bot, &format!("list/{proposal}"), "list.finished", data, now)
+    Ok(json!({ "action": action, "approved": runs.len(), "done": done, "items": items,
+               "proposal": proposal }))
 }
 
 pub(crate) fn wake_with(

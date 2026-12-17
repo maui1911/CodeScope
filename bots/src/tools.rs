@@ -1056,7 +1056,7 @@ fn propose(
                 };
                 items.push(item);
             }
-            checked!(each_once(action, &items).map_err(refusal));
+            checked!(fits_a_list(action, &items).map_err(refusal));
             What::List(items)
         }
         _ => return Ok(refusal("proposal takes input, or inputs for a list, not both".into())),
@@ -1102,16 +1102,25 @@ pub(crate) fn may_be_listed(action: &Action, count: usize) -> std::result::Resul
     Ok(())
 }
 
-/// Whether no two of `items` are the same change of `action`; `Err` names two that are.
-fn each_once(action: &Action, items: &[Resolved]) -> std::result::Result<(), String> {
+/// Whether no two of `items` are the same change of `action`, and all of them can be shown; `Err`
+/// says what is wrong.
+fn fits_a_list(action: &Action, items: &[Resolved]) -> std::result::Result<(), String> {
     let crate::actions::Runner::Api { request, .. } = &action.runner else { return Ok(()) };
-    let mut seen = std::collections::BTreeMap::new();
+    let (mut seen, mut size) = (std::collections::BTreeMap::new(), 0);
     for (at, item) in items.iter().enumerate() {
         let same = request.identity(&item.input);
         let same = same.unwrap_or_else(|| json!(item.input).to_string());
         if let Some(first) = seen.insert(same, at + 1) {
             return Err(format!("Items {first} and {} are the same change", at + 1));
         }
+        size += json!([item.input, item.request]).to_string().len();
+    }
+    if size > proposals::LIST_MAX {
+        return Err(format!(
+            "The list is {} KB and can be {} KB: propose it in parts",
+            size.div_ceil(1024),
+            proposals::LIST_MAX / 1024
+        ));
     }
     Ok(())
 }

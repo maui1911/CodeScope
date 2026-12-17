@@ -1076,7 +1076,8 @@ such as the bookings of ten invoices: `propose` with `inputs` in place of
 those you leave ticked. The host makes them one by one, and the bot hears
 once what came of each. One the service refuses does not hold up the
 rest; after an unknown outcome the rest does not go out, and the host
-asks you about that one. What can not be undone is never on a list.
+asks you about that one. What can not be undone is never on a list,
+and the requests of one list are 128 KB together at most.
 
 **The same change goes once.** `same` names the inputs that make two
 changes the same one. The host refuses the second, on any case and for
