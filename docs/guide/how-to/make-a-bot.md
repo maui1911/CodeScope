@@ -105,8 +105,8 @@ Otherwise the card says what the server said, and the form stays: check the pass
 When the host can't find the servers, the bot asks you for them. Write them in the chat as your mail
 program has them, such as `imap.example.org` and `smtp.example.org:587`.
 
-The bot gets no mail yet. It asks for that next, in its own proposal, where you tick *every
-mail.received*. From then on new mail wakes it; what was there before it doesn't see.
+The bot gets no mail yet. It asks for that next, in its own proposal, where you tick *be woken at
+"mail.received"*. From then on new mail wakes it; what was there before it doesn't see.
 
 Outlook and Microsoft 365 take only a sign-in with an account, which doesn't work yet.
 

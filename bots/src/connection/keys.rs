@@ -1,7 +1,7 @@
 //! The key of a service, or the password of a mailbox, that its owner approved, until the
 //! connection is there. It waits in the secret store under a name nothing reads, and gets its own
-//! once the host serves the connection it was typed for. So neither a crash nor a push that half came through gives it to another
-//! connection, or leaves a connection without it.
+//! once the host serves the connection it was typed for. So neither a crash nor a push that half
+//! came through gives it to another connection, or leaves a connection without it.
 
 use std::path::{Path, PathBuf};
 
@@ -34,8 +34,9 @@ pub fn goes_to(connector: &Connector) -> Option<(String, &str)> {
             Some((connection.url.clone(), &sign_in.key().secret))
         }
         Connector::Mail(mailbox) => {
-            let (imap, user) = (&mailbox.imap, &mailbox.user);
-            let at = format!("imap://{user}@{}:{}", imap.host, imap.port());
+            // Both servers get it, so all of where and how counts.
+            let (imap, smtp) = (&mailbox.imap, &mailbox.smtp);
+            let at = format!("{} at {imap:?}, {smtp:?}", mailbox.user);
             Some((at, &mailbox.password.secret))
         }
         _ => None,

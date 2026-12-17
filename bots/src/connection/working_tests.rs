@@ -556,6 +556,39 @@ async fn a_key_held_for_mending_is_forgotten_when_that_stops() {
     assert_eq!(trial.host.state.keys_held(), 0);
 }
 
+#[test]
+fn what_an_owner_wrote_counts_as_a_whole_only() {
+    let host = |host: &str| Written::Host(vec![host.into()]);
+    let address = || Written::Address("ann@books.example".into());
+    let name = |name: &str| Written::Name(name.into());
+    for (what, text) in [
+        (address(), "It is Ann@Books.example."),
+        (address(), "<ann@books.example>, 'ann@books.example' or mailto:ann@books.example"),
+        (host("mail.books.example"), "see https://mail.books.example/inbox"),
+        (host("mail.books.example"), "on Mail.Books.Example."),
+        (name("AccountOne"), "sign in as `AccountOne`, please"),
+        (name("ann+work"), "as ann+work."),
+    ] {
+        assert!(what.is_in(text), "{text}");
+    }
+    for (what, text) in [
+        (address(), "sales/ann@books.example"),
+        (address(), "j.ann@books.example or x+ann@books.example"),
+        (address(), "ann@books.example.org"),
+        (address(), "ann@books.examples"),
+        (address(), "\u{e9}ann@books.example"),
+        (host("books.example"), "ann@books.example"),
+        (host("books.example"), "www.books.example"),
+        (host("books.example"), "books.example:8443"),
+        (name("accountone"), "as AccountOne"),
+        (name("ann"), "ann@books.example"),
+        (name("ann"), "ann+work"),
+        (name("ann"), "ann.smith"),
+    ] {
+        assert!(!what.is_in(text), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn an_address_is_one_the_owner_wrote() {
     let trial = Trial::new().await;

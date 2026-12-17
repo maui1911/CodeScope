@@ -35,7 +35,7 @@ impl Trial {
         let mut mails = Imaps::default();
         mails.takes = Some(PASSWORD);
         let at = format!("127.0.0.1:{}", mails.listen().await);
-        let text = format!("Sort my mail: Ann@Books.example, on {at}, as Bot. {more}");
+        let text = format!("Sort my mail: Ann@Books.example, on {at}, as bot. {more}");
         let (_, opened) = host.post("/v1/cases", json!({ "bot": "sentinel", "text": text })).await;
         let chat = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
         Trial { host, chat, mails, at, secrets }
@@ -129,7 +129,8 @@ async fn a_mailbox_is_connected_once_its_server_takes_the_password_its_owner_typ
     assert!(trial.mails.logins.lock().unwrap().is_empty(), "nothing went out");
     let (status, said) = trial.approve(Some("wrong-one")).await;
     assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "key_refused"));
-    assert!(said.to_string().contains("Wrong password"), "what the server says: {said}");
+    let says = "try again. ([AUTHENTICATIONFAILED] Wrong password)";
+    assert!(said.to_string().contains(says), "what the server says: {said}");
     assert!(!said.to_string().contains("wrong-one"), "{said}");
     assert!(trial.kept().is_empty() && trial.host.at_remote("connectors.json").is_none());
 
@@ -210,6 +211,9 @@ async fn it_is_asked_for_only_in_a_clean_chat_and_as_its_owner_wrote_it() {
         ("imap", "https://imap.books.example", "is no server"),
         ("smtp", &format!("127.0.0.2:{port}"), "has not written that smtp"),
         ("user", "carol", "has not written that user"),
+        ("user", "Bot", "has not written that user"),
+        ("user", "Ann", "has not written that user"),
+        ("imap", "books.example", "has not written that imap"),
     ] {
         let mut asked = trial.asked();
         asked[field] = json!(value);
@@ -251,6 +255,40 @@ async fn a_chat_closed_meanwhile_or_a_no_connects_nothing() {
 }
 
 #[tokio::test]
+async fn a_mailbox_is_connected_once_also_from_two_chats() {
+    let mut trial = Trial::new("").await;
+    trial.call(trial.asked()).await.unwrap();
+    let first = trial.forms().await.pop().unwrap();
+    let text = format!("Sort this too: sales@books.example, on {}, as bot.", trial.at);
+    let (_, opened) =
+        trial.host.post("/v1/cases", json!({ "bot": "sentinel", "text": text })).await;
+    trial.chat = parse_ref("c", opened["case"].as_str().unwrap()).unwrap();
+    let mut asked = trial.asked();
+    asked["address"] = json!("sales@books.example");
+    trial.call(asked).await.unwrap();
+    let forms = trial.forms().await;
+    let second = forms.iter().find(|ask| ask["id"] != first["id"]).unwrap();
+    for (form, status) in [(&first, StatusCode::NO_CONTENT), (second, StatusCode::CONFLICT)] {
+        let body = json!({ "option": "A", "hash": form["proposal"]["hash"], "key": PASSWORD });
+        let path = format!("/v1/asks/{}/answer", form["id"].as_str().unwrap());
+        let (came, said) = trial.host.post(&path, body).await;
+        assert_eq!(came, status, "{said}");
+    }
+    assert_eq!(trial.host.state.repo().connectors.keys().collect::<Vec<_>>(), ["ann"]);
+    assert_eq!(trial.kept(), ["ann-password"]);
+}
+
+#[tokio::test]
+async fn a_port_left_out_is_the_one_it_goes_to() {
+    // On this machine the host goes to 143 without TLS, not to the 993 its owner wrote.
+    let trial = Trial::new("Or 127.0.0.1:993.").await;
+    let mut asked = trial.asked();
+    asked["imap"] = json!("127.0.0.1");
+    let why = trial.call(asked).await.unwrap_err();
+    assert!(why.contains("has not written that imap"), "{why}");
+}
+
+#[tokio::test]
 async fn a_password_waits_for_its_own_mailbox() {
     let trial = Trial::new("").await;
     let mailbox = |host: &str, secret: &str| {
@@ -258,12 +296,21 @@ async fn a_password_waits_for_its_own_mailbox() {
                           "password": { "secret": secret } });
         Connector::Mail(mailbox_of(&its).unwrap())
     };
+    // Its other server would get the password as well.
+    let sending_on = |host: &str| {
+        let Connector::Mail(mut its) = mailbox("imap.books.example", "ann-password") else {
+            panic!()
+        };
+        its.smtp = Some(Smtp { host: host.into(), port: None, tls: true, starttls: false });
+        Connector::Mail(its)
+    };
     let its = mailbox("imap.books.example", "ann-password");
     keys::set_aside(&trial.secrets, "p_1", ("ann", &its), PASSWORD, NOW).unwrap();
     let mut repo = Repo::clone(&trial.host.state.repo());
     for (there, kept) in [
         (mailbox("imap.evil.example", "ann-password"), ".p_1.waiting"),
         (mailbox("imap.books.example", "other-password"), ".p_1.waiting"),
+        (sending_on("smtp.evil.example"), ".p_1.waiting"),
         (its, "ann-password"),
     ] {
         repo.connectors.insert("ann".into(), there);

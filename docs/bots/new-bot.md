@@ -309,7 +309,9 @@ PASSWORD    Only the host gets it, for these servers; the bot never sees it.
 The mailbox is then there, and the bot gets no mail of it: for that it
 asks for a watch, with a tick of its own (§3), and only mail that comes
 in from then on wakes it. With *drafts answers* it has `mail.draft` and
-`mail.send` too ([connectors.md §7](connectors.md#7-mail)).
+`mail.send` too ([connectors.md §7](connectors.md#7-mail)). A mailbox
+connected without that has no server to send on, whatever the bot may do
+with another one; adding `smtp` in `connectors.json` gives it one.
 
 - **A provider with an app password**, such as Google or Apple, refuses
   your own one. The form says where to make it.

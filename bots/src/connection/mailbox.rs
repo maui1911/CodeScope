@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::servers::{NoServers, Servers};
-use super::working::{self, Form};
+use super::working::{self, Form, Written};
 use crate::actions::Effect;
 use crate::cases;
 use crate::character;
@@ -161,24 +161,30 @@ pub fn may(conn: &Db, case: &cases::Case, asked: &Asked) -> Result<Result<(), St
              outside, and {why}. Ask your owner to start a new chat about it"
         )));
     }
-    let mut named = vec![("address", vec![asked.address.clone()])];
-    for (what, text, usual) in [("imap", &asked.imap, 993), ("smtp", &asked.smtp, 465)] {
-        let Some(text) = text else { continue };
-        let (host, port) = match server(text) {
-            Ok(found) => found,
-            Err(why) => return Ok(Err(why)),
+    let mut named = vec![("address", Written::Address(asked.address.clone()))];
+    let servers = match asked.named() {
+        Ok(servers) => servers,
+        Err(why) => return Ok(Err(why)),
+    };
+    if let Some(Servers { imap, smtp, .. }) = servers {
+        // The port it goes to, and the host alone only where that has no other.
+        let ways = |host: &str, port: u16, usual: u16| {
+            let mut ways = vec![format!("{host}:{port}")];
+            ways.extend((port == usual).then(|| host.to_string()));
+            Written::Host(ways)
         };
-        let mut ways = vec![format!("{host}:{}", port.unwrap_or(usual))];
-        if port.is_none_or(|port| port == usual) {
-            ways.push(host);
+        let usual = Imap { port: None, ..imap.clone() }.port();
+        named.push(("imap", ways(&imap.host, imap.port(), usual)));
+        if let Some(smtp) = smtp {
+            let usual = Smtp { port: None, starttls: false, ..smtp.clone() }.port();
+            named.push(("smtp", ways(&smtp.host, smtp.port(), usual)));
         }
-        named.push((what, ways));
     }
     if let Some(user) = &asked.user {
-        named.push(("user", vec![user.to_ascii_lowercase()]));
+        named.push(("user", Written::Name(user.clone())));
     }
-    for (what, ways) in named {
-        if !working::owner_wrote(conn, case.id, &ways)? {
+    for (what, written) in named {
+        if !working::owner_wrote(conn, case.id, &written)? {
             return Ok(Err(format!(
                 "Your owner has not written that {what} in this chat, and the password goes \
                  where it says. Have them write it here first"
@@ -237,9 +243,10 @@ pub fn propose(
         Err(why) => return Ok(Err(why)),
     };
     Ok(Ok(format!(
-        "Your owner sees it as {}, with a field for the password. Tell them that in a line, and \
-         that the password goes only there; you wake when they have answered it. Then go on with \
-         what else there is, or end.",
+        "Your owner has a form in this chat now ({}), with a field for the password. Nothing is \
+         connected before they answer it, and you wake when they did. Tell them in a line that \
+         the form is there and that the password goes only in it. Then go on with what else there \
+         is, or end.",
         ask_ref(ask)
     )))
 }
@@ -273,14 +280,29 @@ fn draw_up(
             asked.address
         ));
     }
-    let same = |connector: &Connector| {
-        matches!(connector, Connector::Mail(there) if there.user.eq_ignore_ascii_case(&user)
-            && there.imap.host.eq_ignore_ascii_case(&imap.host))
-    };
-    if let Some((name, _)) = repo.connectors.iter().find(|(_, connector)| same(connector)) {
+    // A mailbox no bot asked to send from has no server to do it on, whatever a bot may do with
+    // another one.
+    let smtp = smtp.filter(|_| asked.sends);
+    let there = repo.connectors.iter().find_map(|(name, connector)| match connector {
+        Connector::Mail(there)
+            if there.user.eq_ignore_ascii_case(&user)
+                && there.imap.host.eq_ignore_ascii_case(&imap.host) =>
+        {
+            Some((name, there.smtp.is_some()))
+        }
+        _ => None,
+    });
+    if let Some((name, sends)) = there {
+        let rights = match (asked.sends, sends) {
+            (false, _) => "",
+            (true, true) => ", and there for mail.draft and mail.send",
+            (true, false) => {
+                ". It only reads: to answer mail your owner adds its smtp server in \
+                 connectors.json"
+            }
+        };
         return Err(format!(
-            "That mailbox is connected already, as {name}. Ask for a watch on it with \
-             {}, and there for mail.draft and mail.send if you need to answer mail",
+            "That mailbox is connected already, as {name}. Ask for a watch on it with {}{rights}",
             character::TOOL
         ));
     }

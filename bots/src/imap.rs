@@ -314,10 +314,17 @@ pub(crate) async fn login_with(
     match within(client.login(&mailbox.user, password)).await? {
         Ok(session) => Ok(Ok(session)),
         Err((async_imap::error::Error::No(why) | async_imap::error::Error::Bad(why), _)) => {
-            Ok(Err(why))
+            Ok(Err(said(&why)))
         }
         Err((error, _)) => Err(error).with_context(|| format!("logging in as {:?}", mailbox.user)),
     }
+}
+
+/// The server's own words in `why`, which the library gives as it would print them for itself:
+/// `code: None, info: Some("Wrong password")`.
+fn said(why: &str) -> String {
+    let words = why.split_once("info: Some(\"").and_then(|(_, rest)| rest.strip_suffix("\")"));
+    words.unwrap_or(why).to_string()
 }
 
 async fn known(state: &AppState, name: &str, folder: &str) -> Result<Option<(u32, u32)>> {

@@ -137,12 +137,10 @@ impl Provider {
     }
 }
 
-/// The provider whose own address has `domain`: Microsoft has one for most countries.
+/// The provider whose own address has `domain`. Its other domains, such as one for a country, are
+/// on Thunderbird's list, and its servers take their mail.
 fn by_domain(domain: &str) -> Option<&'static Provider> {
-    let microsofts = ["outlook.", "hotmail.", "live."].iter().any(|of| domain.starts_with(of));
-    let known = |one: &&Provider| one.domains.contains(&domain);
-    let microsoft = |one: &&Provider| microsofts && one.domains.contains(&"hotmail.com");
-    PROVIDERS.iter().find(known).or_else(|| PROVIDERS.iter().find(microsoft))
+    PROVIDERS.iter().find(|one| one.domains.contains(&domain))
 }
 
 /// The provider whose server `host` takes a domain's mail.
@@ -322,6 +320,8 @@ async fn taker(domain: &str) -> Option<String> {
 }
 
 const MX: u16 = 15;
+/// Says that the name it is of is another one.
+const CNAME: u16 = 5;
 
 /// A DNS question for the mail servers of `domain`.
 fn question(domain: &str, number: [u8; 2]) -> Option<Vec<u8>> {
@@ -341,8 +341,10 @@ fn question(domain: &str, number: [u8; 2]) -> Option<Vec<u8>> {
 /// The mail server with the lowest preference in `answer` to `question`.
 fn best_taker(answer: &[u8], question: &[u8]) -> Option<String> {
     let two = |at: usize| Some(u16::from_be_bytes([*answer.get(at)?, *answer.get(at + 1)?]));
-    // An answer to this very question.
-    if answer.get(..2)? != question.get(..2)? || answer.get(2)? & 0x80 == 0 || two(4)? != 1 {
+    // An answer to this very question, whole and without an error.
+    let (says, how) = (*answer.get(2)?, *answer.get(3)?);
+    let whole = says & 0x80 != 0 && says & 0x02 == 0 && how & 0x0f == 0;
+    if answer.get(..2)? != question.get(..2)? || !whole || two(4)? != 1 {
         return None;
     }
     let asked = answer.get(12..question.len())?;
@@ -350,19 +352,32 @@ fn best_taker(answer: &[u8], question: &[u8]) -> Option<String> {
         return None;
     }
     let mut at = question.len();
+    let mut wanted = name_at(question, 12)?.0;
     let mut best: Option<(u16, String)> = None;
     for _ in 0..two(6)? {
-        at = name_at(answer, at)?.1;
-        let (kind, length) = (two(at)?, usize::from(two(at + 8)?));
-        at += 10;
-        if kind == MX {
-            let (first, host) = (two(at)?, name_at(answer, at + 2)?.0);
+        let (of, after) = name_at(answer, at)?;
+        let (kind, class, length) = (two(after)?, two(after + 2)?, usize::from(two(after + 8)?));
+        at = after + 10;
+        let end = at + length;
+        // What others' records say is nothing about this domain.
+        let its = class == 1 && of == wanted;
+        if its && kind == CNAME {
+            let (other, after) = name_at(answer, at)?;
+            if after != end {
+                return None;
+            }
+            wanted = other;
+        } else if its && kind == MX {
+            let (first, (host, after)) = (two(at)?, name_at(answer, at + 2)?);
+            if after != end {
+                return None;
+            }
             // A lone dot says that the domain takes no mail.
             if !host.is_empty() && best.as_ref().is_none_or(|(known, _)| first < *known) {
                 best = Some((first, host));
             }
         }
-        at += length;
+        at = end;
     }
     best.map(|(_, host)| host)
 }
@@ -480,7 +495,7 @@ mod tests {
         assert!(gmail.help.contains("app password"));
         let icloud = find("ann@me.com").await.unwrap().smtp.unwrap();
         assert_eq!((icloud.port(), icloud.starttls), (587, true));
-        assert_eq!(find("ann@hotmail.nl").await, Err(NoServers::Account));
+        assert_eq!(find("ann@hotmail.com").await, Err(NoServers::Account));
         assert_eq!(find("ann@proton.me").await, Err(NoServers::Closed));
     }
 
@@ -490,6 +505,8 @@ mod tests {
         assert_eq!(way("aspmx.l.google.com"), Some("gmail.com"));
         assert_eq!(way("books-example.mail.protection.outlook.com"), Some("outlook.com"));
         assert_eq!(way("notgoogle.com"), None);
+        // A domain that only starts like a provider's is another one's.
+        assert!(by_domain("live.books.example").is_none());
         assert_eq!(above("mx1.eu.mail.host.example"), ["eu.mail.host.example", "host.example"]);
         assert_eq!(above("mx.host.example"), ["host.example"]);
         assert!(above("host.example").is_empty());
@@ -539,6 +556,31 @@ mod tests {
         assert_eq!(best_taker(&answer(&other, &[(5, far)]), &asked), None);
         let at = u8::try_from(asked.len() + 14).unwrap();
         assert_eq!(best_taker(&answer(&asked, &[(5, &[0xc0, at])]), &asked), None);
+        // With an error, or cut short.
+        for (byte, bit) in [(3, 2), (2, 2)] {
+            let mut odd = both.clone();
+            odd[byte] |= bit;
+            assert_eq!(best_taker(&odd, &asked), None);
+        }
+        // A record that says it is shorter than its name.
+        let mut short = answer(&asked, &[(5, far)]);
+        short[asked.len() + 11] = 2;
+        assert_eq!(best_taker(&short, &asked), None);
+        // Of another domain, unless this one is called that.
+        let theirs = |kind: u8| {
+            let mut out = answer(&asked, &[(0, b"")]);
+            let other = b"\x05other\x07example\x00";
+            out.truncate(asked.len());
+            out[7] = 2;
+            out.extend_from_slice(&[0xc0, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, 15]);
+            out.extend_from_slice(other);
+            out.extend_from_slice(other);
+            out.extend_from_slice(&[0, 15, 0, 1, 0, 0, 0, 60, 0, 19, 0, 1]);
+            out.extend_from_slice(far);
+            out
+        };
+        assert_eq!(best_taker(&theirs(5), &asked).unwrap(), "mx.host.example");
+        assert_eq!(best_taker(&theirs(16), &asked), None);
         for end in 0..both.len() {
             // Cut anywhere, it is read as far as it goes or not at all.
             let _ = best_taker(&both[..end], &asked);

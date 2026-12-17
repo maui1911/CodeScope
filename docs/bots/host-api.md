@@ -453,8 +453,8 @@ and its answer takes the password as `key`:
 }
 ```
 
-`sends_at` is null when the host knows no server for outgoing mail, and
-`sends` says whether the bot gets `mail.draft` and `mail.send`. `help` is
+`sends` says whether the bot gets `mail.draft` and `mail.send`; without
+it `sends_at` is null, and the mailbox has no server to send on. `help` is
 the host's line on where the provider's app password is made. `hash` also
 covers `connection` and `gives`, which the host writes. A server that does
 not take the password answers 409 `key_refused`, one that can't be reached

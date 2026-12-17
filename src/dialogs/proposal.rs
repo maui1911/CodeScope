@@ -548,8 +548,9 @@ impl AppShell {
             ProposalMode::Pin { pin, .. } => {
                 body = body.child(label("PIN".to_string())).child(input(0, pin, true));
             }
-            ProposalMode::Key { typed, .. } => {
-                body = body.child(label("KEY".to_string())).child(input(0, typed, true));
+            ProposalMode::Key { typed, mailbox, .. } => {
+                let what = if *mailbox { "PASSWORD" } else { "KEY" };
+                body = body.child(label(what.to_string())).child(input(0, typed, true));
             }
             ProposalMode::Edit { fields, texts } => {
                 for (index, (field, text)) in fields.iter().zip(texts).enumerate() {

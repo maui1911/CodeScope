@@ -244,7 +244,7 @@ pub fn start(
     }
     let address = match wanted.address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
         Some(address) => match connectors::check_service_url("The address", address) {
-            Ok(()) if !owner_wrote(conn, case.id, &as_written(address))? => {
+            Ok(()) if !owner_wrote(conn, case.id, &Written::Host(as_written(address)))? => {
                 return Ok(Err("Your owner has not written that address in this chat. Leave it \
                                out for a service on the internet; for one they run themselves, \
                                have them write its address here first"
@@ -308,9 +308,45 @@ fn as_written(address: &str) -> Vec<String> {
     if url.port().is_some() { vec![known] } else { vec![known, host.to_string()] }
 }
 
-/// Whether the owner wrote one of `ways`, in lowercase, on `case`. The host goes there also inside
-/// their network, and what they type goes there, so it is not for a bot to say.
-pub(super) fn owner_wrote(conn: &Db, case: i64, ways: &[String]) -> Result<bool> {
+/// What an owner may have written in a chat.
+pub(super) enum Written {
+    /// A server, in one of these ways, in lowercase.
+    Host(Vec<String>),
+    /// A mail address, in lowercase.
+    Address(String),
+    /// A name to sign in with, to the letter: to some servers `Ann` is not `ann`.
+    Name(String),
+}
+
+impl Written {
+    /// Whether `text` holds it as a whole, and not as a piece of something longer.
+    fn is_in(&self, text: &str) -> bool {
+        // Signs a name or an address may hold, but for those people put around one.
+        const IN_NAMES: &str = ".+@!#$%&/=?^{|}~";
+        let one = |one: &String| vec![one.clone()];
+        let (text, ways, before, after) = match self {
+            Written::Host(ways) => (text.to_ascii_lowercase(), ways.clone(), ".+@", ".:"),
+            Written::Address(at) => (text.to_ascii_lowercase(), one(at), IN_NAMES, ".:"),
+            Written::Name(name) => (text.to_string(), one(name), IN_NAMES, ".:+!#$%&/=?^{|}~"),
+        };
+        let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+        let whole = |(at, found): (usize, &str)| {
+            let front = text[..at].chars().next_back();
+            let mut rest = text[at + found.len()..].chars();
+            let (next, then) = (rest.next(), rest.next());
+            !front.is_some_and(|c| part(c) || before.contains(c))
+                && !next.is_some_and(|c| {
+                    part(c) || c == '@' || after.contains(c) && then.is_some_and(part)
+                })
+        };
+        let mut ways = ways.iter().filter(|way| !way.is_empty());
+        ways.any(|way| text.match_indices(way.as_str()).any(whole))
+    }
+}
+
+/// Whether the owner wrote `what` on `case`. The host goes there also inside their network, and
+/// what they type goes there, so it is not for a bot to say.
+pub(super) fn owner_wrote(conn: &Db, case: i64, what: &Written) -> Result<bool> {
     let mut stmt = conn.prepare(
         "SELECT e.body, coalesce(json_extract(e.data, '$.answer.text'), '')
          FROM case_events ce JOIN events e ON e.id = ce.event_id
@@ -320,18 +356,7 @@ pub(super) fn owner_wrote(conn: &Db, case: i64, ways: &[String]) -> Result<bool>
         Ok(format!("{}\n{}", row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     for said in said {
-        let said = said?.to_ascii_lowercase();
-        let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        // As a whole: not the end of another name, nor the start of a longer one or port.
-        let whole = |(at_byte, found): (usize, &str)| {
-            let before = said[..at_byte].chars().next_back();
-            let mut after = said[at_byte + found.len()..].chars();
-            let (next, then) = (after.next(), after.next());
-            !before.is_some_and(|c| part(c) || ".+".contains(c))
-                && !next.is_some_and(|c| part(c) || ".:".contains(c) && then.is_some_and(part))
-        };
-        let mut ways = ways.iter().filter(|at| !at.is_empty());
-        if ways.any(|at| said.match_indices(at).any(whole)) {
+        if what.is_in(&said?) {
             return Ok(true);
         }
     }
@@ -734,6 +759,18 @@ fn files(git: &Git, head: &str, body: &Value) -> Result<std::result::Result<File
             return Ok(Ok(Vec::new()));
         }
         let why = format!("There is a connector {name} by now, so nothing was changed.");
+        return Ok(Err(Refused::new(character::OUTDATED, why)));
+    }
+    let same = |there: &Value| {
+        let of = |it: &Value, at: &str| {
+            it.pointer(at).and_then(Value::as_str).map(str::to_ascii_lowercase)
+        };
+        there["type"] == "mail"
+            && ["/user", "/imap/host"].iter().all(|at| of(there, at) == of(&connection, at))
+    };
+    let twice = known.as_object().into_iter().flatten().find(|(_, there)| same(there));
+    if let Some((there, _)) = twice.filter(|_| connection["type"] == "mail") {
+        let why = format!("That mailbox is connected as {there} by now, so nothing was changed.");
         return Ok(Err(Refused::new(character::OUTDATED, why)));
     }
     let secret = connection["sign_in"]["key"]["secret"].as_str();
