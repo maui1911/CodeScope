@@ -502,27 +502,29 @@ async fn look(
     })?;
     let redact = |text: &str| policy.redact(text);
     let looked = looking::look(&secrets, mailbox, &resolved.input, &sight, &redact);
-    let (text, failed) = match tokio::time::timeout(READ_WITHIN, looked).await {
-        Ok(Ok(Ok(text))) => (text, false),
+    let (text, failed, outside) = match tokio::time::timeout(READ_WITHIN, looked).await {
+        Ok(Ok(Ok(seen))) => (seen.text, false, seen.outside),
         Ok(Ok(Err(why))) => return Err(why),
         Ok(Err(error)) => {
             eprintln!("codescope-bots: {}: {error:#}", resolved.action);
             let at = looking::address(mailbox);
-            (format!("The host could not read the mailbox {at} now. Try again later."), true)
+            let why = format!("The host could not read the mailbox {at} now. Try again later.");
+            (why, true, false)
         }
         Err(_) => (
             "The mail server took too long. Ask for less, such as a shorter time or a sender \
              instead of words."
                 .into(),
             true,
+            false,
         ),
     };
     Ok(Looked {
         read: resolved.action.clone(),
         command: cited(resolved),
         text,
-        outside: !failed,
         failed,
+        outside,
         sight: Some(sight),
     })
 }

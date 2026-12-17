@@ -250,7 +250,7 @@ async fn session(state: &AppState, secrets: &Path, name: &str, mailbox: &Mailbox
     let mut exists = folder.exists;
     let mut last = match known(state, name, &mailbox.folder).await? {
         Some((known, last)) if known == validity => last,
-        _ => start(state, &mut session, name, mailbox, validity, folder.uid_next).await?,
+        _ => start(state, &mut session, name, mailbox, validity, &folder).await?,
     };
     loop {
         last = catch_up(state, &mut session, name, mailbox, validity, last).await?;
@@ -346,14 +346,17 @@ async fn start(
     name: &str,
     mailbox: &Mailbox,
     validity: u32,
-    next: Option<u32>,
+    folder: &async_imap::types::Mailbox,
 ) -> Result<u32> {
-    let last = match next {
+    let last = match folder.uid_next {
         Some(next) => next.saturating_sub(1),
         None => {
             let all = search(session, "ALL").await?;
             let all = all.map_err(|why| anyhow!("the server refused a search: {why}"))?;
-            all.into_iter().max().unwrap_or(0)
+            let last = all.into_iter().max();
+            // Taken for an empty folder, all that is in it would be news.
+            anyhow::ensure!(last.is_some() || folder.exists == 0, "the server named no message");
+            last.unwrap_or(0)
         }
     };
     let (owned, folder) = (name.to_string(), mailbox.folder.clone());
@@ -624,6 +627,8 @@ pub(crate) mod tests {
         pub heard: Arc<Mutex<Vec<String>>>,
         /// The password it takes; any when there is none.
         pub takes: Option<&'static str>,
+        /// It tells no next UID, and answers a search for all with no word of what it found.
+        pub vague: bool,
         /// A message that arrives while the server answers the next UID FETCH.
         in_fetch: Arc<Mutex<Option<Message>>>,
         /// A message that arrives as the next IDLE starts, reported before its continuation.
@@ -685,9 +690,14 @@ pub(crate) mod tests {
                     let messages = self.messages.lock().unwrap();
                     let next = messages.iter().map(|m| m.0).max().unwrap_or(0) + 1;
                     told = messages.len();
-                    out.push_str(&format!(
-                        "* {told} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {next}] ok\r\n"
-                    ));
+                    out.push_str(&format!("* {told} EXISTS\r\n"));
+                    if !upper.ends_with("\"NUMBERLESS\"") {
+                        out.push_str("* OK [UIDVALIDITY 7] ok\r\n");
+                    }
+                    if !self.vague {
+                        out.push_str(&format!("* OK [UIDNEXT {next}] ok\r\n"));
+                    }
+                } else if self.vague && upper == "UID SEARCH ALL" {
                 } else if let Some(range) = upper.strip_prefix("UID SEARCH UID ") {
                     let from: u32 = range.trim_end_matches(":*").parse().unwrap();
                     let messages = self.messages.lock().unwrap();
@@ -795,6 +805,17 @@ pub(crate) mod tests {
         let ids: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
         assert_eq!(ids, ["uid/7/1", "uid/7/2"]);
         running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_folder_the_server_says_nothing_of_is_not_taken_for_an_empty_one() {
+        let host = Host::new();
+        let server = Server { vague: true, ..Default::default() };
+        server.add(1, raw("ann@customer.example", "1@c", false));
+        let port = server.listen().await;
+        let came = start_session(&host, &mailbox(port)).await.await.unwrap();
+        assert!(came.unwrap_err().to_string().contains("named no message"));
+        assert!(host.position().await.is_none() && host.events().await.is_empty());
     }
 
     #[tokio::test]

@@ -185,9 +185,41 @@ async fn a_search_the_host_cannot_make_says_what_can_be_asked() {
         let said = host.look(input.clone()).await;
         assert!(said.is_error && said.text.contains(says), "{input}: {}", said.text);
     }
-    assert!(!host.tainted().await, "nothing of a mail was in those");
     let none = host.look(json!({ "subject": "bicycle" })).await;
+    assert!(!none.is_error, "{}", none.text);
     assert!(none.text.contains("The folders there are: INBOX, Archive"), "{}", none.text);
+    assert!(!host.tainted().await, "nothing of a mail was in those");
+    // Without a number for the folder, a mail's name could be another mail's later.
+    let odd = host.look(json!({ "folder": "Numberless" })).await;
+    assert!(odd.is_error && odd.text.contains("could not read the mailbox"), "{}", odd.text);
+}
+
+#[tokio::test]
+async fn a_long_list_says_how_many_more_there_are_and_a_long_mail_is_cut() {
+    let host = Host::new().await;
+    host.mails.add(1, raw(BOB, "Signs", &"<".repeat(39_000), false));
+    for uid in 2..=34 {
+        host.mails.add(uid, raw(BOB, "A shelf", "How long?", false));
+    }
+    let all = host.look(json!({})).await;
+    assert!(all.text.contains(" 4 older ones fit too"), "{}", all.text);
+    assert_eq!(all.text.matches("\n- 7/").count(), LISTED);
+    let long = host.look(json!({ "mail": "7/1" })).await;
+    assert!(!long.is_error && long.text.contains("read its start only"));
+    assert!(serde_json::to_string(&long.text).unwrap().len() < crate::wire::MAX_ANSWER);
+}
+
+#[tokio::test]
+async fn mails_forged_in_someones_name_hide_none_of_their_own_and_are_not_counted() {
+    let host = Host::new().await;
+    host.mails.add(1, raw(BOB, "Really Bob", "Mine", true));
+    for uid in 2..=70 {
+        host.mails.add(uid, raw(BOB, "Not Bob", "Forged", false));
+    }
+    host.writes("uid/7/1", json!({ "email": BOB, "dmarc": "pass" })).await;
+    let all = host.look(json!({})).await;
+    assert!(all.text.contains("Really Bob") && !all.text.contains("Not Bob"), "{}", all.text);
+    assert!(!all.text.contains("older ones"), "{}", all.text);
 }
 
 #[tokio::test]
