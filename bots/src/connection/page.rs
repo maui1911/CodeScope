@@ -83,6 +83,16 @@ pub async fn read(arguments: &Value, named: Option<&str>) -> Result<Page, String
         .map_err(|_| "The host can't read that page".to_string())?
 }
 
+/// The text of the small file at `url`, of `most` bytes at most, read as any page is.
+pub(super) async fn file(url: &str, most: usize) -> Result<String, String> {
+    let url = Url::parse(url).map_err(|_| "That is no address".to_string())?;
+    let (_, _, bytes) = get(url, None).await?;
+    if bytes.len() > most {
+        return Err(format!("It is over {most} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| "That is no text".into())
+}
+
 /// What the wake gets of `bytes`, which `url` answered.
 fn show(asked: &Asked, url: &Url, kind: &str, bytes: &[u8]) -> Result<Page, String> {
     let raw = String::from_utf8_lossy(bytes);

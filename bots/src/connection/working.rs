@@ -42,8 +42,8 @@ pub const ACTION: &str = "~connect";
 /// The turns such a wake may take.
 pub const TURNS: u32 = 80;
 
-const YES: &str = "A";
-const VALID: Millis = 30 * DAY;
+pub(super) const YES: &str = "A";
+pub(super) const VALID: Millis = 30 * DAY;
 const SERVICE_MAX: usize = 60;
 const WANTS_MAX: usize = 600;
 const HELP_MAX: usize = 300;
@@ -244,7 +244,7 @@ pub fn start(
     }
     let address = match wanted.address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
         Some(address) => match connectors::check_service_url("The address", address) {
-            Ok(()) if !owner_wrote(conn, case.id, address)? => {
+            Ok(()) if !owner_wrote(conn, case.id, &as_written(address))? => {
                 return Ok(Err("Your owner has not written that address in this chat. Leave it \
                                out for a service on the internet; for one they run themselves, \
                                have them write its address here first"
@@ -299,14 +299,18 @@ pub fn start(
     )))
 }
 
-/// Whether the owner wrote the host and the port of `address` on `case`. The host reads there also
-/// inside their network, so it is not for a bot to say.
-fn owner_wrote(conn: &Db, case: i64, address: &str) -> Result<bool> {
-    let Ok(url) = reqwest::Url::parse(address) else { return Ok(false) };
+/// How the owner may have written the host and the port of `address`.
+fn as_written(address: &str) -> Vec<String> {
+    let Ok(url) = reqwest::Url::parse(address) else { return Vec::new() };
     let host = url.host_str().unwrap_or_default();
     let known = format!("{host}:{}", url.port_or_known_default().unwrap_or_default());
     // Without a port it is the usual one, which the owner may have written too.
-    let ways = if url.port().is_some() { vec![known] } else { vec![known, host.to_string()] };
+    if url.port().is_some() { vec![known] } else { vec![known, host.to_string()] }
+}
+
+/// Whether the owner wrote one of `ways`, in lowercase, on `case`. The host goes there also inside
+/// their network, and what they type goes there, so it is not for a bot to say.
+pub(super) fn owner_wrote(conn: &Db, case: i64, ways: &[String]) -> Result<bool> {
     let mut stmt = conn.prepare(
         "SELECT e.body, coalesce(json_extract(e.data, '$.answer.text'), '')
          FROM case_events ce JOIN events e ON e.id = ce.event_id
@@ -323,10 +327,11 @@ fn owner_wrote(conn: &Db, case: i64, address: &str) -> Result<bool> {
             let before = said[..at_byte].chars().next_back();
             let mut after = said[at_byte + found.len()..].chars();
             let (next, then) = (after.next(), after.next());
-            !before.is_some_and(|c| part(c) || c == '.')
+            !before.is_some_and(|c| part(c) || ".+".contains(c))
                 && !next.is_some_and(|c| part(c) || ".:".contains(c) && then.is_some_and(part))
         };
-        if !host.is_empty() && ways.iter().any(|at| said.match_indices(at).any(whole)) {
+        let mut ways = ways.iter().filter(|at| !at.is_empty());
+        if ways.any(|at| said.match_indices(at).any(whole)) {
             return Ok(true);
         }
     }
@@ -450,6 +455,43 @@ pub fn propose(
         Ok(body) => body,
         Err(why) => return Ok(Err(why)),
     };
+    // Its words are the host's and the bot's own: the bot reads the ask, and no page reaches it.
+    let question = match working.fields {
+        None => format!("Connect {}?", working.service),
+        Some(_) => format!("Connect {}? Something in it changed.", working.service),
+    };
+    let form =
+        Form { chat: working.chat, action: ACTION, question: &question, before: working.ask };
+    let ask = match put(conn, repo, &form, body, now)? {
+        Ok(ask) => ask,
+        Err(why) => return Ok(Err(why)),
+    };
+    conn.execute(
+        "UPDATE workings SET status = 'asked', ask_id = ?2, fields = ?3 WHERE id = ?1",
+        params![working.id, ask, serde_json::to_string_pretty(arguments)?],
+    )?;
+    Ok(Ok(format!("The owner sees it as {}. You are done: end the wake here.", ask_ref(ask))))
+}
+
+/// A form that connects something, before its owner.
+pub(super) struct Form<'a> {
+    /// The case it comes on.
+    pub chat: i64,
+    pub action: &'a str,
+    pub question: &'a str,
+    /// The ask whose place it takes.
+    pub before: Option<i64>,
+}
+
+/// Puts `form` before the owner, with `body` as its proposal, once the repository with what that
+/// writes loads. `Err` says why that does not.
+pub(super) fn put(
+    conn: &Db,
+    repo: &Repo,
+    form: &Form,
+    body: Value,
+    now: Millis,
+) -> Result<std::result::Result<i64, String>> {
     let git = Git::new(&repo.root);
     let head = git.head()?;
     let files = match files(&git, &head, &body)? {
@@ -461,7 +503,7 @@ pub fn propose(
     if let Err(error) = Repo::at(&git, &commit) {
         return Ok(Err(clip(&format!("{error:#}"), 500)));
     }
-    if let Some(before) = working.ask
+    if let Some(before) = form.before
         && cases::ask_state(conn, before)?.is_some_and(|ask| ask.status == AskStatus::Open)
     {
         cases::withdraw_ask(conn, before, crate::config::HOST, now)?;
@@ -472,17 +514,12 @@ pub fn propose(
         detail: String::new(),
         recommended: false,
     };
-    // Its words are the host's and the bot's own: the bot reads the ask, and no page reaches it.
-    let question = match working.fields {
-        None => format!("Connect {}?", working.service),
-        Some(_) => format!("Connect {}? Something in it changed.", working.service),
-    };
     let ask = cases::open_ask(
         conn,
         &NewAsk {
-            case: working.chat,
+            case: form.chat,
             asker: Asker::Host(HostPurpose::Connect),
-            question: &question,
+            question: form.question,
             options: vec![option(YES, "Connect"), option("B", "Not yet")],
             expires_at: None,
             on_expiry: None,
@@ -495,12 +532,23 @@ pub fn propose(
         effect: Effect::Change,
         valid_until: now + VALID,
     };
-    proposals::insert(conn, ask, ACTION, &draft, now)?;
-    conn.execute(
-        "UPDATE workings SET status = 'asked', ask_id = ?2, fields = ?3 WHERE id = ?1",
-        params![working.id, ask, serde_json::to_string_pretty(arguments)?],
-    )?;
-    Ok(Ok(format!("The owner sees it as {}. You are done: end the wake here.", ask_ref(ask))))
+    proposals::insert(conn, ask, form.action, &draft, now)?;
+    Ok(Ok(ask))
+}
+
+/// A secret's name, `name` or that with a number, that the store, the host and the connectors of
+/// `repo` leave free.
+pub(super) fn free_secret(repo: &Repo, secrets: &BTreeSet<String>, name: &str) -> Option<String> {
+    let taken = |secret: &String| {
+        let named = repo.connectors.values().flat_map(Connector::secrets);
+        let known = secrets.contains(secret) || connectors::is_hosts_own(secret);
+        known || named.into_iter().any(|known| known == secret)
+    };
+    let mut names = (1..100).map(|n| match n {
+        1 => name.to_string(),
+        n => format!("{name}-{n}"),
+    });
+    names.find(|secret| !taken(secret))
 }
 
 /// The form's body: what its ask shows, and what approving it writes.
@@ -538,16 +586,8 @@ fn draw_up(
         if sign_in.contains_key("key") {
             return Err("sign_in holds no key: the owner types it".into());
         }
-        let taken = |secret: &String| {
-            let named = repo.connectors.values().flat_map(Connector::secrets);
-            let known = secrets.contains(secret) || connectors::is_hosts_own(secret);
-            known || named.into_iter().any(|known| known == secret)
-        };
-        let names = (1..).map(|n| match n {
-            1 => format!("{name}-key"),
-            n => format!("{name}-key-{n}"),
-        });
-        let secret = names.take(100).find(|secret| !taken(secret)).ok_or("Take another name")?;
+        let secret = free_secret(repo, secrets, &format!("{name}-key"));
+        let secret = secret.ok_or("Take another name")?;
         sign_in.insert("key".into(), json!({ "secret": secret }));
     }
     for (request, asked) in fields.get("requests").and_then(Value::as_object).into_iter().flatten()
@@ -677,12 +717,17 @@ fn files(git: &Git, head: &str, body: &Value) -> Result<std::result::Result<File
     let all = git.read(head, "connectors.json")?.unwrap_or_else(|| "{}\n".into());
     let known: Value = serde_json::from_str(&all).context("connectors.json")?;
     let mut connection = body["connection"].clone();
-    connection["type"] = json!("api");
+    if connection["type"].is_null() {
+        connection["type"] = json!("api");
+    }
     let mut config: Value = serde_json::from_str(&config)?;
     let had = config.clone();
     for request in body["requests"].as_array().into_iter().flatten() {
         let list = if request["effect"] == "read" { "/reach/reads" } else { "/actions" };
         character::give(&mut config, list, &request["id"]);
+    }
+    for action in body["gives"].as_array().into_iter().flatten() {
+        character::give(&mut config, "/actions", action);
     }
     if let Some(there) = known.get(name) {
         if *there == connection && config == had {
@@ -692,6 +737,7 @@ fn files(git: &Git, head: &str, body: &Value) -> Result<std::result::Result<File
         return Ok(Err(Refused::new(character::OUTDATED, why)));
     }
     let secret = connection["sign_in"]["key"]["secret"].as_str();
+    let secret = secret.or(connection["password"]["secret"].as_str());
     if let Some(secret) = secret.filter(|secret| names_secret(&known, secret)) {
         // The key would go to that one too.
         let why = format!("Another connector reads the secret {secret} by now, so nothing was \

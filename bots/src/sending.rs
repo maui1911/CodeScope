@@ -10,7 +10,7 @@ use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, CertificateStore, TlsParameters};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
-use lettre::transport::smtp::response::Severity;
+use lettre::transport::smtp::response::{Response, Severity};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -474,9 +474,7 @@ pub async fn deliver(
         Ok(connection) => connection,
         Err(why) => return Delivery::NotSent(format!("connecting to {at}: {why:#}")),
     };
-    let credentials = Credentials::new(user.to_string(), password.to_string());
-    let login = connection.auth(&[Mechanism::Plain, Mechanism::Login], &credentials);
-    if let Err(why) = flatten(limited(wait, login).await) {
+    if let Err(why) = flatten(log_in(&mut connection, user, password, wait).await) {
         return Delivery::NotSent(format!("logging in to {at} as {user:?}: {why:#}"));
     }
     let before = envelope(&mut connection, from, to, message, wait).await;
@@ -499,6 +497,36 @@ pub async fn deliver(
     delivery
 }
 
+async fn log_in(
+    connection: &mut AsyncSmtpConnection,
+    user: &str,
+    password: &str,
+    wait: Duration,
+) -> Result<std::result::Result<Response, lettre::transport::smtp::Error>> {
+    let credentials = Credentials::new(user.to_string(), password.to_string());
+    limited(wait, connection.auth(&[Mechanism::Plain, Mechanism::Login], &credentials)).await
+}
+
+/// Signs in to `smtp` and sends nothing; the inner error is what the server says when it does not
+/// take `user` and `password`.
+pub(crate) async fn signs_in(
+    smtp: &Smtp,
+    user: &str,
+    password: &str,
+    from: &str,
+    wait: Duration,
+) -> Result<std::result::Result<(), String>> {
+    let mut connection = connect(smtp, from, wait).await?;
+    let came = match log_in(&mut connection, user, password, wait).await? {
+        Ok(_) => Ok(()),
+        Err(refused) if refused.is_permanent() => Err(refused.to_string()),
+        Err(error) => return Err(error.into()),
+    };
+    let _ = limited(wait, connection.quit()).await;
+    Ok(came)
+}
+
+/// A connection to `smtp`, with the TLS it is to have.
 async fn connect(smtp: &Smtp, from: &str, wait: Duration) -> Result<AsyncSmtpConnection> {
     let domain = from.rsplit_once('@').map_or("localhost", |(_, domain)| domain);
     let hello = ClientId::Domain(domain.to_string());
@@ -511,8 +539,15 @@ async fn connect(smtp: &Smtp, from: &str, wait: Duration) -> Result<AsyncSmtpCon
         None
     };
     let address = (smtp.host.as_str(), smtp.port());
-    let connecting = AsyncSmtpConnection::connect_tokio1(address, Some(wait), &hello, tls, None);
-    flatten(limited(wait, connecting).await)
+    let (at_once, later) = if smtp.starttls { (None, tls) } else { (tls, None) };
+    let connecting =
+        AsyncSmtpConnection::connect_tokio1(address, Some(wait), &hello, at_once, None);
+    let mut connection = flatten(limited(wait, connecting).await)?;
+    if let Some(parameters) = later {
+        // It fails on a server without it, so nothing goes out in the clear.
+        flatten(limited(wait, connection.starttls(parameters, &hello)).await)?;
+    }
+    Ok(connection)
 }
 
 async fn envelope(
@@ -1086,6 +1121,7 @@ pub(crate) mod tests {
             host: "127.0.0.1".into(),
             port: Some(port),
             tls,
+            starttls: false,
         }
     }
 

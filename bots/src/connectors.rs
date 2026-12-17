@@ -267,8 +267,10 @@ pub struct Mailbox {
     /// That user's password, or an app password.
     pub password: SecretRef,
     /// The authserv-id the owner's receiving server writes into `Authentication-Results`; only
-    /// its topmost header counts (`security.md` §3).
-    pub authserv_id: String,
+    /// its topmost header counts (`security.md` §3). Without it nobody vouches for a sender, so
+    /// each mail is from outside.
+    #[serde(default)]
+    pub authserv_id: Option<String>,
     /// The folder read; `INBOX` by default.
     #[serde(default = "inbox")]
     pub folder: String,
@@ -301,8 +303,9 @@ impl Imap {
     }
 }
 
-/// An SMTP server: TLS from the first byte (RFC 8314), on 465 unless `port` says otherwise. The
-/// host logs in with the mailbox's user and password.
+/// An SMTP server: TLS from the first byte (RFC 8314), on 465 unless `port` says otherwise, or
+/// with `starttls` before anything else is said, on 587. The host logs in with the mailbox's user
+/// and password.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Smtp {
@@ -312,12 +315,20 @@ pub struct Smtp {
     /// False only for a server on this machine's loopback, where a lab runs one without TLS.
     #[serde(default = "yes")]
     pub tls: bool,
+    /// The server starts without TLS and turns it on when asked (RFC 3207). The host sends
+    /// nothing, and no password, to one that does not.
+    #[serde(default)]
+    pub starttls: bool,
 }
 
 impl Smtp {
-    /// The port: the one named, else 465 with TLS and 25 without.
+    /// The port: the one named, else 465 with TLS, 587 with STARTTLS and 25 without either.
     pub fn port(&self) -> u16 {
-        self.port.unwrap_or(if self.tls { 465 } else { 25 })
+        self.port.unwrap_or(match (self.tls, self.starttls) {
+            (true, false) => 465,
+            (true, true) => 587,
+            (false, _) => 25,
+        })
     }
 }
 
@@ -665,11 +676,14 @@ fn check_server(at: &str, kind: &str, host: &str, tls: bool, port: Option<u16>) 
     Ok(())
 }
 
-fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
+pub(crate) fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
     let imap = &mailbox.imap;
     check_server(at, "imap", &imap.host, imap.tls, imap.port)?;
     if let Some(smtp) = &mailbox.smtp {
         check_server(at, "smtp", &smtp.host, smtp.tls, smtp.port)?;
+        if smtp.starttls && !smtp.tls {
+            bail!("{at}: smtp.starttls turns TLS on, so smtp.tls can't be false beside it");
+        }
     }
     if mailbox.user.is_empty() || mailbox.user.chars().any(char::is_control) {
         bail!("{at}: user is empty or holds a control character");
@@ -679,11 +693,12 @@ fn check_mailbox(at: &str, mailbox: &Mailbox) -> Result<()> {
     {
         bail!("{at}: address {address:?} is no mail address such as \"support@example.com\"");
     }
-    if !plain(&mailbox.authserv_id) || mailbox.authserv_id.contains([';', '(', ')', '"']) {
+    if let Some(id) = &mailbox.authserv_id
+        && (!plain(id) || id.contains([';', '(', ')', '"']))
+    {
         bail!(
-            "{at}: authserv_id {:?} is no authserv-id: the name your receiving server writes \
+            "{at}: authserv_id {id:?} is no authserv-id: the name your receiving server writes \
              first in Authentication-Results, such as \"mx.example.com\"",
-            mailbox.authserv_id
         );
     }
     let folder = &mailbox.folder;
@@ -962,8 +977,10 @@ pub(crate) mod tests {
         assert!(refusal(&odd).contains("smtp.host"), "{}", refusal(&odd));
         let zero = mailbox(r#"{ "host": "smtp.example.com", "port": 0 }"#);
         assert!(refusal(&zero).contains("smtp.port 0"), "{}", refusal(&zero));
-        let starttls = mailbox(r#"{ "host": "smtp.example.com", "starttls": true }"#);
-        assert!(refusal(&starttls).contains("unknown field `starttls`"));
+        let later = smtp_of(&mailbox(r#"{ "host": "smtp.example.com", "starttls": true }"#));
+        assert_eq!((later.port(), later.tls, later.starttls), (587, true, true));
+        let never = mailbox(r#"{ "host": "::1", "tls": false, "starttls": true }"#);
+        assert!(refusal(&never).contains("smtp.starttls turns TLS on"), "{}", refusal(&never));
     }
 
     #[test]

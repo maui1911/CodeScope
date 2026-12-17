@@ -14,8 +14,15 @@ use crate::connectors::{Connector, SecretRef};
 
 pub mod call;
 pub mod keys;
+pub mod mailbox;
 pub mod page;
+pub mod servers;
 pub mod working;
+
+/// Whether `action` is that of a form that connects something: its approval brings a key.
+pub fn is_form(action: &Value) -> bool {
+    *action == working::ACTION || *action == mailbox::ACTION
+}
 
 const TITLE_MAX: usize = 60;
 const WHAT_MAX: usize = 200;

@@ -29,9 +29,9 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::actions::Effect;
 use crate::cases::{self, Answer};
 use crate::config::Repo;
-use crate::connection::keys;
+use crate::connection::{keys, mailbox};
 use crate::connection::working::{self, Tried};
-use crate::connectors::{Health, Part};
+use crate::connectors::{Connector, Health, Part};
 use crate::db::Db;
 use crate::devices::{self, Device, Kind};
 use crate::git::Git;
@@ -1721,7 +1721,8 @@ async fn give_answer(
                         return Ok(Answering::Expired(name));
                     }
                     let body = proposals::body(tx, proposal.id)?;
-                    if typed_key.is_some() && body["action"] != working::ACTION {
+                    let is_form = crate::connection::is_form(&body["action"]);
+                    if typed_key.is_some() && !is_form {
                         return Ok(Answering::NoKey);
                     }
                     if body["action"] == character::ACTION {
@@ -1743,7 +1744,7 @@ async fn give_answer(
                             via,
                         })));
                     }
-                    if body["action"] == working::ACTION && rights.is_none() {
+                    if is_form && rights.is_none() {
                         proposals::start_applying(tx, proposal.id)?;
                         return Ok(Answering::Connect(Box::new(Connecting {
                             ask: id,
@@ -1977,6 +1978,9 @@ impl AppState {
 /// work keeps the key, commits the connection and answers the ask. A key the service does not
 /// take, or no answer, leaves the form open; a request that is wrong goes back to be mended.
 async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
+    if it.body["action"] == mailbox::ACTION {
+        return connect_mailbox(state, it).await;
+    }
     let (ask, proposal) = (it.ask, it.proposal.id);
     let connection = working::connection_of(&it.body)?;
     let id = state.db.read(move |conn| working::of_ask(conn, ask)).await?.map(|it| it.id);
@@ -1994,7 +1998,12 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
     let held = |failed| HeldKey { url: connection.url.clone(), key: key.clone(), failed };
     let title = &connection.title;
     let (code, says, why) = match working::try_reads(&it.body, &connection, key.as_deref()).await {
-        Tried::Works(tried) => return keep_it(state, it, id, &connection, key, tried).await,
+        Tried::Works(tried) => {
+            let name = proposals::proposal_ref(proposal);
+            let told = working::told(&it.body, &name, tried);
+            let connector = Connector::Api(connection);
+            return keep_it(state, it, Some(id), &connector, key, told).await;
+        }
         Tried::Wrong(reads) => {
             state.hold_key(id, Some(held(false)));
             return mend_it(state, it, id, reads).await;
@@ -2022,28 +2031,57 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
     ))
 }
 
-/// Keeps `key` and commits the connection of `it`, whose reads work.
+/// Connects the mailbox of an approved form: signs in with the password, and only when that works
+/// keeps it, commits the mailbox and answers the ask. Otherwise the form stays open.
+async fn connect_mailbox(state: AppState, it: Connecting) -> Answered<StatusCode> {
+    let proposal = it.proposal.id;
+    let its = mailbox::of(&it.body)?;
+    let (code, why) = match mailbox::checked_password(it.key.as_deref()) {
+        Err(why) => ("bad_request", why),
+        Ok(password) => {
+            let sends = it.body["sends"] == true;
+            match mailbox::try_it(&its, &password, sends).await {
+                mailbox::Tried::Works => {
+                    let told = mailbox::told(&it.body, &proposals::proposal_ref(proposal));
+                    let connector = Connector::Mail(its);
+                    return keep_it(state, it, None, &connector, Some(password), told).await;
+                }
+                mailbox::Tried::Refused(why) => ("key_refused", why),
+                mailbox::Tried::Silent(why) => ("no_answer", why),
+            }
+        }
+    };
+    state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+    Err(if code == "bad_request" { Failure::bad(why) } else { Failure::conflict(code, why) })
+}
+
+/// Keeps `key` and commits what `it` connects as `connector`, which works, and tells the bot
+/// `told`. `id` is its row in `workings`, for one that was worked out.
 async fn keep_it(
     state: AppState,
     it: Connecting,
-    id: i64,
-    connection: &crate::connection::Connection,
+    id: Option<i64>,
+    connector: &Connector,
     key: Option<String>,
-    tried: usize,
+    told: serde_json::Value,
 ) -> Answered<StatusCode> {
     let _turn = state.bots.lock().await;
     let name = proposals::proposal_ref(it.proposal.id);
     let (ask, proposal) = (it.ask, it.proposal.id);
-    if !state.db.read(move |conn| working::is_asked(conn, ask)).await? {
+    let waits = state.db.read(move |conn| {
+        let open = cases::ask_state(conn, ask)?.is_some_and(|ask| ask.status == AskStatus::Open);
+        Ok(open && (id.is_none() || working::is_asked(conn, ask)?))
+    });
+    if !waits.await? {
         return stopped(&state, proposal, id).await;
     }
     let store = state.secrets_dir();
-    let connector = it.body["name"].as_str().unwrap_or_default();
+    let called = it.body["name"].as_str().unwrap_or_default();
     let aside = match (&key, &store) {
         (None, _) => Ok(()),
         (Some(_), None) => Err("The host has no secret store".into()),
         (Some(key), Some(store)) => {
-            keys::set_aside(store, &name, (connector, connection), key, state.now())
+            keys::set_aside(store, &name, (called, connector), key, state.now())
         }
     };
     if let Err(why) = aside {
@@ -2059,12 +2097,13 @@ async fn keep_it(
         keys::drop(store, &name);
     }
     state.settle_keys().await?;
-    let lacks = match (&key, &store, &connection.sign_in) {
-        (Some(key), Some(store), Some(sign_in)) if done => {
-            (!keys::is_kept(store, connection, key)).then_some(&sign_in.key().secret)
+    let lacks = match (&key, &store, keys::goes_to(connector)) {
+        (Some(key), Some(store), Some((_, secret))) if done => {
+            (!keys::is_kept(store, connector, key)).then_some(secret)
         }
         _ => None,
     };
+    let title = it.body["title"].as_str().unwrap_or_default().to_string();
     state
         .db
         .write(move |tx| {
@@ -2077,7 +2116,7 @@ async fn keep_it(
             let note = if done {
                 proposals::approve(tx, &it.proposal, it.channel, &it.via, now)?;
                 working::connected(tx, it.ask, now)?;
-                working::told(&it.body, &name, tried)
+                told
             } else {
                 proposals::expire(tx, &it.proposal, now)?;
                 json!({ "outdated": name })
@@ -2085,7 +2124,7 @@ async fn keep_it(
             answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)
         })
         .await?;
-    if done || outdated {
+    if let Some(id) = id.filter(|_| done || outdated) {
         state.hold_key(id, None);
     }
     made?.map_err(Failure::refused)?;
@@ -2093,18 +2132,20 @@ async fn keep_it(
         let why = format!(
             "{} is connected, but the host could not keep its key as the secret {secret}. Put it \
              there with ctl secret.",
-            connection.title
+            title
         );
         return Err(Failure::conflict("key_not_kept", why));
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The answer when the chat was closed while the host tried the reads: nothing is connected.
-async fn stopped(state: &AppState, proposal: i64, id: i64) -> Answered<StatusCode> {
-    state.hold_key(id, None);
+/// The answer when the chat was closed while the host tried it: nothing is connected.
+async fn stopped(state: &AppState, proposal: i64, id: Option<i64>) -> Answered<StatusCode> {
+    if let Some(id) = id {
+        state.hold_key(id, None);
+    }
     state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
-    let why = "It was closed while the host tried the reads, so nothing is connected.";
+    let why = "It was closed while the host tried it, so nothing is connected.";
     Err(Failure::conflict("ask_closed", why))
 }
 
@@ -2132,7 +2173,7 @@ async fn mend_it(
             Ok(true)
         })
         .await?;
-    if mends { Ok(StatusCode::NO_CONTENT) } else { stopped(&state, proposal, id).await }
+    if mends { Ok(StatusCode::NO_CONTENT) } else { stopped(&state, proposal, Some(id)).await }
 }
 
 /// Answers `ask` with `note`, unless its case was closed meanwhile, which withdrew it.

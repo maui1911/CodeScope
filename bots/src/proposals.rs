@@ -298,12 +298,13 @@ pub fn of_ask(conn: &Connection, ask: i64) -> Result<Option<Value>> {
     {
         crate::character::shorten(&mut view);
     }
-    if view["action"] == crate::connection::working::ACTION
+    if crate::connection::is_form(&view["action"])
         && let Some(fields) = view.as_object_mut()
     {
         // What the host writes and tries, which the form shows in its own way.
         fields.remove("connection");
         fields.remove("tries");
+        fields.remove("gives");
     }
     view["id"] = json!(proposal_ref(id));
     view["hash"] = json!(hash);

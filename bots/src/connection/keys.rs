@@ -1,13 +1,12 @@
-//! The key of a connection that its owner approved, until the connection is there. It waits in the
-//! secret store under a name nothing reads, and gets its own once the host serves the connection
-//! it was typed for. So neither a crash nor a push that half came through gives it to another
+//! The key of a service, or the password of a mailbox, that its owner approved, until the
+//! connection is there. It waits in the secret store under a name nothing reads, and gets its own
+//! once the host serves the connection it was typed for. So neither a crash nor a push that half came through gives it to another
 //! connection, or leaves a connection without it.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::Connection;
 use crate::config::Repo;
 use crate::connectors::Connector;
 use crate::time::{DAY, Millis};
@@ -19,10 +18,28 @@ const END: &str = ".waiting";
 #[derive(Serialize, Deserialize)]
 struct Waiting {
     connector: String,
+    /// Where it goes, as [`goes_to`] has it.
     url: String,
     secret: String,
     key: String,
     at: Millis,
+}
+
+/// Where the key of `connector` goes, and the name of its secret; `None` for one without a key
+/// that its owner types in a form.
+pub fn goes_to(connector: &Connector) -> Option<(String, &str)> {
+    match connector {
+        Connector::Api(connection) => {
+            let sign_in = connection.sign_in.as_ref()?;
+            Some((connection.url.clone(), &sign_in.key().secret))
+        }
+        Connector::Mail(mailbox) => {
+            let (imap, user) = (&mailbox.imap, &mailbox.user);
+            let at = format!("imap://{user}@{}:{}", imap.host, imap.port());
+            Some((at, &mailbox.password.secret))
+        }
+        _ => None,
+    }
 }
 
 /// Where the key typed for the form `proposal` waits: no other form's takes its place.
@@ -30,27 +47,26 @@ fn place(store: &Path, proposal: &str) -> PathBuf {
     store.join(format!(".{proposal}{END}"))
 }
 
-/// Sets `key` aside for `connection`, to be called `connector`, of the form `proposal`. `Err` says
+/// Sets `key` aside for `connector`, to be called `name`, of the form `proposal`. `Err` says
 /// why it can't.
 pub fn set_aside(
     store: &Path,
     proposal: &str,
-    (connector, connection): (&str, &Connection),
+    (name, connector): (&str, &Connector),
     key: &str,
     now: Millis,
 ) -> Result<(), String> {
-    let Some(sign_in) = &connection.sign_in else { return Ok(()) };
-    let secret = sign_in.key().secret.clone();
-    match std::fs::read_to_string(store.join(&secret)) {
+    let Some((url, secret)) = goes_to(connector) else { return Ok(()) };
+    match std::fs::read_to_string(store.join(secret)) {
         Ok(there) if there.trim() == key => return Ok(()),
         Ok(_) => return Err(format!("The secret store has another {secret} by now")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("The host can't read its secret store: {error}")),
     }
     let waiting = Waiting {
-        connector: connector.into(),
-        url: connection.url.clone(),
-        secret,
+        connector: name.into(),
+        url,
+        secret: secret.into(),
         key: key.into(),
         at: now,
     };
@@ -64,10 +80,9 @@ pub fn drop(store: &Path, proposal: &str) {
     let _ = std::fs::remove_file(place(store, proposal));
 }
 
-/// Whether the store holds `key` as the one of `connection`.
-pub fn is_kept(store: &Path, connection: &Connection, key: &str) -> bool {
-    let secret = connection.sign_in.as_ref().map(|sign_in| &sign_in.key().secret);
-    secret.is_some_and(|secret| {
+/// Whether the store holds `key` as the one of `connector`.
+pub fn is_kept(store: &Path, connector: &Connector, key: &str) -> bool {
+    goes_to(connector).is_some_and(|(_, secret)| {
         std::fs::read_to_string(store.join(secret)).is_ok_and(|there| there.trim() == key)
     })
 }
@@ -106,8 +121,9 @@ pub fn settle(store: &Path, repo: &Repo, now: Millis) {
 /// Whether `repo` has the connection `waiting` was typed for, and no other that reads its secret.
 fn is_for(waiting: &Waiting, repo: &Repo) -> bool {
     let its = |connector: &Connector| {
-        matches!(connector, Connector::Api(connection) if connection.url == waiting.url
-            && connection.sign_in.as_ref().is_some_and(|it| it.key().secret == waiting.secret))
+        goes_to(connector).is_some_and(|(url, secret)| {
+            url == waiting.url && secret == waiting.secret
+        })
     };
     repo.connectors.get(&waiting.connector).is_some_and(its)
         && !repo.connectors.iter().any(|(name, connector)| {
