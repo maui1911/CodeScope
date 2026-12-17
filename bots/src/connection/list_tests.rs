@@ -144,12 +144,14 @@ async fn an_item_the_service_refuses_does_not_hold_up_the_rest() {
     let host = Host::new().await;
     host.call("propose", list(&invoices(2))).await;
     host.approves(&[1, 2]).await;
-    host.service.answers(422, r#"{"error":"no such supplier"}"#);
+    let reply = format!(r#"{{"error":"no such supplier {}"}}"#, "é".repeat(5000));
+    host.service.answers(422, &reply);
     host.runs_next().await;
     host.runs_next().await;
     assert_eq!(host.ends().await, ["failed", "done"]);
     let (told, _) = host.told().await;
-    assert!(told[0]["items"][0]["came"].as_str().unwrap().contains("no such supplier"));
+    let came = told[0]["items"][0]["came"].as_str().unwrap();
+    assert!(came.contains("no such supplier") && came.chars().count() < 250, "{came}");
 }
 
 #[tokio::test]

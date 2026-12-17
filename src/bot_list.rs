@@ -332,6 +332,15 @@ mod tests {
     }
 
     #[test]
+    fn a_list_sent_as_a_form_says_so() {
+        let mut form = booking("Oak", 12.5);
+        form["request"]["form"] = json!(true);
+        form["request"]["body"] = json!({ "supplier": "Oak" });
+        let view = ListView::read(&json!([form])).unwrap();
+        assert!(view.same.contains(&("sent as".into(), "a form".into())), "{:?}", view.same);
+    }
+
+    #[test]
     fn what_only_some_items_send_is_a_column_and_the_rest_have_none() {
         let mut paid = booking("Oak", 12.5);
         paid["request"]["body"]["note"] = json!("");
@@ -363,6 +372,12 @@ mod tests {
         unlike.sort();
         unlike.dedup();
         assert_eq!((unlike.len(), all), (5, 5), "{unlike:?}");
+        // The whole of one place is the last name of another.
+        let mut alike = booking("Oak", 1.0);
+        alike["request"]["body"] = json!({ "body x 1": "a", "x": ["b"] });
+        let view = ListView::read(&json!([alike])).unwrap();
+        let alike = view.same.iter().filter(|(name, _)| name == "body x 1").count();
+        assert_eq!((view.same.len(), alike), (4, 1), "{:?}", view.same);
         for name in ["body lines 1 amount", "body lines 2 amount", "body tags 1", "supplier"] {
             assert!(names.contains(&name), "{names:?}");
         }
