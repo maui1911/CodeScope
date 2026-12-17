@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::config::{Bot, BotReach, Repo};
 use crate::connection::working;
-use crate::reads::{self, HOME, Mismatch, ReadTemplate, WORK};
+use crate::reads::{self, FILES, HOME, Mismatch, ReadTemplate, WORK};
 
 /// Names a bot may not write at any depth, in any case: what an agent CLI loads by itself, and a
 /// git directory, whose config runs commands.
@@ -139,11 +139,12 @@ impl Policy {
             Ok(resolved) => resolved,
             Err(why) => return Decision::Deny(why),
         };
-        if reads::inside(&resolved, HOME) || reads::inside(&resolved, WORK) {
+        if [HOME, WORK, FILES].iter().any(|root| reads::inside(&resolved, root)) {
             Decision::Allow
         } else {
             Decision::Deny(format!(
-                "You read only inside your home, {HOME}, and the case's scratch folder, {WORK}."
+                "You read only inside your home, {HOME}, the case's scratch folder, {WORK}, and \
+                 {FILES}, where the host puts a file you ask for."
             ))
         }
     }
@@ -573,7 +574,9 @@ mod tests {
     #[test]
     fn reads_stay_inside_the_home_and_work() {
         let p = policy();
-        for path in ["/bot/SOUL.md", "/bot/skills/x/SKILL.md", "/work/notes.md"] {
+        for path in
+            ["/bot/SOUL.md", "/bot/skills/x/SKILL.md", "/work/notes.md", "/wake/files/a1.pdf"]
+        {
             assert_eq!(
                 p.decide("Read", &json!({ "file_path": path })),
                 Decision::Allow,
@@ -583,6 +586,9 @@ mod tests {
         for path in [
             "/etc/shadow",
             "/wake/instructions.md",
+            "/wake/ssh/key",
+            "/wake/files/../ssh/key",
+            "/wake/filesystem",
             "/bot/../etc/x",
             "/botx/a",
         ] {

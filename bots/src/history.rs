@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -125,6 +125,37 @@ pub fn sight(conn: &Connection, case: i64) -> Result<Sight> {
         Some(person) if mails.any(|mail| mail == person) => Sight::Of(person),
         _ => Sight::Nothing,
     })
+}
+
+/// A mail that came in on a case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Own {
+    pub folder: String,
+    /// What [`crate::mail::digest`] gives of it, by which it is known again.
+    pub digest: String,
+}
+
+/// `mail`, such as `7/1841`, when it came in through `connector` on `case`. The bot has its text
+/// already, whoever else wrote there.
+pub fn own_mail(
+    conn: &Connection,
+    case: i64,
+    connector: &str,
+    mail: &str,
+) -> Result<Option<Own>> {
+    let own = conn.query_row(
+        "SELECT json_extract(e.data, '$.folder'), json_extract(e.data, '$.digest')
+         FROM case_events ce
+         JOIN events e ON e.id = ce.event_id
+         WHERE ce.case_id = ?1 AND e.connector = ?2 AND e.external_id = 'uid/' || ?3",
+        params![case, connector, mail],
+        |row| {
+            // One from before the host kept these has neither.
+            let (folder, digest): (Option<String>, Option<String>) = (row.get(0)?, row.get(1)?);
+            Ok(folder.zip(digest).map(|(folder, digest)| Own { folder, digest }))
+        },
+    );
+    Ok(own.optional()?.flatten())
 }
 
 /// Who wrote each event from outside on `case`.

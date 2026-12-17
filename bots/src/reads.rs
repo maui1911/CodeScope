@@ -15,6 +15,9 @@ pub const HOME: &str = "/bot";
 /// The case's scratch directory inside the sandbox, the one place a bot writes.
 pub const WORK: &str = "/work";
 
+/// Where the host puts a file the bot asked for, which the bot only reads.
+pub use crate::files::FILES;
+
 /// The largest `{lines}` a template takes.
 pub const MAX_LINES: u32 = 1000;
 

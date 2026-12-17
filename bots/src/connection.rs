@@ -712,8 +712,8 @@ pub fn told(action: &Action) -> String {
         Runner::Api { .. } if action.effect == Effect::Read => display(action),
         // All it takes may be left out, so saying that of each would fill the line.
         Runner::Mailbox { .. } => format!(
-            "{}; input, all optional: mail, folder, from, to, subject, words, any; since, before: \
-             a day like 2026-12-31",
+            "{}; input, all optional: mail, folder, file, from, to, subject, words, any; since, \
+             before: a day like 2026-12-31",
             action.description
         ),
         _ => action.summary(),

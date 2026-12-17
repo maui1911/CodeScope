@@ -29,6 +29,7 @@ pub mod board;
 pub mod drafts;
 pub mod evidence;
 pub mod egress;
+pub mod files;
 pub mod freescout;
 pub mod gateway;
 pub mod git;

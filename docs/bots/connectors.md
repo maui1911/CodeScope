@@ -392,8 +392,15 @@ How a bot looks through it:
   last.
 - **Each mail has a name** in its folder, such as `7/1841`: the folder's
   UIDVALIDITY and the mail's UID. With that name in `mail` and its
-  `folder` the bot gets the one mail, its text and the names of the files
-  with it. A bot can't open such a file yet.
+  `folder` the bot gets the one mail, its text and the files with it, each
+  by its number, name, kind and size.
+- **A file is opened** by its number, in `file`. The host puts it in
+  `/wake/files`, where the bot can only read it, and it is gone when the
+  wake ends. Its name there comes from what it holds, not from the
+  sender. A bot can open PDFs, images (PNG, JPEG, GIF, WebP) and text,
+  such as CSV or an XML invoice; anything else, such as a Word file or a
+  zip, the host refuses. A mail of 25 MB or more gives no files, and one
+  wake gets 100 files and 200 MB at most.
 - **Nothing changes in the mailbox.** The host opens a folder with
   `EXAMINE` and fetches with `BODY.PEEK`, so a mail stays unread.
 - **What it gives is outside text**: it comes fenced and taints the case.
@@ -401,10 +408,12 @@ How a bot looks through it:
   person, and only mail your server vouches for. With a second person, or
   one nobody vouches for, it gives none, and without `authserv_id` nobody
   is vouched for ([security.md R2](security.md#r2--outside-text-is-data)).
-  It names no folder there but those of the mails it lists, as a folder
-  can bear somebody else's name. It looks at 300 mails of a folder at
-  most, forged ones included, so it always says there may be more.
-  In a chat with you, or on a schedule, it gives all.
+  The mails that came in on the case itself it always gives, with their
+  files: the bot has their text already. It names no folder there but
+  those of the mails it lists, as a folder can bear somebody else's
+  name. It looks at 300 mails of a folder at most, forged ones included,
+  so it always says there may be more. In a chat with you, or on a
+  schedule, it gives all.
 - **The server does the searching.** One that refuses a search, as some
   do with letters outside ASCII, makes the read fail and say so. A read
   takes 20 seconds at most.

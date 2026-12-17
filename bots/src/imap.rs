@@ -89,8 +89,15 @@ pub fn set_position(
     Ok(())
 }
 
-/// The event of `mail`, message `uid` of the folder at `validity`.
-pub fn event(name: &str, mail: &Mail, validity: u32, uid: u32, now: Millis) -> Event {
+/// The event of `mail`, message `uid` of `folder` at `validity`.
+pub fn event(
+    name: &str,
+    mail: &Mail,
+    (folder, validity, uid): (&str, u32, u32),
+    now: Millis,
+) -> Event {
+    let files = mail.files.iter().enumerate();
+    let files: Vec<String> = files.map(|(at, file)| file.shown(at + 1)).collect();
     let subject = mail.subject.trim();
     let title = if subject.is_empty() {
         "(no subject)".to_string()
@@ -115,6 +122,9 @@ pub fn event(name: &str, mail: &Mail, validity: u32, uid: u32, now: Millis) -> E
             "subject": mail.subject,
             "cut": mail.cut,
             "uid": uid,
+            "folder": folder,
+            "mail": format!("{validity}/{uid}"),
+            "files": files,
         }),
     }
 }
@@ -144,7 +154,12 @@ pub fn take(
     let read = raw.map(|raw| mail::parse(raw, mailbox.authserv_id.as_deref()));
     let taken = match read {
         Some(Some(mail)) => {
-            let event = event(name, &mail, validity, uid, now);
+            let mut event = event(name, &mail, (&mailbox.folder, validity, uid), now);
+            let raw = raw.unwrap_or_default();
+            event.data["digest"] = mail::digest(raw).into();
+            // The host may have read its start only, and files can come after that.
+            let more = raw.len() >= FETCH_MAX as usize || mail.attached > mail.files.len();
+            event.data["more"] = more.into();
             Taken::Stored(router::route(conn, repo, &event, Some("email"), now)?)
         }
         _ => {
@@ -939,15 +954,60 @@ pub(crate) mod tests {
     #[test]
     fn a_mail_events_title_is_its_subject_cut_and_its_subject_its_thread() {
         let mail = mail::parse(&raw("a@b.example", "x@y", false), Some("mx.example.com")).unwrap();
-        let event = event("support", &mail, 3, 8, 0);
+        let event = event("support", &mail, ("INBOX", 3, 8), 0);
         assert_eq!((event.id.as_str(), event.kind.as_str()), ("uid/3/8", "mail.received"));
         assert_eq!(event.subject, "support:thread/x@y");
+        let of = |key: &str| event.data[key].clone();
+        assert_eq!((of("mail"), of("folder")), (json!("3/8"), json!("INBOX")));
+        assert_eq!(of("files"), json!([]));
         assert_eq!(event.title, "about x@y");
         let long = format!("From: a@b.example\r\nSubject: {}\r\n\r\nx", "é".repeat(500));
         let mail = mail::parse(long.as_bytes(), Some("mx.example.com")).unwrap();
         assert_eq!(event_title(&mail).chars().count(), TITLE_MAX);
         let none = mail::parse(b"From: a@b.example\r\n\r\nx", Some("mx.example.com")).unwrap();
         assert_eq!(event_title(&none), "(no subject)");
+    }
+
+    #[tokio::test]
+    async fn a_long_mails_event_says_there_may_be_more_files() {
+        let host = Host::new();
+        let file = |name: &str, size: usize| format!(
+            "--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; \
+             filename=\"{name}\"\r\n\r\n{}\r\n",
+            "P".repeat(size)
+        );
+        let mail = |size: usize| {
+            let (one, two) = (file("one.pdf", size), file("two.pdf", 3));
+            let head = "From: ann@customer.example\r\nMIME-Version: 1.0\r\n\
+                        Content-Type: multipart/mixed; boundary=x\r\n\r\n";
+            format!("{head}{one}{two}--x--\r\n").into_bytes()
+        };
+        let many = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n{}--x--\r\n",
+            file("a.pdf", 1).repeat(31)
+        );
+        for (uid, mut raw) in
+            [(1, mail(3)), (2, mail(FETCH_MAX as usize)), (3, many.into_bytes())]
+        {
+            let repo = host.state.repo();
+            raw.truncate(FETCH_MAX as usize);
+            let took = host.state.db.write(move |tx| {
+                take(tx, &repo, "support", &mailbox(1), 7, uid, Some(&raw), 1)
+            });
+            took.await.unwrap();
+        }
+        let data = host.state.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT data FROM events ORDER BY id")?;
+            let data = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(data.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        let data: Vec<Value> =
+            data.await.unwrap().iter().map(|data| serde_json::from_str(data).unwrap()).collect();
+        let (one, two) = ("1. one.pdf (application/pdf)", "2. two.pdf (application/pdf)");
+        assert_eq!((&data[0]["files"], &data[0]["more"]), (&json!([one, two]), &json!(false)));
+        assert_eq!((&data[1]["files"], &data[1]["more"]), (&json!([one]), &json!(true)));
+        assert_eq!(data[2]["files"].as_array().unwrap().len(), 30);
+        assert_eq!(data[2]["more"], json!(true));
     }
 
     /// Reaches a public server, so it runs only when asked: `cargo test -- --ignored imap`.
@@ -965,6 +1025,6 @@ pub(crate) mod tests {
     }
 
     fn event_title(mail: &Mail) -> String {
-        event("support", mail, 1, 1, 0).title
+        event("support", mail, ("INBOX", 1, 1), 0).title
     }
 }

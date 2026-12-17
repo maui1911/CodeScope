@@ -4,9 +4,8 @@
 //! `docs/bots/agent-backends.md` §2.3 and §2.4.
 
 use std::collections::VecDeque;
-#[cfg(unix)]
-use std::sync::Arc;
-use std::sync::{Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -16,6 +15,7 @@ use crate::api::AppState;
 use crate::connection::{mailbox, page, working};
 use crate::db::Db;
 use crate::evidence;
+use crate::files::Files;
 use crate::policy::{Decision, HOST_TOOLS, Policy};
 use crate::reads::clip;
 use crate::store::{self, case_ref, wake_ref};
@@ -78,6 +78,8 @@ pub struct Wake {
     pub policy: Policy,
     /// Told when the bot's `ask` opened an ask, which ends the wake.
     pub asked: tokio::sync::Notify,
+    /// The files the host gets it.
+    pub files: Arc<Files>,
     passed: Mutex<Passes>,
 }
 
@@ -106,8 +108,15 @@ impl Wake {
             bot: bot.into(),
             policy,
             asked: tokio::sync::Notify::new(),
+            files: Arc::default(),
             passed: Mutex::new(Passes::default()),
         }
+    }
+
+    /// Has the host put the files it gets the bot in `folder`.
+    pub fn with_files(mut self, folder: PathBuf) -> Self {
+        self.files = Arc::new(Files::new(folder));
+        self
     }
 
     /// Decides a hook's question and records it in the log as `wake.tool`; a call the host
@@ -209,10 +218,9 @@ impl Wake {
                 issues = Some(read);
             }
             (Some(_), crate::connection::call::TOOL) => {
-                let policy = &self.policy;
                 let on = (bot.as_str(), case);
-                looked =
-                    Some(crate::connection::call::read(state, on, policy, &arguments).await);
+                let read = crate::connection::call::read(state, on, &self.policy, &arguments);
+                looked = Some((read.await, self.files.clone()));
             }
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);
@@ -239,8 +247,9 @@ impl Wake {
                 if let Some(read) = issues {
                     return tools::issues(tx, caller, &arguments, call.as_deref(), read, now);
                 }
-                if let Some(read) = looked {
-                    return tools::look_up(tx, caller, &arguments, call.as_deref(), read, now);
+                if let Some((read, files)) = looked {
+                    let call = call.as_deref();
+                    return tools::look_up(tx, caller, &arguments, call, read, &files, now);
                 }
                 if let Some(rules) = rules {
                     return tools::history(tx, caller, &arguments, call.as_deref(), &rules, now);
