@@ -34,30 +34,46 @@ and change nothing.
 - A git remote for the bots repo that the host can push to, over HTTPS with a token or over SSH
   with a deploy key.
 
-## 1. Build the images
+## 1. Get the host
 
-There is no release yet, so build from a checkout of this repository on the machine:
+Its releases are the ones named *Bot host* on the
+[releases page](https://github.com/maui1911/CodeScope/releases?q=bots-v). Take the newest with the
+same first two numbers as your CodeScope: host 0.11.3 goes with CodeScope 0.11.0 and 0.11.1. On the
+machine:
+
+```sh
+version=0.11.0
+from=https://github.com/maui1911/CodeScope/releases/download/bots-v$version
+curl -fLO "$from/codescope-bots-$version.tar.gz" -fLO "$from/codescope-bots-$version.tar.gz.sha256"
+sha256sum -c "codescope-bots-$version.tar.gz.sha256" &&
+  tar -xzf "codescope-bots-$version.tar.gz" && cd codescope-bots
+docker compose build
+```
+
+That makes two images. The host's is the one we publish, by the digest that the package names. The
+sandbox's holds Claude Code, so it is built here: npm gives your machine Claude Code directly; it
+is not ours to hand out. Run every `docker compose` command below from this `codescope-bots`
+folder.
+
+To run what is on `main` instead, or your own changes, use the `bots` folder of a checkout. The
+commands are the same; its first build compiles the host and takes a few minutes:
 
 ```sh
 git clone https://github.com/maui1911/CodeScope.git && cd CodeScope/bots
 docker compose build
 ```
 
-That makes two images: the host's, and the sandbox's, which holds Claude Code. npm gives your
-machine Claude Code directly; it is not ours to hand out. The first build compiles the host and
-takes a few minutes. Run every `docker compose` command below from this `bots` folder.
-
 ## 2. Make the bots repo
 
-Copy the example into a repository of its own and push it:
+Copy the example into a repository of its own:
 
 ```sh
-cp -r example-repo ~/ops-bots && cd ~/ops-bots
-git init -b main && git add . && git commit -m "Sentinel, read-only"
-git remote add origin git@git.example.com:you/ops-bots.git && git push -u origin main
+cp -r example-repo ~/ops-bots
+git -C ~/ops-bots init -b main
+git -C ~/ops-bots remote add origin git@git.example.com:you/ops-bots.git
 ```
 
-Then make it yours:
+Make it yours:
 
 - `host.json`: `hooks.listen` is the private address and port Kuma posts to. Use one of the
   machine's own addresses on the network Kuma is on, and keep port 7342: step 4 publishes it.
@@ -68,6 +84,13 @@ Then make it yours:
 - `bots/sentinel/bot.json`: `reach.ssh` and `reach.http` name the servers and sites
   Sentinel may read. A pattern's first label alone may hold `*` or `?`.
 - `bots/sentinel/SOUL.md` and `skills/`: how Sentinel works, in your words.
+
+Then push it:
+
+```sh
+git -C ~/ops-bots add . && git -C ~/ops-bots commit -m "Sentinel, read-only"
+git -C ~/ops-bots push -u origin main
+```
 
 The host refuses a commit with a field it does not know, so a misspelt name fails loudly.
 
@@ -111,7 +134,7 @@ host sh -c 'ssh-keyscan -t ed25519 web-1 web-2 > /etc/codescope-bots/known_hosts
 
 ## 4. Start the host
 
-Write what is yours in a file `.env` in the `bots` folder: the bots repo, which the host clones
+Write what is yours in a file `.env` next to `compose.yaml`: the bots repo, which the host clones
 on its first start, and the machine's private address for the hooks.
 
 ```sh
@@ -142,10 +165,13 @@ Without it, `docker compose exec host codescope-bots` does the same for `ctl`.
 
 You can have any number of bots. A wake waits in the queue until a sandbox is free, urgent ones
 first. As many run at once as there are sandboxes, up to `max_wakes` in `host.json` and
-`parallel_wakes` in each `bot.json`. To add one, copy a `sandbox-…` block in `compose.yaml` and
-count on in its name and its five folders, up to eight, raise `max_wakes`, and run
-`docker compose up --detach` again. The host finds it by itself. Keep one more sandbox than
-`max_wakes` for a session you open in a terminal.
+`parallel_wakes` in each `bot.json`. To add a fourth, copy `compose.override.example.yaml` to
+`compose.override.yaml`, raise `max_wakes`, and run `docker compose up --detach` again. The host
+finds it by itself. For a fifth, copy the block in that file and count on in its name and its five
+folders, up to eight. Keep one more sandbox than `max_wakes` for a session you open in a terminal.
+
+Leave `compose.yaml` as it is: an update replaces it, and leaves `compose.override.yaml` and `.env`
+alone.
 
 ## 5. Let Sentinel read the servers
 
@@ -337,26 +363,54 @@ If nothing comes:
 
 ## Update the host
 
+Unpack the new release over the old one, in the folder that holds `codescope-bots`, and start it:
+
 ```sh
-git pull && docker compose up --detach --build
+version=0.11.1
+from=https://github.com/maui1911/CodeScope/releases/download/bots-v$version
+curl -fLO "$from/codescope-bots-$version.tar.gz" -fLO "$from/codescope-bots-$version.tar.gz.sha256"
+sha256sum -c "codescope-bots-$version.tar.gz.sha256" &&
+  tar -xzf "codescope-bots-$version.tar.gz" && cd codescope-bots &&
+  docker compose up --detach --build
 ```
 
+In a checkout it is `git pull && docker compose up --detach --build`. You can go from a checkout to
+a release: copy your `.env` and `compose.override.yaml` along. Both use the same volumes.
+
 It builds both images while the old host still runs, then replaces the containers. The running
-wakes go on after it. Your secrets and the bots repo are in the volumes, and stay.
+wakes go on after it. Your secrets and the bots repo are in the volumes, and stay. The images of
+before stay too, until you run `docker image prune`.
+
+Nothing updates the host by itself. A release also brings a newer Claude Code and the host's newer
+Debian packages, so follow the releases also when you need nothing new. The sandbox's own Debian
+packages, and those of `EXTRA_PACKAGES`, come from Debian when you build: `docker compose build
+--pull --no-cache` before the last command gets the newest.
 
 The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when an update changes one,
 copy it there again. The same goes for `/usr/local/bin/codescope-bots`.
 
 A newer host can change the database, and an older one refuses it then. Before it does, it copies
 the database to `host.schema-<n>.db` next to it, and says so in its log. To go back over such a
-change, put the copy in place and start the older checkout:
+change, first see which copies there are:
 
 ```sh
 docker compose stop host
 docker compose run --rm host sh -c 'cd /var/lib/codescope-bots && ls host.*'
-docker compose run --rm host sh -c 'cd /var/lib/codescope-bots && rm -f host.db-wal host.db-shm &&
-  mv host.db host.newer.db && mv host.schema-<n>.db host.db'
-git checkout <the older commit> && docker compose up --detach --build
+```
+
+Then put the copy with the number you want in place and start the older release, whose package you
+need next to the `codescope-bots` folder. Each step runs only when the one before it went well, and
+the newer database stays, in the folder `newer`:
+
+```sh
+schema=12 version=0.11.0
+tar -tzf "../codescope-bots-$version.tar.gz" > /dev/null &&
+  docker compose run --rm host sh -ec 'cd /var/lib/codescope-bots
+    test -f "host.schema-$0.db"
+    mkdir newer && mv host.db* newer/
+    cp "host.schema-$0.db" host.db' "$schema" &&
+  cd .. && tar -xzf "codescope-bots-$version.tar.gz" && cd codescope-bots &&
+  docker compose up --detach --build
 ```
 
 The host then knows nothing of what happened since the copy: it can read a mail again and ask you

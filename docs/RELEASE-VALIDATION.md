@@ -85,3 +85,17 @@ release (`vX.Y.0`):
 When all checks (1-6) pass, the release is OK to announce. Push the
 release notes to the GitHub release body, mention any breaking
 changes, and link relevant PRs.
+
+## The bot host
+
+Its releases have tags of their own, `bots-vX.Y.Z`
+([ADR-0048](DECISIONS.md)). X and Y are CodeScope's, so for each new Y the
+version goes up in `Cargo.toml` and `bots/Cargo.toml` in one pull request,
+and the host is tagged first. CI starts the package on x64 and arm64
+before it publishes, so what is left is what CI has no account for:
+
+- [ ] Install the release on a Linux machine without a host, by
+      [the guide](bots/install-a-host.md), and have a bot answer a message.
+- [ ] Update a host of the version before: its chats, secrets and devices
+      are still there, and a bot answers in a chat from before.
+- [ ] `releases/latest` still leads to a release of CodeScope's.

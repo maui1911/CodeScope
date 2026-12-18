@@ -73,7 +73,7 @@ A bot is an agent that keeps working while your machine is off. It runs on a bot
 - **You can talk to it** — chat on its page, write on a case, open the case's session in a terminal, and look after what it remembers.
 - **It reaches you away from your desk** — pair a phone from CodeScope with a QR code, and a page of the host's own, opened with your fingerprint, shows what needs you and lets you answer and approve ([pair a phone](docs/guide/how-to/pair-a-phone.md)).
 
-The example bots are Sentinel, which finds out why a server broke, Concierge, which drafts answers to customers, and Herald, which writes your morning briefing. [Install a bot host](docs/bots/install-a-host.md) starts with Sentinel, read-only; then [pair CodeScope with it](docs/guide/how-to/pair-a-bot-host.md). The host is young: it is built from this repository, not from a release, and wakes run Claude Code.
+The example bots are Sentinel, which finds out why a server broke, Concierge, which drafts answers to customers, and Herald, which writes your morning briefing. [Install a bot host](docs/bots/install-a-host.md) starts with Sentinel, read-only; then [pair CodeScope with it](docs/guide/how-to/pair-a-bot-host.md). The host is young. It has releases of its own, with the same first two numbers as the CodeScope they go with, and wakes run Claude Code.
 
 ### Diff viewer
 

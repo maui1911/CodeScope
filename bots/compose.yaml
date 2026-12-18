@@ -4,7 +4,8 @@
 #
 # Nothing here gets a folder of the machine, its Docker socket or a right on the machine: the host
 # keeps what it has in two volumes, and a sandbox has no network and sees only its own folders.
-# The settings below come from the environment or from a file `.env` next to this one.
+# The settings below come from the environment or from a file `.env` next to this one. What you add
+# yourself goes in a `compose.override.yaml` next to it, so an update of this file leaves it alone.
 
 name: codescope-bots
 
@@ -72,8 +73,8 @@ services:
       # The phone page, for the proxy on this machine that brings TLS.
       - "127.0.0.1:${CODESCOPE_BOTS_PHONE_PORT:-7343}:7343"
 
-  # As many wakes run at once as there are sandboxes, up to max_wakes in host.json. For one more,
-  # copy a block and count on in its name and its four folders, up to 8.
+  # As many wakes run at once as there are sandboxes, up to max_wakes in host.json. The install guide
+  # says how to add one, up to 8.
   sandbox-1:
     <<: *sandbox
     volumes:

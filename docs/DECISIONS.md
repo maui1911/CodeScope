@@ -2509,3 +2509,62 @@ host tools the others lack: `bots`, `hand_over` and `propose_bot`
 * A moved chat costs one wake more, and the other bot starts without what
   Chief answered before. The note has to say what matters of that.
 * `default_bot` can't be removed. To replace it, edit `owner.json`.
+
+---
+
+## ADR-0048 — The bot host is released as an image and a package, with CodeScope's major and minor version
+
+**Date:** 2026-12-18
+**Status:** Accepted
+
+**Context:** A bot host could only be built from a checkout, which takes a
+Rust build on the owner's machine and has no versions to go back to. Its
+host image holds nothing of others' and may be published; the sandbox's
+holds Claude Code, which is not ours to hand out (ADR-0043). The host gives
+no work to a sandbox of another build than its own.
+
+**Decision:** a tag `bots-v0.11.0` publishes
+`ghcr.io/maui1911/codescope-bots-host:0.11.0` for x64 and arm64, and a GitHub
+release with a package: the compose file, a Dockerfile, the script for the
+machine, the example repo and the servers' wrappers.
+
+* **The sandbox is built by the owner, on the published image.** It copies
+  our program from there, so the two are always of one build, and nothing is
+  compiled.
+* **One source for both ways to run it.** `bots/package.sh` makes the
+  package's Dockerfile and compose file from the checkout's, and fails when
+  they no longer fit. CI starts both on each pull request.
+* **The package names the image by its digest**, so an owner runs the bytes
+  the release was made with. A version is published once, and there is no
+  `latest` tag.
+* **What is published is what was tried**: the image goes to the registry
+  as the test jobs saved it, and is not built again.
+* **The major and minor version are CodeScope's; a patch is its own.** Each
+  new minor version of CodeScope comes with one of the host, also when
+  nothing in it changed. The number is for people: CodeScope still asks the
+  host what it can do (`api_version`, `features`).
+* **The host's release comes first and is never marked *latest***, which
+  CodeScope's update check follows (ADR-0034).
+* **What an owner adds goes in `.env` and `compose.override.yaml`**, which an
+  update leaves alone.
+
+**Alternatives:**
+
+* **A version of its own**: an owner would have to look up which host goes
+  with which CodeScope, and the two change in the same pull requests. Not
+  chosen.
+* **One tag for both**: a newer Debian package or Claude Code in the host
+  would take a release of CodeScope. Not chosen.
+* **Claude Code installed when a sandbox starts**: it has no network, and a
+  wake would depend on npm. Not chosen.
+* **A host that updates itself**: it would need a say over Docker
+  (ADR-0043). Not chosen.
+
+**Consequences:**
+
+* A newer Claude Code, or a fix in the Debian packages of the host's image,
+  reaches an owner only through a release of the host, and only when they
+  update. The sandbox's Debian packages are those of the day it was built.
+* CodeScope doesn't say yet that a host is behind.
+* Each version leaves three tags in the registry: its own, and one for each
+  architecture.

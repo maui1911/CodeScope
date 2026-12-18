@@ -42,6 +42,10 @@ Desktop.ini
 # Desloppify local state
 .desloppify/
 
+# A bot host run from this checkout: its owner's settings (docs/bots/install-a-host.md)
+bots/.env
+bots/compose.override.yaml
+
 # Scratch area (never commit). Throwaway captures, session logs, and any
 # tooling output that shouldn't ship. docs/screenshots/ is the tracked
 # home for README imagery — only that folder is published.

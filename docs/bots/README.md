@@ -1478,12 +1478,10 @@ a security review of its own.
    `allow` runs a tool that `dontAsk` would deny, so only the host tools
    stay in `--allowedTools`
    ([agent-backends.md §2.3](agent-backends.md#23-the-veto)).
-7. **Host releases next to desktop releases.** Open again since the
-   host runs from images ([ADR-0043](../DECISIONS.md)). The host's image
-   holds nothing of others' and can be published; the sandbox's holds
-   Claude Code, so it has to be built on the owner's machine. Whatever
-   the form, a release of the host is never marked *latest*, which the
-   desktop's update check follows ([ADR-0034](../DECISIONS.md)).
+7. **Host releases next to desktop releases — settled**
+   ([ADR-0048](../DECISIONS.md)): the host's image is published, the
+   sandbox's is built on the owner's machine, and the host's major and
+   minor version are CodeScope's.
 8. **Codex's thread API.** Whether `thread/start` takes the bot's
    instructions and MCP servers per thread, or only `turn/start` does,
    is not on the documentation page; the schema that `codex app-server
