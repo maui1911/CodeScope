@@ -1996,7 +1996,8 @@ async fn become_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
 async fn make_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
     let _turn = state.bots.lock().await;
     let name = proposals::proposal_ref(it.proposal.id);
-    let request = format!("proposal/{name}");
+    // With its hash, as a new database of the host's counts from `p_1` again.
+    let request = format!("proposal/{name}/{}", it.proposal.hash);
     let made = make_proposed(&state, &it, &request).await;
     let outdated = matches!(&made, Ok(Err(refused)) if refused.code == "bot_exists");
     let id = made.as_ref().ok().and_then(|made| made.as_ref().ok()).cloned();

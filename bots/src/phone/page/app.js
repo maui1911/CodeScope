@@ -427,14 +427,15 @@ async function readView() {
     const page = await ask('GET', `/v1/cases?bot=${encodeURIComponent(id)}&limit=50`);
     keep(page.cases);
     const newest = page.cases.find((one) => one.kind === 'chat' && !one.background)?.id ?? 'new';
-    const onShow = state.botCases?.bot === id ? state.botCases.on : 'new';
+    const reads = (state.botTab.get(id) ?? 'Chat') === 'Chat' && state.botCases?.bot === id;
+    const onShow = reads ? state.botCases.on : 'new';
     const gone = movedFrom(state.chats.get(id), onShow, page.cases);
     if (gone) {
       await readDetail(gone);
       const to = state.details.get(gone)?.case.bot ?? id;
       if (to !== id) {
         state.chats.delete(id);
-        if (gone === onShow) return follow(gone, id, to);
+        if (gone === onShow) return goAlong(gone, id, to);
       }
     }
     const on = state.chats.get(id) ?? newest;
@@ -457,7 +458,7 @@ async function readView() {
 }
 
 /** The chat on show is the bot `to`'s now: goes there with it, and with what is typed under it. */
-function follow(chat, from, to) {
+function goAlong(chat, from, to) {
   state.botCases = null;
   state.chats.set(to, chat);
   state.botTab.set(to, 'Chat');

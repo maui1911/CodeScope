@@ -158,6 +158,11 @@ fn no_longer_listed(on_show: Option<String>, cases: &[CaseView]) -> Option<Strin
     on_show.filter(|on_show| !cases.iter().any(|case| &case.id == on_show))
 }
 
+/// Whether `case`, as just read for `bot`'s page, is another bot's now and still the one `on_show`.
+fn moved_on_show(case: &CaseView, bot: &str, on_show: Option<&str>) -> bool {
+    case.bot != bot && on_show == Some(case.id.as_str())
+}
+
 fn destination(
     tab: BotTab,
     chat: &ChatOn,
@@ -1003,8 +1008,9 @@ impl AppShell {
             return;
         };
         page.reading = false;
+        // Unless the owner went to another conversation while this read ran.
         if let Ok((_, Some(detail))) = &read
-            && detail.case.bot != page.bot
+            && moved_on_show(&detail.case, &page.bot, page.shown().as_deref())
         {
             let (case, bot) = (detail.case.id.clone(), detail.case.bot.clone());
             return self.follow_moved_chat(case, bot, cx);
@@ -1593,6 +1599,13 @@ mod tests {
         let on = |id: &str| no_longer_listed(Some(id.to_string()), &cases);
         assert_eq!((on("c_1"), on("c_2")), (None, Some("c_2".to_string())));
         assert_eq!(no_longer_listed(None, &cases), None);
+
+        let moved = &cases[0];
+        assert!(moved_on_show(moved, "another", Some("c_1")));
+        assert!(!moved_on_show(moved, &moved.bot, Some("c_1")));
+        for elsewhere in [None, Some("c_2")] {
+            assert!(!moved_on_show(moved, "another", elsewhere), "the owner left it meanwhile");
+        }
     }
 
     #[test]

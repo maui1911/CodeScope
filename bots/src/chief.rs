@@ -250,6 +250,13 @@ pub fn hand_over(
     if case.kind != CaseKind::Chat || !character::is_owners(conn, case.id)? {
         return Ok(Err("Only a chat your owner started moves to another bot".into()));
     }
+    if wakes::is_attached(conn, caller.wake)? {
+        return Ok(Err(
+            "Your owner is on this chat in a terminal, which holds it here: ask them to leave it, \
+             and to write that the chat may move"
+                .into(),
+        ));
+    }
     if let Some(why) = unsettled(conn, case.id)? {
         return Ok(Err(why.into()));
     }

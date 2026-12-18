@@ -4,6 +4,7 @@ use axum::http::{Method, StatusCode};
 use codescope_bots_proto::CaseStatus;
 
 use super::*;
+use crate::devices::sha256;
 use crate::newborn::tests::{Host, code};
 use crate::talks::tests::{Crew, add_bot, no};
 use crate::wakes::{Outcome, Started};
@@ -254,6 +255,17 @@ fn only_a_chat_of_the_owners_moves() {
 }
 
 #[test]
+fn a_chat_the_owner_has_in_a_terminal_stays() {
+    let crew = crew();
+    crew.owner("chief", "Hi");
+    let wake = crew.wake("chief");
+    let attach = "UPDATE wakes SET purpose = 'attach' WHERE id = ?1";
+    crew.conn().execute(attach, [wake.wake]).unwrap();
+    no(hand(&crew, &wake, "product"), "in a terminal");
+    assert_eq!(crew.case(wake.case).bot, "chief");
+}
+
+#[test]
 fn a_chat_with_something_still_to_come_stays() {
     let crew = crew();
     let case = crew.owner("chief", "Hi");
@@ -403,6 +415,11 @@ async fn a_wish_told_to_chief_ends_in_a_bot_that_knows_it() {
     assert!(config.get("reach").is_none() && config.get("actions").is_none(), "{config}");
     assert_eq!(host.at_remote("bots/scout/SOUL.md"), None);
     assert!(host.remote.info(&host.pushed()).unwrap().message.contains("Accepted-By: "));
+
+    // The host's numbers start again with its database, and the bots repo keeps its commits.
+    let message = host.remote.info(&host.pushed()).unwrap().message;
+    let short = sha256(&format!("proposal/p_1/{hash}"));
+    assert!(message.contains(&format!("Request: {}", &short[..32])), "{message}");
 
     let repo = host.state.repo();
     host.state

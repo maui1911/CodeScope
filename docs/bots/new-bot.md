@@ -163,11 +163,12 @@ set up and whether it works, and no title of a case.
 
 **Moving a chat.** The case itself goes to the other bot, with its
 timeline. That bot starts a session of its own, with your last ten
-messages of the chat, the note, and what you wrote while it moved; the
-rest it doesn't see. The host moves only a chat you started, to a bot that
+messages of the chat, the note, and what you wrote while it moved. It also
+has the chat's title and summary and its scratch folder `/work`. What Chief
+said to you before it doesn't see. The host moves only a chat you started, to a bot that
 has finished its interview, and not while something would still come back
 to Chief: an open ask, a run, a service being connected, or a question to
-another bot. A chat that outside text came on stays tainted when it moves.
+another bot. A chat you have open in a terminal stays too, until you leave. A chat that outside text came on stays tainted when it moves.
 A clean one stays clean, so the other bot can propose a change of itself
 there.
 

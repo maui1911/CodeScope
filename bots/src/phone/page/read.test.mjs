@@ -1,5 +1,7 @@
 // node --test bots/src/phone/page/
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, movedFrom, proposal, ticked } from './read.js';
@@ -156,6 +158,12 @@ test('a timeline says who did what', () => {
   assert.deepEqual([moved.kind, moved.source, moved.text], ['talk', 'Sentinel moved this chat to pam', 'At eight.\nDaily.']);
   assert.equal(start({ approved: 'p_1', made: { bot: 'scout', case: 'c_9' } }), 'You chose “Start”; scout is made, and speaks to you in its own chat, under Bots');
   assert.equal(one('something.new', undefined).text, 'something.new');
+});
+
+test('the page itself parses as the module it is', () => {
+  const input = readFileSync(new URL('./app.js', import.meta.url));
+  const { status, stderr } = spawnSync(process.execPath, ['--input-type=module', '--check'], { input });
+  assert.equal(status, 0, String(stderr));
 });
 
 test('a chat is looked for only once the bot’s list lost it', () => {

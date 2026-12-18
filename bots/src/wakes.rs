@@ -436,6 +436,12 @@ pub(crate) fn priority_of(conn: &Connection, wake: i64) -> Result<Priority> {
     Ok(read_wake(conn, wake)?.priority)
 }
 
+/// Whether `wake` is the owner's attached session.
+pub(crate) fn is_attached(conn: &Connection, wake: i64) -> Result<bool> {
+    let sql = "SELECT 1 FROM wakes WHERE id = ?1 AND purpose = 'attach'";
+    Ok(store::optional_i64(conn, sql, [wake])?.is_some())
+}
+
 /// Whether a wake of `bot` runs.
 pub fn is_working(conn: &Connection, bot: &str) -> Result<bool> {
     let sql = "SELECT EXISTS (SELECT 1 FROM wakes WHERE bot = ?1 AND status = 'running')";
@@ -627,8 +633,7 @@ pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     for &id in &interrupted {
-        let attached = "SELECT 1 FROM wakes WHERE id = ?1 AND purpose = 'attach'";
-        if store::optional_i64(conn, attached, [id])?.is_some() {
+        if is_attached(conn, id)? {
             end_attach(conn, id, "the host restarted", now)?;
             continue;
         }
