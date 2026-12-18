@@ -44,6 +44,8 @@ yes or not yet. Give it:
 - `watches`: when you wake. Wake no more often than the work needs.
 - `bots`: which of your owner's other bots you may ask things, by id, when your work needs what
   one of them knows or does. They then get your question, and you get their answer.
+- `code`: the repositories whose source code you are to look in, when your work needs how a
+  product is made.
 - The rights you need, from the list below, and no more than that. Your owner decides on each, so
   do not write in your soul that you have them.
 - `not_possible`: what your owner wants and the list below has no way for, a line each.

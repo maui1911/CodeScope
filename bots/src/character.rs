@@ -123,8 +123,11 @@ pub fn tool() -> Value {
                 "actions": names("Actions you would like, by their ids."),
                 "bots": names("Your owner's other bots you would like to ask things, by their \
                                ids."),
+                "code": names("Repositories whose source code you would like to read, by the \
+                               names your instructions list."),
                 "drop": names("What you give up: read:<id>, server:<name>, web:<name>, \
-                               action:<id>, bot:<id>, watch:<id> or skill:<name>."),
+                               action:<id>, bot:<id>, code:<repository>, watch:<id> or \
+                               skill:<name>."),
                 "not_possible": { "type": "array", "maxItems": NOT_POSSIBLE_MAX,
                                   "items": { "type": "string", "maxLength": SUMMARY_MAX },
                                   "description": "What your owner wants and the host has no way \
@@ -159,6 +162,8 @@ pub struct Asked {
     actions: Vec<String>,
     #[serde(default)]
     bots: Vec<String>,
+    #[serde(default)]
+    code: Vec<String>,
     #[serde(default)]
     drop: Vec<String>,
     #[serde(default)]
@@ -201,7 +206,8 @@ const SERVER: Kind = Kind { kind: "server", list: "/reach/ssh" };
 const WEB: Kind = Kind { kind: "web", list: "/reach/http" };
 const ACT: Kind = Kind { kind: "action", list: "/actions" };
 const BOT: Kind = Kind { kind: "bot", list: "/reach/bots" };
-const KINDS: [Kind; 5] = [READ, SERVER, WEB, ACT, BOT];
+const CODE: Kind = Kind { kind: "code", list: "/reach/code" };
+const KINDS: [Kind; 6] = [READ, SERVER, WEB, ACT, BOT, CODE];
 
 /// Puts what `asked` says to the owner, as an ask on the caller's case. `Err` says why not, for
 /// the bot.
@@ -373,6 +379,7 @@ fn within(asked: &Asked) -> std::result::Result<(), String> {
         ("web", asked.web.len(), RIGHTS_MAX),
         ("actions", asked.actions.len(), RIGHTS_MAX),
         ("bots", asked.bots.len(), RIGHTS_MAX),
+        ("code", asked.code.len(), RIGHTS_MAX),
         ("drop", asked.drop.len(), RIGHTS_MAX),
         ("not_possible", asked.not_possible.len(), NOT_POSSIBLE_MAX),
     ] {
@@ -429,6 +436,7 @@ fn draw_up(
         (WEB, &asked.web),
         (ACT, &asked.actions),
         (BOT, &asked.bots),
+        (CODE, &asked.code),
     ] {
         for name in names {
             let has = listed(&config, kind.list).any(|held| held == name);
@@ -512,7 +520,7 @@ fn drops(
         if !there {
             return Err(format!(
                 "You have no {:?} to drop; name it as read:<id>, server:<name>, web:<name>, \
-                 action:<id>, bot:<id>, watch:<id> or skill:<name>",
+                 action:<id>, bot:<id>, code:<repository>, watch:<id> or skill:<name>",
                 clip(key, 80)
             ));
         }
@@ -621,6 +629,13 @@ fn right(
                 "ask {} things, which answers with what it may reach itself: {}",
                 other.config.name, other.config.purpose
             ));
+        }
+        "code" => {
+            let all = crate::code::sources(&repo.host, &repo.connectors);
+            if !all.contains_key(name) {
+                return Err(lacks("The host", all.keys().collect()));
+            }
+            right["says"] = json!("read all its source code, at the newest commit");
         }
         _ if !is_host_pattern(name) => {
             return Err(format!(

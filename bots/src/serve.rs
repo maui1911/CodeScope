@@ -93,6 +93,7 @@ pub async fn serve(paths: &HostPaths) -> Result<()> {
         .map(|(at, url)| (SocketAddr::new(within.unwrap_or(at.ip()), at.port()), url));
     let state = AppState::new(db, repo, Arc::new(time::now));
     state.set_secrets_dir(paths.secrets_dir());
+    state.copies().set_dir(paths.code_dir());
     let hooks = Hooks {
         state: state.clone(),
         secrets: paths.secrets_dir(),

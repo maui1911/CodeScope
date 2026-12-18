@@ -277,6 +277,7 @@ fn right(data: &Value) -> Option<RightView> {
         "server" => (format!("server: {name}"), says.to_string()),
         "web" => (format!("web address: {name}"), says.to_string()),
         "bot" => (format!("bot: {name}"), says.to_string()),
+        "code" => (format!("code: {name}"), says.to_string()),
         "event" => {
             keys.push("event");
             let event = optional(&data["event"])?;
@@ -818,7 +819,9 @@ mod tests {
                 { "key": "event:kuma/monitor.down", "kind": "event", "name": "kuma",
                   "event": "monitor.down", "says": "every monitor.down of kuma (kuma)" },
                 { "key": "bot:sentinel", "kind": "bot", "name": "sentinel",
-                  "says": "ask Sentinel things" }
+                  "says": "ask Sentinel things" },
+                { "key": "code:git/acme/portal", "kind": "code", "name": "git/acme/portal",
+                  "says": "read all its source code" }
             ],
             "drops": [], "drop_files": [], "not_possible": ["Your NAS."],
             "was": { "purpose": "New", "soul": null }, "config": {}, "base": {},
@@ -846,7 +849,8 @@ mod tests {
              ("action: restart (change)", "Restarts a service. It asks you first, each time."),
              ("be woken at \"monitor.down\" of kuma",
               "It opens a case, or goes on the one that is open."),
-             ("bot: sentinel", "ask Sentinel things")]
+             ("bot: sentinel", "ask Sentinel things"),
+             ("code: git/acme/portal", "read all its source code")]
         );
         let shown = ProposalView::read(&herald()).unwrap();
         assert!(shown.approvable() && !shown.command_shown() && !shown.editable());
@@ -1050,7 +1054,7 @@ mod tests {
         let view = shown.itself.clone().unwrap();
         let said = |ticked| standing(&shown, &view, ticked, now);
         assert!(said(0).starts_with("Nothing is ticked: it gets no new right. Choosing A"));
-        assert!(said(2).starts_with("It gets 2 of the 4 rights it asks for."));
+        assert!(said(2).starts_with("It gets 2 of the 5 rights it asks for."));
         let mut data = herald();
         data["status"] = json!("applying");
         let applying = ProposalView::read(&data).unwrap();

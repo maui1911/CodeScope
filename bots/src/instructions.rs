@@ -511,6 +511,13 @@ pub fn compose(wake: &Wake, facts: &Facts) -> String {
             out.push_str(&format!("- {}: {line}\n", one_line(id, NAME_MAX)));
         }
     }
+    if !wake.reach.code.is_empty() {
+        out.push('\n');
+        out.push_str(&heading("the repositories whose source code you may read, with code"));
+        for name in &wake.reach.code {
+            out.push_str(&format!("- {}\n", one_line(name, DESCRIPTION_MAX * 2)));
+        }
+    }
     if !wake.actions.is_empty() {
         out.push('\n');
         out.push_str(&heading(
@@ -946,6 +953,7 @@ mod tests {
         http: Vec::new(),
         reads: Vec::new(),
         bots: Vec::new(),
+        code: Vec::new(),
     };
 
     fn wake<'a>(soul: &'a str, memory: &'a str) -> Wake<'a> {
@@ -973,6 +981,7 @@ mod tests {
             http: vec!["*.example.com".into()],
             reads: vec![],
             bots: vec![],
+            code: vec!["git/acme/portal".into()],
         };
         let reads = [
             ("docker-ps".to_string(), "ssh {host} docker ps".to_string()),

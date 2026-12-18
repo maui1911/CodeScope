@@ -117,6 +117,22 @@ mails that work is about.
 
 Outlook and Microsoft 365 take only a sign-in with an account, which doesn't work yet.
 
+## Let a bot look in source code
+
+A bot that answers for a product can look in its code: find where an error comes from, or how
+something is meant to work.
+
+1. Tell it, in a chat you start: *look in the code of the portal before you answer*.
+2. It proposes that as a change of itself. Tick *code: git/acme/portal*.
+
+It can be given each repository on your host's board, and each one under `repos` in `host.json`. If
+the repository isn't there yet, add it to one of them first
+([The board](../../bots/connectors.md#13-the-board)).
+
+The bot reads all of that repository, at the newest commit of its main branch. It changes nothing
+and runs nothing. A line that looks like a password or a key is held back, but don't count on that
+for a repository that holds secrets.
+
 ## Let bots ask each other
 
 A bot can ask another one for what it knows or does in its line of work. A support bot that gets a

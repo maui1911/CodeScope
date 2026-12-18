@@ -32,7 +32,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 18] = [
+pub const NAMES: [&str; 19] = [
     "reply",
     "case_update",
     "ask",
@@ -46,6 +46,7 @@ pub const NAMES: [&str; 18] = [
     "issues",
     "follow_issue",
     crate::connection::call::TOOL,
+    crate::code::TOOL,
     crate::character::TOOL,
     working::CONNECT,
     mailbox::TOOL,
@@ -312,6 +313,7 @@ pub fn catalog() -> Value {
         crate::board::issues::tool(),
         crate::board::issues::follow_tool(),
         crate::connection::call::tool(),
+        crate::code::tool(),
         crate::character::tool(),
         working::connect_tool(),
         mailbox::tool(),
@@ -481,13 +483,12 @@ pub fn history(
 pub fn look_up(
     conn: &Connection,
     caller: Caller,
-    arguments: &Value,
+    (name, arguments): (&str, &Value),
     call: Option<&str>,
     read: std::result::Result<crate::connection::call::Looked, String>,
     files: &crate::files::Files,
     now: Millis,
 ) -> Result<ToolResult> {
-    let name = crate::connection::call::TOOL;
     once(conn, caller, name, arguments, call, now, || {
         let looked = checked!(read.map_err(refusal));
         checked!(held_case(conn, caller, true)?);

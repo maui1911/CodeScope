@@ -222,6 +222,10 @@ impl Wake {
                 let read = crate::connection::call::read(state, on, &self.policy, &arguments);
                 looked = Some((read.await, self.files.clone()));
             }
+            (Some(_), crate::code::TOOL) => {
+                let read = crate::code::read(state, &bot, &self.policy, &arguments);
+                looked = Some((read.await, self.files.clone()));
+            }
             (Some(_), "follow_issue") => {
                 found = Some(crate::board::issues::find(state, &bot, &arguments).await);
             }
@@ -249,7 +253,7 @@ impl Wake {
                 }
                 if let Some((read, files)) = looked {
                     let call = call.as_deref();
-                    return tools::look_up(tx, caller, &arguments, call, read, &files, now);
+                    return tools::look_up(tx, caller, (&name, &arguments), call, read, &files, now);
                 }
                 if let Some(rules) = rules {
                     return tools::history(tx, caller, &arguments, call.as_deref(), &rules, now);

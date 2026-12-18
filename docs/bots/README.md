@@ -698,6 +698,7 @@ The bot works with two kinds of tools:
 | `overview` | read what stands open on the host: every bot's open cases (a tainted case's title withheld), the asks waiting on the owner, the wakes of the last day and week with what they cost, and the plan |
 | `issues` | read the open issues, number and title, of a repository `board.file` files in, before filing a bug; only for a bot with `board.file`, and it taints the case ([connectors.md §13](connectors.md#13-the-board)) |
 | `follow_issue` | have this case follow an issue that is on the board already, so its comments, pull requests and close reach this case too; only for a bot with `board.file` |
+| `code` | search the source code of a repository this bot's `reach.code` names, read a file or list a folder, at the newest commit; it taints the case ([below](#source-code)) |
 | `look_up` | make one of this bot's reads of a connected service; the host adds the key, and the answer taints the case unless the owner said it can't hold outside text ([connectors.md §14](connectors.md#14-a-service-with-an-http-api)) |
 | `propose` | put one of this bot's actions with its exact input to the owner, as an ask |
 | `propose_self` | put who this bot is, or a change of it, to the owner: its soul, its skills, when it wakes and the rights it asks for, each with a tick of its own; only in a chat the owner started, without outside text ([new-bot.md](new-bot.md)) |
@@ -713,6 +714,33 @@ The bot works with two kinds of tools:
 Anything for someone outside — a customer's reply, a public ticket
 comment — is an `outward` action (`mail.send`, `ticket.reply`), proposed
 and approved like any other.
+
+#### Source code
+
+A bot looks in a repository with `code`: `search` gives the lines that
+match, `path` a file or a folder. `reach.code` in `bot.json` names the
+repositories, each a right you tick ([ADR-0046](../DECISIONS.md)):
+
+- one the board files in, as `board.file` names it (`git/acme/portal`).
+  The host fetches its default branch with the board's token, so there is
+  nothing to set up.
+- one of `host.json`'s `repos`, by its name, at its `branch`. The host
+  signs in with `repo-<name>-key` over SSH or `repo-<name>-token` over
+  HTTPS, when its secret store holds one.
+
+The host keeps a bare copy of the newest commit alone, in `code` in its
+state folder. For a look more than two minutes after the last one it asks
+for the newest commit, and fetches that whole into a copy of its own; the
+copy before stays until the next. A first fetch that takes long goes on,
+and the bot is told to try again. When a fetch fails, the copy that is
+there is used, and the answer says that it can be old.
+A repository that leaves the configuration loses its copy at the next
+fetch. Git does the searching and reading in that copy: nothing is checked
+out, nothing of it runs, and a wake gets only the lines it asked for.
+
+A private key, a secret of the host's and whatever has the shape of one are
+held back from a file. In a search, a line with one of them matches
+nothing, so a bot cannot guess it character by character.
 
 ### 5.4 Actions: the host's hands
 

@@ -60,6 +60,15 @@ pub struct Change<'a> {
 /// Files a commit writes, by path, each with its content; `None` takes the file away.
 pub type Files = Vec<(String, Option<String>)>;
 
+/// What a git command wrote, up to a limit.
+pub(crate) struct Taken {
+    /// How it ended; not told when it was stopped for writing more.
+    pub code: Option<i32>,
+    pub bytes: Vec<u8>,
+    /// Whether it wrote more.
+    pub more: bool,
+}
+
 /// A commit's who, when and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitInfo {
@@ -619,6 +628,48 @@ impl Git {
             args.first().copied().unwrap_or_default(),
             String::from_utf8_lossy(&stderr).trim()
         )
+    }
+
+    /// Runs `git` with `args` and takes up to `most` bytes of what it writes; it is stopped when it
+    /// writes more, or is not done by `until`, which is an error.
+    pub(crate) fn take(&self, args: &[&str], most: usize, until: Instant) -> Result<Taken> {
+        self.take_with(args, &[], most, until)
+    }
+
+    /// [`Git::take`] with `env` set.
+    pub(crate) fn take_with(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        most: usize,
+        until: Instant,
+    ) -> Result<Taken> {
+        let mut command = self.command(args, false, env)?;
+        let mut child = command.stderr(Stdio::null()).spawn().context("starting git")?;
+        let out = child.stdout.take().context("git's stdout")?;
+        let (sender, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = out.take(most as u64 + 1).read_to_end(&mut bytes);
+            let _ = sender.send(read.map(|_| bytes));
+        });
+        let read = done.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let more = matches!(&read, Ok(Ok(bytes)) if bytes.len() > most);
+        if more || !matches!(read, Ok(Ok(_))) {
+            let _ = child.kill();
+        }
+        // It can close its output and go on.
+        while child.try_wait().context("waiting for git")?.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = child.kill();
+        let code = child.wait().context("waiting for git")?.code();
+        let what = args.iter().find(|arg| !arg.starts_with('-')).copied().unwrap_or_default();
+        let mut bytes = read
+            .with_context(|| format!("git {what} took too long"))?
+            .with_context(|| format!("reading what git {what} writes"))?;
+        bytes.truncate(most);
+        Ok(Taken { code, bytes, more })
     }
 
     fn spawn(&self, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Result<Output> {

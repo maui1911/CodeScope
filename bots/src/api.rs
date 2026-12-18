@@ -89,6 +89,8 @@ pub struct Shared {
     pub connectors: Health,
     /// The secret store, once `serve` names it: what a handler that reaches a service needs.
     secrets: std::sync::OnceLock<std::path::PathBuf>,
+    /// The host's copies of the code bots may read.
+    copies: crate::code::Copies,
     /// Where phones open the phone page, once `serve` serves it.
     phone: std::sync::OnceLock<PhoneUrl>,
     /// Held while a draft's copy goes into Drafts or a sent draft's copies come out.
@@ -123,6 +125,7 @@ impl AppState {
             plan: Notify::new(),
             connectors: Health::default(),
             secrets: std::sync::OnceLock::new(),
+            copies: crate::code::Copies::default(),
             phone: std::sync::OnceLock::new(),
             drafts: tokio::sync::Mutex::new(()),
             keys: std::sync::Mutex::default(),
@@ -132,6 +135,11 @@ impl AppState {
     /// Names the secret store, once.
     pub fn set_secrets_dir(&self, dir: std::path::PathBuf) {
         let _ = self.0.secrets.set(dir);
+    }
+
+    /// The host's copies of the code bots may read.
+    pub fn copies(&self) -> &crate::code::Copies {
+        &self.0.copies
     }
 
     /// Names where this host serves the phone page, once.

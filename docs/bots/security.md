@@ -129,6 +129,9 @@ Every event that reaches a bot is fenced and headed by the host:
   mailbox keeps to the same rule: on such a case it gives only mail of
   that one sender, vouched for in the same way
   ([connectors.md §7](connectors.md#7-mail)).
+- **Source code is outside text.** Who may push to a repository is not who
+  may tell a bot what to do, and code quotes others. A look with `code`
+  taints the case, like a listing of issues.
 - **A question to another bot carries no rights and loses no taint.**
   A bot asks only the bots its owner ticked, and the other one answers
   with its own reach, under its own policies. Its wake is told who asks

@@ -332,6 +332,7 @@ mod tests {
             http: vec!["*.example.com".into()],
             reads: vec![],
             bots: vec![],
+            code: vec![],
         };
         let allowed = Allowed::for_bot(&reach);
         assert!(allowed.allows("api.anthropic.com", 443));

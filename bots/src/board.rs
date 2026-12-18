@@ -502,7 +502,9 @@ fn failed(why: String) -> Ran {
 }
 
 /// The board connector of `connectors`, by name.
-fn the_board(connectors: &std::collections::BTreeMap<String, Connector>) -> Option<(&str, &Board)> {
+pub(crate) fn the_board(
+    connectors: &std::collections::BTreeMap<String, Connector>,
+) -> Option<(&str, &Board)> {
     connectors.iter().find_map(|(name, connector)| match connector {
         Connector::Board(board) => Some((name.as_str(), board)),
         _ => None,
