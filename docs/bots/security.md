@@ -439,7 +439,7 @@ matters.
 The host does not start it. Whoever may start containers owns the
 machine, since a container can mount its disk, so the host has no Docker
 socket. A few sandboxes stand ready instead
-([ADR-0043](../DECISIONS.md)): `bots/compose.yaml` defines them, and
+([ADR-0043](../DECISIONS.md)): the host's `compose.yaml` defines them, and
 Docker keeps them up. A sandbox takes one job, and its container ends
 with the job; Docker then starts it again, with an empty `/tmp` and none
 of the old processes.

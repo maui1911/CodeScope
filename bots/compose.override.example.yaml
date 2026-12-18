@@ -1,0 +1,13 @@
+# A fourth sandbox, for one more wake at once. Copy this file to compose.override.yaml, which
+# `docker compose` reads by itself and an update of the host leaves alone. For a fifth, copy the
+# block and count on in its name and its five folders, up to 8.
+
+services:
+  sandbox-4:
+    extends: { file: compose.yaml, service: sandbox-1 }
+    volumes:
+      - { type: volume, source: state, target: /job, read_only: true, volume: { subpath: slots/4/job } }
+      - { type: volume, source: state, target: /bot, read_only: true, volume: { subpath: slots/4/bot } }
+      - { type: volume, source: state, target: /wake, read_only: true, volume: { subpath: slots/4/wake } }
+      - { type: volume, source: state, target: /work, volume: { subpath: slots/4/work } }
+      - { type: volume, source: state, target: /agent, volume: { subpath: slots/4/agent } }

@@ -1,5 +1,10 @@
-# The bot host: its tests on Linux, where its sockets and sandboxes are, and the whole of
-# bots/compose.yaml started as an owner does, on x64 and arm64. Publishes nothing.
+# The bot host: its tests on Linux, where its sockets and sandboxes are, and the whole of it started
+# as an owner does, on x64 and arm64: from a checkout, and from the package of a release.
+#
+# A tag `bots-v0.11.0` also publishes it (ADR-0048): the host's image on ghcr.io, and the package as
+# a GitHub release. That release is never marked "latest": CodeScope's update check follows
+# `releases/latest` (ADR-0034), so that one has to stay a release of CodeScope's (release.yml).
+# A pull request publishes nothing.
 
 name: Bots
 
@@ -7,9 +12,13 @@ on:
   pull_request:
     paths:
       - '.github/workflows/bots.yml'
+      - '.github/scripts/bots-*'
       - 'bots/**'
       - 'bots-proto/**'
       - 'Cargo.lock'
+  push:
+    tags:
+      - 'bots-v[0-9]*.[0-9]*.[0-9]*'
 
 permissions:
   contents: read
@@ -19,7 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    name: compose (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -28,6 +40,25 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      # The major and minor version are CodeScope's, and a patch is its own. A release candidate
+      # can come before CodeScope has the number.
+      - name: The tag names the host's version, and goes with CodeScope's
+        if: github.ref_type == 'tag'
+        run: |
+          version_of() { sed -n 's/^version = "\(.*\)"$/\1/p' "$1" | head -n 1; }
+          host=$(version_of Cargo.toml) app=$(version_of ../Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "bots-v$host" ]; then
+            echo "::error::$GITHUB_REF_NAME is not bots-v$host, the version in bots/Cargo.toml"
+            exit 1
+          fi
+          case "$host" in
+            *-*) ;;
+            *) if [ "${host%.*}" != "${app%.*}" ]; then
+                 echo "::error::host $host and CodeScope $app differ in major or minor version"
+                 exit 1
+               fi ;;
+          esac
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b  # stable, pinned 2026-05-23
@@ -43,32 +74,128 @@ jobs:
       - name: Build the images
         run: docker compose build
 
-      # The example repo straight into the volume, in place of a clone from a git server.
-      - name: Start the host and its sandboxes
+      - name: Start the host from the checkout
         run: |
-          docker compose run --rm host codescope-bots ctl secret kuma-hook --random > /dev/null
-          tar -C example-repo -c . | docker compose run --rm --no-TTY host sh -ec '
-            mkdir /var/lib/codescope-bots/repo && cd /var/lib/codescope-bots/repo
-            tar -x --no-same-owner && git init -q -b main && git add .
-            git -c user.name=ci -c user.email=ci@example.com commit -qm "The example"'
-          docker compose up --detach
-          sleep 30
-          docker compose ps --all
-          docker compose logs --no-log-prefix host | tee host.log
-          grep -q "serves on" host.log
-          if grep -q "no wake runs" host.log; then exit 1; fi
-          test "$(docker compose ps --status running --format '{{.Service}}' | wc -l)" = 4
-          ./codescope-bots ctl pair | grep -q "Pairing code"
-          curl --silent --output /dev/null --write-out '%{http_code}\n' \
-            http://127.0.0.1:7341/v1/host | grep -q 401
+          ../.github/scripts/bots-start.sh
+          docker compose down --volumes
 
-      - name: The agent's user can reach nothing
+      - name: Make the package of a release
         run: |
-          in_sandbox() { docker compose exec --user 10001 sandbox-1 "$@"; }
-          test "$(in_sandbox sh -c 'tail -n +3 /proc/net/dev | wc -l')" = 1
-          for path in /job /var/run/docker.sock /var/lib/codescope-bots; do
-            if in_sandbox ls "$path"; then echo "::error::the agent reads $path"; exit 1; fi
+          docker build --file image/Dockerfile --target release --tag codescope-bots-release:ci \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.description=The bot host of CodeScope" \
+            --label "org.opencontainers.image.licenses=FSL-1.1-ALv2" ..
+          ./package.sh ci codescope-bots-release:ci "$RUNNER_TEMP"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/codescope-bots-ci.tar.gz"
+
+      # With what the install guide has an owner add: a sandbox more, and a package of Debian's.
+      - name: Start the host from the package
+        run: |
+          start=$PWD/../.github/scripts/bots-start.sh
+          cd "$RUNNER_TEMP/codescope-bots"
+          echo "EXTRA_PACKAGES=tree" > .env
+          cp compose.override.example.yaml compose.override.yaml
+          docker compose build
+          "$start" 4
+          docker compose exec --no-TTY host tree --version
+
+      - name: Keep the image that was tried
+        if: github.ref_type == 'tag'
+        run: docker save codescope-bots-release:ci | gzip > "$RUNNER_TEMP/${{ matrix.arch }}.tar.gz"
+
+      - uses: actions/upload-artifact@v6
+        if: github.ref_type == 'tag'
+        with:
+          name: bots-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: compose
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: This version is not out yet
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#bots-v}" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/codescope-bots-host" >> "$GITHUB_ENV"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error::$GITHUB_REF_NAME is out already, and a version does not change: make a new one"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: bots-*
+          path: images
+          merge-multiple: true
+
+      - name: Publish the image
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          for arch in amd64 arm64; do
+            docker load --input "images/$arch.tar.gz"
+            test "$(docker image inspect --format '{{.Architecture}}' codescope-bots-release:ci)" = "$arch"
+            docker tag codescope-bots-release:ci "$IMAGE:$VERSION-$arch"
+            docker push "$IMAGE:$VERSION-$arch"
           done
-          for path in /bot/x /wake/x /usr/x; do
-            if in_sandbox touch "$path"; then echo "::error::the agent writes $path"; exit 1; fi
-          done
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$IMAGE:$VERSION" |
+            jq --raw-output .digest)
+          case "$digest" in sha256:*) ;; *) echo "::error::no digest: $digest"; exit 1 ;; esac
+          echo "PINNED=$IMAGE:$VERSION@$digest" >> "$GITHUB_ENV"
+          docker logout ghcr.io
+
+      - name: Anyone can get the image
+        run: |
+          if ! docker pull "$PINNED"; then
+            echo "::error::$IMAGE is not public. Its owner makes it so in the package's settings on GitHub, once. Then run this job again."
+            exit 1
+          fi
+
+      - name: Make the package, and build from it
+        run: |
+          bots/package.sh "$VERSION" "$PINNED" dist
+          mkdir try && tar -C try -xzf "dist/codescope-bots-$VERSION.tar.gz"
+          cd try/codescope-bots && docker compose build
+          docker compose run --rm --no-TTY host codescope-bots --version |
+            grep -F "codescope-bots $VERSION "
+
+      - name: Publish the release
+        run: |
+          blob="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          case "$VERSION" in
+            *-*) goes="This is a release candidate, to try out." ;;
+            *) goes="It goes with CodeScope ${VERSION%.*}." ;;
+          esac
+          printf '%s\n\n' \
+            "The bot host for a Linux machine with Docker. $goes The desktop app is under [its own latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest)." \
+            "[Install it]($blob/docs/bots/install-a-host.md), or [update the one you have]($blob/docs/bots/install-a-host.md#update-the-host)." \
+            "What changed is in [the history of \`bots/\`](https://github.com/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME/bots)." \
+            "Image: \`$PINNED\`" > "$RUNNER_TEMP/notes.md"
+          flags=(--latest=false --verify-tag)
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
+            --title "Bot host $VERSION" --notes-file "$RUNNER_TEMP/notes.md" dist/*
+
+      - name: CodeScope's release is still the latest
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          case "$latest" in
+            v*) echo "latest: $latest" ;;
+            *) echo "::error::releases/latest is $latest, which CodeScope's update check follows"
+               exit 1 ;;
+          esac
