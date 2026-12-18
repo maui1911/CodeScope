@@ -65,15 +65,15 @@ docker compose build
 
 ## 2. Make the bots repo
 
-Copy the example into a repository of its own and push it:
+Copy the example into a repository of its own:
 
 ```sh
-cp -r example-repo ~/ops-bots && cd ~/ops-bots
-git init -b main && git add . && git commit -m "Sentinel, read-only"
-git remote add origin git@git.example.com:you/ops-bots.git && git push -u origin main
+cp -r example-repo ~/ops-bots
+git -C ~/ops-bots init -b main
+git -C ~/ops-bots remote add origin git@git.example.com:you/ops-bots.git
 ```
 
-Then make it yours:
+Make it yours:
 
 - `host.json`: `hooks.listen` is the private address and port Kuma posts to. Use one of the
   machine's own addresses on the network Kuma is on, and keep port 7342: step 4 publishes it.
@@ -84,6 +84,13 @@ Then make it yours:
 - `bots/sentinel/bot.json`: `reach.ssh` and `reach.http` name the servers and sites
   Sentinel may read. A pattern's first label alone may hold `*` or `?`.
 - `bots/sentinel/SOUL.md` and `skills/`: how Sentinel works, in your words.
+
+Then push it:
+
+```sh
+git -C ~/ops-bots add . && git -C ~/ops-bots commit -m "Sentinel, read-only"
+git -C ~/ops-bots push -u origin main
+```
 
 The host refuses a commit with a field it does not know, so a misspelt name fails loudly.
 
@@ -374,22 +381,35 @@ It builds both images while the old host still runs, then replaces the container
 wakes go on after it. Your secrets and the bots repo are in the volumes, and stay. The images of
 before stay too, until you run `docker image prune`.
 
-Nothing updates the host by itself. A release also brings the newer Debian packages and Claude Code
-it was made with, so follow the releases also when you need nothing new.
+Nothing updates the host by itself. A release also brings a newer Claude Code and the host's newer
+Debian packages, so follow the releases also when you need nothing new. The sandbox's own Debian
+packages, and those of `EXTRA_PACKAGES`, come from Debian when you build: `docker compose build
+--pull --no-cache` before the last command gets the newest.
 
 The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when an update changes one,
 copy it there again. The same goes for `/usr/local/bin/codescope-bots`.
 
 A newer host can change the database, and an older one refuses it then. Before it does, it copies
 the database to `host.schema-<n>.db` next to it, and says so in its log. To go back over such a
-change, put the copy in place and start the older release:
+change, first see which copies there are:
 
 ```sh
 docker compose stop host
 docker compose run --rm host sh -c 'cd /var/lib/codescope-bots && ls host.*'
-docker compose run --rm host sh -c 'cd /var/lib/codescope-bots && rm -f host.db-wal host.db-shm &&
-  mv host.db host.newer.db && mv host.schema-<n>.db host.db'
-cd .. && tar -xzf codescope-bots-<the older version>.tar.gz && cd codescope-bots &&
+```
+
+Then put the copy with the number you want in place and start the older release, whose package you
+need next to the `codescope-bots` folder. Each step runs only when the one before it went well, and
+the newer database stays, in the folder `newer`:
+
+```sh
+schema=12 version=0.11.0
+tar -tzf "../codescope-bots-$version.tar.gz" > /dev/null &&
+  docker compose run --rm host sh -ec 'cd /var/lib/codescope-bots
+    test -f "host.schema-$0.db"
+    mkdir newer && mv host.db* newer/
+    cp "host.schema-$0.db" host.db' "$schema" &&
+  cd .. && tar -xzf "codescope-bots-$version.tar.gz" && cd codescope-bots &&
   docker compose up --detach --build
 ```
 

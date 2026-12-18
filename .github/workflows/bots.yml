@@ -23,6 +23,11 @@ on:
 permissions:
   contents: read
 
+# Named, so that it runs with pipefail.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   compose:
     strategy:
@@ -116,6 +121,8 @@ jobs:
     needs: compose
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    # Two runs of one version would mix their images.
+    concurrency: { group: 'publish-${{ github.ref_name }}', cancel-in-progress: false }
     permissions:
       contents: write
       packages: write
@@ -131,7 +138,9 @@ jobs:
         run: |
           echo "VERSION=${GITHUB_REF_NAME#bots-v}" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/codescope-bots-host" >> "$GITHUB_ENV"
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+          # All of them, as a lookup of this one fails the same way when GitHub doesn't answer.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > releases.txt
+          if grep -qxF "$GITHUB_REF_NAME" releases.txt; then
             echo "::error::$GITHUB_REF_NAME is out already, and a version does not change: make a new one"
             exit 1
           fi

@@ -2562,8 +2562,9 @@ machine, the example repo and the servers' wrappers.
 
 **Consequences:**
 
-* A fix in Debian's packages or in Claude Code reaches an owner only through
-  a release of the host, and only when they update.
+* A newer Claude Code, or a fix in the Debian packages of the host's image,
+  reaches an owner only through a release of the host, and only when they
+  update. The sandbox's Debian packages are those of the day it was built.
 * CodeScope doesn't say yet that a host is behind.
 * Each version leaves three tags in the registry: its own, and one for each
   architecture.

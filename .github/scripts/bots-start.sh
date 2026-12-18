@@ -15,18 +15,32 @@ tar -C example-repo -c . | docker compose run --rm --no-TTY host sh -ec '
     git -c user.name=ci -c user.email=ci@example.com commit -qm "The example"'
 docker compose up --detach
 
-up() {
-    docker compose logs --no-log-prefix host 2>&1 | grep -q "serves on" &&
-        test "$(docker compose ps --status running --format '{{.Service}}' | wc -l)" = \
-            "$((sandboxes + 1))"
+# How many sandboxes hold their line to the host: a connected socket (state 03), which Linux lists
+# with the side that made the connection.
+joined() {
+    local n count=0
+    for n in $(seq "$sandboxes"); do
+        if docker compose exec --no-TTY "sandbox-$n" cat /proc/net/unix 2> /dev/null |
+            awk '$6 == "03" && $8 ~ /\/job\.sock$/ { found = 1 } END { exit !found }'; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
 }
-for _ in $(seq 60); do if up; then break; fi; sleep 1; done
-# A host that turns a sandbox away says so once they have met.
-sleep 10
+for _ in $(seq 60); do
+    if [[ $(joined) = "$sandboxes" ]]; then break; fi
+    sleep 1
+done
 docker compose ps --all
-docker compose logs --no-log-prefix host
-up
-if docker compose logs --no-log-prefix host | grep "no wake runs"; then exit 1; fi
+log=$(docker compose logs --no-log-prefix host 2>&1)
+echo "$log"
+if [[ $(joined) != "$sandboxes" ]]; then
+    echo "::error::$(joined) of $sandboxes sandboxes have reached the host"
+    exit 1
+fi
+grep -q "serves on" <<< "$log"
+# It says so too when it turns a sandbox of another build away.
+if grep -E "no wake runs|build both from one commit" <<< "$log"; then exit 1; fi
 
 # Into a variable first: grep -q ends at its match, and pipefail would blame whoever writes on.
 pairing=$(./codescope-bots ctl pair)
