@@ -10,14 +10,14 @@ use crate::wakes::{Outcome, Started};
 use crate::wire::ToolResult;
 
 /// A help desk that may ask the product manager, who may ask the developer, who may ask both.
-struct Crew {
+pub(crate) struct Crew {
     _dir: tempfile::TempDir,
-    repo: Repo,
-    store: Store,
+    pub repo: Repo,
+    pub store: Store,
     now: std::cell::Cell<Millis>,
 }
 
-fn add_bot(root: &Path, id: &str, name: &str, asks: &[&str], soul: bool) {
+pub(crate) fn add_bot(root: &Path, id: &str, name: &str, asks: &[&str], soul: bool) {
     let dir = root.join("bots").join(id);
     std::fs::create_dir_all(&dir).unwrap();
     let config = json!({ "name": name, "purpose": format!("Is the {id} of the house."),
@@ -30,7 +30,12 @@ fn add_bot(root: &Path, id: &str, name: &str, asks: &[&str], soul: bool) {
 }
 
 impl Crew {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        Crew::with(|_| {})
+    }
+
+    /// The crew, with what `more` adds to its bots repo.
+    pub(crate) fn with(more: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         crate::config::tests::write_repo(dir.path());
         add_bot(dir.path(), "support", "Sue", &["product", "newcomer", "gone"], true);
@@ -43,22 +48,23 @@ impl Crew {
                    "kind": "support", "prompt": "Answer it." } ]"#,
         )
         .unwrap();
+        more(dir.path());
         crate::git::tests::commit_all(dir.path());
         let repo = Repo::load(dir.path()).unwrap();
         Crew { _dir: dir, repo, store: Store::in_memory().unwrap(), now: 1_000.into() }
     }
 
-    fn conn(&self) -> &Connection {
+    pub(crate) fn conn(&self) -> &Connection {
         self.store.conn()
     }
 
-    fn tick(&self) -> Millis {
+    pub(crate) fn tick(&self) -> Millis {
         self.now.set(self.now.get() + 1_000);
         self.now.get()
     }
 
     /// Someone at `who` writes on ticket 7; the case it lands on.
-    fn customer(&self, who: &str, text: &str) -> i64 {
+    pub(crate) fn customer(&self, who: &str, text: &str) -> i64 {
         let now = self.tick();
         let event = Event {
             id: format!("m{now}"),
@@ -78,7 +84,7 @@ impl Crew {
     }
 
     /// The owner writes to `bot`.
-    fn owner(&self, bot: &str, text: &str) -> i64 {
+    pub(crate) fn owner(&self, bot: &str, text: &str) -> i64 {
         let now = self.tick();
         let event = Event {
             id: format!("m{now}"),
@@ -99,49 +105,49 @@ impl Crew {
     }
 
     /// The next wake, which must be one of `bot`.
-    fn wake(&self, bot: &str) -> Started {
+    pub(crate) fn wake(&self, bot: &str) -> Started {
         let started = wakes::start_next(self.conn(), &self.repo, &|_| true, self.tick()).unwrap();
         let started = started.unwrap_or_else(|| panic!("{bot} does not wake"));
         assert_eq!(started.bot, bot);
         started
     }
 
-    fn nobody_wakes(&self) {
+    pub(crate) fn nobody_wakes(&self) {
         let started = wakes::start_next(self.conn(), &self.repo, &|_| true, self.tick()).unwrap();
         assert_eq!(started, None);
     }
 
-    fn call(&self, wake: &Started, tool: &str, arguments: Value) -> ToolResult {
+    pub(crate) fn call(&self, wake: &Started, tool: &str, arguments: Value) -> ToolResult {
         let caller = Caller { wake: wake.wake, case: wake.case, bot: &wake.bot };
         let now = self.tick();
         let call = format!("toolu_{now}");
         tools::run(self.conn(), &self.repo, caller, tool, &arguments, Some(&call), now).unwrap()
     }
 
-    fn ask(&self, wake: &Started, bot: &str, question: &str) -> ToolResult {
+    pub(crate) fn ask(&self, wake: &Started, bot: &str, question: &str) -> ToolResult {
         self.call(wake, ASK, json!({ "bot": bot, "question": question }))
     }
 
-    fn answer(&self, wake: &Started, text: &str) -> ToolResult {
+    pub(crate) fn answer(&self, wake: &Started, text: &str) -> ToolResult {
         self.call(wake, ANSWER, json!({ "text": text }))
     }
 
-    fn end(&self, wake: &Started) {
+    pub(crate) fn end(&self, wake: &Started) {
         wakes::finish(self.conn(), wake.wake, &Outcome::Done, self.tick()).unwrap();
     }
 
-    fn case(&self, id: i64) -> Case {
+    pub(crate) fn case(&self, id: i64) -> Case {
         cases::get(self.conn(), id).unwrap().unwrap()
     }
 
-    fn told(&self, wake: &Started) -> String {
+    pub(crate) fn told(&self, wake: &Started) -> String {
         let facts =
             crate::instructions::facts(self.conn(), wake.wake, wake.case, &wake.events).unwrap();
         crate::instructions::events(&facts, "abcd")
     }
 
     /// The customer's question up to where the product manager has it.
-    fn asked(&self) -> (i64, Started) {
+    pub(crate) fn asked(&self) -> (i64, Started) {
         let case = self.customer("ann@example.com", "The export gives an empty file");
         let support = self.wake("support");
         let said = self.ask(&support, "product", "Is an empty export a known bug?");
@@ -151,7 +157,7 @@ impl Crew {
     }
 }
 
-fn no(result: ToolResult, why: &str) {
+pub(crate) fn no(result: ToolResult, why: &str) {
     assert!(result.is_error && result.text.contains(why), "{}", result.text);
 }
 

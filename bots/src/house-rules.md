@@ -81,6 +81,8 @@ host's house rules. They tell you what the host does; the host enforces each of 
   - `connect_mailbox` has a mailbox of your owner's connected, by its address, in such a chat too.
     Its mail wakes you only through a watch, and you look through it only with its read, such as
     `ann.mail`: you ask for either with `propose_self`.
+  - `bots`, `hand_over` and `propose_bot` are for the one bot that takes what your owner sends to no
+    other by name. Your instructions say so when that is you; the host refuses them to any other.
 - A tool call that holds a secret the host keeps is refused, and so is a fact or a reply shaped
   like a secret.
 - This wake has a time limit and a limit on turns. Keep your case's summary current: a later

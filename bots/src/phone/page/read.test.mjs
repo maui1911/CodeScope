@@ -1,8 +1,10 @@
 // node --test bots/src/phone/page/
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, proposal, ticked } from './read.js';
+import { ago, byWhom, commandLine, diffLines, inOrder, joined, lines, movedFrom, proposal, ticked } from './read.js';
 
 const name = (id) => ({ sentinel: 'Sentinel' })[id] ?? id;
 const one = (kind, data) => lines([{ id: 1, at: '2026-12-15T10:00:00Z', kind, data }], 'd_1', name)[0];
@@ -137,7 +139,7 @@ test('a timeline says who did what', () => {
   assert.equal(one('answer', { via: 'phone:d_1', answer: { option: 'A' }, label: 'Restart' }).text, 'You chose “Restart”');
   const start = (more) => one('answer', { via: 'phone:d_1', answer: { option: 'A', ...more }, label: 'Start' }).text;
   assert.equal(start({ approved: 'p_1', rights: ['read:a'], not_given: ['web:b'] }), 'You chose “Start”, with read:a and without web:b');
-  assert.equal(start({ outdated: 'p_1' }), 'You chose “Start”; its files had changed, so nothing did and it looks again');
+  assert.equal(start({ outdated: 'p_1' }), 'You chose “Start”; the bots repo had changed, so nothing did and it looks again');
   assert.equal(one('answer', { expired: { option: 'C' } }).text, 'No answer in time, so C counts');
   assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1' }).text, 'You in CodeScope approved p_1');
   assert.equal(one('approval', { via: 'codescope:d_2', proposal: 'p_1', items: [1, 3], of: 3 }).text, 'You in CodeScope approved 2 of the 3 in p_1');
@@ -152,7 +154,25 @@ test('a timeline says who did what', () => {
   assert.deepEqual([talk('question').kind, talk('question').source, talk('question').text], ['talk', 'Sentinel asks pam, c_12', 'Known?\nOr not?']);
   assert.equal(talk('answer').source, 'Sentinel answers pam, c_12');
   assert.deepEqual([talk('none').text, talk('none').tone], ['pam gets no answer from Sentinel, c_12: Known?\nOr not?', 'bad']);
+  const moved = one('hand_over', { from: 'sentinel', to: 'pam', note: 'At eight.\nDaily.', wake: 'w_1' });
+  assert.deepEqual([moved.kind, moved.source, moved.text], ['talk', 'Sentinel moved this chat to pam', 'At eight.\nDaily.']);
+  assert.equal(start({ approved: 'p_1', made: { bot: 'scout', case: 'c_9' } }), 'You chose “Start”; scout is made, and speaks to you in its own chat, under Bots');
   assert.equal(one('something.new', undefined).text, 'something.new');
+});
+
+test('the page itself parses as the module it is', () => {
+  const input = readFileSync(new URL('./app.js', import.meta.url));
+  const { status, stderr } = spawnSync(process.execPath, ['--input-type=module', '--check'], { input });
+  assert.equal(status, 0, String(stderr));
+});
+
+test('a chat is looked for only once the bot’s list lost it', () => {
+  const cases = [{ id: 'c_1' }, { id: 'c_2' }];
+  assert.equal(movedFrom(undefined, 'c_1', cases), null);
+  assert.equal(movedFrom(undefined, 'c_3', cases), 'c_3');
+  assert.equal(movedFrom('c_3', 'c_1', cases), 'c_3');
+  assert.equal(movedFrom('new', 'c_3', cases), null);
+  assert.equal(movedFrom(undefined, 'new', cases), null);
 });
 
 test('earlier entries stay on show, unless the new read does not reach them', () => {

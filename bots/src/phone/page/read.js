@@ -2,7 +2,7 @@
 // touches neither the page nor the network, so `node --test` covers it (read.test.mjs). The words
 // are those of CodeScope's own bot page (src/bot_page.rs, src/proposal.rs).
 
-import { connectLine, connects, formOf, safe } from './connect.js';
+import { bornOf, connectLine, connects, formOf, safe } from './connect.js';
 import { HIDES, rightsLine, selfOf } from './self.js';
 
 const text = (value) => (typeof value === 'string' ? value : '');
@@ -121,8 +121,9 @@ export function proposal(data) {
   const command = commandLine(data.argv);
   const itself = data.action === '~self' ? selfOf(data) : null;
   const form = connects(data.action) ? formOf(data) : null;
-  if (data.action === '~self' || connects(data.action)) {
-    readable = itself !== null || form !== null;
+  const born = data.action === '~bot' ? bornOf(data) : null;
+  if (['~self', '~bot'].includes(data.action) || connects(data.action)) {
+    readable = itself !== null || form !== null || born !== null;
   } else if (data.items !== undefined) {
     list = listOf(data.items);
     readable &&= list !== null && ['argv', 'input', 'request', 'mail', 'ticket'].every((key) => data[key] === undefined);
@@ -184,6 +185,7 @@ export function proposal(data) {
     list,
     itself,
     form,
+    born,
     check: text(data.check?.output),
     checkCut: data.check?.clipped === true,
     validUntil: text(data.valid_until),
@@ -236,13 +238,19 @@ function verifyLine(data) {
   }
 }
 
+/** The bot that an answer made; empty for another answer. */
+function madeLine(answer, botName) {
+  const made = text(answer.made?.bot);
+  return made && `; ${botName(made)} is made, and speaks to you in its own chat, under Bots`;
+}
+
 function answerLine(data, me, botName) {
   const who = capital(byWhom(data.via, me, botName));
   const label = (key) => (text(data.label) ? `“${data.label}”` : key);
   if (text(data.answer?.option)) {
     const chose = `${who} chose ${label(data.answer.option)}`;
-    if (data.answer.outdated !== undefined) return { kind: 'note', text: `${chose}; its files had changed, so nothing did and it looks again`, tone: 'quiet' };
-    return { kind: 'note', text: `${chose}${rightsLine(data.answer)}${connectLine(data.answer)}`, tone: 'good' };
+    if (data.answer.outdated !== undefined) return { kind: 'note', text: `${chose}; the bots repo had changed, so nothing did and it looks again`, tone: 'quiet' };
+    return { kind: 'note', text: `${chose}${rightsLine(data.answer)}${connectLine(data.answer)}${madeLine(data.answer, botName)}`, tone: 'good' };
   }
   if (text(data.answer?.text)) return { kind: 'note', text: `${who} answered: ${data.answer.text}`, tone: 'good' };
   if (text(data.expired?.option)) return { kind: 'note', text: `No answer in time, so ${label(data.expired.option)} counts`, tone: 'quiet' };
@@ -309,11 +317,18 @@ function oneLine({ kind, data }, me, botName) {
     case 'handoff': return data.gone === true ? note(`${text(data.issue)} is gone; the host follows it no further`) : note(`Filed ${text(data.issue)} for the board: “${text(data.title)}”`, 'good');
     case 'follow': return note(`Follows ${text(data.issue)}, which is on the board already`);
     case 'talk': return talkLine(data, botName);
+    case 'hand_over': return { kind: 'talk', source: `${botName(text(data.from))} moved this chat to ${botName(text(data.to))}`, text: text(data.note) };
     case 'attach': return data.outcome === 'started' ? note('You opened this case in a terminal') : note(`The terminal closed: ${text(data.why)}`);
     case 'device': return data.revoked !== undefined ? note(`Device ${text(data.device)} was signed out`) : note(`${text(data.name)} was paired`);
     case 'tidy': return data.outcome === 'done' ? note(`${botName(text(data.bot))} tidied its memory`, 'good') : data.outcome === 'nothing' ? note(`${botName(text(data.bot))}’s memory needed no tidying`) : note(`${botName(text(data.bot))}’s tidy-up was refused: ${text(data.why)}`, 'bad');
     default: return note(text(kind));
   }
+}
+
+/** The conversation picked or on show that `cases` no longer has: it moved to another bot, or is an old one. */
+export function movedFrom(picked, onShow, cases) {
+  const on = picked ?? onShow;
+  return on === 'new' || cases.some((one) => one.id === on) ? null : on;
 }
 
 /** The lines of a timeline, oldest first, each with its entry's id and time. */

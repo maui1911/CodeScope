@@ -2455,3 +2455,57 @@ folder. The host keeps a bare copy of the newest commit and has `git grep`,
 * The host holds copies of private code in its state folder, as large as
   the repositories are: it sets no limit on what the owner lets a bot read.
 * Looking is slower for the first bot that asks for a large repository.
+
+---
+
+## ADR-0047 — Chief moves a chat or proposes a bot, and does nothing else
+
+**Status:** Accepted (2026-12-18)
+
+**Context:** An owner with several bots has to know which one to ask, and an
+owner without any has to know that a bot is what they want. `owner.json`
+has a `default_bot` that takes what names no bot, without a way to pass it
+on.
+
+**Decision:** Chief is the `default_bot`, made like any other bot, with three
+host tools the others lack: `bots`, `hand_over` and `propose_bot`
+([new-bot.md §6](bots/new-bot.md#6-chief)).
+
+* **The tools go with the role.** The host gives them to the bot that
+  `owner.json` names, whatever it is called. There is no right to tick, as
+  none of the three reaches anything or does anything outside the host.
+* **A hand-over moves the case**, and copies nothing: one timeline, one
+  place to answer, and taint and what was read stay where they were. The
+  new bot has a session of its own, with the owner's last messages and the
+  note.
+* **The note leaves a clean chat clean**, unlike a question from another bot
+  (ADR-0045). Chief had nothing in that chat but the owner's words, what
+  `bots` shows and what its own memory holds, and text from outside gets in
+  none of these without the owner. Otherwise no bot could propose a change
+  of itself in a chat that was moved to it for that.
+* **A bot is made by the owner's yes to exact words**, with the same scope,
+  fingerprint and hash as a bot's proposal of itself, and starts with
+  nothing. Chief passes on what the owner said, and the new bot asks the
+  rest.
+* **One commit makes the bot and names it in `owner.json`**, so there is no
+  moment where one is true and the other is not.
+
+**Alternatives:**
+
+* **Chief routes by itself before any bot sees a message**: an extra wake on
+  every message, and a wrong guess costs the owner the chat. CodeScope lets
+  the owner pick a bot. Not chosen.
+* **A new case at the other bot, with a summary**: the owner's words would
+  reach it through Chief only, and taint would have to be copied. Not
+  chosen.
+* **Chief interviews the owner for the new bot**: the owner would get to
+  know Chief instead of the bot, and the bot would hear it second-hand. Not
+  chosen.
+* **Chief may change the other bots**: one bot with the rights of all. Not
+  chosen.
+
+**Consequences:**
+
+* A moved chat costs one wake more, and the other bot starts without what
+  Chief answered before. The note has to say what matters of that.
+* `default_bot` can't be removed. To replace it, edit `owner.json`.

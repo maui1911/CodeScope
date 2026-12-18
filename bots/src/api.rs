@@ -36,18 +36,19 @@ use crate::db::Db;
 use crate::devices::{self, Device, Kind};
 use crate::git::Git;
 use crate::memory::{self, owner::Reverted};
+use crate::newborn::{self, Newborn};
 use crate::phone::PhoneUrl;
 use crate::proposals;
 use crate::router::{self, Routed, codescope_subject};
 use crate::store::{self, case_ref, parse_ref, wake_ref};
 use crate::time::{MINUTE, Millis, rfc3339};
 use crate::views::{self, AskFilter, CaseFilter};
-use crate::{character, newborn, publish, stream, wakes};
+use crate::{character, chief, publish, stream, wakes};
 
 /// The longest message the API takes, in characters.
 pub const MAX_TEXT: usize = codescope_bots_proto::api::MESSAGE_MAX;
 
-const FEATURES: [&str; 12] = [
+const FEATURES: [&str; 13] = [
     "bots",
     "cases",
     "asks",
@@ -60,6 +61,7 @@ const FEATURES: [&str; 12] = [
     "schedules",
     "new-bots",
     "bot-proposals",
+    "default-bot",
 ];
 
 /// The wall clock, or a test's.
@@ -767,7 +769,8 @@ async fn new_bot(
         Some(note) => Some(message_text(note)?),
     };
     let request = message_id(&device, asked.client_id.as_deref())?;
-    to_the_end(make_bot(device, state, name, note, request)).await
+    let born = Newborn { name, purpose: None, by_default: asked.by_default };
+    to_the_end(make_bot(device, state, born, note, request)).await
 }
 
 /// Runs `work` to its end, also when the device that asked for it hangs up halfway.
@@ -780,7 +783,7 @@ async fn to_the_end<T: Send + 'static>(
 async fn make_bot(
     device: Device,
     state: AppState,
-    name: String,
+    born: Newborn,
     note: Option<String>,
     request: String,
 ) -> Answered<(StatusCode, Json<BotMade>)> {
@@ -793,7 +796,7 @@ async fn make_bot(
     if let Some(before) = before {
         return Ok((StatusCode::CREATED, Json(before)));
     }
-    let change = newborn::make(&name, taken, &by(&device), &request);
+    let change = newborn::make(born, taken, &by(&device), &request);
     let id = state.change_repo(change).await?.map_err(Failure::refused)?.bot;
     let (repo, now) = (state.repo(), state.now());
     let Some(bot) = repo.bots.get(&id) else {
@@ -808,7 +811,7 @@ async fn make_bot(
     let made = state
         .db
         .write(move |tx| {
-            router::introduce(tx, &repo, &id, &name, &request, &subject, now)?;
+            router::introduce(tx, &repo, &id, &name, &request, &subject, "", now)?;
             if let Some(first) = &first {
                 router::route(tx, &repo, first, Some("codescope"), now)?;
             }
@@ -1258,6 +1261,8 @@ enum Answering {
     NoList,
     /// The owner approved who the bot is; the host commits that next.
     Become(Box<Becoming>),
+    /// The owner approved a new bot; the host makes it next.
+    Make(Box<Becoming>),
 }
 
 /// An approval of a form that connects a service, with the key that was typed.
@@ -1271,7 +1276,7 @@ struct Connecting {
     via: String,
 }
 
-/// An approval of who a bot is, on its way into the bots repo.
+/// An approval of who a bot is, or of a new one, on its way into the bots repo.
 struct Becoming {
     ask: i64,
     proposal: proposals::Open,
@@ -1732,7 +1737,8 @@ async fn give_answer(
                     let body = proposals::body(tx, proposal.id)?;
                     let makes_a_bot = body["action"] == character::ACTION;
                     let is_form = crate::connection::is_form(&body["action"]);
-                    let for_the_desk = makes_a_bot || is_form;
+                    let asks_for_one = body["action"] == chief::ACTION;
+                    let for_the_desk = makes_a_bot || asks_for_one || is_form;
                     if in_public && (for_the_desk || proposal.effect == Effect::Irreversible) {
                         return Ok(Answering::AtDesk);
                     }
@@ -1779,6 +1785,18 @@ async fn give_answer(
                             proposal,
                             body,
                             ticked,
+                            answer,
+                            channel,
+                            via,
+                        })));
+                    }
+                    if asks_for_one && rights.is_none() {
+                        proposals::start_applying(tx, proposal.id)?;
+                        return Ok(Answering::Make(Box::new(Becoming {
+                            ask: id,
+                            proposal,
+                            body,
+                            ticked: Default::default(),
                             answer,
                             channel,
                             via,
@@ -1869,6 +1887,7 @@ async fn give_answer(
         Answering::Connect(connecting) => connect_it(state, *connecting).await,
         Answering::NoKey => Err(Failure::bad("That answer takes no key; nothing was changed.")),
         Answering::Become(becoming) => become_it(state, *becoming).await,
+        Answering::Make(wanted) => make_it(state, *wanted).await,
         Answering::Applying => Err(Failure::conflict(
             "proposal_applying",
             format!("The host is carrying out the answer to ask {text} already."),
@@ -1969,6 +1988,63 @@ async fn become_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
         .await?;
     made?.map_err(Failure::refused)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Makes the bot another one proposed, as the owner approved it, opens its chat and answers the
+/// ask. When that fails the ask stays open, and approving it again makes no second one; when a
+/// bot of that name came meanwhile, the bot that asked is told.
+async fn make_it(state: AppState, it: Becoming) -> Answered<StatusCode> {
+    let _turn = state.bots.lock().await;
+    let name = proposals::proposal_ref(it.proposal.id);
+    // With its hash, as a new database of the host's counts from `p_1` again.
+    let request = format!("proposal/{name}/{}", it.proposal.hash);
+    let made = make_proposed(&state, &it, &request).await;
+    let outdated = matches!(&made, Ok(Err(refused)) if refused.code == "bot_exists");
+    let id = made.as_ref().ok().and_then(|made| made.as_ref().ok()).cloned();
+    let (repo, now) = (state.repo(), state.now());
+    state
+        .db
+        .write(move |tx| {
+            let note = if let Some((id, called)) = id {
+                let subject = format!("codescope:{}", router::made_id(&request));
+                let told = chief::told(&repo, &it.body);
+                router::introduce(tx, &repo, &id, &called, &request, &subject, &told, now)?;
+                let made = views::made_bot(tx, &router::made_id(&request))?;
+                proposals::approve(tx, &it.proposal, it.channel, &it.via, now)?;
+                json!({ "approved": name, "made": made })
+            } else {
+                proposals::stop_applying(tx, it.proposal.id)?;
+                if !outdated {
+                    return Ok(());
+                }
+                proposals::expire(tx, &it.proposal, now)?;
+                json!({ "outdated": name })
+            };
+            answer_if_open(tx, it.ask, &it.answer, note, &it.via, now)
+        })
+        .await?;
+    made?.map_err(Failure::refused)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The commit of [`make_it`]: the new bot's id and name.
+async fn make_proposed(
+    state: &AppState,
+    it: &Becoming,
+    request: &str,
+) -> anyhow::Result<Result<(String, String), publish::Refused>> {
+    let text = |key: &str| it.body[key].as_str().unwrap_or_default().to_string();
+    let born =
+        Newborn { name: text("name"), purpose: Some(text("purpose")), by_default: false };
+    let repo = state.repo();
+    let taken = state.db.read(move |conn| newborn::taken(conn, &repo)).await?;
+    let change = newborn::make(born, taken, &it.via, request);
+    let id = match state.change_repo(change).await? {
+        Ok(made) => made.bot,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    let called = state.repo().bots.get(&id).map(|bot| bot.config.name.clone());
+    Ok(called.map(|called| (id, called)).ok_or_else(publish::Refused::not_served))
 }
 
 impl AppState {

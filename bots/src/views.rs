@@ -24,10 +24,10 @@ pub fn last_events(conn: &Connection) -> Result<std::collections::BTreeMap<Strin
 
 /// Every bot in the repo, in id order.
 pub fn bots(conn: &Connection, repo: &Repo) -> Result<Vec<BotView>> {
-    repo.bots.values().map(|bot| bot_view(conn, bot)).collect()
+    repo.bots.values().map(|bot| bot_view(conn, repo, bot)).collect()
 }
 
-fn bot_view(conn: &Connection, bot: &Bot) -> Result<BotView> {
+fn bot_view(conn: &Connection, repo: &Repo, bot: &Bot) -> Result<BotView> {
     let (open, needs_you): (u32, u32) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(status = 'needs_you'), 0)
          FROM cases WHERE bot = ?1 AND status != 'resolved'",
@@ -39,12 +39,9 @@ fn bot_view(conn: &Connection, bot: &Bot) -> Result<BotView> {
         name: bot.config.name.clone(),
         purpose: bot.config.purpose.clone(),
         paused: crate::wakes::is_paused(conn, &bot.id)?,
-        working: conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM wakes WHERE bot = ?1 AND status = 'running')",
-            [&bot.id],
-            |row| row.get(0),
-        )?,
+        working: crate::wakes::is_working(conn, &bot.id)?,
         new: !bot.soul,
+        by_default: crate::chief::is(repo, &bot.id),
         open_cases: open,
         needs_you,
     })
@@ -123,7 +120,7 @@ pub fn bot_detail(conn: &Connection, repo: &Repo, id: &str) -> Result<Option<Bot
         wakes.extend(wake(conn, wake_id)?);
     }
     Ok(Some(BotDetail {
-        bot: bot_view(conn, bot)?,
+        bot: bot_view(conn, repo, bot)?,
         config: serde_json::to_value(&bot.config)?,
         watches: serde_json::to_value(&bot.watches)?,
         wakes,

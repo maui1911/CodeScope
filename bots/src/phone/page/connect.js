@@ -1,5 +1,6 @@
 // Reads the forms that connect something (docs/bots/new-bot.md §8), as CodeScope does: a service
-// with its requests (src/bot_connect.rs) and a mailbox (src/bot_mailbox.rs). A form that holds what
+// with its requests (src/bot_connect.rs) and a mailbox (src/bot_mailbox.rs); and the bot that
+// another bot asks for (§7, src/bot_proposed.rs). A form that holds what
 // this page does not know, or that it can't show whole, reads as null, and nobody approves that
 // here. Like read.js it touches neither the page nor the network (connect.test.mjs).
 
@@ -9,6 +10,7 @@ import { HIDES, empty, isObject, known, must, reads, said, texts } from './self.
 const EACH = ['id', 'hash', 'status', 'option', 'action', 'effect', 'valid_until', 'bot', 'bot_name', 'name', 'title', 'commits', 'input', 'argv'];
 const SERVICE = [...EACH, 'url', 'headers', 'requests', 'key', 'sources', 'again'];
 const MAILBOX = [...EACH, 'user', 'reads_at', 'sends_at', 'sends', 'found', 'help'];
+const BORN = ['id', 'hash', 'status', 'option', 'action', 'effect', 'valid_until', 'by', 'name', 'purpose', 'said', 'commits', 'input', 'argv'];
 const REQUEST = ['id', 'what', 'effect', 'asks', 'input', 'tried_with', 'body', 'form', 'same'];
 /** The most a form may hold to be shown whole; what a host makes stays far below it. */
 const BYTES_MAX = 200000;
@@ -34,8 +36,8 @@ const list = (value) => {
   return texts(value);
 };
 
-/** What both forms must be: nothing hides in them, and approving one runs nothing else. */
-function form(data, keys) {
+/** What each must be: nothing hides in it, and approving it runs nothing else. */
+function whole(data, keys) {
   known(data, keys);
   let bytes = 0;
   const shows = (value) => {
@@ -49,6 +51,10 @@ function form(data, keys) {
   must(shows(data) && bytes <= BYTES_MAX && safe(data));
   must(data.effect === 'change' && empty(data.argv) && empty(data.input));
   must(said(data.hash).length <= HASH_MAX);
+}
+
+function form(data, keys) {
+  whole(data, keys);
   return { title: filled(data.title), bot: filled(data.bot_name) };
 }
 
@@ -130,6 +136,15 @@ function mailbox(data) {
 
 /** A `~connect` or `~mailbox` proposal as its ask shows it, or null for one this page can't show whole. */
 export const formOf = (data) => reads(() => (data.action === '~mailbox' ? mailbox(data) : service(data)));
+
+/** A `~bot` proposal: the bot it makes and what that hears first, or null for one this page can't show whole. */
+export const bornOf = (data) => reads(() => {
+  // What the owner said can be more than one line.
+  whole({ ...data, said: said(data.said).replace(/[\n\t]/g, ' ') }, BORN);
+  const [name, purpose, words] = [data.name, data.purpose, data.said].map(filled);
+  must([name, purpose, words, filled(data.by)].every((one) => one.trim() !== ''));
+  return { name, purpose, said: words };
+});
 
 /** Whether `action` is that of a form that connects something. */
 export const connects = (action) => action === '~connect' || action === '~mailbox';

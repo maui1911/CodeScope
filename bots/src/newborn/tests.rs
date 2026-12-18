@@ -124,6 +124,21 @@ impl Host {
         self.call(Method::POST, path, &self.token, Some(body)).await
     }
 
+    /// The owner commits `files` at the remote, and the host follows.
+    pub async fn owner_writes(&self, files: &[(&str, Option<&str>)]) {
+        let parent = self.owner.fetch("origin", "main", &[]).unwrap();
+        let commit = owner_commit(&self.owner, &parent, files);
+        self.owner.push("origin", "main", &commit, &[]).unwrap();
+        for _ in 0..200 {
+            self.state.sync_now();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if self.state.repo().commit.as_deref() == Some(commit.as_str()) {
+                return;
+            }
+        }
+        panic!("the host does not serve {commit}");
+    }
+
     pub fn pushed(&self) -> String {
         self.remote.head().unwrap()
     }
@@ -152,6 +167,10 @@ impl Host {
         }
         assert_eq!(self.count(sql).await, rows, "{sql}");
     }
+}
+
+fn herald() -> Newborn {
+    Newborn { name: "Herald".into(), purpose: None, by_default: false }
 }
 
 pub(crate) fn code(body: &Value) -> &str {
@@ -361,7 +380,7 @@ async fn a_request_cut_short_after_the_push_finds_its_bot_under_any_name() {
         .read(|conn| Ok(conn.query_row("SELECT id FROM devices", [], |r| r.get::<_, String>(0))?))
         .await
         .unwrap();
-    let change = make("Herald", BTreeSet::new(), "me", &format!("{device}/x"));
+    let change = make(herald(), BTreeSet::new(), "me", &format!("{device}/x"));
     assert_eq!(host.state.change_repo(change).await.unwrap().unwrap().bot, "herald");
     let pushed = host.pushed();
 
@@ -385,7 +404,7 @@ async fn a_change_is_refused_only_for_what_the_remote_has_now() {
         Ok(Err(Refused::new("repo_refused", "Not this one.")))
     });
     let taken = BTreeSet::from(["herald".to_string()]);
-    let second = make("Herald", taken, "me", "d/1");
+    let second = make(herald(), taken, "me", "d/1");
     let (_, made) =
         tokio::join!(host.state.change_repo(first), host.state.change_repo(second));
     assert_eq!(made.unwrap().unwrap().bot, "herald-2");
@@ -576,7 +595,7 @@ fn the_interview_says_what_this_host_has() {
     let dir = tempfile::tempdir().unwrap();
     write_repo(dir.path());
     std::fs::write(dir.path().join("bots/sentinel/SOUL.md"), "I watch.").unwrap();
-    let text = interview(&Repo::load(dir.path()).unwrap());
+    let text = interview(&Repo::load(dir.path()).unwrap(), "herald");
     assert!(text.contains("other bots:\n- sentinel: Sentinel. Watches uptime.\n"), "{text}");
     assert!(text.contains("can wake a bot:\n- none\n"), "{text}");
     assert!(text.contains("- docker-ps: ssh {host} docker ps\n"), "{text}");
@@ -589,7 +608,7 @@ fn the_interview_says_what_this_host_has() {
     for n in 0..LISTED {
         repo.bots.insert(format!("bot-{n}"), bot.clone());
     }
-    let text = interview(&repo);
+    let text = interview(&repo, "herald");
     assert!(text.len() < INTERVIEW.len() + 2 * LISTED * LINE_MAX, "{}", text.len());
     assert!(text.contains("- and more\n"));
 }

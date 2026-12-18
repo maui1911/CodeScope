@@ -435,7 +435,8 @@ pub fn made_id(request: &str) -> String {
 }
 
 /// Opens the first chat of the new bot `bot`, on `subject`, and wakes it there, so that it speaks
-/// first.
+/// first. `told` is what it hears about itself, when that is known.
+#[expect(clippy::too_many_arguments)]
 pub fn introduce(
     conn: &Connection,
     repo: &Repo,
@@ -443,6 +444,7 @@ pub fn introduce(
     name: &str,
     request: &str,
     subject: &str,
+    told: &str,
     now: Millis,
 ) -> Result<()> {
     let event = Event {
@@ -454,7 +456,7 @@ pub fn introduce(
         to: Some(bot.to_string()),
         occurred_at: crate::time::rfc3339(now),
         title: format!("Getting to know {name}"),
-        body: String::new(),
+        body: told.to_string(),
         data: serde_json::json!({}),
     };
     let target = Target { bot, watch: None, only: None };

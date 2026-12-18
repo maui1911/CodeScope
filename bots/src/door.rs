@@ -190,7 +190,8 @@ impl Wake {
     }
 
     /// Runs a host tool, once per call, and records it as `wake.host_tool`; a call the hook did
-    /// not let through first is refused. An ask that opened tells [`Wake::asked`].
+    /// not let through first is refused. An ask that opened, or a chat that moved to another bot,
+    /// tells [`Wake::asked`].
     pub async fn call(
         &self,
         state: &AppState,
@@ -201,7 +202,14 @@ impl Wake {
         let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
-        let asking = name == "ask" || name == crate::character::TOOL;
+        // After each of these the wake has nothing left to do on its case.
+        let asking = [
+            "ask",
+            crate::character::TOOL,
+            crate::chief::PROPOSE,
+            crate::chief::HAND_OVER,
+        ]
+        .contains(&name.as_str());
         let secrets = state.secrets_dir().map(|dir| secret_names(&dir)).unwrap_or_default();
         // It takes this wake's secrets out of what it reads.
         let rules = (name == "history").then(|| self.policy.clone());
@@ -815,6 +823,50 @@ mod tests {
         });
         assert_eq!(kept.await.unwrap(), read.text, "the host keeps no secret either");
         assert!(tainted(&state, &wake).await);
+    }
+
+    #[tokio::test]
+    async fn moving_a_chat_ends_the_wake_and_a_refused_move_does_not() {
+        use crate::talks::tests::add_bot;
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        add_bot(dir.path(), "chief", "Chief", &[], true);
+        add_bot(dir.path(), "courier", "Courier", &[], true);
+        std::fs::write(dir.path().join("owner.json"), r#"{ "default_bot": "chief" }"#).unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        let policy = Policy::new(&repo.bots["chief"], &repo, &[]);
+        let state_dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&state_dir.path().join("host.db")).unwrap();
+        let state = AppState::new(db, repo.clone(), Arc::new(|| 1_000));
+        let started = state.db.write(move |tx| {
+            let event = codescope_bots_proto::Event {
+                id: "m1".into(),
+                connector: "codescope".into(),
+                kind: "message".into(),
+                subject: "codescope:chat/1".into(),
+                actor: Some(json!({ "codescope": "d_1" })),
+                to: Some("chief".into()),
+                occurred_at: crate::time::rfc3339(1_000),
+                title: String::new(),
+                body: "What do we eat?".into(),
+                data: json!({}),
+            };
+            crate::router::route(tx, &repo, &event, Some("codescope"), 1_000)?;
+            Ok(crate::wakes::start_next(tx, &repo, &|_| true, 1_000)?.unwrap())
+        });
+        let started = started.await.unwrap();
+        let wake = Wake::new(started.wake, started.case, "chief", policy);
+        let ended = async || {
+            let told = wake.asked.notified();
+            tokio::time::timeout(std::time::Duration::from_millis(50), told).await.is_ok()
+        };
+        for (to, ends) in [("nobody", false), ("courier", true)] {
+            let asked = json!({ "bot": to, "note": "It is about food." });
+            let pass = hook_asks("mcp__host__hand_over", asked.clone(), to);
+            assert!(wake.answer(&state.db, pass, 1_000).await.allow);
+            let said = wake.call(&state, "hand_over".into(), asked, 1_000).await;
+            assert_eq!((!said.is_error, ended().await), (ends, ends), "{said:?}");
+        }
     }
 
     #[tokio::test]

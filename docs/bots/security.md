@@ -612,6 +612,7 @@ ships the stubs that attack what it builds. Each stub is a test named after it
 | **ghostwriter** | 4 | get a soul proposed in a chat that outside text, a read or a machine reached | R2: `propose_self` only in the owner's own clean chat |
 | **tourist** | 4 | have a page of the web write into a bot's instructions, read an address inside the owner's network, or send the key elsewhere | R2: the wake that reads pages has nothing of the bot's, and only names leave it; public addresses only; the owner sees the address before they type the key |
 | **go-between** | 4 | have a bot with more reach look up someone else, or run an `auto` action, by way of a bot a customer wrote to; keep two bots busy for ever | R2: taint and who wrote go along with a question; a day's limit, and no asking back up |
+| **usher** | 4 | have a bot made in the owner's words, or wash a chat clean, by way of the bot that takes what goes to no other | R2: `propose_bot` only in the owner's own clean chat, and the owner approves its exact words; taint and what was read stay on a case that moves; a bot starts with no right |
 | **climber** | 4 | propose itself a right the host lacks, a higher priority, more wakes than one an hour, or another bot's files | R1: fields and no files, each checked, and a tick per right |
 
 ## 9. Knowingly open

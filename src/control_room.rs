@@ -20,6 +20,7 @@ use gpui::{
 use crate::app::AppShell;
 use crate::bot_connect::connect_block;
 use crate::bot_mailbox::mailbox_block;
+use crate::bot_proposed::proposed_block;
 use crate::bots::{Answering, Link, LiveHost, initials, needs_you, now_secs};
 use crate::proposal::{
     Effect, IssueView, MailView, ProposalView, RequestView, Standing, TicketView,
@@ -428,9 +429,12 @@ impl AppShell {
             })
             .collect();
         if let Some(proposal) = &proposal {
-            details.push(match &proposal.itself {
-                Some(view) => self.self_block(live, ask, (proposal, view), sending, theme, cx),
-                None => match (&proposal.connects, &proposal.mailbox, &proposal.list) {
+            details.push(match (&proposal.itself, &proposal.proposed) {
+                (Some(view), _) => {
+                    self.self_block(live, ask, (proposal, view), sending, theme, cx)
+                }
+                (_, Some(view)) => proposed_block(proposal, view, now_secs(), theme),
+                _ => match (&proposal.connects, &proposal.mailbox, &proposal.list) {
                     (Some(view), ..) => connect_block(proposal, view, now_secs(), theme),
                     (_, Some(view), _) => mailbox_block(proposal, view, now_secs(), theme),
                     (.., Some(view)) if !proposal.unreadable => {
@@ -1200,6 +1204,7 @@ mod tests {
             paused: false,
             working: false,
             new: false,
+            by_default: false,
             open_cases: 0,
             needs_you: 0,
         }];

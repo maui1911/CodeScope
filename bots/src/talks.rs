@@ -203,12 +203,7 @@ pub fn ask(
     {
         return Ok(Err(why));
     }
-    let priority: String = conn.query_row(
-        "SELECT priority FROM wakes WHERE id = ?1",
-        [caller.wake],
-        |row| row.get(0),
-    )?;
-    let priority = store::decode(&priority, Priority::parse, "priority")?;
+    let priority = wakes::priority_of(conn, caller.wake)?;
     let talk = match earlier {
         Some(talk) => {
             cases::reopen(conn, talk.answering, caller.bot, now)?;
@@ -564,4 +559,4 @@ pub fn closed(conn: &Connection, case: i64, by: &str, now: Millis) -> Result<()>
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -4,10 +4,11 @@ You make a bot by talking to it. It starts empty, asks what it is for,
 and writes down who it is. You read that, tick what it may reach, and it
 starts. Changing it later goes the same way.
 
-Of the parts in [§10](#10-the-parts), all but Chief are built: the host
-makes and removes a bot, the bot interviews you, has the services it needs
-connected and proposes itself, and CodeScope and the phone do all of that
-with you ([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
+All parts in [§10](#10-the-parts) are built: the host makes and removes a
+bot, the bot interviews you, has the services it needs connected and
+proposes itself, Chief sends you to the right bot or proposes a new one,
+and CodeScope and the phone do all of that with you
+([Make a bot](../guide/how-to/make-a-bot.md)). Why a conversation and not a form or a template is in
 [ADR-0044](../DECISIONS.md#adr-0044--a-bot-is-made-in-a-conversation-and-proposes-its-own-soul).
 
 ## 1. How it goes
@@ -137,14 +138,18 @@ enforces that, whatever the bot writes:
 ## 6. Chief
 
 Chief is the bot that takes a message that names no other, the
-`default_bot` of `owner.json`. It is made like any other bot. When a
-host has no bots yet, *New bot* offers to start with it.
+`default_bot` of `owner.json`. It is made like any other bot: *New bot* has
+a tick for it as long as the host has no `default_bot`, and on a host
+without bots that tick is on. The commit that makes the bot puts it in
+`owner.json`, and the bot's interview is shorter, as what it is for is
+settled. While a bot is the `default_bot`, the host doesn't remove it.
 
 Bots don't need Chief to work together: each asks another one directly,
 with `ask_bot`, when you gave it that right
 ([README §5.8](README.md#58-handing-off)).
 
-Chief has three tools that other bots lack:
+Chief has three tools that other bots lack. The host gives them to the
+`default_bot`, whatever its name is, and refuses them to the others:
 
 | Tool | What it does |
 |---|---|
@@ -153,8 +158,27 @@ Chief has three tools that other bots lack:
 | `propose_bot` | asks you to make a bot: its name, one line on what it is for, and what you said about it |
 
 Chief can do nothing in another bot's name. It cannot change a bot,
-approve for you, or read another bot's cases. A chat that outside text
-came on stays tainted when it moves, and `propose_bot` refuses there.
+approve for you, or read another bot's cases: `bots` shows how a bot is
+set up and whether it works, and no title of a case.
+
+**Moving a chat.** The case itself goes to the other bot, with its
+timeline. That bot starts a session of its own, with your last ten
+messages of the chat, the note, and what you wrote while it moved. It also
+has the chat's title and summary and its scratch folder `/work`. What Chief
+said to you before is not in that session; as the case is its own now, it
+can look that up with `history` from another one. The host moves only a chat you started, to a bot that
+has finished its interview, and not while something would still come back
+to Chief: an open ask, a run, a service being connected, or a question to
+another bot. A chat you have open in a terminal stays too, until you leave. A chat that outside text came on stays tainted when it moves.
+A clean one stays clean, so the other bot can propose a change of itself
+there.
+
+**Proposing a bot.** The ask shows the name, the line and the words the new
+bot will begin with, and *Make it* makes exactly that: a bot with nothing
+it may reach, as when you make one yourself. It then speaks first, in a
+chat of its own. Chief can propose one only in a chat that you started and
+where nothing came from outside, as `propose_self`
+([§5](#5-what-a-bot-cannot-give-itself)).
 
 ## 7. On the host
 
@@ -356,7 +380,7 @@ host with.
 | 7, built | The phone: approving a list, making and removing a bot and ticking its rights, connecting a service or a mailbox | walked through in a browser |
 | 8a, built | Bots ask each other: `ask_bot`, `answer_bot`, and the right to | a customer's question goes by a second bot and comes back as a draft |
 | 8a+, built | A bot looks in source code: `code`, and the right to | that second bot finds the bug in the code |
-| 8b | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
+| 8b, built | Chief: `bots`, `hand_over`, `propose_bot` | a wish told to Chief ends in a working bot |
 
 **Later: signing in with an account.** Microsoft 365 and Outlook take no
 password for IMAP, and some services only take OAuth. For Microsoft the

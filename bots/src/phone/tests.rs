@@ -822,13 +822,18 @@ async fn commits(host: &Host) -> watch::Sender<bool> {
 
 /// Has `bot` propose `asked` in chat `case`, as its wake there would.
 async fn proposes(host: &Host, case: &str, bot: &'static str, asked: Value) {
+    calls(host, case, bot, crate::character::TOOL, asked).await;
+}
+
+/// Has `bot` use the host tool `name` in the first wake of `case`.
+async fn calls(host: &Host, case: &str, bot: &'static str, name: &'static str, asked: Value) {
     let (case, repo) = (parse_ref("c", case).unwrap(), host.state.repo());
     let now = host.state.now();
     let said = host.state.db.write(move |tx| {
         let first = "SELECT id FROM wakes WHERE case_id = ?1 ORDER BY id LIMIT 1";
         let wake = tx.query_row(first, [case], |row| row.get(0))?;
         let caller = crate::tools::Caller { wake, case, bot };
-        crate::tools::run(tx, &repo, caller, crate::character::TOOL, &asked, None, now)
+        crate::tools::run(tx, &repo, caller, name, &asked, None, now)
     });
     let said = said.await.unwrap();
     assert!(!said.is_error, "{}", said.text);
@@ -900,7 +905,10 @@ async fn a_phone_makes_a_bot_gives_it_the_rights_that_are_ticked_and_removes_it(
 #[tokio::test]
 #[ignore = "serves a page to look at"]
 async fn a_host_for_a_browser() {
-    let mut host = Host::with(a_full_repo);
+    let mut host = Host::with(|root| {
+        std::fs::write(root.join("bots/sentinel/SOUL.md"), "# Sentinel\n").unwrap();
+        a_full_repo(root);
+    });
     // Another address is for a proxy that stands before this one.
     let url = std::env::var("PHONE_URL").unwrap_or_else(|_| "http://localhost:7443".into());
     let url = PhoneUrl::parse(&url).unwrap();
@@ -978,6 +986,34 @@ async fn a_host_for_a_browser() {
         change["reads"] = json!([]);
         proposes(&host, case, bot, change).await;
     }
+    // The default bot asks for one more in its newest chat, which is the one its page opens with.
+    // Once that bot is there, it moves the chat to Courier.
+    host.clock.store(real(), Ordering::SeqCst);
+    let chat = json!({ "bot": "sentinel", "text": "Keep an eye on my backups." });
+    let (_, made) = host.api("POST", "/v1/cases", Some(&desk), chat).await;
+    let case = made["case"].as_str().unwrap().to_string();
+    let wants = json!({ "name": "Scout", "purpose": "Tells when a backup is too old.",
+                        "said": "Keep an eye on my backups.\nOnce a day is fine." });
+    calls(&host, &case, "sentinel", crate::chief::PROPOSE, wants).await;
+    let (state, repo) = (host.state.clone(), host.state.repo());
+    tokio::spawn(async move {
+        while !state.repo().bots.contains_key("scout") {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let now = state.now();
+        let moved = state.db.write(move |tx| {
+            let case = parse_ref("c", &case).unwrap();
+            // Its terminal and what it waits for are no part of this.
+            let first = "SELECT id FROM wakes WHERE case_id = ?1 ORDER BY id LIMIT 1";
+            let wake = tx.query_row(first, [case], |row| row.get(0))?;
+            let caller = crate::tools::Caller { wake, case, bot: "sentinel" };
+            let asked = json!({ "bot": "courier", "note": "They want to hear it every morning." });
+            let name = crate::chief::HAND_OVER;
+            crate::tools::run(tx, &repo, caller, name, &asked, None, now)
+        });
+        println!("moved: {}", moved.await.unwrap().text);
+    });
     let code = host.phone_code(Some("Browser")).await;
     println!("{}", url.pairing_link(&code));
     // For a CodeScope next to it.
