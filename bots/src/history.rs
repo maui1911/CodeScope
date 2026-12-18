@@ -538,6 +538,9 @@ fn entry(conn: &Connection, kind: &str, data: &Value) -> Result<Option<String>> 
         }
         "evidence" => Some(format!("read, as evidence: {}", text("command"))),
         "talk" => Some(format!("{} to {}: {}", text("from"), text("to"), text("text"))),
+        "hand_over" => {
+            Some(format!("{} moved it to {}: {}", text("from"), text("to"), text("note")))
+        }
         "action" if matches!(data["status"].as_str(), Some("done" | "failed" | "unknown")) => {
             run(conn, data)?
         }

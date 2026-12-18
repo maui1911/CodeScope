@@ -426,6 +426,48 @@ fn case_is_resolved(conn: &Connection, case: i64) -> Result<bool> {
     Ok(cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved))
 }
 
+/// Whether `bot` has nothing left to do on `case`: it is resolved, or went to another bot.
+fn is_over(conn: &Connection, case: i64, bot: &str) -> Result<bool> {
+    Ok(cases::get(conn, case)?.is_none_or(|c| c.status == CaseStatus::Resolved || c.bot != bot))
+}
+
+/// The priority of `wake`.
+pub(crate) fn priority_of(conn: &Connection, wake: i64) -> Result<Priority> {
+    Ok(read_wake(conn, wake)?.priority)
+}
+
+/// Whether a wake of `bot` runs.
+pub fn is_working(conn: &Connection, bot: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM wakes WHERE bot = ?1 AND status = 'running')";
+    Ok(conn.query_row(sql, [bot], |row| row.get(0))?)
+}
+
+/// `case` went from the bot `from` to `to`: what came in on it and `from` has not read yet goes
+/// along, and the wakes queued for `from` there are dropped.
+pub(crate) fn move_waiting(
+    conn: &Connection,
+    case: i64,
+    from: &str,
+    to: &str,
+    now: Millis,
+) -> Result<()> {
+    let queued: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM wakes WHERE case_id = ?1 AND bot = ?2 AND status = 'queued'",
+        )?;
+        let rows = stmt.query_map(params![case, from], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for wake in queued {
+        drop_wake(conn, wake, case, &format!("the case went to {to}"), now)?;
+    }
+    conn.execute(
+        "UPDATE case_events SET bot = ?3 WHERE case_id = ?1 AND bot = ?2 AND wake_id IS NULL",
+        params![case, from, to],
+    )?;
+    queue_left_over(conn, case, to, now)
+}
+
 /// Ends a running wake. A failure runs again until it has failed `TRIES` times, then the host
 /// asks the owner; nothing reruns on a resolved case. Events that came in meanwhile get a wake.
 pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> Result<()> {
@@ -433,7 +475,7 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
     if row.status != "running" {
         bail!("wake {} is {}, not running", wake_ref(wake), row.status);
     }
-    let resolved = case_is_resolved(conn, row.case)?;
+    let resolved = is_over(conn, row.case, &row.bot)?;
     let failures = row.failures + u32::from(matches!(outcome, Outcome::Failed(_)));
     let (status, text) = match outcome {
         Outcome::Done => ("finished", "done".to_string()),
@@ -495,7 +537,7 @@ pub fn finish(conn: &Connection, wake: i64, outcome: &Outcome, now: Millis) -> R
 /// Runs a failed wake again with its events, for the owner's *wake it again*.
 pub(crate) fn retry_failed(conn: &Connection, wake: i64, now: Millis) -> Result<()> {
     let row = read_wake(conn, wake)?;
-    if row.status != "failed" || case_is_resolved(conn, row.case)? {
+    if row.status != "failed" || is_over(conn, row.case, &row.bot)? {
         return Ok(());
     }
     conn.execute(
@@ -599,6 +641,10 @@ pub fn recover(conn: &Connection, now: Millis) -> Result<Vec<i64>> {
                 "interrupted; the case was resolved",
                 now,
             )?;
+            continue;
+        }
+        if is_over(conn, row.case, &row.bot)? {
+            drop_wake(conn, id, row.case, "interrupted; the case went to another bot", now)?;
             continue;
         }
         conn.execute(

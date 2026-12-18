@@ -325,11 +325,11 @@ outside the database records its intent first, then the result.
 
 So far the host has `reply`, `case_update`, `ask`, `propose`, `act`,
 `withdraw`, `remember`, `forget`, `follow_issue`, `propose_self`,
-`connect`, `connect_mailbox`, `ask_bot`, `answer_bot`, and five that only
-read, `look_up`, `code`, `overview`, `history` and `issues`. The door reads a
+`connect`, `connect_mailbox`, `ask_bot`, `answer_bot`, `hand_over`,
+`propose_bot`, and six that only read, `look_up`, `code`, `overview`,
+`history`, `issues` and `bots`. The door reads a
 repository's issues or code, the issue to follow, or looks for a mailbox's servers, before it opens the
-call's transaction, which waits for no network. A handoff to the board is the action `board.file`, through `act`; a
-`handoff` tool to another bot comes with Phase 4. `wait`
+call's transaction, which waits for no network. A handoff to the board is the action `board.file`, through `act`. `wait`
 has no phase yet. The wake that works a connection out has three tools of
 its own instead, `read_page`, `propose_connection` and `no_connection`,
 and of the CLI's own only `WebSearch`

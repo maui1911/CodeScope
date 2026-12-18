@@ -415,18 +415,21 @@ pub fn answer(
 }
 
 /// Makes a bot called `name`, which then speaks first in a chat of its own; `note` is what the
-/// owner wants of it, if they said. The same `client_id` again makes no second one.
+/// owner wants of it, if they said, and `by_default` whether it takes what they send to no other
+/// bot, for a host that has the feature. The same `client_id` again makes no second one.
 pub fn make_bot(
     host: &BotHost,
     app_version: &str,
     name: &str,
     note: Option<&str>,
+    by_default: bool,
     client_id: &str,
 ) -> Result<BotMade, HostError> {
     let request = NewBot {
         name: name.to_string(),
         note: note.map(str::to_string),
         client_id: Some(client_id.to_string()),
+        by_default,
     };
     let body = serde_json::to_vec(&request).map_err(|err| HostError::Failed(err.to_string()))?;
     let client = connect(Client::builder(), &host.url, app_version)?;
@@ -1213,7 +1216,7 @@ mod tests {
     fn a_bot_is_made_and_removed_on_its_routes_and_a_refusal_says_why() {
         let (url, heard) = answer_once(json("201 Created", r#"{"bot":"penny-2","case":"c_4"}"#));
         let host = BotHost { url, ..ops("h_1", "csb_a") };
-        let made = make_bot(&host, "0.9.5", "Penny", None, "b_1").unwrap();
+        let made = make_bot(&host, "0.9.5", "Penny", None, false, "b_1").unwrap();
         assert_eq!((made.bot.as_str(), made.case.as_str()), ("penny-2", "c_4"));
         let heard = heard.recv().unwrap();
         assert_eq!(heard.request_line, "POST /v1/bots HTTP/1.1");
@@ -1222,9 +1225,15 @@ mod tests {
 
         let (url, heard) = answer_once(json("201 Created", r#"{"bot":"penny","case":"c_5"}"#));
         let host = BotHost { url, ..ops("h_1", "csb_a") };
-        make_bot(&host, "0.9.5", "Penny", Some("Do my filing."), "b_2").unwrap();
+        make_bot(&host, "0.9.5", "Penny", Some("Do my filing."), false, "b_2").unwrap();
         let body = heard.recv().unwrap().body;
         assert_eq!(body, r#"{"name":"Penny","note":"Do my filing.","client_id":"b_2"}"#);
+
+        let (url, heard) = answer_once(json("201 Created", r#"{"bot":"chief","case":"c_6"}"#));
+        let host = BotHost { url, ..ops("h_1", "csb_a") };
+        make_bot(&host, "0.9.5", "Chief", None, true, "b_3").unwrap();
+        let body = heard.recv().unwrap().body;
+        assert_eq!(body, r#"{"name":"Chief","client_id":"b_3","by_default":true}"#);
 
         let (url, heard) = answer_once(reply("204 No Content", "", ""));
         remove_bot(&BotHost { url, ..ops("h_1", "csb_a") }, "0.9.5", "penny-2").unwrap();

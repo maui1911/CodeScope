@@ -13,6 +13,7 @@ use crate::actions::{self, Action, Policy, Resolved};
 use crate::board::follow;
 use crate::board::issues::{Found, Listing};
 use crate::cases::{self, Asker, Case, HostPurpose, NewAsk};
+use crate::chief;
 use crate::config::Repo;
 use crate::connection::{mailbox, page, working};
 use crate::evidence;
@@ -32,7 +33,7 @@ use crate::written;
 pub const CHANGE_OUTSIDE: [&str; 2] = ["remember", "forget"];
 
 /// The tools a wake has, by the names MCP lists them under.
-pub const NAMES: [&str; 19] = [
+pub const NAMES: [&str; 22] = [
     "reply",
     "case_update",
     "ask",
@@ -52,6 +53,9 @@ pub const NAMES: [&str; 19] = [
     mailbox::TOOL,
     talks::ASK,
     talks::ANSWER,
+    chief::BOTS,
+    chief::HAND_OVER,
+    chief::PROPOSE,
 ];
 
 const REPLY_MAX: usize = 20_000;
@@ -97,6 +101,7 @@ pub struct Caller<'a> {
 /// The tools as MCP's `tools/list` gives them: name, description, and the JSON Schema of their
 /// arguments.
 pub fn catalog() -> Value {
+    let [bots, hand_over, propose_bot] = chief::tools();
     json!([
         {
             "name": "reply",
@@ -318,7 +323,10 @@ pub fn catalog() -> Value {
         working::connect_tool(),
         mailbox::tool(),
         talks::ask_tool(),
-        talks::answer_tool()
+        talks::answer_tool(),
+        bots,
+        hand_over,
+        propose_bot
     ])
 }
 
@@ -361,6 +369,21 @@ pub fn run(
                 let answer = checked!(parse(talks::ANSWER, arguments));
                 checked!(held_case(conn, caller, true)?);
                 said(talks::answer(conn, caller, &answer, now)?)
+            }
+            chief::BOTS => {
+                let none = if arguments.is_null() { &json!({}) } else { arguments };
+                let NoArguments {} = checked!(parse(chief::BOTS, none));
+                said(chief::list(conn, repo, caller)?)
+            }
+            chief::HAND_OVER => {
+                let asked = checked!(parse(chief::HAND_OVER, arguments));
+                let case = checked!(held_case(conn, caller, false)?);
+                said(chief::hand_over(conn, repo, caller, &case, &asked, now)?)
+            }
+            chief::PROPOSE => {
+                let wanted = checked!(parse(chief::PROPOSE, arguments));
+                let case = checked!(held_case(conn, caller, false)?);
+                said(chief::propose(conn, repo, caller, &case, &wanted, now)?)
             }
             other => ToolResult::refused(format!(
                 "The host has no tool {:?}. Its tools are {}.",

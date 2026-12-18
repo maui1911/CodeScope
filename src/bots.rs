@@ -116,6 +116,16 @@ impl LiveHost {
         self.can_approve() && self.lists.as_ref().is_some_and(offers)
     }
 
+    /// Whether a new bot can take what the owner sends to no other: the host can do that, and no
+    /// bot of it does.
+    pub fn offers_chief(&self) -> bool {
+        self.can_make_bots()
+            && self.lists.as_ref().is_some_and(|lists| {
+                lists.host.features.iter().any(|feature| feature == "default-bot")
+                    && !lists.bots.iter().any(|bot| bot.by_default)
+            })
+    }
+
     /// The display name of bot `id`; the id itself for `host` and for a bot the lists lack.
     pub fn bot_name<'a>(&'a self, id: &'a str) -> &'a str {
         let lists = self.lists.as_ref();
@@ -786,6 +796,7 @@ mod tests {
             paused,
             working,
             new: false,
+            by_default: false,
             open_cases: 0,
             needs_you: 0,
         }

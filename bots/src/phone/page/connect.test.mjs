@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { connects, formOf } from './connect.js';
+import { bornOf, connects, formOf } from './connect.js';
 import { editOf } from './cockpit.js';
 import { lines, proposal } from './read.js';
 
@@ -29,6 +29,38 @@ const mail = (change) => changed({
   reads_at: 'imap.books.example:993 with TLS', sends_at: 'smtp.books.example:587 with STARTTLS', sends: true,
   found: 'books.example itself names these servers.', help: '', commits: { bots: '1a2b' }, valid_until: '2027-01-01T00:00:00Z',
 }, change);
+
+const scout = (change) => changed({
+  id: 'p_1', hash: 'sha256:ab', status: 'open', option: 'A', action: '~bot', effect: 'change', by: 'chief',
+  name: 'Scout', purpose: 'Watches the backups.', said: 'Tell me when one is old.\nEvery morning.',
+  commits: {}, valid_until: '2027-01-01T00:00:00Z',
+}, change);
+
+test('a bot that another asks for shows all that it begins with, and is not edited', () => {
+  assert.deepEqual(bornOf(scout()), { name: 'Scout', purpose: 'Watches the backups.', said: 'Tell me when one is old.\nEvery morning.' });
+  const view = proposal(scout());
+  assert.deepEqual([view.refusal, view.born.name, view.form, view.itself], ['', 'Scout', null, null]);
+  assert.equal(editOf(scout(), view), null);
+  assert.equal(proposal(scout((data) => { data.status = 'applying'; })).refusal, 'The host is making it now.');
+});
+
+test('a bot with more than this page shows is not approved on it', () => {
+  for (const change of [
+    (data) => { data.extra = 1; },
+    (data) => { data.reach = { ssh: ['web-*'] }; },
+    (data) => { data.argv = ['rm']; },
+    (data) => { data.input = { a: 'b' }; },
+    (data) => { data.name = ' '; },
+    (data) => { data.purpose = null; },
+    (data) => { data.said = 'Do\u202e this'; },
+    (data) => { delete data.by; },
+    (data) => { data.effect = 'outward'; },
+  ]) {
+    const odd = scout(change);
+    assert.equal(bornOf(odd), null, JSON.stringify(odd));
+    assert.notEqual(proposal(odd).refusal, '');
+  }
+});
 
 test('a service says where it goes, what it does and where the key goes', () => {
   const form = formOf(books());

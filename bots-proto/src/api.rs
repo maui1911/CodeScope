@@ -146,6 +146,9 @@ pub struct BotView {
     /// Whether it has no soul yet: its interview is not finished.
     #[serde(default)]
     pub new: bool,
+    /// Whether it takes what the owner sends to no other bot: `default_bot` of `owner.json`.
+    #[serde(default)]
+    pub by_default: bool,
     /// Cases that are open or need you.
     pub open_cases: u32,
     /// Of those, the cases with an open ask.
@@ -172,6 +175,10 @@ pub struct NewBot {
     /// bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Whether it takes what the owner sends to no other bot. Only for a host with the feature
+    /// `default-bot`, whose `owner.json` names none yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_default: bool,
 }
 
 /// A bot that was made.

@@ -44,8 +44,8 @@ pub(crate) enum ChatOn {
     Newest,
     /// A new conversation: the next message starts one.
     New,
-    /// The case a message just landed on, until a read of the cases lists it; the Chat tab
-    /// then follows the newest chat again.
+    /// The case a message just landed on, or that another bot moved here, until a read of the
+    /// cases has it as the newest chat; the Chat tab then follows the newest one again.
     Case(String),
 }
 
@@ -152,6 +152,12 @@ fn shown_case(
     }
 }
 
+/// The case on show, when `cases` no longer has it: it moved to another bot, or there are too many
+/// newer ones.
+fn no_longer_listed(on_show: Option<String>, cases: &[CaseView]) -> Option<String> {
+    on_show.filter(|on_show| !cases.iter().any(|case| &case.id == on_show))
+}
+
 fn destination(
     tab: BotTab,
     chat: &ChatOn,
@@ -186,10 +192,11 @@ fn land(
     }
 }
 
-/// Once `cases` lists the case a message landed on, the Chat tab follows the newest chat again.
+/// Once the case a message landed on, or that moved here, is the newest chat of `cases`, the Chat
+/// tab follows the newest one again.
 fn follow_newest(chat: &mut ChatOn, cases: &[CaseView]) {
     if let ChatOn::Case(landed) = chat
-        && cases.iter().any(|case| &case.id == landed)
+        && newest_chat(cases).is_some_and(|case| &case.id == landed)
     {
         *chat = ChatOn::Newest;
     }
@@ -401,9 +408,18 @@ pub(crate) fn lines(
                     {
                         said.push_str(&format!(", which approves {approved}"));
                         said.push_str(&rights_line(&data["answer"]));
+                        if let Some(made) = data.pointer("/answer/made/bot") {
+                            let made = bot_name(made.as_str().unwrap_or_default());
+                            let made = clip(&made, LABEL_MAX);
+                            said.push_str(&format!(
+                                " and makes {made}: it speaks to you in its own chat, under Bots"
+                            ));
+                        }
                     }
                     if data.pointer("/answer/outdated").is_some() {
-                        said.push_str("; its files had changed, so nothing did and it looks again");
+                        said.push_str(
+                            "; the bots repo had changed, so nothing did and it looks again",
+                        );
                         entries.push(Entry { at: entry.at.clone(), line: note(said, Tone::Quiet) });
                         continue;
                     }
@@ -534,6 +550,7 @@ pub(crate) fn lines(
                 note(format!("Follows {issue}, which is on the board already"), Tone::Quiet)
             }
             "talk" => talk_line(data, bot_name),
+            "hand_over" => hand_over_line(data, bot_name),
             "attach" => match text(data, "outcome") {
                 "started" => note("You opened this case in a terminal".to_string(), Tone::Quiet),
                 _ => note(format!("The terminal closed: {}", text(data, "why")), Tone::Quiet),
@@ -724,6 +741,17 @@ fn talk_line(data: &Value, bot_name: &dyn Fn(&str) -> String) -> Line {
     }
 }
 
+/// A chat that one bot moved to another, with its note for that bot.
+fn hand_over_line(data: &Value, bot_name: &dyn Fn(&str) -> String) -> Line {
+    let name = |key: &str| clip(&bot_name(text(data, key)), LABEL_MAX);
+    Line::Event {
+        source: format!("{} moved this chat to {}", name("from"), name("to")),
+        title: String::new(),
+        body: clip(text(data, "note"), TEXT_MAX),
+        outside: false,
+    }
+}
+
 fn event_line(data: &Value, device: &str) -> Line {
     let connector = text(data, "connector");
     let origin = text(data, "origin");
@@ -886,10 +914,18 @@ impl AppShell {
         let generation = page.generation;
         let bot = page.bot.clone();
         let (tab, chat, selected) = (page.tab, page.chat.clone(), page.selected.clone());
+        // On a new conversation the owner left the one that was on show.
+        let on_show = page.shown_detail().map(|detail| detail.case.id.clone());
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
                     let cases = bot_hosts::cases(&host, VERSION, &bot)?;
+                    if let Some(gone) = no_longer_listed(on_show, &cases) {
+                        let detail = bot_hosts::case(&host, VERSION, &gone, None)?;
+                        if detail.case.bot != bot {
+                            return Ok((cases, Some(detail)));
+                        }
+                    }
                     // The case on show as the cases just read have it: a chat newer than the
                     // last read is the one the Chat tab shows now.
                     let shown = shown_case(tab, &chat, selected.as_deref(), Some(&cases));
@@ -967,6 +1003,12 @@ impl AppShell {
             return;
         };
         page.reading = false;
+        if let Ok((_, Some(detail))) = &read
+            && detail.case.bot != page.bot
+        {
+            let (case, bot) = (detail.case.id.clone(), detail.case.bot.clone());
+            return self.follow_moved_chat(case, bot, cx);
+        }
         match read {
             Ok((mut cases, detail)) => {
                 cases.iter_mut().for_each(clip_case);
@@ -1004,6 +1046,31 @@ impl AppShell {
     }
 
     /// Edit the composer, unless a message is on its way.
+    /// The chat on show is `bot`'s now: go there with it, and with what the owner is typing.
+    fn follow_moved_chat(&mut self, case: String, bot: String, cx: &mut Context<Self>) {
+        let Some(page) = self.bot_page.as_mut() else {
+            return;
+        };
+        // A message on its way reads the page again once the host has it.
+        if page.sending.as_ref().is_some_and(|sending| !sending.done) {
+            return;
+        }
+        let typed = page.composer.text().to_string();
+        let (device, tab, focus) = (page.device.clone(), page.tab, page.focus.clone());
+        let sending = page.sending.take();
+        self.open_bot_page(device, bot, cx);
+        if let Some(page) = self.bot_page.as_mut() {
+            page.tab = tab;
+            page.chat = ChatOn::Case(case.clone());
+            page.selected = Some(case);
+            page.composer.set_text(&typed);
+            page.focus = focus;
+            page.sending = sending;
+            page.read_again = true;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn edit_bot_composer(
         &mut self,
         cx: &mut Context<Self>,
@@ -1507,6 +1574,28 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_chat_says_who_has_it_now_and_with_which_note() {
+        let moved = json!({ "from": "chief", "to": "product", "note": "At eight.", "wake": "w_1" });
+        let name = |id: &str| capital(id);
+        let lines = lines(&[entry(1, "hand_over", moved)], "d_1", &name);
+        let said = Line::Event {
+            source: "Chief moved this chat to Product".into(),
+            title: String::new(),
+            body: "At eight.".into(),
+            outside: false,
+        };
+        assert_eq!(lines[0].line, said);
+    }
+
+    #[test]
+    fn the_case_on_show_is_looked_for_only_when_the_list_lost_it() {
+        let cases = [case("c_1", "chat", "open", "1", "1")];
+        let on = |id: &str| no_longer_listed(Some(id.to_string()), &cases);
+        assert_eq!((on("c_1"), on("c_2")), (None, Some("c_2".to_string())));
+        assert_eq!(no_longer_listed(None, &cases), None);
+    }
+
+    #[test]
     fn an_ask_keeps_its_options_and_its_answer_names_the_option() {
         let ask = json!({ "ask": "a_7", "asker": "sentinel", "question": "Restart api?",
             "options": [
@@ -1736,10 +1825,15 @@ mod tests {
         let none = approved(json!([]), json!(["server:web-1"]));
         let said = "You answered A, which approves p_1, without server:web-1";
         assert_eq!(none, note(said, Tone::Good));
+        let made = json!({ "option": "A", "approved": "p_1",
+                           "made": { "bot": "scout", "case": "c_9" } });
+        let said = "You answered A, which approves p_1 and makes scout: it speaks to you in its \
+                    own chat, under Bots";
+        assert_eq!(answered(made), note(said, Tone::Good));
         assert_eq!(
             answered(json!({ "option": "A", "outdated": "p_1" })),
             note(
-                "You answered A; its files had changed, so nothing did and it looks again",
+                "You answered A; the bots repo had changed, so nothing did and it looks again",
                 Tone::Quiet
             )
         );

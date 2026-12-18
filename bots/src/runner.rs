@@ -809,7 +809,7 @@ fn prepare(
     )?;
     let soul = read_if_there(&home.join("SOUL.md"))?;
     let interview = if soul.trim().is_empty() {
-        crate::newborn::interview(repo)
+        crate::newborn::interview(repo, &bot.id)
     } else {
         String::new()
     };
@@ -859,6 +859,7 @@ fn prepare(
                 skills: &skills,
                 actions: &actions,
                 bots: &bots,
+                by_default: crate::chief::is(repo, &bot.id),
             },
             facts,
         )
@@ -1414,7 +1415,9 @@ fn record_end(
         }
         _ => false,
     };
-    if let Some(text) = ended.message.as_ref().filter(|_| !replied && !answered) {
+    // The bot that got the chat meanwhile is the one who speaks there.
+    let moved = crate::cases::get(conn, case)?.is_some_and(|case| case.bot != bot);
+    if let Some(text) = ended.message.as_ref().filter(|_| !replied && !answered && !moved) {
         cases::timeline(
             conn,
             case,

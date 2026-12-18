@@ -3,7 +3,7 @@
 
 import { change, commitRow, connector, editOf, edited, factSource, fileTitle, logJoined, plan, settled, waits } from './cockpit.js';
 import { connects } from './connect.js';
-import { ago, diffLines, inOrder, joined, lines, proposal, ticked } from './read.js';
+import { ago, diffLines, inOrder, joined, lines, movedFrom, proposal, ticked } from './read.js';
 
 const app = document.getElementById('app');
 const LATEST = 40;
@@ -426,9 +426,18 @@ async function readView() {
   } else if (kind === 'bot' && id) {
     const page = await ask('GET', `/v1/cases?bot=${encodeURIComponent(id)}&limit=50`);
     keep(page.cases);
-    const chosen = state.chats.get(id);
     const newest = page.cases.find((one) => one.kind === 'chat' && !one.background)?.id ?? 'new';
-    const on = chosen ?? newest;
+    const onShow = state.botCases?.bot === id ? state.botCases.on : 'new';
+    const gone = movedFrom(state.chats.get(id), onShow, page.cases);
+    if (gone) {
+      await readDetail(gone);
+      const to = state.details.get(gone)?.case.bot ?? id;
+      if (to !== id) {
+        state.chats.delete(id);
+        if (gone === onShow) return follow(gone, id, to);
+      }
+    }
+    const on = state.chats.get(id) ?? newest;
     if (on !== 'new') await readDetail(on);
     state.botCases = { bot: id, cases: page.cases.map((one) => one.id), on };
     if (state.botTab.get(id) === 'Memory' && !state.me.public) {
@@ -445,6 +454,19 @@ async function readView() {
     const page = await ask('GET', '/v1/log?order=newest&limit=60');
     state.log = logJoined(state.log, page);
   }
+}
+
+/** The chat on show is the bot `to`'s now: goes there with it, and with what is typed under it. */
+function follow(chat, from, to) {
+  state.botCases = null;
+  state.chats.set(to, chat);
+  state.botTab.set(to, 'Chat');
+  const typed = state.drafts.get(`bot/${from}/${chat}`);
+  if (typed) {
+    state.drafts.set(`bot/${to}/${chat}`, typed);
+    state.drafts.delete(`bot/${from}/${chat}`);
+  }
+  if (hash() === `bot/${from}`) go(`bot/${to}`);
 }
 
 async function readAll(turn) {
@@ -785,6 +807,13 @@ function formCard(form) {
   ];
 }
 
+/** The bot that another bot asks for. What that bot wrote stands in boxes. */
+const bornCard = (born) => [
+  part('What it is for', words(born.purpose)),
+  part('What it hears that you said', words(born.said)),
+  part('What it may reach', el('p', {}, 'Nothing yet. It asks you what it still needs to know, and then proposes who it will be; you tick what it may reach.')),
+];
+
 function proposalCard(view, on, flip) {
   const bot = view.itself;
   const headed = (title, kind) => el('div', { class: 'head' }, el('b', {}, title), kind && el('span', {}, kind));
@@ -793,9 +822,12 @@ function proposalCard(view, on, flip) {
       ? headed(bot?.name ?? 'Who it is', bot && (bot.new ? 'New bot' : 'Change'))
       : connects(view.action)
         ? headed(view.form?.title ?? 'What it connects', view.action === '~mailbox' ? 'Mailbox' : 'Service')
-        : headed(view.action, view.effect),
+        : view.action === '~bot'
+          ? headed(view.born?.name ?? 'A new bot', 'New bot')
+          : headed(view.action, view.effect),
     bot && selfCard(bot, on, flip),
     view.form && formCard(view.form),
+    view.born && bornCard(view.born),
     (view.rows.length > 0 || view.validUntil) && el('dl', {},
       view.rows.map(([key, value]) => [el('dt', {}, key), el('dd', {}, value)]),
       view.validUntil && [el('dt', {}, 'Valid until'), el('dd', {}, until(view.validUntil))]),
@@ -829,7 +861,8 @@ function askScreen(id) {
   // The host refuses it too.
   const isSelf = view?.action === '~self';
   const isForm = connects(view?.action);
-  const atDesk = state.me.public && (isSelf || isForm || one.proposal?.effect === 'irreversible');
+  const isBorn = view?.action === '~bot';
+  const atDesk = state.me.public && (isSelf || isForm || isBorn || one.proposal?.effect === 'irreversible');
   // What was turned on another proposal says nothing of this one.
   const kept = state.turned.get(id);
   const turned = kept && kept.hash === view?.hash ? kept.ticks : new Set();
@@ -876,7 +909,7 @@ function askScreen(id) {
       one.expires_at && el('p', { class: 'sub' }, `${fallback ? `Without an answer by ${until(one.expires_at)}, “${fallback.label}” counts.` : `It waits until ${until(one.expires_at)}.`}`),
       changed && el('p', { class: 'refusal' }, 'This proposal changed since you read it. Read it again.'),
       view && proposalCard(view, on, flip),
-      atDesk && el('p', { class: 'note' }, isSelf ? 'Approve who a bot is in CodeScope: the internet reaches this page.' : isForm ? 'Connect it in CodeScope: the internet reaches this page.' : 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
+      atDesk && el('p', { class: 'note' }, isSelf ? 'Approve who a bot is in CodeScope: the internet reaches this page.' : isBorn ? 'Make a bot in CodeScope: the internet reaches this page.' : isForm ? 'Connect it in CodeScope: the internet reaches this page.' : 'This can’t be taken back, so approve it in CodeScope: the internet reaches this page.'),
       changed && button('', 'I read the change', () => {
         state.seen.set(id, markOf(view));
         draw();
@@ -1103,13 +1136,28 @@ const SENTENCES = [
   'Do a chore I keep putting off.',
 ];
 
+/** The name a bot that takes what goes to no other starts with. */
+const CHIEF = 'Chief';
+
 /** Makes a bot that knows nothing yet; it then asks what it is for, in its chat. */
 function newBot() {
-  const draft = () => state.drafts.get('new') ?? { name: '', note: '' };
+  // A bot that takes what goes to no other is offered while the host has none, and first on a new host.
+  const offered = !state.bots.some((bot) => bot.by_default);
+  const first = offered && state.bots.length === 0;
+  const draft = () => state.drafts.get('new') ?? { name: first ? CHIEF : '', note: '', chief: first };
   const type = (field, said) => {
     const typed = { ...draft(), [field]: said };
-    if (typed.name || typed.note) state.drafts.set('new', typed);
-    else state.drafts.delete('new');
+    state.drafts.set('new', typed);
+  };
+  // One that was tried before may be there already, so it stays as it was.
+  const chief = draft().chief;
+  const turn = () => {
+    if (state.busy) return;
+    const { name: typed } = draft();
+    type('chief', !chief);
+    if (!chief && !typed.trim()) type('name', CHIEF);
+    else if (chief && typed.trim() === CHIEF) type('name', '');
+    draw();
   };
   const box = (tag, field, label, more) => {
     const node = el(tag, { ...more, oninput: () => type(field, node.value) });
@@ -1126,7 +1174,7 @@ function newBot() {
     type('note', sentence);
   });
   const make = () => act(async () => {
-    const typed = { name: draft().name.trim(), note: draft().note.trim() };
+    const typed = { name: draft().name.trim(), note: draft().note.trim(), chief: draft().chief };
     if (!typed.name) {
       toast('Give it a name first.');
       return;
@@ -1136,7 +1184,7 @@ function newBot() {
     const kept = draft();
     const id = kept.said === said ? kept.id : `b_${crypto.randomUUID().replaceAll('-', '')}`;
     state.drafts.set('new', { ...kept, said, id });
-    const made = await call('POST', '/v1/bots', { name: typed.name, ...(typed.note ? { note: typed.note } : {}), client_id: id }).catch((error) => {
+    const made = await call('POST', '/v1/bots', { name: typed.name, ...(typed.note ? { note: typed.note } : {}), ...(typed.chief ? { by_default: true } : {}), client_id: id }).catch((error) => {
       if (error instanceof Away) toast('The host’s answer got lost. Make it again: that makes no second bot.');
       throw error;
     });
@@ -1144,16 +1192,20 @@ function newBot() {
     state.chats.set(made.bot, made.case);
     state.botTab.set(made.bot, 'Chat');
     // On show at once, also when the next read of the host fails.
-    if (!state.bots.some((bot) => bot.id === made.bot)) state.bots = [...state.bots, { id: made.bot, name: typed.name, purpose: '', new: true }];
+    if (!state.bots.some((bot) => bot.id === made.bot)) state.bots = [...state.bots, { id: made.bot, name: typed.name, purpose: '', new: true, by_default: typed.chief }];
     if (hash() === 'new') go(`bot/${made.bot}`);
   });
   if (state.me.public) return [header('New bot', 'bots'), el('main', {}, el('p', { class: 'empty' }, 'Make a bot in CodeScope: the internet reaches this page.')), tabs('bots')];
   return [
     header('New bot', 'bots'),
-    el('main', { 'data-key': `new/${state.sent.get('new')}` },
+    el('main', { 'data-key': `new/${state.sent.get('new')}/${chief}` },
       el('p', { class: 'sub' }, 'It starts empty and can reach nothing. It asks what it is for, and then you say who it will be.'),
+      (offered || chief) && el('div', { class: 'picks' }, el('button', { class: 'pick right', type: 'button', role: 'checkbox', 'aria-checked': String(chief), onclick: turn },
+        el('i', { 'aria-hidden': 'true' }, chief && '✓'),
+        el('span', { class: 'grow' }, el('span', {}, 'Make it your Chief'), el('small', {}, 'It takes what you send to no other bot: it answers, gives the chat to the bot it belongs with, or asks you to make one.')))),
       el('div', { class: 'fields' }, name, wants),
-      el('div', { class: 'acts begin' }, SENTENCES.map(begin))),
+      // A Chief's own work is settled.
+      !chief && el('div', { class: 'acts begin' }, SENTENCES.map(begin))),
     el('footer', { 'data-key': 'new/make' }, button('main', 'Make it', make, true)),
   ];
 }

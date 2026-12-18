@@ -30,6 +30,7 @@ mod bot_hosts;
 mod bot_memory;
 mod bot_message;
 mod bot_page;
+mod bot_proposed;
 mod bot_connect;
 mod bot_list;
 mod bot_mailbox;

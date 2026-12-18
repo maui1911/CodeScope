@@ -21,7 +21,8 @@ use crate::time::Millis;
 use crate::{cases, wakes, written};
 
 const INTERVIEW: &str = include_str!("interview.md");
-const NAME_MAX: usize = 40;
+/// The most characters of a bot's name.
+pub(crate) const NAME_MAX: usize = 40;
 const ID_MAX: usize = 32;
 /// The most lines the interview lists of what the host has, of each kind.
 const LISTED: usize = 50;
@@ -58,6 +59,11 @@ fn slug(name: &str) -> String {
     id.trim_end_matches('-').to_string()
 }
 
+/// Whether two names give one id, so that no host has both.
+pub(crate) fn same_name(one: &str, other: &str) -> bool {
+    slug(one) == slug(other)
+}
+
 /// The ids a new bot cannot get: those of the bots that have cases, since a bot's cases are its
 /// past, and of the ones the host serves now.
 pub fn taken(conn: &Connection, repo: &Repo) -> Result<BTreeSet<String>> {
@@ -79,13 +85,27 @@ fn nth_id(base: &str, n: usize) -> String {
     format!("{}{end}", base[..keep].trim_end_matches('-'))
 }
 
-/// The commit that makes a bot called `name`, as `device` asked with `request`, under an id that
+/// A bot to make.
+#[derive(Debug, Clone)]
+pub struct Newborn {
+    /// What it is called.
+    pub name: String,
+    /// What it is for, when that is known.
+    pub purpose: Option<String>,
+    /// Whether it takes what the owner sends to no other bot, as `default_bot` of `owner.json`.
+    pub by_default: bool,
+}
+
+/// The commit that makes the bot `born`, as `device` asked with `request`, under an id that
 /// is not in `taken`. The commit it goes on decides: when that has the bot of this request, under
-/// whatever name, nothing changes; when it has another of this name, the change is refused.
-pub fn make(name: &str, taken: BTreeSet<String>, device: &str, request: &str) -> Change {
+/// whatever name, nothing changes; when it has another of this name, or another that is the
+/// default, the change is refused.
+pub fn make(born: Newborn, taken: BTreeSet<String>, device: &str, request: &str) -> Change {
     // A digest, as the device chooses what its request is called.
     let asked = format!("Request: {}", &sha256(request)[..32]);
-    let (name, device) = (name.to_string(), device.to_string());
+    let Newborn { name, purpose, by_default } = born;
+    let purpose = purpose.unwrap_or_else(|| PURPOSE.to_string());
+    let device = device.to_string();
     Arc::new(move |git: &Git, head: &str| {
         let edit = |id: String, files| {
             let message = format!("bot({id}{MADE}\n\nAccepted-By: {device}\n{asked}\n");
@@ -118,12 +138,45 @@ pub fn make(name: &str, taken: BTreeSet<String>, device: &str, request: &str) ->
             return Ok(Err(Refused::new("repo_refused", "The bots repo has no host.json.")));
         };
         let config = json!({
-            "name": name, "purpose": PURPOSE, "backend": { "agent": backend(&host) },
+            "name": name, "purpose": purpose, "backend": { "agent": backend(&host) },
         });
         let text = format!("{}\n", serde_json::to_string_pretty(&config)?);
-        let path = format!("bots/{id}/bot.json");
-        Ok(Ok(edit(id, vec![(path, Some(text))])))
+        let mut files = vec![(format!("bots/{id}/bot.json"), Some(text))];
+        if by_default {
+            let owner = git.read(head, "owner.json")?.unwrap_or_default();
+            match with_default(&owner, &id) {
+                Ok(text) => files.push(("owner.json".to_string(), Some(text))),
+                Err(refused) => return Ok(Err(refused)),
+            }
+        }
+        Ok(Ok(edit(id, files)))
     })
+}
+
+/// `owner.json` as it stands, with `id` as its `default_bot`; refused when it names one.
+fn with_default(owner: &str, id: &str) -> Result<String, Refused> {
+    let unread = || Refused::new("repo_refused", "The host can't read the bots repo's owner.json.");
+    let held: serde_json::Value = serde_json::from_str(owner).map_err(|_| unread())?;
+    let fields = held.as_object().ok_or_else(unread)?;
+    match fields.get("default_bot") {
+        None => {}
+        Some(serde_json::Value::Null) => {
+            let mut held = held;
+            held["default_bot"] = json!(id);
+            let text = serde_json::to_string_pretty(&held).map_err(|_| unread())?;
+            return Ok(format!("{text}\n"));
+        }
+        Some(other) => {
+            let other = other.as_str().unwrap_or_default();
+            return Err(Refused::new(
+                "default_bot",
+                format!("{other} takes what you send to no other bot already."),
+            ));
+        }
+    }
+    // Written in where it goes, so that the rest of the owner's file stays as they wrote it.
+    let comma = if fields.is_empty() { "\n" } else { "," };
+    Ok(owner.replacen('{', &format!("{{\n  \"default_bot\": {}{comma}", json!(id)), 1))
 }
 
 /// The backend a new bot runs on: the subscription's, or else the first that `host.json` lists.
@@ -258,10 +311,13 @@ pub fn gone(conn: &Connection, id: &str, by: &str, now: Millis) -> Result<()> {
     unmark(conn, id)
 }
 
-/// What a bot without a soul is told in a chat with its owner: how to find out what it is for,
-/// and what this host has.
-pub fn interview(repo: &Repo) -> String {
+/// What the bot `id` without a soul is told in a chat with its owner: how to find out what it is
+/// for, and what this host has.
+pub fn interview(repo: &Repo, id: &str) -> String {
     let mut out = INTERVIEW.to_string();
+    if crate::chief::is(repo, id) {
+        out.push_str(crate::chief::INTERVIEW);
+    }
     let mut list = |what: &str, all: &mut dyn Iterator<Item = String>| {
         out.push_str(&format!("\n{what}:\n"));
         let mut all = all.peekable();
@@ -275,7 +331,7 @@ pub fn interview(repo: &Repo) -> String {
             out.push_str("- and more\n");
         }
     };
-    let others = repo.bots.values().filter(|bot| bot.soul);
+    let others = repo.bots.values().filter(|bot| bot.soul && bot.id != id);
     list(
         "Your owner's other bots",
         &mut others

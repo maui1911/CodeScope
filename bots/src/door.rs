@@ -190,7 +190,8 @@ impl Wake {
     }
 
     /// Runs a host tool, once per call, and records it as `wake.host_tool`; a call the hook did
-    /// not let through first is refused. An ask that opened tells [`Wake::asked`].
+    /// not let through first is refused. An ask that opened, or a chat that moved to another bot,
+    /// tells [`Wake::asked`].
     pub async fn call(
         &self,
         state: &AppState,
@@ -201,7 +202,14 @@ impl Wake {
         let pass = self.take_pass(&format!("{HOST_TOOLS}{name}"), &arguments, now);
         let (wake, case, bot) = (self.wake, self.case, self.bot.clone());
         let outside = tools::CHANGE_OUTSIDE.contains(&name.as_str());
-        let asking = name == "ask" || name == crate::character::TOOL;
+        // After each of these the wake has nothing left to do on its case.
+        let asking = [
+            "ask",
+            crate::character::TOOL,
+            crate::chief::PROPOSE,
+            crate::chief::HAND_OVER,
+        ]
+        .contains(&name.as_str());
         let secrets = state.secrets_dir().map(|dir| secret_names(&dir)).unwrap_or_default();
         // It takes this wake's secrets out of what it reads.
         let rules = (name == "history").then(|| self.policy.clone());

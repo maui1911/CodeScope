@@ -37,7 +37,8 @@ const YES: &str = "A";
 /// How long it may be approved: what it rests on is checked again then.
 const VALID: Millis = 30 * DAY;
 const SUMMARY_MAX: usize = 200;
-const PURPOSE_MAX: usize = 120;
+/// The most characters of the line on what a bot is for.
+pub(crate) const PURPOSE_MAX: usize = 120;
 const SOUL_LINES: usize = 200;
 const SOUL_MAX: usize = 12_000;
 const SKILLS_MAX: usize = 10;
@@ -304,17 +305,25 @@ fn kept_out(conn: &Connection, case: &Case) -> Result<Option<String>> {
     }))
 }
 
-/// Why `case` is no clean chat: one the owner started, without outside text or the output of a
-/// read in it. `None` when it is one.
-pub(crate) fn not_clean(conn: &Connection, case: &Case) -> Result<Option<&'static str>> {
+/// Whether the owner started `case`: their message, or the bot they made, is the first on it.
+pub(crate) fn is_owners(conn: &Connection, case: i64) -> Result<bool> {
     let sql = "SELECT e.origin = 'owner' OR (e.connector = 'host' AND e.kind = 'bot.made')
                FROM case_events ce JOIN events e ON e.id = ce.event_id
                WHERE ce.case_id = ?1 ORDER BY e.id LIMIT 1";
-    let owners: Option<bool> = conn.query_row(sql, [case.id], |row| row.get(0)).optional()?;
+    let owners: Option<bool> = conn.query_row(sql, [case], |row| row.get(0)).optional()?;
+    Ok(owners == Some(true))
+}
+
+/// Why `case` is no clean chat: one the owner started, without outside text or the output of a
+/// read in it. `None` when it is one.
+pub(crate) fn not_clean(conn: &Connection, case: &Case) -> Result<Option<&'static str>> {
     let read = "SELECT 1 FROM reads WHERE case_id = ?1 LIMIT 1";
+    // The note of the bot that moved the chat here says no more than that chat held, so it makes
+    // a clean one no less clean; what that bot saw there is on this case too.
     let bot = "SELECT 1 FROM case_events ce JOIN events e ON e.id = ce.event_id
-               WHERE ce.case_id = ?1 AND e.origin = 'bot' LIMIT 1";
-    let why = if case.kind != CaseKind::Chat || owners != Some(true) {
+               WHERE ce.case_id = ?1 AND e.origin = 'bot'
+                 AND NOT (e.connector = 'host' AND e.kind = 'bot.handed') LIMIT 1";
+    let why = if case.kind != CaseKind::Chat || !is_owners(conn, case.id)? {
         "your owner did not start this one"
     } else if case.tainted {
         "this one has had outside text"

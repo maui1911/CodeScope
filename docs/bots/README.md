@@ -23,7 +23,7 @@ bot.
 | [host-api.md](host-api.md) | the API between CodeScope and the bot host, and the host's data model |
 | [phone.md](phone.md) | the page the host serves to your phone: asks, cases, chat, notifications |
 | [agent-backends.md](agent-backends.md) | how the host runs Claude Code and Codex on a subscription |
-| [new-bot.md](new-bot.md) | making a bot and its connections by talking to it, and Chief (built in parts) |
+| [new-bot.md](new-bot.md) | making a bot and its connections by talking to it, and Chief |
 | [install-a-host.md](install-a-host.md) | running a host on Linux with Sentinel, from the example bots repo |
 | [`../design/html/CodeScope - Bots.html`](../design/html/CodeScope%20-%20Bots.html) | mockup: one bot, one outage, one decision |
 | [`../design/html/CodeScope - Bots Control Room.html`](../design/html/CodeScope%20-%20Bots%20Control%20Room.html) | mockup: every bot, everything that needs you |
@@ -709,6 +709,9 @@ The bot works with two kinds of tools:
 | `remember` / `forget` | the only way to change memory; checked at the call, with provenance |
 | `ask_bot` | put a question to another bot, one its `reach.bots` names; the answer wakes this bot on this case (§5.8) |
 | `answer_bot` | answer the bot that put a question to this one, on the case it came in on; again when there is news |
+| `bots` | list the owner's other bots: what each is for, when it wakes, what it may reach, whether it works now; only for the `default_bot`, as the next two ([new-bot.md §6](new-bot.md#6-chief)) |
+| `hand_over` | move this chat to another bot for good, with a note (§5.8) |
+| `propose_bot` | ask the owner to make a bot: its name, one line on what it is for, what the owner said; only in a chat the owner started, without outside text |
 | `history` | list this bot's other cases, or read how one went: its summary, what was said, the actions that ran and whether they held. On a case someone outside wrote on, only the cases of the same subject or sender ([security.md R2](security.md#r2--outside-text-is-data)); reading a tainted case taints this one |
 
 Anything for someone outside — a customer's reply, a public ticket
@@ -943,8 +946,8 @@ system's user is yours only when named, by connector and id:
 a Git host the board files on, by the host's name in `connectors.json`
 and the login, case aside: `"git": ["github:ann", "git:ann"]`
 ([connectors.md §13](connectors.md#13-the-board)). `default_bot`
-takes a phone message that names no bot and answers no case, until Chief
-does that job (Phase 4).
+takes a phone message that names no bot and answers no case: that is
+Chief ([new-bot.md §6](new-bot.md#6-chief)).
 
 ### 5.6 Sharing a subscription: the usage governor
 
@@ -1079,8 +1082,12 @@ Orca's mechanics, with the lab's suspicion:
   without a watch on the board: it opens the asking case again, unless
   you closed that one yourself. Closing it yourself closes what was
   still asked from it.
-- **To another bot for good.** Chief moves a chat to the bot it belongs
-  with, with a note ([new-bot.md §6](new-bot.md#6-chief)). Not built yet.
+- **To another bot for good** ([ADR-0047](../DECISIONS.md)). Chief moves a
+  chat to the bot it belongs with, with a note
+  ([new-bot.md §6](new-bot.md#6-chief)). The case keeps its id, its
+  timeline and its taint, and your next message there goes to the bot that
+  has it now. What waited for Chief on it moves along, and a wake of
+  Chief's that fails after the move does not start again.
 - **To you.** `codescope-bots attach` opens the case's agent session in
   your terminal, in the same sandbox, under the same hook and with the
   same flags as a wake: you see what the bot sees and can do what it
@@ -1213,7 +1220,7 @@ add an action to a bot's list, by commit.
 | **Concierge** — front desk | new mail, new tickets, customer replies | finds history, classifies, drafts replies, opens internal notes, files bugs on the board | save drafts (auto), internal notes (auto), file on the board (auto, into *Todo*), send a reply (ask) |
 | **Herald** — briefings | weekday 07:00, Monday 08:00 | certificates, backups, updates, open cases, what the bots spent | post to the owner's channel (notify) |
 | **Steward** — upkeep | a weekly maintenance window | collects pending OS and container updates, proposes one batch with check-mode diffs | apply the batch (ask), verify every monitor after |
-| **Chief** — your front door | any message to the bot host that names no bot | answers itself or routes to the right bot | `handoff` only |
+| **Chief** — your front door | any message to the bot host that names no bot | answers itself, moves the chat to the right bot or proposes a new one | none |
 
 ---
 
@@ -1421,7 +1428,7 @@ a security review of its own.
 - The Codex backend, once it passes the veto requirement
   ([agent-backends.md §4](agent-backends.md#4-codex)).
 - A bot and its connections made in a conversation, and Chief with
-  handoffs, in the parts of [new-bot.md §10](new-bot.md#10-the-parts).
+  handoffs: built, in the parts of [new-bot.md §10](new-bot.md#10-the-parts).
 - Steward; look-arounds.
 - Several hosts in one CodeScope (home and business).
 

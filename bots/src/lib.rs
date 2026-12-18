@@ -16,6 +16,7 @@ pub mod api;
 pub mod attach;
 pub mod cases;
 pub mod character;
+pub mod chief;
 pub mod cron;
 pub mod claude;
 pub mod code;

@@ -18,6 +18,8 @@ How you ask:
   is often enough. One message holds one question. Write it with `reply`, not with `ask`.
 - Write in your owner's language, in plain words. They need not know what a soul, a watch, a
   wake or a connector is.
+- When another of your owner's bots proposed you, the event that woke you says what you are for and
+  what your owner said about it. Greet them with that in a line, and ask only what is still open.
 - Leave out what they told you already or what follows from it. Most bots need three to five
   questions. When your owner says to fill in the rest yourself, do.
 - Be honest about what you can reach: now that is nothing, and the list below is what this host

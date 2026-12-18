@@ -115,8 +115,8 @@ POST /v1/pair
 | Method and path | Scope | What |
 |---|---|---|
 | `GET /v1/host` | read | name, version, features, backends and their health |
-| `GET /v1/bots` | read | every bot: name, purpose, whether it is paused, whether a wake of it runs (`working`), whether it has no soul yet (`new`), open cases, needs-you count |
-| `POST /v1/bots` | approve | `{name, note, client_id}`: make a bot ([new-bot.md](new-bot.md)), which then speaks first in a chat of its own; `note` is the owner's first message there. 201 with `{bot, case}`, the same again for the same `client_id`. 400 for a name that will not do; 409 `bot_exists`, or one of the codes below |
+| `GET /v1/bots` | read | every bot: name, purpose, whether it is paused, whether a wake of it runs (`working`), whether it has no soul yet (`new`), whether it is the `default_bot` (`by_default`), open cases, needs-you count |
+| `POST /v1/bots` | approve | `{name, note, by_default, client_id}`: make a bot ([new-bot.md](new-bot.md)), which then speaks first in a chat of its own; `note` is the owner's first message there, and `by_default` (feature `default-bot`) makes it the `default_bot`, 409 `default_bot` when there is one. 201 with `{bot, case}`, the same again for the same `client_id`. 400 for a name that will not do; 409 `bot_exists`, or one of the codes below |
 | `DELETE /v1/bots/{bot}` | approve | take a bot out of the bots repo and close its cases, which stay to be read. 204; 409 `default_bot` for the one `owner.json` names, `bot_working` while a wake of it runs, or one of the codes below |
 | `GET /v1/bots/{bot}` | read | one bot as the host loaded it (`bot.json` and watches, defaults filled in) and its recent wakes |
 | `GET /v1/bots/{bot}/files/{path}` | read | `SOUL.md`, a skill, `watches.json` — the version at the commit the host follows |
@@ -295,7 +295,7 @@ A timeline entry is one of:
 | `message` | text from the bot or the owner, with the channel it came through. A client shows a bot's text without fetching anything it names: no images, no link previews |
 | `evidence` | what was run or probed, where, when, the output (redacted), and whether it could be measured. A read a bot cited: `read` (its template in `reads.json`), `command`, `ran_at`, `output` (the host's secrets as `[secret]`, cut to 16 000 characters), `clipped`, `failed` (the read itself failed) and `wake` |
 | `ask` | question, options, advice, `expires_at` and `on_expiry`, the proposal if any, and who asked: the bot or the host |
-| `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what; `label` is what the chosen option said, as the ask can be on an earlier page |
+| `answer` | the answer to an ask, its expiry to the fallback option, or its withdrawal, and through what; `label` is what the chosen option said, as the ask can be on an earlier page. One that made a bot has `answer.made`, with its `bot` and the `case` it speaks on |
 | `status` | the case resolved or reopened, and by whom |
 | `approval` | the hash approved, on which channel, through which device or message; for a list also the `items` that were ticked, out of how many (`of`) |
 | `revision` | the owner's edit of a proposal: the `ask`, the proposal it replaced (`from`) and the new one (`to`), the `input` as edited, and through which device |
@@ -304,6 +304,7 @@ A timeline entry is one of:
 | `wake` | start, end, outcome, cost, refusals |
 | `handoff` | to which board issue |
 | `talk` | what one bot wrote another, on the case of each: `what` (`question`, `answer`, or `none` when no answer comes), `from` and `to` (the bots' ids), `text`, and `other`, the case the other end of it is on |
+| `hand_over` | the case moved to another bot: `from` and `to` (the bots' ids), and the `note` for the one that has it now |
 | `device` | on the host case: a device paired, with its scopes, or revoked |
 
 An ask with a proposal:
@@ -471,6 +472,23 @@ covers `connection` and `gives`, which the host writes. A server that does
 not take the password answers 409 `key_refused`, one that can't be reached
 409 `no_answer`, and the form stays open. The answer the bot gets carries
 `approved`, `connected`, `mailbox`, `events` and `actions`, or `outdated`.
+
+A bot that the `default_bot` asks for ([new-bot.md §6](new-bot.md#6-chief))
+has the `action` `~bot`, on option `A`. `said` is what the bot hears first:
+
+```json
+{
+  "id": "p_17", "option": "A", "action": "~bot", "effect": "change",
+  "hash": "sha256:…", "status": "open", "by": "chief",
+  "name": "Scout", "purpose": "Watches the backups.",
+  "said": "Tell me when one is older than a day.",
+  "commits": {}, "valid_until": "2027-01-17T09:00:00Z"
+}
+```
+
+Its answer carries the `hash` and nothing else. The host makes the bot
+before it answers, and answers the same again without a second one. 409
+`bot_exists` when a bot took the name meanwhile: the bot that asked is told.
 
 ## 6. What the host keeps
 

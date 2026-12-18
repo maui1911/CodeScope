@@ -19,6 +19,9 @@ as [the end of this page](#on-your-phone) says.
    take some seconds. When it fails, the dialog says why and keeps what you typed, also when you
    closed it and open it again. Trying again without a change makes no second bot.
 
+On a host that has no Chief yet, the dialog has one tick more: *Make it your Chief*. Read
+[Start with Chief](#start-with-chief) for what that is.
+
 The bot's page opens on its chat, where the bot speaks first. Answer its questions as in any
 [chat](chat-with-a-bot.md#chat). Until it has proposed itself and you said yes, the sidebar says
 *not finished*, and so does its page while it isn't working or waiting for your answer. It can reach nothing, and only you can wake it, so you can leave the
@@ -153,6 +156,28 @@ then goes on with its own case. A case you closed yourself stays closed.
 What the other bot may see can end up in an answer, so give the right only where that is fine. Two
 bots send each other at most 20 messages on one case in a day.
 
+## Start with Chief
+
+Chief is the bot for when you don't know which bot to ask. You make it like any other, with the tick
+*Make it your Chief* in *New bot*. On a host without bots the tick is on already, and the name
+*Chief* is filled in; you can change it. A host has one Chief.
+
+Its interview is short, as what it is for is settled. Say *Start* to what it proposes. After that,
+tell it what you want:
+
+- **It can answer that itself:** it does.
+- **One of your bots does that:** Chief moves the chat there, with a note. Its page opens by itself
+  when you have the chat open. Your last ten messages go along, and the bot goes on from there.
+  A change to that bot, such as another time, it proposes to you itself.
+- **No bot does that:** Chief asks you to make one. The card, *NEW BOT*, shows its name, what it is
+  for, and the words it begins with. Click *Make it*, and the new bot asks you the rest in its own
+  chat, under *Bots*. *Not yet* makes nothing.
+
+Chief sees what your bots are for, when they wake and what they may reach, and not their cases. It
+can't change them or approve anything for you. In a chat where something from outside came in, such
+as a mail, it can't propose a bot: start a new chat with it about that. What you send to your host
+from another channel without naming a bot goes to Chief too.
+
 ## Change it
 
 Tell the bot what should be different, in a chat you start. It proposes the change the same way,
@@ -174,6 +199,8 @@ so.
 - **Read what it proposes:** the question is under *Needs you*, with the same parts as the table
   above. Tap the rights you want it to have. The button says how many it gets, and *Start* takes
   your fingerprint.
+- **Start with Chief:** *New bot* has the same tick. A bot that Chief asks for is under *Needs you*:
+  read it, tap *Make it* and give your fingerprint. A chat that Chief moves opens at the other bot.
 - **Connect a service or a mailbox:** the form is under *Needs you*, with the same parts as above. Tap
   *Connect*, paste the key or the password, tap *Connect* and give your fingerprint. When it isn't
   taken, the screen says why and keeps what you typed, so you can correct it.
