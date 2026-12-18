@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "codescope"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "codescope-bots-proto",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "codescope-bots"
-version = "0.11.0-rc.2"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-imap",
