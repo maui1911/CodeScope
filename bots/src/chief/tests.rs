@@ -108,6 +108,55 @@ fn a_chat_moves_with_what_the_owner_wrote_and_the_note() {
 }
 
 #[test]
+fn the_list_fits_in_a_tools_answer_and_says_how_many_it_left_out() {
+    let crew = Crew::with(|root| {
+        chief(root);
+        for n in 0..45 {
+            let id = format!("filler-{n}");
+            add_bot(root, &id, &format!("Filler {n}"), &[], true);
+            let file = root.join(format!("bots/{id}/bot.json"));
+            let mut config: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            config["purpose"] = json!("\"".repeat(900));
+            std::fs::write(&file, config.to_string()).unwrap();
+        }
+    });
+    crew.owner("chief", "Who is there?");
+    let text = crew.call(&crew.wake("chief"), BOTS, json!({})).text;
+    assert!(serde_json::to_string(&text).unwrap().len() < crate::wire::MAX_ANSWER, "it fits");
+    let listed = text.lines().filter(|line| line.contains("State: ")).count();
+    let left = text.lines().last().unwrap();
+    assert_eq!(left, format!("- and {} more", crew.repo.bots.len() - 1 - listed), "{text}");
+}
+
+#[test]
+fn the_last_ten_messages_of_the_owner_go_along() {
+    let crew = crew();
+    let case = crew.owner("chief", "message 1 of them");
+    for n in 2..=12 {
+        let more = Event {
+            id: format!("m{n}"),
+            connector: "codescope".into(),
+            kind: "message".into(),
+            subject: router::codescope_subject(case),
+            actor: Some(json!({ "codescope": "d_1" })),
+            to: None,
+            occurred_at: rfc3339(crew.tick()),
+            title: String::new(),
+            body: format!("message {n} of them"),
+            data: json!({}),
+        };
+        router::route(crew.conn(), &crew.repo, &more, Some("codescope"), crew.tick()).unwrap();
+    }
+    let wake = crew.wake("chief");
+    assert!(!hand(&crew, &wake, "product").is_error);
+    crew.end(&wake);
+    let told = crew.told(&crew.wake("product"));
+    let has = |n: usize| told.contains(&format!("message {n} of them"));
+    assert!((3..=12).all(has) && !has(1) && !has(2), "{told}");
+}
+
+#[test]
 fn what_came_in_while_it_moved_goes_along() {
     let crew = crew();
     let case = crew.owner("chief", "Can someone tell me the news?");
@@ -252,6 +301,13 @@ fn only_a_chat_of_the_owners_moves() {
     };
     watched("chat");
     watched("support");
+
+    // Nor another case that began with something of the owner's.
+    let crew = crew();
+    let case = crew.owner("chief", "Hi");
+    let wake = crew.wake("chief");
+    crew.conn().execute("UPDATE cases SET kind = 'incident' WHERE id = ?1", [case]).unwrap();
+    no(hand(&crew, &wake, "product"), "Only a chat your owner started");
 }
 
 #[test]
@@ -283,6 +339,11 @@ fn a_chat_with_something_still_to_come_stays() {
          VALUES (?1, ?1, 'chief', 'Books', 'x', 'working', 1)");
     no(hand(&crew, &wake, "product"), "still being connected");
     put("UPDATE workings SET status = 'stopped' WHERE chat = ?1");
+
+    put("INSERT INTO runs (case_id, bot, action, body, runner, idempotent, status, queued_at)
+         VALUES (?1, 'chief', 'board.file', '{}', 'board', 1, 'queued', 1)");
+    no(hand(&crew, &wake, "product"), "still being carried out");
+    put("UPDATE runs SET status = 'done' WHERE case_id = ?1");
 
     assert!(!crew.ask(&wake, "product", "Do you know?").is_error);
     no(hand(&crew, &wake, "support"), "You asked another bot something");
@@ -472,6 +533,18 @@ async fn a_name_taken_meanwhile_is_told_to_the_bot_that_asked() {
     assert_eq!(host.count(open).await, 0, "it can't be approved any more");
     let queued = "SELECT COUNT(*) FROM wakes WHERE bot = 'chief' AND status = 'queued'";
     assert_eq!(host.count(queued).await, 1);
+}
+
+#[tokio::test]
+async fn a_name_that_another_folder_took_counts_too() {
+    let host = with_chief().await;
+    let (ask, hash) = proposed(&host, wanted("Scout")).await;
+    let other = json!({ "name": "Scout", "purpose": "Watches.", "backend": { "agent": "claude" } });
+    host.owner_writes(&[("bots/operations/bot.json", Some(&other.to_string()))]).await;
+    let path = format!("/v1/asks/{ask}/answer");
+    let (_, body) = host.post(&path, json!({ "option": "A", "hash": hash })).await;
+    assert_eq!(code(&body), "bot_exists", "{body}");
+    assert!(!host.state.repo().bots.contains_key("scout"));
 }
 
 #[tokio::test]

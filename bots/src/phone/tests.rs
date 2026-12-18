@@ -986,7 +986,11 @@ async fn a_host_for_a_browser() {
         change["reads"] = json!([]);
         proposes(&host, case, bot, change).await;
     }
-    // The default bot asks for one more. Once that is there, it moves the chat to Courier.
+    // The default bot asks for one more in its newest chat, which is the one its page opens with.
+    // Once that bot is there, it moves the chat to Courier.
+    host.clock.store(real(), Ordering::SeqCst);
+    let chat = json!({ "bot": "sentinel", "text": "Keep an eye on my backups." });
+    let (_, made) = host.api("POST", "/v1/cases", Some(&desk), chat).await;
     let case = made["case"].as_str().unwrap().to_string();
     let wants = json!({ "name": "Scout", "purpose": "Tells when a backup is too old.",
                         "said": "Keep an eye on my backups.\nOnce a day is fine." });

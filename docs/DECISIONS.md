@@ -2481,8 +2481,8 @@ host tools the others lack: `bots`, `hand_over` and `propose_bot`
 * **The note leaves a clean chat clean**, unlike a question from another bot
   (ADR-0045). Chief had nothing in that chat but the owner's words, what
   `bots` shows and what its own memory holds, and text from outside gets in
-  none of these without the owner. Otherwise no bot could propose a change of itself in a chat that
-  was moved to it for that.
+  none of these without the owner. Otherwise no bot could propose a change
+  of itself in a chat that was moved to it for that.
 * **A bot is made by the owner's yes to exact words**, with the same scope,
   fingerprint and hash as a bot's proposal of itself, and starts with
   nothing. Chief passes on what the owner said, and the new bot asks the
@@ -2506,6 +2506,6 @@ host tools the others lack: `bots`, `hand_over` and `propose_bot`
 
 **Consequences:**
 
-* A moved chat costs one wake more, and the other bot doesn't see what Chief
-  answered before. The note has to say what matters of that.
+* A moved chat costs one wake more, and the other bot starts without what
+  Chief answered before. The note has to say what matters of that.
 * `default_bot` can't be removed. To replace it, edit `owner.json`.

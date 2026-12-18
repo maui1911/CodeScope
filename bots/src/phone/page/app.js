@@ -432,7 +432,7 @@ async function readView() {
     const gone = movedFrom(state.chats.get(id), onShow, page.cases);
     if (gone) {
       await readDetail(gone);
-      const to = state.details.get(gone)?.case.bot ?? id;
+      const to = state.details.get(gone).bot;
       if (to !== id) {
         state.chats.delete(id);
         if (gone === onShow) return goAlong(gone, id, to);
@@ -1205,8 +1205,7 @@ function newBot() {
         el('i', { 'aria-hidden': 'true' }, chief && '✓'),
         el('span', { class: 'grow' }, el('span', {}, 'Make it your Chief'), el('small', {}, 'It takes what you send to no other bot: it answers, gives the chat to the bot it belongs with, or asks you to make one.')))),
       el('div', { class: 'fields' }, name, wants),
-      // A Chief's own work is settled.
-      !chief && el('div', { class: 'acts begin' }, SENTENCES.map(begin))),
+      el('div', { class: 'acts begin' }, SENTENCES.map(begin))),
     el('footer', { 'data-key': 'new/make' }, button('main', 'Make it', make, true)),
   ];
 }

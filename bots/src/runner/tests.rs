@@ -941,6 +941,23 @@ async fn only_the_session_id_the_host_chose_is_kept_and_resumed() {
 }
 
 #[tokio::test]
+async fn a_wake_whose_chat_moved_says_nothing_there_any_more() {
+    for (bot, said) in [("sentinel", 1), ("courier", 0)] {
+        let ends = says(&[result("success", false, "Moved it.")]);
+        let f = Fixture::new(ends, Duration::from_secs(60));
+        let started = f.started(None).await;
+        let case = started.case;
+        let moved = f.host.state.db.write(move |tx| {
+            tx.execute("UPDATE cases SET bot = ?2 WHERE id = ?1", rusqlite::params![case, bot])?;
+            Ok(())
+        });
+        moved.await.unwrap();
+        run(&f.host, started).await.unwrap();
+        assert_eq!(f.messages(case).await.len(), said, "{bot}");
+    }
+}
+
+#[tokio::test]
 async fn a_wake_that_replied_says_nothing_more_with_its_last_message() {
     // Phase 2's run: most wakes called reply and then ended on the same words, so the owner
     // read each twice. A wake that replied has said its piece; its last message stays out.

@@ -826,6 +826,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moving_a_chat_ends_the_wake_and_a_refused_move_does_not() {
+        use crate::talks::tests::add_bot;
+        let dir = tempfile::tempdir().unwrap();
+        write_repo(dir.path());
+        add_bot(dir.path(), "chief", "Chief", &[], true);
+        add_bot(dir.path(), "courier", "Courier", &[], true);
+        std::fs::write(dir.path().join("owner.json"), r#"{ "default_bot": "chief" }"#).unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        let policy = Policy::new(&repo.bots["chief"], &repo, &[]);
+        let state_dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&state_dir.path().join("host.db")).unwrap();
+        let state = AppState::new(db, repo.clone(), Arc::new(|| 1_000));
+        let started = state.db.write(move |tx| {
+            let event = codescope_bots_proto::Event {
+                id: "m1".into(),
+                connector: "codescope".into(),
+                kind: "message".into(),
+                subject: "codescope:chat/1".into(),
+                actor: Some(json!({ "codescope": "d_1" })),
+                to: Some("chief".into()),
+                occurred_at: crate::time::rfc3339(1_000),
+                title: String::new(),
+                body: "What do we eat?".into(),
+                data: json!({}),
+            };
+            crate::router::route(tx, &repo, &event, Some("codescope"), 1_000)?;
+            Ok(crate::wakes::start_next(tx, &repo, &|_| true, 1_000)?.unwrap())
+        });
+        let started = started.await.unwrap();
+        let wake = Wake::new(started.wake, started.case, "chief", policy);
+        let ended = async || {
+            let told = wake.asked.notified();
+            tokio::time::timeout(std::time::Duration::from_millis(50), told).await.is_ok()
+        };
+        for (to, ends) in [("nobody", false), ("courier", true)] {
+            let asked = json!({ "bot": to, "note": "It is about food." });
+            let pass = hook_asks("mcp__host__hand_over", asked.clone(), to);
+            assert!(wake.answer(&state.db, pass, 1_000).await.allow);
+            let said = wake.call(&state, "hand_over".into(), asked, 1_000).await;
+            assert_eq!((!said.is_error, ended().await), (ends, ends), "{said:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_call_takes_the_newest_live_pass_and_a_refused_call_has_a_row() {
         let (_dir, state, wake) = setup().await;
         let text = json!({ "text": "web-1 is back" });

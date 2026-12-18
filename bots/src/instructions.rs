@@ -1180,6 +1180,16 @@ mod tests {
     }
 
     #[test]
+    fn the_default_bot_reads_how_to_pass_a_chat_on_once_it_has_a_soul() {
+        let chief = Wake { by_default: true, ..wake("I am Chief.", "") };
+        let part = "you take what your owner sends to no other bot]\nYour owner sends you";
+        assert!(compose(&chief, &facts(vec![])).contains(part));
+        let not = |wake: &Wake| assert!(!compose(wake, &facts(vec![])).contains(part));
+        not(&Wake { by_default: false, ..chief });
+        not(&Wake { soul: " \n", ..chief });
+    }
+
+    #[test]
     fn memory_stops_at_its_limit_and_the_soul_may_be_missing() {
         let memory: String = (0..LINES_PER_FILE + 5)
             .map(|n| format!("- fact {n}\n"))

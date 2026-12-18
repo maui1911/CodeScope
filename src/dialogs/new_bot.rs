@@ -490,10 +490,9 @@ impl AppShell {
             .child(div().h(px(6.0)))
             .child(label("What you want it to do, if you know already"))
             .child(note)
-            // A Chief's own work is settled.
-            .when(state.chief != Some(true), |s| {
-                s.child(div().h(px(6.0))).child(label("Or begin with")).children(sentences)
-            });
+            .child(div().h(px(6.0)))
+            .child(label("Or begin with"))
+            .children(sentences);
 
         let message: Option<(SharedString, gpui::Hsla)> =
             match (&state.error, state.making.is_some()) {

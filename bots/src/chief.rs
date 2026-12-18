@@ -50,6 +50,8 @@ const CARRIED: i64 = 10;
 /// The most bots the list holds, and the most characters of a line about one.
 const LISTED: usize = 50;
 const LINE_MAX: usize = 600;
+/// The most bytes of the list as JSON, well within what a tool's answer may hold.
+const LIST_MAX: usize = 48_000;
 
 type Said = std::result::Result<String, String>;
 
@@ -153,7 +155,8 @@ pub fn list(conn: &Connection, repo: &Repo, caller: Caller) -> Result<Said> {
     if others.is_empty() {
         return Ok(Ok("Your owner has no other bots yet.".into()));
     }
-    let mut out = String::new();
+    let line = |text: &str| clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), LINE_MAX);
+    let (mut out, mut listed, mut bytes) = (String::new(), 0, 0);
     for bot in others.iter().take(LISTED) {
         let state = if newborn::is_held(conn, &bot.id)? {
             "is being removed"
@@ -166,14 +169,23 @@ pub fn list(conn: &Connection, repo: &Repo, caller: Caller) -> Result<Said> {
         } else {
             "idle"
         };
-        let line = |text: &str| clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), LINE_MAX);
-        writeln!(out, "- {}: {}. {}", bot.id, bot.config.name, line(&bot.config.purpose))?;
-        writeln!(out, "  State: {state}")?;
-        writeln!(out, "  Wakes: {}", line(&or_none(bot.watches.iter().map(wakes_on))))?;
-        writeln!(out, "  May reach: {}", line(&or_none(reaches(bot).into_iter())))?;
+        let one = format!(
+            "- {}: {}. {}\n  State: {state}\n  Wakes: {}\n  May reach: {}\n",
+            bot.id,
+            line(&bot.config.name),
+            line(&bot.config.purpose),
+            line(&or_none(bot.watches.iter().map(wakes_on))),
+            line(&or_none(reaches(bot).into_iter()))
+        );
+        bytes += serde_json::to_string(&one)?.len();
+        if bytes > LIST_MAX {
+            break;
+        }
+        out.push_str(&one);
+        listed += 1;
     }
-    if others.len() > LISTED {
-        writeln!(out, "- and {} more", others.len() - LISTED)?;
+    if others.len() > listed {
+        writeln!(out, "- and {} more", others.len() - listed)?;
     }
     Ok(Ok(out))
 }

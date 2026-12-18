@@ -98,8 +98,8 @@ pub struct Newborn {
 
 /// The commit that makes the bot `born`, as `device` asked with `request`, under an id that
 /// is not in `taken`. The commit it goes on decides: when that has the bot of this request, under
-/// whatever name, nothing changes; when it has another of this name, or another that is the
-/// default, the change is refused.
+/// whatever name, nothing changes; when it has another of this name, under whatever id, or another
+/// that is the default, the change is refused.
 pub fn make(born: Newborn, taken: BTreeSet<String>, device: &str, request: &str) -> Change {
     // A digest, as the device chooses what its request is called.
     let asked = format!("Request: {}", &sha256(request)[..32]);
@@ -121,13 +121,24 @@ pub fn make(born: Newborn, taken: BTreeSet<String>, device: &str, request: &str)
                 _ => Err(Refused::not_served()),
             });
         }
+        let there = || {
+            let why = format!("There is a bot called {name} already.");
+            Ok(Err(Refused::new("bot_exists", why)))
+        };
+        // The folder of a bot need not be called after it.
+        for file in git.files(head, "bots")?.iter().filter(|file| file.ends_with("/bot.json")) {
+            let held: serde_json::Value =
+                serde_json::from_str(&git.read(head, file)?.unwrap_or_default()).unwrap_or_default();
+            if held["name"].as_str().is_some_and(|held| same_name(held, &name)) {
+                return there();
+            }
+        }
         let base = slug(&name);
         let mut n = 1;
         let id = loop {
             let id = nth_id(&base, n);
             if !git.files(head, &format!("bots/{id}"))?.is_empty() {
-                let why = format!("There is a bot called {name} already.");
-                return Ok(Err(Refused::new("bot_exists", why)));
+                return there();
             }
             if is_bot_id(&id) && !taken.contains(&id) {
                 break id;
