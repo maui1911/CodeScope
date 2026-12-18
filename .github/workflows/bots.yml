@@ -177,9 +177,10 @@ jobs:
 
       - name: Make the package, and build from it
         run: |
-          bots/package.sh "$VERSION" "$PINNED" dist
-          mkdir try && tar -C try -xzf "dist/codescope-bots-$VERSION.tar.gz"
-          cd try/codescope-bots && docker compose build
+          # Out of the checkout, which has a dist/ of its own: the release takes all that is here.
+          bots/package.sh "$VERSION" "$PINNED" "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP" && tar -xzf "package/codescope-bots-$VERSION.tar.gz"
+          cd codescope-bots && docker compose build
           docker compose run --rm --no-TTY host codescope-bots --version |
             grep -F "codescope-bots $VERSION "
 
@@ -198,7 +199,7 @@ jobs:
           flags=(--latest=false --verify-tag)
           case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
-            --title "Bot host $VERSION" --notes-file "$RUNNER_TEMP/notes.md" dist/*
+            --title "Bot host $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/package/*
 
       - name: CodeScope's release is still the latest
         run: |
