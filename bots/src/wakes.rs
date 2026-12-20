@@ -41,13 +41,13 @@ pub fn enqueue(
 }
 
 /// Puts `event` on `case` for the next wake of `bot` to read, and queues none: a watch with
-/// `"wake": false`.
+/// `"wake": false`, or what the host notes for it.
 pub fn attach_quietly(
     conn: &Connection,
     case: i64,
     bot: &str,
     event: i64,
-    watch: &str,
+    watch: Option<&str>,
     priority: Priority,
 ) -> Result<()> {
     conn.execute(

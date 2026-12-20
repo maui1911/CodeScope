@@ -2146,18 +2146,29 @@ async fn connect_it(state: AppState, it: Connecting) -> Answered<StatusCode> {
             ("no_answer", format!("{title} gives no answer. Try again in a while."), why)
         }
     };
+    let (service, plain, now) = (title.clone(), why.plain, state.now());
+    let note =
+        move |tx: &rusqlite::Transaction<'_>| working::failed(tx, ask, &service, &plain, now);
     if failed_before {
         // The same key twice: the owner is sure of it, so it is the connection that is wrong.
         state.hold_key(id, Some(held(false)));
-        return mend_it(state, it, id, json!({ "all": why })).await;
+        state.db.write(note).await?;
+        return mend_it(state, it, id, json!({ "all": why.full })).await;
     }
     state.hold_key(id, Some(held(true)));
-    state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+    state
+        .db
+        .write(move |tx| {
+            proposals::stop_applying(tx, proposal)?;
+            note(tx)
+        })
+        .await?;
     Err(Failure::conflict(
         code,
         format!(
             "{says} When the same key fails once more, the host looks again at how this service \
-             works. ({why})"
+             works. ({})",
+            why.full
         ),
     ))
 }
@@ -2168,7 +2179,10 @@ async fn connect_mailbox(state: AppState, it: Connecting) -> Answered<StatusCode
     let proposal = it.proposal.id;
     let its = mailbox::of(&it.body)?;
     let (code, why) = match mailbox::checked_password(it.key.as_deref()) {
-        Err(why) => ("bad_request", why),
+        Err(why) => {
+            state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
+            return Err(Failure::bad(why));
+        }
         Ok(password) => {
             let sends = it.body["sends"] == true;
             match mailbox::try_it(&its, &password, sends).await {
@@ -2182,8 +2196,16 @@ async fn connect_mailbox(state: AppState, it: Connecting) -> Answered<StatusCode
             }
         }
     };
-    state.db.write(move |tx| proposals::stop_applying(tx, proposal)).await?;
-    Err(if code == "bad_request" { Failure::bad(why) } else { Failure::conflict(code, why) })
+    let (ask, now) = (it.ask, state.now());
+    let what = format!("The mailbox {}", it.body["title"].as_str().unwrap_or_default());
+    state
+        .db
+        .write(move |tx| {
+            proposals::stop_applying(tx, proposal)?;
+            working::failed(tx, ask, &what, &why.plain, now)
+        })
+        .await?;
+    Err(Failure::conflict(code, why.full))
 }
 
 /// Keeps `key` and commits what `it` connects as `connector`, which works, and tells the bot

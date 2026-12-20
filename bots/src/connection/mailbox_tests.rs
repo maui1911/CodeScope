@@ -102,6 +102,12 @@ impl Trial {
         serde_json::from_str(&text).unwrap()
     }
 
+    /// What the chat last heard of a try that failed.
+    async fn failed(&self) -> String {
+        let sql = "SELECT data FROM events WHERE kind = 'connect.failed' ORDER BY id DESC LIMIT 1";
+        self.write(move |tx| Ok(tx.query_row(sql, [], |row| row.get(0))?)).await
+    }
+
     fn kept(&self) -> Vec<String> {
         let kept = std::fs::read_dir(&self.secrets).unwrap().flatten();
         kept.map(|entry| entry.file_name().into_string().unwrap()).collect()
@@ -133,6 +139,10 @@ async fn a_mailbox_is_connected_once_its_server_takes_the_password_its_owner_typ
     assert!(said.to_string().contains(says), "what the server says: {said}");
     assert!(!said.to_string().contains("wrong-one"), "{said}");
     assert!(trial.kept().is_empty() && trial.host.at_remote("connectors.json").is_none());
+    let told = trial.failed().await;
+    assert!(told.contains("The mailbox ann@books.example could not be connected"), "{told}");
+    assert!(told.contains("its server does not take the password"), "{told}");
+    assert!(!told.contains("Wrong password") && !told.contains("wrong-one"), "{told}");
 
     let (status, said) = trial.approve(Some(" pw-1 ")).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
@@ -205,6 +215,8 @@ async fn a_server_that_is_not_there_leaves_the_form_open() {
     let (status, said) = trial.approve(Some(PASSWORD)).await;
     assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "no_answer"), "{said}");
     assert!(trial.kept().is_empty());
+    let told = trial.failed().await;
+    assert!(told.contains("at its server, the connection is refused"), "{told}");
     // Another call takes its place.
     trial.call(trial.asked()).await.unwrap();
     let forms = trial.forms().await;

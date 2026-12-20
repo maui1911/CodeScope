@@ -85,6 +85,12 @@ Otherwise the card says why:
 - A read doesn't work: the host mends the connection by itself, and a new form comes. You can leave
   the key empty then, to use the one you gave before.
 
+Each time it doesn't work, a line *Not connected yet* comes in the chat too, with the reason. The
+bot can read it, so ask it what went wrong when you don't know how to go on. *The connection is
+refused* and *its name leads to no address* are about the network between the host's machine and the
+service, and not about your key: the service can work in your browser and still be out of the
+host's reach.
+
 *Not yet* connects nothing. Files and signing in with an account don't work yet.
 
 ## Connect a mailbox
@@ -104,7 +110,7 @@ the password there.
 
 The host signs in first, without reading or sending anything. When that works it keeps the password.
 Otherwise the card says what the server said, and the form stays: check the password and click
-*Connect* again.
+*Connect* again. The chat gets a line on it as well, which the bot can read.
 
 When the host can't find the servers, the bot asks you for them. Write them in the chat as your mail
 program has them, such as `imap.example.org` and `smtp.example.org:587`.

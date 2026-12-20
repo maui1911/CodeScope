@@ -222,6 +222,11 @@ async fn a_service_is_connected_once_its_reads_work_with_the_key_its_owner_typed
     assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "key_refused"));
     assert!(!said.to_string().contains("k-wrong-one"), "{said}");
     assert!(trial.kept().is_empty(), "a key that does not work is not kept");
+    let (kind, told) = trial.events(trial.chat).await.last().cloned().unwrap();
+    assert_eq!(kind, "connect.failed", "the bot can tell its owner");
+    let why = "Example Books could not be connected: it does not take the key (401). Nothing was \
+               kept.";
+    assert_eq!(told["why"], why, "and none of the service's words");
 
     let (status, said) = trial.approve(Some(&format!(" {KEY}\n"))).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
@@ -300,6 +305,51 @@ async fn reads_that_do_not_work_go_back_to_be_mended_and_the_key_waits() {
     let (status, said) = trial.approve(None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
     assert_eq!(trial.kept(), ["books-key"]);
+}
+
+/// The wakes and the events of `case` that wait, and whether it still holds nothing from outside.
+async fn waits(trial: &Trial, case: i64) -> (i64, i64, bool) {
+    trial
+        .write(move |tx| {
+            let count = |sql: &str| tx.query_row(sql, [case], |row| row.get::<_, i64>(0));
+            let on = cases::get(tx, case)?.unwrap();
+            Ok((
+                count("SELECT count(*) FROM wakes WHERE case_id = ?1")?,
+                count("SELECT count(*) FROM case_events WHERE case_id = ?1 AND quiet = 1")?,
+                character::not_clean(tx, &on)?.is_none(),
+            ))
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_service_that_can_not_be_reached_is_said_in_the_chat_each_time_and_wakes_no_one() {
+    let trial = Trial::new().await;
+    let case = trial.connect().await;
+    trial.write(|tx| Ok(tx.execute("UPDATE workings SET address = NULL", [])?)).await;
+    let mut gone = trial.found();
+    gone["connection"]["url"] = json!("http://127.0.0.1:1/v1");
+    trial.call(case, PROPOSE, gone).await.unwrap();
+    let (wakes, _, _) = waits(&trial, trial.chat).await;
+    for tries in 1..=2 {
+        let (status, said) = trial.approve(Some(&format!("k-{tries}"))).await;
+        assert_eq!((status, code(&said)), (StatusCode::CONFLICT, "no_answer"), "{said}");
+        assert_eq!(waits(&trial, trial.chat).await, (wakes, tries, true));
+    }
+    let (kind, told) = trial.events(trial.chat).await.last().cloned().unwrap();
+    assert_eq!(kind, "connect.failed");
+    assert!(told["why"].as_str().unwrap().contains("the connection is refused"), "{told}");
+    let chat = trial.chat;
+    let seen = trial.write(move |tx| crate::views::timeline(tx, chat, None, 100)).await;
+    let lines = json!(seen).to_string();
+    assert_eq!(lines.matches("Not connected yet").count(), 2, "the owner sees it too: {lines}");
+
+    // The same key again: the host looks at it anew, and the chat has the reason of that too.
+    let (status, said) = trial.approve(Some("k-2")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+    let kinds: Vec<String> =
+        trial.events(trial.chat).await.into_iter().map(|(kind, _)| kind).collect();
+    assert_eq!(kinds.iter().filter(|kind| *kind == "connect.failed").count(), 3, "{kinds:?}");
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use rusqlite::{Connection as Db, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::call::{Why, in_words};
 use super::servers::{NoServers, Servers};
 use super::working::{self, Form, Written};
 use crate::actions::Effect;
@@ -399,9 +400,9 @@ pub fn checked_password(typed: Option<&str>) -> Result<String, String> {
 pub enum Tried {
     Works,
     /// A server does not take the password.
-    Refused(String),
+    Refused(Why),
     /// A server gives no answer, or not one the host can go on with.
-    Silent(String),
+    Silent(Why),
 }
 
 /// Signs in to `mailbox` with `password`, at the server it `sends` through too. It reads no mail
@@ -428,32 +429,42 @@ pub async fn try_it(mailbox: &Mailbox, password: &str, sends: bool) -> Tried {
     );
     let (imap, user) = (&mailbox.imap.host, &mailbox.user);
     let clipped = |why: &str| clip(why.trim(), 300);
-    let silent = |host: &str, why: String| {
-        let why = clipped(&why);
-        Tried::Silent(format!("The host can't sign in at {host} now. Nothing is kept. ({why})"))
+    let silent = |host: &str, error: Option<anyhow::Error>| {
+        let (why, plain) = match &error {
+            Some(error) => (clipped(&format!("{error:#}")), in_words(error.as_ref())),
+            None => ("it took too long".to_string(), "no answer came in time"),
+        };
+        let full = format!("The host can't sign in at {host} now. Nothing is kept. ({why})");
+        Tried::Silent(Why { full, plain: format!("at its server, {plain}") })
     };
-    let late = || "it took too long".to_string();
     match read {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(why))) => {
-            return Tried::Refused(format!(
+            let full = format!(
                 "{imap} does not take this password for {user}. Check it and try again. ({})",
                 clipped(&why)
-            ));
+            );
+            let plain = "its server does not take the password".into();
+            return Tried::Refused(Why { full, plain });
         }
-        Ok(Err(error)) => return silent(imap, format!("{error:#}")),
-        Err(_) => return silent(imap, late()),
+        Ok(Err(error)) => return silent(imap, Some(error)),
+        Err(_) => return silent(imap, None),
     }
     let smtp = out.map(|out| out.host.as_str()).unwrap_or_default();
     match sent {
         Ok(Ok(Ok(()))) => Tried::Works,
-        Ok(Ok(Err(why))) => Tried::Refused(format!(
-            "{imap} takes this password, but {smtp}, which the replies go out through, does not. \
-             Nothing is kept. ({})",
-            clipped(&why)
-        )),
-        Ok(Err(error)) => silent(smtp, format!("{error:#}")),
-        Err(_) => silent(smtp, late()),
+        Ok(Ok(Err(why))) => {
+            let full = format!(
+                "{imap} takes this password, but {smtp}, which the replies go out through, does \
+                 not. Nothing is kept. ({})",
+                clipped(&why)
+            );
+            let plain = "the server that sends its mail does not take the password, though the \
+                         one it is read at does";
+            Tried::Refused(Why { full, plain: plain.into() })
+        }
+        Ok(Err(error)) => silent(smtp, Some(error)),
+        Err(_) => silent(smtp, None),
     }
 }
 

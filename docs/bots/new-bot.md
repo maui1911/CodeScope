@@ -261,6 +261,14 @@ KEY         Authorization: Bearer <key>      made under Settings > API
 The chat hears that it works and the names of the requests, that it is
 being mended, or why it can not be done, in the host's words.
 
+When your key does not work, or the service can not be reached, the form
+says why with the service's own words. The chat gets a line on it too, for
+each time you try: that the key is not taken, the connection is refused,
+the name leads nowhere, the certificate is not trusted. The bot reads those
+lines at its next wake, so you can ask it what went wrong. They are fixed
+sentences of the host's, as an answer or a certificate is text from outside,
+and they wake no bot.
+
 The wake is separate because documentation is text from outside. In the
 chat it would end the bot's right to propose its soul (§5). Of what the
 wake found, the bots get the names of the requests and their inputs, in
@@ -334,7 +342,8 @@ PASSWORD    Only the host gets it, for these servers; the bot never sees it.
    incoming mail, and at the one for outgoing mail when the bot is to
    answer. It reads and sends nothing. Only when that works does it keep
    the password, as §8.1 says for a key, and commit the mailbox. Else the
-   form stays open and says what the server said.
+   form stays open and says what the server said, and the chat gets a line
+   on it in the host's words, as in §8.1.
 
 The mailbox is then there, and the bot gets no mail of it: for that it
 asks, with a tick of its own for each (§3). A watch wakes it with mail

@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use codescope_bots_proto::{AskOption, AskStatus, CaseKind, Priority};
+use codescope_bots_proto::{AskOption, AskStatus, CaseKind, CaseStatus, Priority};
 use rusqlite::{Connection as Db, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::call::Why;
 use super::{Connection, SignIn, call, page};
 use crate::actions::{Action, Effect, Runner};
 use crate::cases::{self, Asker, HostPurpose, NewAsk, NewCase};
@@ -380,16 +381,15 @@ pub(super) fn owner_wrote(conn: &Db, case: i64, what: &Written) -> Result<bool> 
     Ok(false)
 }
 
-/// Puts a host event on `case` and wakes its bot for it.
-fn tell(
+/// Puts a host event on `case`, and returns it.
+fn note(
     conn: &Db,
     case: i64,
-    bot: &str,
     id: &str,
     kind: &str,
     data: Value,
     now: Millis,
-) -> Result<()> {
+) -> Result<i64> {
     let subject = crate::router::codescope_subject(case);
     let event = crate::router::record_host_event(
         conn,
@@ -403,6 +403,7 @@ fn tell(
     let title = match kind {
         "connect.asked" => "A service to connect",
         "connect.tried" => "The connection did not work yet",
+        "connect.failed" => "Not connected yet",
         _ => "No connection",
     };
     let body = data["why"].as_str().unwrap_or_default();
@@ -414,8 +415,40 @@ fn tell(
                 "title": title, "origin": "machine", "unmatched": false, "body": body }),
         now,
     )?;
+    Ok(event)
+}
+
+/// Puts a host event on `case` and wakes its bot for it.
+fn tell(
+    conn: &Db,
+    case: i64,
+    bot: &str,
+    id: &str,
+    kind: &str,
+    data: Value,
+    now: Millis,
+) -> Result<()> {
+    let event = note(conn, case, id, kind, data, now)?;
     crate::wakes::enqueue(conn, case, bot, event, None, Priority::Normal, false, now)?;
     Ok(())
+}
+
+/// The owner answered form `ask` with a key, and `what` could not be connected, which `plain`
+/// says in the host's own words. It stands in the chat, and the bot reads it at its next wake, so
+/// that it knows when the owner asks; it wakes no one, as the form tells the owner already.
+pub fn failed(conn: &Db, ask: i64, what: &str, plain: &str, now: Millis) -> Result<()> {
+    let Some(case) = cases::ask_state(conn, ask)?.map(|ask| ask.case) else { return Ok(()) };
+    let open = cases::get(conn, case)?.filter(|case| case.status != CaseStatus::Resolved);
+    let Some(case) = open else { return Ok(()) };
+    let before = format!("connect:{}:failed:", ask_ref(ask));
+    let count =
+        "SELECT count(*) FROM events WHERE connector = 'host' AND external_id GLOB ?1 || '*'";
+    let tries: i64 = conn.query_row(count, [&before], |row| row.get(0))?;
+    let why = format!("{what} could not be connected: {plain}. Nothing was kept.");
+    let data = json!({ "service": what, "form": ask_ref(ask), "why": why });
+    let id = format!("{before}{}", tries + 1);
+    let event = note(conn, case.id, &id, "connect.failed", data, now)?;
+    crate::wakes::attach_quietly(conn, case.id, &case.bot, event, None, Priority::Normal)
 }
 
 /// The instructions of a wake that works `working` out.
@@ -845,10 +878,10 @@ pub fn connection_of(body: &Value) -> Result<Connection> {
 pub enum Tried {
     /// Those that could be tried work; how many that were.
     Works(usize),
-    /// The service does not take the key, or not for these reads: what it says.
-    KeyRefused(String),
-    /// It gave no answer: why.
-    Silent(String),
+    /// The service does not take the key, or not for these reads.
+    KeyRefused(Why),
+    /// It gave no answer.
+    Silent(Why),
     /// It answered that something in the connection is wrong: each read with what came.
     Wrong(Value),
 }
@@ -886,15 +919,18 @@ pub async fn try_reads(body: &Value, connection: &Connection, key: Option<&str>)
     while let Some(one) = all.join_next().await {
         match one {
             Ok((_, call::Probe::Works)) => works += 1,
-            Ok((read, call::Probe::KeyRefused(_, why))) => {
-                refused = Some(why.clone());
-                wrong.insert(read, why);
+            Ok((read, call::Probe::KeyRefused(why))) => {
+                wrong.insert(read, why.full.clone());
+                refused = Some(why);
             }
             Ok((_, call::Probe::Silent(why))) => silent = Some(why),
             Ok((read, call::Probe::Wrong(why))) => {
                 wrong.insert(read, why);
             }
-            Err(error) => silent = Some(error.to_string()),
+            Err(error) => {
+                let plain = "the host could not make the request".into();
+                silent = Some(Why { full: error.to_string(), plain });
+            }
         }
         // A service that gives no answer is not asked the rest.
         if silent.is_none()
@@ -988,7 +1024,7 @@ pub fn none(
 fn stop(conn: &Db, working: &Working, why: &str, now: Millis) -> Result<()> {
     set(conn, working.id, "stopped")?;
     let chat = cases::get(conn, working.chat)?;
-    if chat.is_some_and(|chat| chat.status != codescope_bots_proto::CaseStatus::Resolved) {
+    if chat.is_some_and(|chat| chat.status != CaseStatus::Resolved) {
         let why = format!("{} is not connected: {why}.", working.service);
         let data = json!({ "service": working.service, "why": why });
         let id = format!("connect:{}:none", working.id);
