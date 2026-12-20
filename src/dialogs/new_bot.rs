@@ -630,13 +630,7 @@ fn handle_key_down(
         "home" => shell.edit_new_bot(cx, TextField::move_home, TextArea::move_home),
         "end" => shell.edit_new_bot(cx, TextField::move_end, TextArea::move_end),
         _ => {
-            let typed: String = keystroke
-                .key_char
-                .as_deref()
-                .unwrap_or_default()
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
+            let typed = crate::text_field::typed(keystroke);
             if !typed.is_empty() {
                 let name = |name: &mut TextField| name.insert_str(&typed);
                 shell.edit_new_bot(cx, name, |note| note.insert_str(&typed));

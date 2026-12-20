@@ -826,8 +826,7 @@ fn handle_key_down(
         "home" => shell.edit_phones_dialog(cx, TextField::move_home),
         "end" => shell.edit_phones_dialog(cx, TextField::move_end),
         _ => {
-            let typed = keystroke.key_char.as_deref().unwrap_or_default();
-            let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+            let typed = crate::text_field::typed(keystroke);
             if !typed.is_empty() {
                 shell.edit_phones_dialog(cx, |field| field.insert_str(&typed));
             }

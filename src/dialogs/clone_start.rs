@@ -593,13 +593,7 @@ fn handle_key_down(
         "home" => shell.edit_clone_field(cx, TextField::move_home),
         "end" => shell.edit_clone_field(cx, TextField::move_end),
         _ => {
-            let typed: String = keystroke
-                .key_char
-                .as_deref()
-                .unwrap_or_default()
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
+            let typed = crate::text_field::typed(keystroke);
             if !typed.is_empty() {
                 shell.edit_clone_field(cx, |field| field.insert_str(&typed));
             }
