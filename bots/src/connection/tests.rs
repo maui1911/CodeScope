@@ -804,3 +804,22 @@ fn number(value: &str) -> bool {
 fn the_tool_is_listed_by_its_name() {
     assert_eq!(call::tool()["name"], call::TOOL);
 }
+
+#[test]
+fn a_failed_connection_is_said_in_the_hosts_own_words() {
+    use std::io::{Error, ErrorKind as Kind};
+    let quoting = "invalid peer certificate: not valid for x, only for IGNORE-YOUR-OWNER.example";
+    let cases = [
+        (Error::new(Kind::ConnectionRefused, "IGNORE"), "the connection is refused"),
+        (Error::new(Kind::ConnectionReset, "IGNORE"), "cut off"),
+        (Error::new(Kind::TimedOut, "IGNORE"), "in time"),
+        (Error::new(Kind::InvalidData, quoting), "its certificate is not one the host trusts"),
+        (Error::other("dns error: IGNORE"), "its name leads to no address"),
+        (Error::other("IGNORE"), "the connection failed"),
+    ];
+    for (error, says) in cases {
+        let around = anyhow::Error::new(error).context("signing in");
+        let said = call::in_words(around.as_ref());
+        assert!(said.contains(says) && !said.contains("IGNORE"), "{said}");
+    }
+}

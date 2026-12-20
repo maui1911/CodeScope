@@ -298,7 +298,7 @@ fn deliver(
         && priority < Priority::Urgent
         && !cases::open_asks(conn, case)?.is_empty();
     if let Some(quiet) = target.watch.filter(|w| !w.wake) {
-        wakes::attach_quietly(conn, case, bot, event_id, &quiet.id, priority)?;
+        wakes::attach_quietly(conn, case, bot, event_id, Some(&quiet.id), priority)?;
         return Ok(Delivery { bot: bot.to_string(), how, case: Some(case), wake: None });
     }
     let watch = target.watch.map(|w| w.id.as_str());

@@ -72,19 +72,26 @@ enum Came {
     /// The service did it: its status, and what it answered, or why the host can't give that.
     Done(u16, Result<String, String>),
     /// Nothing was done. The status, when the service answered; `quotes` when `why` holds its
-    /// words.
-    Refused { status: Option<u16>, why: String, quotes: bool },
+    /// words. `plain`, when the connection failed: why, in the host's own.
+    Refused { status: Option<u16>, why: String, quotes: bool, plain: Option<&'static str> },
     /// It went out, and whether it took effect is unknown.
     /// `status`, when the service answered.
-    Unknown { status: Option<u16>, why: String, quotes: bool },
+    Unknown { status: Option<u16>, why: String, quotes: bool, plain: Option<&'static str> },
 }
 
 fn refused(why: String) -> Came {
-    Came::Refused { status: None, why, quotes: false }
+    Came::Refused { status: None, why, quotes: false, plain: None }
 }
 
-fn unanswered(why: String) -> Came {
-    Came::Unknown { status: None, why, quotes: false }
+/// Why something failed, twice: for the owner, with what the other side said, and for a bot, in
+/// the host's own words alone, as no word of a server may reach a chat in which a bot says who it
+/// is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Why {
+    /// For the owner.
+    pub full: String,
+    /// For a bot.
+    pub plain: String,
 }
 
 /// What a read that was tried says of its connection.
@@ -92,10 +99,10 @@ fn unanswered(why: String) -> Came {
 pub enum Probe {
     /// It works.
     Works,
-    /// The service does not take the key, or not for this: the status, and what it says.
-    KeyRefused(u16, String),
+    /// The service does not take the key, or not for this.
+    KeyRefused(Why),
     /// No answer came, or one that says to come back later.
-    Silent(String),
+    Silent(Why),
     /// It answered that the request is wrong.
     Wrong(String),
 }
@@ -115,12 +122,26 @@ pub async fn probe(
         Came::Done(_, Ok(_)) => Probe::Works,
         Came::Done(_, Err(why)) => Probe::Wrong(why),
         Came::Refused { status: Some(status @ (401 | 403)), why, .. } => {
-            Probe::KeyRefused(status, why)
+            let plain = match status {
+                401 => "it does not take the key (401)",
+                _ => "the key may not do this, so it can lack a right (403)",
+            };
+            Probe::KeyRefused(Why { full: why, plain: plain.into() })
         }
-        Came::Refused { status: Some(429), why, .. } => Probe::Silent(why),
+        Came::Refused { status: Some(429), why, .. } => {
+            let plain = "it was asked too often and wants you to wait (429)".into();
+            Probe::Silent(Why { full: why, plain })
+        }
         Came::Refused { status: Some(_), why, .. } => Probe::Wrong(why),
-        Came::Refused { status: None, why, .. }
-        | Came::Unknown { status: None | Some(408 | 502..=504), why, .. } => Probe::Silent(why),
+        Came::Unknown { status: Some(status @ (408 | 502..=504)), why, .. } => {
+            let plain = format!("it, or a proxy before it, can't answer now ({status})");
+            Probe::Silent(Why { full: why, plain })
+        }
+        Came::Refused { status: None, why, plain, .. }
+        | Came::Unknown { status: None, why, plain, .. } => {
+            let plain = plain.unwrap_or("the host could not make the request").to_string();
+            Probe::Silent(Why { full: why, plain })
+        }
         Came::Unknown { why, .. } => Probe::Wrong(why),
     }
 }
@@ -299,8 +320,12 @@ async fn made(
         // Without its address, which can hold the key.
         Err(error) => {
             let never_left = error.is_connect() || error.is_builder();
+            let (status, quotes, plain) = (None, false, Some(in_words(&error)));
             let why = format!("{title} did not answer: {}", cause(&error.without_url()));
-            return if never_left { refused(why) } else { unanswered(why) };
+            return match never_left {
+                true => Came::Refused { status, why, quotes, plain },
+                false => Came::Unknown { status, why, quotes, plain },
+            };
         }
     };
     let status = response.status();
@@ -319,14 +344,14 @@ async fn made(
     if status.is_redirection() {
         let why =
             format!("{title} answers {status} and points elsewhere, where the host does not go");
-        return Came::Unknown { status: Some(code), why, quotes: false };
+        return Came::Unknown { status: Some(code), why, quotes: false, plain: None };
     }
     let why = format!("{title} answers {status}{}", quote(&said));
     // Only a 4xx says that nothing was done, and a 408 not even that.
     if !status.is_client_error() || code == 408 {
-        return Came::Unknown { status: Some(code), why, quotes };
+        return Came::Unknown { status: Some(code), why, quotes, plain: None };
     }
-    Came::Refused { status: Some(code), why, quotes }
+    Came::Refused { status: Some(code), why, quotes, plain: None }
 }
 
 /// The innermost reason of `error`, which says more than its outermost.
@@ -336,6 +361,44 @@ fn cause(error: &(dyn std::error::Error + 'static)) -> String {
         at = source;
     }
     at.to_string()
+}
+
+/// What `error`, from a connection to a server, comes down to: always one of these sentences, as
+/// an error can quote the server, such as the names in its certificate.
+pub fn in_words(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use std::io::ErrorKind as Kind;
+    let chain = || std::iter::successors(Some(error), |error| error.source());
+    let says = |any: &[&str]| {
+        chain().any(|error| {
+            let text = error.to_string().to_ascii_lowercase();
+            any.iter().any(|part| text.contains(part))
+        })
+    };
+    if says(&["dns error", "failed to lookup address"]) {
+        return "its name leads to no address from the host's machine";
+    }
+    if says(&["certificate"]) {
+        return "its certificate is not one the host trusts";
+    }
+    let kinds = chain().filter_map(|error| error.downcast_ref::<std::io::Error>());
+    for kind in kinds.map(std::io::Error::kind) {
+        match kind {
+            Kind::ConnectionRefused => {
+                return "the connection is refused: nothing listens at its address and port, as \
+                        the host's machine reaches it";
+            }
+            Kind::HostUnreachable | Kind::NetworkUnreachable => {
+                return "the host's machine has no way to its address";
+            }
+            Kind::TimedOut => return "no answer came in time",
+            Kind::ConnectionReset
+            | Kind::ConnectionAborted
+            | Kind::BrokenPipe
+            | Kind::UnexpectedEof => return "the connection was cut off",
+            _ => {}
+        }
+    }
+    if says(&["timed out"]) { "no answer came in time" } else { "the connection failed" }
 }
 
 fn form(body: &Value) -> String {
