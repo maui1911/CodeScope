@@ -42,7 +42,7 @@ same first two numbers as your CodeScope: host 0.11.3 goes with CodeScope 0.11.0
 machine:
 
 ```sh
-version=0.11.0
+version=0.11.1
 from=https://github.com/maui1911/CodeScope/releases/download/bots-v$version
 curl -fLO "$from/codescope-bots-$version.tar.gz" -fLO "$from/codescope-bots-$version.tar.gz.sha256"
 sha256sum -c "codescope-bots-$version.tar.gz.sha256" &&
