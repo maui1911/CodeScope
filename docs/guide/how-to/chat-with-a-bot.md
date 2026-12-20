@@ -50,9 +50,17 @@ Clicking again while the tab is open goes back to that tab. The tab is not reope
 CodeScope restarts.
 
 `ssh` reaches the host by the host name in its URL. When it needs another name, such as an alias
-of your `~/.ssh/config`, add `"ssh": "<name>"` to that host's entry in `bot_hosts.json`; a new
-pairing keeps it. The button doesn't show for the host's own case, for a resolved case, or when
-the name isn't one word.
+of your `~/.ssh/config`, add `"ssh": "<name>"` to that host's entry in `bot_hosts.json` and open
+*Settings → Bot hosts*, which reads the file again; a new pairing keeps it. Behind a reverse proxy
+on another machine you need this, as the URL then leads to the proxy. The button doesn't
+show for the host's own case, for a resolved case, or when the name isn't one word.
+
+When the tab shows an error, close it before you click again:
+
+| It says | Do this |
+| --- | --- |
+| *Connection timed out* or *refused*, with the name in the host's URL | Set `"ssh"` as above. |
+| *codescope-bots: command not found* | [Link the command](../../bots/install-a-host.md#the-codescope-bots-command) on the host's machine. |
 
 ## The timeline
 

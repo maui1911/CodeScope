@@ -151,15 +151,23 @@ It says `ops serves on http://0.0.0.0:7341`, which is inside its container: the 
 publishes the API on the machine's `127.0.0.1` only. A stop interrupts the running wakes, and the
 next start resumes them. The host and its sandboxes come back by themselves after a reboot.
 
-CodeScope's *Open in terminal* runs `codescope-bots` on the machine over SSH, as a user who may
-use `docker`. For that, and for shorter commands from here on, put the small script that passes
-it on to the container on the machine's `PATH`:
+### The `codescope-bots` command
+
+Don't skip this one: CodeScope's *Open in terminal* and the commands from here on need it. The
+package holds a small script that passes `codescope-bots` on to the container. Link it into the
+machine's `PATH`, once:
 
 ```sh
-sudo install -m 0755 codescope-bots /usr/local/bin/
+sudo ln -sf "$PWD/codescope-bots" /usr/local/bin/codescope-bots
+codescope-bots --version
 ```
 
-Without it, `docker compose exec host codescope-bots` does the same for `ctl`.
+It prints the host's version. As it is a link, an update of the host brings the newer script along.
+Link it again when you move the folder, or go from a checkout to a release. Whoever runs it, also
+over SSH, must be able to read that folder and to use `docker`.
+
+Without it, `docker compose exec host codescope-bots` does the same for `ctl`, and *Open in
+terminal* ends with `codescope-bots: command not found`.
 
 ### More bots at once
 
@@ -375,7 +383,8 @@ sha256sum -c "codescope-bots-$version.tar.gz.sha256" &&
 ```
 
 In a checkout it is `git pull && docker compose up --detach --build`. You can go from a checkout to
-a release: copy your `.env` and `compose.override.yaml` along. Both use the same volumes.
+a release: copy your `.env` and `compose.override.yaml` along, and [link the
+command](#the-codescope-bots-command) again. Both use the same volumes.
 
 It builds both images while the old host still runs, then replaces the containers. The running
 wakes go on after it. Your secrets and the bots repo are in the volumes, and stay. The images of
@@ -387,7 +396,9 @@ packages, and those of `EXTRA_PACKAGES`, come from Debian when you build: `docke
 --pull --no-cache` before the last command gets the newest.
 
 The wrappers on your servers (`bot-read`, `bot-actor`) are copies: when an update changes one,
-copy it there again. The same goes for `/usr/local/bin/codescope-bots`.
+copy it there again. `/usr/local/bin/codescope-bots` needs that only when it is a copy too, as this
+guide had it before: `ls -l` shows an arrow for a link. [Link it](#the-codescope-bots-command) once
+to be done with that.
 
 A newer host can change the database, and an older one refuses it then. Before it does, it copies
 the database to `host.schema-<n>.db` next to it, and says so in its log. To go back over such a

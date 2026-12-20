@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
 # `codescope-bots` on the machine of a composed bot host: runs the command in the host's
-# container. CodeScope's *Open in terminal* calls it over ssh, so put it on the PATH:
+# container. CodeScope's *Open in terminal* calls it over ssh, so link it into the PATH, from the
+# folder it is in. A link goes along with an update of the host:
 #
-#   sudo install -m 0755 bots/codescope-bots /usr/local/bin/
+#   sudo ln -sf "$PWD/codescope-bots" /usr/local/bin/codescope-bots
 #
 # Whoever runs it needs to be allowed to use Docker.
 
