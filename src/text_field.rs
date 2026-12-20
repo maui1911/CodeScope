@@ -287,6 +287,19 @@ pub fn is_paste_chord(keystroke: &Keystroke) -> bool {
     }
 }
 
+/// What `keystroke` types into a field, control characters left out. GPUI names the space bar
+/// `space` and on Windows gives it no `key_char`, so a handler that reads only that misses it.
+pub fn typed(keystroke: &Keystroke) -> String {
+    let mods = &keystroke.modifiers;
+    match &keystroke.key_char {
+        Some(text) => text.chars().filter(|ch| !ch.is_control()).collect(),
+        None if keystroke.key == "space" && !(mods.control || mods.alt || mods.platform) => {
+            " ".into()
+        }
+        None => String::new(),
+    }
+}
+
 /// One plain key press per character of `text`, control characters left out: how text the
 /// platform delivers as text rather than as a key reaches a dialog (#596).
 fn key_presses(text: &str) -> Vec<Keystroke> {
@@ -844,6 +857,25 @@ mod tests {
         assert!(!is_paste_chord(&ks("v", Modifiers::default())));
         assert!(!is_paste_chord(&ks("insert", ctrl)));
         assert!(!is_paste_chord(&ks("insert", Modifiers::default())));
+    }
+
+    #[test]
+    fn the_space_bar_types_a_space_though_windows_gives_it_no_character() {
+        use gpui::Modifiers;
+        let press = |key: &str, key_char: Option<&str>, modifiers: Modifiers| {
+            typed(&Keystroke { modifiers, key: key.into(), key_char: key_char.map(Into::into) })
+        };
+        let plain = Modifiers::default();
+        let shift = Modifiers { shift: true, ..plain };
+        let ctrl = Modifiers { control: true, ..plain };
+
+        assert_eq!(press("space", None, plain), " ");
+        assert_eq!(press("space", None, shift), " ");
+        assert_eq!(press("space", Some(" "), plain), " ", "as macOS and Linux give it");
+        assert_eq!(press("space", None, ctrl), "");
+        assert_eq!(press("a", Some("A"), shift), "A");
+        assert_eq!(press("f1", None, plain), "");
+        assert_eq!(press("x", Some("\u{18}"), ctrl), "");
     }
 
     #[test]

@@ -40,9 +40,12 @@ $WM_LBUTTONUP = 0x0202
 $WM_RBUTTONDOWN = 0x0204
 $WM_RBUTTONUP = 0x0205
 $WM_MOUSEWHEEL = 0x020A
+$WM_KEYDOWN = 0x0100
+$WM_KEYUP = 0x0101
 $WM_CHAR = 0x0102
 $PW_RENDERFULLCONTENT = 2
 $VK_MENU = 0x12
+$VK_SPACE = 0x20
 $KEYEVENTF_KEYUP = 0x2
 $MaxAltTaps = 3
 $script:AltTaps = 0
@@ -324,8 +327,9 @@ function Send-LiveText {
     <#
     .SYNOPSIS
     Types text into the slot's focused text field without focusing the window: one WM_CHAR per
-    UTF-16 unit, which the field's input handler takes as a key press (#596). Click the field
-    first. A terminal tab takes no posted text.
+    UTF-16 unit, which the field's input handler takes as a key press (#596). A space is the
+    space bar going down and up, as GPUI gives that key a name and no character, which a field
+    can miss. Click the field first. A terminal tab takes no posted text.
     #>
     param(
         [Parameter(Mandatory)][string]$Slot,
@@ -334,7 +338,12 @@ function Send-LiveText {
     )
     $window = Get-LiveWindow $Slot
     foreach ($unit in $Text.ToCharArray()) {
-        [void][LiveTest.Native]::PostMessage($window.Handle, $WM_CHAR, [IntPtr][int]$unit, [IntPtr]1)
+        if ($unit -eq ' ') {
+            [void][LiveTest.Native]::PostMessage($window.Handle, $WM_KEYDOWN, [IntPtr]$VK_SPACE, [IntPtr]0x00390001)
+            [void][LiveTest.Native]::PostMessage($window.Handle, $WM_KEYUP, [IntPtr]$VK_SPACE, [IntPtr]0xC0390001L)
+        } else {
+            [void][LiveTest.Native]::PostMessage($window.Handle, $WM_CHAR, [IntPtr][int]$unit, [IntPtr]1)
+        }
         Start-Sleep -Milliseconds 10
     }
     Start-Sleep -Milliseconds $SettleMilliseconds
