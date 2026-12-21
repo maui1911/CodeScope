@@ -340,9 +340,9 @@ One pull request each, on the one before.
    sent until part 6 gives it one.
 6. **Push.** *Built.* The keys, the subscription, the encryption, and
    `phone` as a channel of the reach.
-7. **CodeScope.** *Built, but for the run.* *Pair a phone* with its QR
-   code, the list, signing one out, and the guide. Then the *Done when*
-   run with a real phone, over Tailscale.
+7. **CodeScope.** *Built.* *Pair a phone* with its QR code, the list,
+   signing one out, and the guide. The *Done when* run went well with an
+   owner's own phone and host (December 2026).
 8. **Public.** *Built.* `"public": true` and Funnel, with the limits of
    §6, tests that attack the address from outside, and a security review
    before it is merged. Not yet run behind a real Funnel.
