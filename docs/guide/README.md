@@ -10,6 +10,9 @@ This guide uses the words the app shows: *Ready*, *Needs decision*, *Start*, *ne
 
 ## Where to start
 
+Start with the tutorial, [Your first dispatch](tutorial/first-dispatch.md): about 15 minutes on a
+sandbox repository and a board of your own, from an issue to a merged pull request.
+
 New to CodeScope? Read [Projects, worktrees, tabs and agents](basics.md) first. Then
 [prepare a repository for the board](how-to/prepare-a-repository.md): a checklist from an empty
 repository to a first dispatch.
