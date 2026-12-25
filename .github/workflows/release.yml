@@ -180,12 +180,20 @@ jobs:
           submodules: recursive
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
+        # bash for pipefail, as in `Install dist` below
+        shell: bash
         run: |
           if ! command -v cargo > /dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
       - name: Install dist
+        # bash gives pipefail, so a failed `curl` fails this step. Without a
+        # `shell:` the runner uses `bash -e`, takes the exit code of `sh`,
+        # which reads empty input and exits 0, and the job only fails in
+        # `Build artifacts` with `dist: command not found` (#604). Every
+        # runner of this matrix is macOS or Linux.
+        shell: bash
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest. Extract to the workspace root: upload-artifact
       # preserves each entry's workspace-relative path inside the artifact, so
