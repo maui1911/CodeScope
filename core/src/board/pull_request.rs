@@ -144,8 +144,13 @@ pub struct PullRequestHead {
     pub maintainer_can_modify: bool,
 }
 
+/// How Claude Code's footer at the end of a pull request body starts:
+/// `🤖 Generated with [Claude Code](…)`.
+const AGENT_FOOTER: &str = "🤖 Generated with ";
+
 /// The text under a pull request body's `## Test by hand` heading, up to the next heading of
-/// level one or two; `None` when the body has no such section or it is empty.
+/// level one or two, or up to the agent's footer when the section ends the body (#724); `None`
+/// when the body has no such section or it is empty.
 pub fn test_by_hand(body: &str) -> Option<String> {
     let mut lines = body.lines().map(|line| line.trim_end_matches('\r'));
     lines.find(|line| top_heading(line).is_some_and(|t| t.eq_ignore_ascii_case("test by hand")))?;
@@ -159,6 +164,13 @@ pub fn test_by_hand(body: &str) -> Option<String> {
             None if start.starts_with("```") => fence = Some("```"),
             None if start.starts_with("~~~") => fence = Some("~~~"),
             None if top_heading(line).is_some() => break,
+            // The footer opens a paragraph of its own; what follows it, such as a session link,
+            // belongs to it too.
+            None if start.starts_with(AGENT_FOOTER)
+                && section.last().is_none_or(|before: &&str| before.trim().is_empty()) =>
+            {
+                break;
+            }
             None => {}
         }
         section.push(line);
@@ -385,6 +397,37 @@ mod tests {
         assert_eq!(
             test_by_hand(body).as_deref(),
             Some("```sh\n## not a heading\ncargo run\n```\n\nThen look.")
+        );
+    }
+
+    #[test]
+    fn a_section_that_ends_the_body_leaves_out_the_agents_footer() {
+        // As the tutorial's run had it (#724): Claude Code ends a body with its footer, and a
+        // session link may follow it.
+        let body = "## Test by hand\n\n1. Run `python tally.py`.\n2. Set `NO_COLOR`.\n\n\
+                    🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n\
+                    https://claude.ai/code/session_1\n";
+        assert_eq!(
+            test_by_hand(body).as_deref(),
+            Some("1. Run `python tally.py`.\n2. Set `NO_COLOR`.")
+        );
+        let crlf = body.replace('\n', "\r\n");
+        assert_eq!(test_by_hand(&crlf), test_by_hand(body));
+        // A footer alone leaves nothing to test.
+        let footer = "## Test by hand\n\n🤖 Generated with [Claude Code](https://claude.com)\n";
+        assert_eq!(test_by_hand(footer), None);
+    }
+
+    #[test]
+    fn the_footer_line_counts_only_outside_a_code_block_and_at_a_paragraphs_start() {
+        let body = "## Test by hand\n\n```text\n🤖 Generated with [Claude Code](u)\n```\n\n\
+                    Check the line above. 🤖 Generated with stays here.\n";
+        assert_eq!(
+            test_by_hand(body).as_deref(),
+            Some(
+                "```text\n🤖 Generated with [Claude Code](u)\n```\n\n\
+                 Check the line above. 🤖 Generated with stays here."
+            )
         );
     }
 
