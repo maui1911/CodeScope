@@ -6398,8 +6398,12 @@ impl AppShell {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
+                // Without `min_w_0` the cluster is as wide as its text,
+                // and the title below never truncates (#725).
+                .min_w_0()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .w(px(6.0))
                         .h(px(6.0))
                         .rounded_full()
@@ -6419,6 +6423,7 @@ impl AppShell {
                     // C# `StatusBranch` TextBlock.
                     div()
                         .flex_grow()
+                        .min_w_0()
                         .truncate()
                         .text_color(ink)
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -6892,7 +6897,7 @@ impl AppShell {
             });
 
         // ─── Bar ─────────────────────────────────────────────────
-        let mut bar = div()
+        let bar = div()
             .h(px(STATUS_BAR_HEIGHT_PX))
             .flex()
             .flex_row()
@@ -6982,35 +6987,43 @@ impl AppShell {
             if let Some(seg) = workspace_summary {
                 clusters.push(vec![seg.into_any_element()]);
             }
-            // Gear + bell share the final cluster — same separator
-            // discipline as the rest of the bar (separators sit between
-            // clusters, not inside them), so the two icons read as a
-            // single "actions" group on the right.
-            clusters.push(vec![
-                gear_btn.into_any_element(),
-                bell_btn.into_any_element(),
-            ]);
             clusters
         };
 
+        // Three boxes share the bar's width (#725):
+        // - the left clusters get only what the right ones leave (`flex_1`, so a basis of zero),
+        //   and the session title truncates in there;
+        // - the right clusters keep their width, and give way, clipped at their right end, only
+        //   when they alone are wider than the bar;
+        // - the gear and the bell never shrink, so they stay on the bar and clickable.
+        let row = || div().flex().flex_row().items_center().gap(px(10.0)).whitespace_nowrap();
+        let mut left = row().flex_1().min_w_0().overflow_hidden();
         for (ci, cluster) in left_clusters.into_iter().enumerate() {
             if ci > 0 {
-                bar = bar.child(sep());
+                left = left.child(sep().flex_shrink_0());
             }
             for seg in cluster {
-                bar = bar.child(seg);
+                left = left.child(seg);
             }
         }
-        bar = bar.child(div().flex_grow());
+        let right_shown = !right_clusters.is_empty();
+        let mut right = row().flex_shrink().min_w_0().overflow_hidden();
         for (ci, cluster) in right_clusters.into_iter().enumerate() {
             if ci > 0 {
-                bar = bar.child(sep());
+                right = right.child(sep().flex_shrink_0());
             }
             for seg in cluster {
-                bar = bar.child(seg);
+                right = right.child(seg);
             }
         }
-        bar
+        // Gear + bell share the final cluster: separators sit between clusters, not inside
+        // them, so the two icons read as a single "actions" group on the right.
+        let actions = row()
+            .flex_shrink_0()
+            .children(right_shown.then(sep))
+            .child(gear_btn)
+            .child(bell_btn);
+        bar.child(left).child(right).child(actions)
     }
 
     /// Recompute the per-path "has an active session" / "has a busy
