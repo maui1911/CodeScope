@@ -12,7 +12,9 @@ its own.
 ## Test it
 
 1. Click the card. The drawer's callout *Test this by hand* names the draft, and its *TEST BY HAND*
-   section shows the steps from the pull request's body.
+   section shows the steps from the pull request's body: what stands under `## Test by hand`, up
+   to the next heading, or up to Claude Code's *Generated with Claude Code* footer when the
+   section ends the body.
 2. Click *Open tab* to work in the dispatch's worktree, which has the pull request's branch checked
    out. Run the steps there.
 3. When something is wrong, tell the agent in that tab. It pushes to the same pull request.
