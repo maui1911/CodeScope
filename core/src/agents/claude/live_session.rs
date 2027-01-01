@@ -59,6 +59,10 @@ pub struct LiveProcess {
     pub version: Option<String>,
     /// `idle` / `busy` / … as Claude Code reports it.
     pub status: Option<String>,
+    /// When `status` last changed, in milliseconds since the epoch.
+    pub status_since: Option<u64>,
+    /// The socket or named pipe where it takes messages from other sessions.
+    pub inbox: Option<String>,
 }
 
 impl LiveProcess {
@@ -135,6 +139,8 @@ fn read_process(sessions_dir: &Path, pid: u32) -> Option<LiveProcess> {
             cwd: cwd.to_owned(),
             version: text_field("version"),
             status: text_field("status"),
+            status_since: entry.get("statusUpdatedAt").and_then(serde_json::Value::as_u64),
+            inbox: text_field("messagingSocketPath"),
         }
     })
 }
@@ -195,9 +201,12 @@ mod tests {
         let body = serde_json::json!({
             "pid": 12, "sessionId": "sid-a", "cwd": "C:/repo", "kind": "interactive",
             "version": "2.1.325", "status": "idle",
+            "statusUpdatedAt": 1798814640124_u64, "messagingSocketPath": "/tmp/12.sock",
         });
         write(dir.path(), 12, &body.to_string());
         let live = process_for_pids(dir.path(), &[11, 12], "C:/repo").unwrap();
+        assert_eq!(live.status_since, Some(1798814640124));
+        assert_eq!(live.inbox.as_deref(), Some("/tmp/12.sock"));
         assert_eq!(live.pid, 12);
         assert_eq!(live.session_id, "sid-a");
         assert_eq!(live.cwd, "C:/repo");

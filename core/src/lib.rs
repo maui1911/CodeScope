@@ -14,6 +14,7 @@
 //! terminal-protocol-bound lives in `codescope-terminal`.
 
 pub mod agent;
+pub mod agent_link;
 pub mod agent_registry;
 pub mod agents;
 pub mod atomic_write;

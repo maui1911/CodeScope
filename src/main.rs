@@ -84,6 +84,11 @@ impl Render for Root {
 }
 
 fn main() -> Result<()> {
+    // An agent's CLI runs this for its MCP server, inside the environment of its tab: no window,
+    // no single-instance lock, and nothing of the running CodeScope's files touched.
+    if std::env::args().nth(1).as_deref() == Some(codescope_core::agent_link::MCP_ARG) {
+        return codescope_core::agent_link::run_mcp();
+    }
     // Drop another agent's session markers before anything can spawn a
     // tab with them — see `INHERITED_AGENT_SESSION_VARS`.
     for var in codescope_core::process::INHERITED_AGENT_SESSION_VARS {

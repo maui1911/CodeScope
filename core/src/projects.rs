@@ -114,6 +114,9 @@ pub struct Project {
         deserialize_with = "crate::board::pool::parked_or_skipped"
     )]
     pub parked: Vec<ParkedDispatch>,
+    /// Ids of the projects its agents may reach without asking the user (#728).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub may_reach: Vec<String>,
 }
 
 fn default_branch() -> String { "main".to_string() }
@@ -161,6 +164,7 @@ impl Project {
             group_id: None,
             dispatch: DispatchSettings::default(),
             parked: Vec::new(),
+            may_reach: Vec::new(),
         }
     }
 
@@ -186,6 +190,7 @@ impl Project {
             group_id: None,
             dispatch: DispatchSettings::default(),
             parked: Vec::new(),
+            may_reach: Vec::new(),
         }
     }
 
@@ -1461,6 +1466,7 @@ mod tests {
                 group_id: None,
                 dispatch: DispatchSettings::default(),
                 parked: Vec::new(),
+                may_reach: Vec::new(),
             }],
             project_groups: Vec::new(),
         };
@@ -1779,6 +1785,7 @@ mod tests {
                 group_id: None,
                 dispatch: DispatchSettings::default(),
                 parked: Vec::new(),
+                may_reach: Vec::new(),
             }],
             project_groups: Vec::new(),
         };
@@ -2092,6 +2099,7 @@ mod tests {
                 group_id: None,
                 dispatch: DispatchSettings::default(),
                 parked: Vec::new(),
+                may_reach: Vec::new(),
             }],
             project_groups: Vec::new(),
         };

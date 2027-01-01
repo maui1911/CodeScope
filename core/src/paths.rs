@@ -97,6 +97,13 @@ impl AppPaths {
     /// kept per machine and per dev slot.
     pub fn bot_hosts_file(&self) -> PathBuf { self.state_dir.join("bot_hosts.json") }
 
+    /// `%LOCALAPPDATA%\CodeScope\agent_link.json`: where this run answers the agents in its tabs.
+    pub fn agent_link_file(&self) -> PathBuf { self.state_dir.join("agent_link.json") }
+
+    /// `%LOCALAPPDATA%\CodeScope\agent_mcp.json`: what Claude Code's `--mcp-config` takes to reach
+    /// the agents of other projects.
+    pub fn agent_mcp_file(&self) -> PathBuf { self.state_dir.join("agent_mcp.json") }
+
     /// Single-instance mutex name — `Local\CodeScope.SingleInstance`
     /// (and dev equivalent). Only meaningful on Windows.
     ///

@@ -256,6 +256,7 @@ mod tests {
             group_id: None,
             dispatch: Default::default(),
             parked: Vec::new(),
+            may_reach: Vec::new(),
         }
     }
 
