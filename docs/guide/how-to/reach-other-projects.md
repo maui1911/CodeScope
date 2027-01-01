@@ -40,7 +40,8 @@ answer.
 ## Which session gets the question
 
 - A session that is open in the project's own folder: one that is idle, else the one used last. A
-  busy session reads the question between two steps of its work.
+  busy session reads the question between two steps of its work, and may finish that work before
+  it answers.
 - With none open, CodeScope starts a new one in a tab behind the one you look at.
 - Never a session in a worktree, so a question doesn't disturb a dispatch.
 
