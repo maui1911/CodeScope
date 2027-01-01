@@ -29,6 +29,7 @@ in its drawer. Both open its entry in [Card states](reference/card-states.md).
 - [Start an item that waits](how-to/start-an-item-that-waits.md)
 - [Test by hand and mark the PR ready](how-to/test-by-hand.md)
 - [Set Claude Code's permission mode](how-to/permission-mode.md)
+- [Let an agent ask the agent of another project](how-to/reach-other-projects.md)
 - [Run a dev build next to the installed one](how-to/second-dev-build.md)
 - [Pair with a bot host](how-to/pair-a-bot-host.md)
 - [Pair a phone with a bot host](how-to/pair-a-phone.md)

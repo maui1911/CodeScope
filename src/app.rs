@@ -1367,7 +1367,8 @@ impl AppShell {
         // session" rows iterate this list. Mirrors C#
         // `AgentRegistry.FromConfig`, honouring `settings.agents`
         // overrides + the `default_agent` flag.
-        let agent_registry = codescope_core::AgentRegistry::from_settings(&settings);
+        let agent_registry =
+            codescope_core::AgentRegistry::for_launches(&settings, &paths.agent_mcp_file());
         // One focus handle for the sidebar's filter input — owned at
         // the shell level so it survives sidebar entity recreation.
         let sidebar_filter_focus = cx.focus_handle();
@@ -1482,7 +1483,7 @@ impl AppShell {
                             // default agent. Skip the fallback so the
                             // sidebar's "Shell" row keeps its promise.
                             (None, None) if *force_shell => (None, None),
-                            (None, None) => match default_agent_launch_for(&this.settings) {
+                            (None, None) => match default_agent_launch_for(&this.agent_registry) {
                                 Some((id, at)) => (Some(id), at),
                                 None => (None, None),
                             },
@@ -3357,7 +3358,7 @@ impl AppShell {
             let resolved_agent_id: Option<String> = entry
                 .agent_id
                 .clone()
-                .or_else(|| default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string()));
+                .or_else(|| default_agent_launch_for(&self.agent_registry).map(|(id, _)| id.to_string()));
             // Gate the persistence on `agent_session_id.is_some()` —
             // only agent rows ever stamp that UUID, so its presence
             // is positive evidence the row was an agent. Rows with
@@ -4054,7 +4055,7 @@ impl AppShell {
         let backfill_agent_id: Option<String> = if restored.agent_id.is_none()
             && restored.agent_session_id.is_some()
         {
-            default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string())
+            default_agent_launch_for(&self.agent_registry).map(|(id, _)| id.to_string())
         } else {
             None
         };
@@ -4165,7 +4166,7 @@ impl AppShell {
         let resolved_agent_id: Option<String> = restored
             .agent_id
             .clone()
-            .or_else(|| default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string()));
+            .or_else(|| default_agent_launch_for(&self.agent_registry).map(|(id, _)| id.to_string()));
         let auto_type: Option<SharedString> = launch
             .or_else(|| {
                 let profile = self.agent_registry.get_by_id(resolved_agent_id.as_deref()?)?;
@@ -4319,7 +4320,7 @@ impl AppShell {
         // this the sidebar keeps its construction-time registry and
         // the Settings dialog appears to do nothing for agent choice.
         let agent_registry =
-            codescope_core::AgentRegistry::from_settings(&settings);
+            codescope_core::AgentRegistry::for_launches(&settings, &self.paths.agent_mcp_file());
         // Compare before the swap: a font edit should reach running
         // terminals (see `push_font_to_terminals`), but pushing on
         // every apply would stage a pointless re-measure + PTY resize
@@ -4536,7 +4537,7 @@ impl AppShell {
             .active_project()
             .is_some_and(|p| !p.is_remote_shell() && !p.path.is_empty());
         let (agent_id, auto_type) = if has_project_context {
-            match default_agent_launch_for(&self.settings) {
+            match default_agent_launch_for(&self.agent_registry) {
                 Some((id, at)) => (Some(id), at),
                 None => (None, None),
             }
@@ -9710,7 +9711,7 @@ impl AppShell {
         // right id (mirrors the OpenSession handler's Tier 3).
         let (effective_agent_id, effective_auto_type) = match auto_type.clone() {
             Some(at) => (None, Some(at)),
-            None => match default_agent_launch_for(&self.settings) {
+            None => match default_agent_launch_for(&self.agent_registry) {
                 Some((id, at)) => (Some(id), at),
                 None => (None, None),
             },
@@ -10591,9 +10592,8 @@ fn push_non_empty_font_candidate(candidates: &mut Vec<String>, family: &str) {
 /// argv to the pty (same `Option` semantics
 /// `build_new_session_auto_type` already documents).
 fn default_agent_launch_for(
-    settings: &Settings,
+    registry: &codescope_core::AgentRegistry,
 ) -> Option<(SharedString, Option<SharedString>)> {
-    let registry = codescope_core::AgentRegistry::from_settings(settings);
     let profile = registry.get_default()?;
     let id: SharedString = profile.id.clone().into();
     let auto_type = codescope_core::build_new_session_auto_type(profile).map(SharedString::from);
@@ -11315,7 +11315,7 @@ mod tests {
     #[test]
     fn default_agent_launch_for_default_settings_returns_claude() {
         let settings = Settings::default();
-        let (id, cmd) = default_agent_launch_for(&settings).expect("default present");
+        let (id, cmd) = default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).expect("default present");
         assert_eq!(id.as_ref(), "claude");
         assert_eq!(cmd.as_deref().map(|s| s.as_ref()), Some("claude"));
     }
@@ -11329,7 +11329,7 @@ mod tests {
             default_agent: "codex".into(),
             ..Settings::default()
         };
-        let (id, cmd) = default_agent_launch_for(&settings).expect("default present");
+        let (id, cmd) = default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).expect("default present");
         assert_eq!(id.as_ref(), "codex");
         let cmd = cmd.expect("codex profile has a command");
         assert!(
@@ -11359,7 +11359,7 @@ mod tests {
             }],
             ..Settings::default()
         };
-        let (id, cmd) = default_agent_launch_for(&settings).expect("default present");
+        let (id, cmd) = default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).expect("default present");
         assert_eq!(id.as_ref(), "custom");
         assert_eq!(cmd.as_deref().map(|s| s.as_ref()), Some("my-cli --init fresh"));
     }
@@ -11375,7 +11375,7 @@ mod tests {
             agents: vec![],
             ..Settings::default()
         };
-        assert!(default_agent_launch_for(&settings).is_some());
+        assert!(default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).is_some());
     }
 
     // ─── classify_activity_transition ──────────────────────────────

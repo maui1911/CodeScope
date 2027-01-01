@@ -254,6 +254,14 @@ pub fn mcp_config(exe: &Path) -> Value {
     })
 }
 
+/// The argument that gives Claude Code the server in `config`, as typed into the tab's shell. With
+/// `=`, because Claude Code reads every word after a bare `--mcp-config` as one more file, also the
+/// prompt of a dispatch.
+pub fn mcp_arg(config: &Path) -> String {
+    let quote = if cfg!(windows) { "''" } else { r"'\''" };
+    format!("'--mcp-config={}'", config.to_string_lossy().replace('\'', quote))
+}
+
 /// The name of the group `project` is in.
 pub fn group_of<'a>(config: &'a ProjectsConfig, project: &Project) -> Option<&'a str> {
     let id = project.group_id.as_deref()?;
@@ -409,6 +417,13 @@ mod tests {
         assert_eq!(calls, [Call::OpenAgent { project: "infra".into() }, Call::ListAgents]);
         let errors: Vec<_> = answers.iter().map(|a| a["result"]["isError"].clone()).collect();
         assert_eq!(errors, [false, false, true, true]);
+    }
+
+    #[test]
+    fn the_argument_is_one_word_for_the_shell() {
+        assert_eq!(mcp_arg(Path::new("/a b/mcp.json")), "'--mcp-config=/a b/mcp.json'");
+        let quoted = if cfg!(windows) { "'--mcp-config=/o''b'" } else { r"'--mcp-config=/o'\''b'" };
+        assert_eq!(mcp_arg(Path::new("/o'b")), quoted);
     }
 
     #[test]

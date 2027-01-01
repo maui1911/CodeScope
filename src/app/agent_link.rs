@@ -98,12 +98,14 @@ impl AppShell {
     /// Start answering the agents in this run's tabs. Called once from `new`.
     pub(super) fn start_agent_link(paths: &AppPaths, window: &Window, cx: &mut Context<Self>) {
         let (asked, questions) = flume::unbounded::<Question>();
-        let started = agent_link::listen(&paths.agent_link_file(), move |tab, call| {
-            let (answer, answered) = flume::bounded(1);
-            let _ = asked.send(Question { tab, call, answer });
-            answered.recv().unwrap_or_else(|_| Reply::refused("CodeScope is closing."))
-        })
-        .and_then(|()| write_mcp_config(&paths.agent_mcp_file()));
+        // The config first: Claude Code doesn't start on one that isn't there.
+        let started = write_mcp_config(&paths.agent_mcp_file()).and_then(|()| {
+            agent_link::listen(&paths.agent_link_file(), move |tab, call| {
+                let (answer, answered) = flume::bounded(1);
+                let _ = asked.send(Question { tab, call, answer });
+                answered.recv().unwrap_or_else(|_| Reply::refused("CodeScope is closing."))
+            })
+        });
         if let Err(err) = started {
             eprintln!("warning: agents can't reach each other through CodeScope: {err:#}");
             return;
@@ -181,9 +183,18 @@ impl AppShell {
             label: SharedString::from(label),
             kind: ToastActionKind::AnswerReach(consent),
         };
+        let title = format!("{} wants to reach {}", from.label, to.label);
+        if !self.window_active_cached {
+            let title = title.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    crate::idle_notifier::fire_os_notification(&title, "Answer in CodeScope.");
+                })
+                .detach();
+        }
         let toast = self.push_actions_toast(
             ToastKind::Info,
-            format!("{} wants to reach {}", from.label, to.label),
+            title,
             Some("Its agent can then send messages there. CodeScope starts one if none is open.".into()),
             vec![
                 action("Allow", Consent::Once),
@@ -227,22 +238,20 @@ impl AppShell {
     }
 
     fn always_allow_reach(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let saved = ProjectsConfig::load(&self.paths).and_then(|mut config| {
-            if let Some(project) = config.projects.iter_mut().find(|p| p.id == from)
-                && !project.may_reach.iter().any(|id| id == to)
-            {
+        let saved = ProjectsConfig::reload_and_edit(&self.paths, |config| {
+            let Some(project) = config.projects.iter_mut().find(|p| p.id == from) else {
+                return Ok(false);
+            };
+            let new = !project.may_reach.iter().any(|id| id == to);
+            if new {
                 project.may_reach.push(to.to_owned());
-                config.save(&self.paths)?;
             }
-            Ok(config)
+            Ok(new)
         });
         match saved {
-            Ok(config) => {
-                self.projects = config.clone();
-                self.sidebar.update(cx, |sidebar, cx| {
-                    sidebar.replace_projects(config);
-                    cx.notify();
-                });
+            Ok((config, _)) => {
+                self.projects = config;
+                self.mirror_projects_to_sidebar(cx);
             }
             Err(err) => self.push_toast(
                 ToastKind::Err,

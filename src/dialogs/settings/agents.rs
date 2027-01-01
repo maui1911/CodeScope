@@ -35,6 +35,11 @@ pub(super) fn with_permission_mode(
     AgentOverride { permission_mode: mode, ..change.cloned().unwrap_or_default() }
 }
 
+/// `change` with reaching the agents of other projects turned on or off.
+pub(super) fn with_reach(change: Option<&AgentOverride>, on: bool) -> AgentOverride {
+    AgentOverride { reach_projects: on, ..change.cloned().unwrap_or_default() }
+}
+
 /// Make `id` the default agent, and flag only that profile in the user's own `agents` list.
 pub(super) fn make_default(settings: &mut Settings, id: &str) {
     settings.default_agent = id.to_string();
@@ -115,6 +120,18 @@ impl AppShell {
         }
     }
 
+    /// Turn reaching the agents of other projects on or off for the agent shown.
+    pub fn settings_toggle_reach(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.settings_dialog.as_mut() {
+            let change = state.draft.agent_override(&state.agent);
+            let next = with_reach(change, !change.is_some_and(|change| change.reach_projects));
+            let id = state.agent.clone();
+            state.draft.set_agent_override(&id, next);
+            state.error = None;
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_agents_page(
         &self,
         state: &SettingsDialogState,
@@ -138,6 +155,23 @@ impl AppShell {
                 .child(text)
         };
         let note = |text: &'static str| div().text_size(px(12.0)).text_color(ghost).child(text);
+        let tick = |on: bool| {
+            div()
+                .mt(px(2.0))
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(if on { accent } else { divider })
+                .bg(if on { accent } else { canvas })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(if on { canvas } else { gpui::transparent_black() })
+                .child("✓")
+        };
 
         let registry = AgentRegistry::from_settings(&state.draft);
         let default_id = registry.get_default().map(|agent| agent.id.clone());
@@ -205,23 +239,7 @@ impl AppShell {
                     this.settings_set_default_agent(id.clone(), cx);
                 }),
             )
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .flex_shrink_0()
-                    .rounded(px(3.0))
-                    .border_1()
-                    .border_color(if default_on { accent } else { divider })
-                    .bg(if default_on { accent } else { canvas })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.0))
-                    .text_color(if default_on { canvas } else { gpui::transparent_black() })
-                    .child("✓"),
-            )
+            .child(tick(default_on))
             .child(
                 div()
                     .flex()
@@ -277,6 +295,43 @@ impl AppShell {
                 .child(note("Not set leaves the mode to Claude Code's own settings."))
         });
 
+        let reach_row = profile.runs_claude_code().then(|| {
+            let current = state.draft.agent_override(&profile.id);
+            div()
+                .id("settings-agent-reach")
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.settings_toggle_reach(cx);
+                    }),
+                )
+                .child(tick(current.is_some_and(|change| change.reach_projects)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(ink)
+                                .child("Reach the agents of other projects"),
+                        )
+                        .child(note(
+                            "It can ask CodeScope for a project's agent, and CodeScope starts one \
+                             when none is open. You are asked the first time.",
+                        )),
+                )
+        });
+
         let command: SharedString = profile.command.clone().into();
         let details = div()
             .flex_1()
@@ -301,6 +356,7 @@ impl AppShell {
             .child(default_row)
             .child(args_section)
             .children(mode_section)
+            .children(reach_row)
             .child(note("Applies from the next start or resume; a running session keeps its own."));
 
         div()
@@ -319,6 +375,14 @@ mod tests {
 
     fn auto() -> AgentOverride {
         AgentOverride { permission_mode: Some("auto".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn reaching_other_projects_keeps_the_rest_and_leaves_nothing_when_off() {
+        let on = with_reach(Some(&auto()), true);
+        assert!(on.reach_projects);
+        assert_eq!(with_reach(Some(&on), false), auto());
+        assert!(with_reach(None, false).is_empty());
     }
 
     #[test]

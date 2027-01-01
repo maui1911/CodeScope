@@ -113,6 +113,9 @@ pub struct AgentOverride {
     /// Claude Code's `--permission-mode`; `None` leaves Claude Code's own `defaultMode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// Gives Claude Code the tools to reach the agents of other projects (#728).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reach_projects: bool,
     /// Keys this build doesn't know, kept so a save doesn't drop what a newer build wrote.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -121,7 +124,10 @@ pub struct AgentOverride {
 impl AgentOverride {
     /// True when it changes nothing, so Settings can leave it out.
     pub fn is_empty(&self) -> bool {
-        self.args.is_empty() && self.permission_mode.is_none() && self.extra.is_empty()
+        self.args.is_empty()
+            && self.permission_mode.is_none()
+            && !self.reach_projects
+            && self.extra.is_empty()
     }
 
     fn launch_args_for(&self, profile: &AgentProfile) -> Vec<String> {
@@ -186,6 +192,19 @@ impl AgentRegistry {
         }
         let mut reg = Self::new(agents);
         reg.apply_default_agent(default_agent_id(settings));
+        reg
+    }
+
+    /// [`Self::from_settings`] for starting agents: one that may reach other projects also gets
+    /// the MCP server in `mcp_config`, see [`crate::agent_link`].
+    pub fn for_launches(settings: &Settings, mcp_config: &Path) -> Self {
+        let mut reg = Self::from_settings(settings);
+        for agent in &mut reg.agents {
+            let reaches = settings.agent_override(&agent.id).is_some_and(|set| set.reach_projects);
+            if reaches && agent.runs_claude_code() {
+                agent.launch_args.push(crate::agent_link::mcp_arg(mcp_config));
+            }
+        }
         reg
     }
 
@@ -655,6 +674,22 @@ mod tests {
         assert_eq!(reg.get_all().len(), built_in_defaults().len());
         assert_eq!(reg.get_by_id("codex").unwrap().command, "codex-nightly");
         assert_eq!(reg.get_all()[1].id, "codex");
+    }
+
+    #[test]
+    fn only_a_claude_code_that_may_reach_other_projects_starts_with_the_server() {
+        let mut settings = Settings::default();
+        let reaches = || AgentOverride { reach_projects: true, ..Default::default() };
+        settings.set_agent_override("claude", reaches());
+        settings.set_agent_override("codex", reaches());
+        let reg = AgentRegistry::for_launches(&settings, Path::new("/state/mcp.json"));
+        let claude = reg.get_by_id("claude").unwrap();
+        assert_eq!(claude.launch_args, ["'--mcp-config=/state/mcp.json'"]);
+        assert!(reg.get_by_id("codex").unwrap().launch_args.is_empty());
+
+        settings.set_agent_override("claude", AgentOverride::default());
+        let reg = AgentRegistry::for_launches(&settings, Path::new("/state/mcp.json"));
+        assert!(reg.get_by_id("claude").unwrap().launch_args.is_empty());
     }
 
     #[test]
