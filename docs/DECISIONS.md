@@ -2568,3 +2568,74 @@ machine, the example repo and the servers' wrappers.
 * CodeScope doesn't say yet that a host is behind.
 * Each version leaves three tags in the registry: its own, and one for each
   architecture.
+
+---
+
+## ADR-0049 — Agents reach each other by project; CodeScope gives the address, Claude Code carries the message
+
+**Date:** 2027-01-01
+**Status:** Accepted
+
+Agents in different projects ask each other things, such as an app's agent
+that has the infrastructure's agent check a query. Claude Code sessions can
+message each other, but by the session's name (#728). That name comes from
+the conversation, so it doesn't say which project a session is in, and it
+changes after the first prompt: a message to the old one fails. A session
+that isn't open can't be reached at all.
+
+**Decision:** an agent asks CodeScope for a *project* and gets the address
+of a session there (`codescope_core::agent_link`, `src/app/agent_link.rs`).
+
+* **The address is Claude Code's inbox**, `messagingSocketPath` in
+  `~/.claude/sessions/<pid>.json`, which `SendMessage` takes as
+  `uds:<path>`. Measured on 2.1.358: it stays through a rename and
+  `/clear`, and only a restart of the process changes it.
+* **CodeScope never carries or sees a message.** The receiver sees that an
+  agent wrote, and Claude Code's rules for messages between sessions hold.
+* **An MCP server on stdio**, `codescope agent-mcp`, with `list_agents` and
+  `open_agent`. Its instructions tell Claude when to use it, so a prompt
+  doesn't have to.
+* **It asks the running CodeScope over loopback**, with a port and a token
+  that are new each run, in a file only the user can read. A tab's
+  environment names that file and the tab, which gives the asking project.
+* **An open session first**, an idle one before the one used last, and only
+  in the project's own folder: one in a worktree works on an item. With none
+  open a new one starts, behind the tab in view. Calls that come in while it
+  starts wait for the same one.
+* **The user decides per pair of projects, the first time**, in a toast. Not
+  in a dialog: that takes the focus, and an Enter meant for a terminal would
+  answer it. *Always allow* is kept as `mayReach` on the asking project.
+* **Off until it is turned on** in *Settings → Agents*, as it adds tools to
+  each session. The flag is `--mcp-config=<file>` with `=`: after a bare
+  `--mcp-config` Claude Code reads a dispatch's prompt as one more file.
+
+**Alternatives:**
+
+* **Fixed names with `claude -n`**: a named session gets no generated title,
+  so the tabs lose theirs, and two sessions in a project still need telling
+  apart. Not chosen.
+* **A message store of our own, delivered by typing into the tab**: it
+  copies what Claude Code does, and what is typed reads as the user's words.
+  Left for agents that have no way to take a message.
+* **A new session for every question**: the user often has one session
+  answer several others. Not chosen.
+* **Groups as the border**, free within one and closed between two: an app
+  and the infrastructure it runs on are often in different groups. Not
+  chosen.
+* **A named pipe or Unix socket instead of loopback**: no port and no token,
+  but two implementations, and Windows' needs its own access list. Not
+  chosen for now.
+
+**Consequences:**
+
+* Relies on undocumented Claude Code details: `messagingSocketPath`,
+  `statusUpdatedAt`, and `SendMessage` taking an address it didn't list
+  itself. Without an inbox in the file the tool says that the session takes
+  no messages.
+* The question guards the way through CodeScope, not the sessions. An agent
+  can still message an open session by its name, and any program of the user
+  can read the token.
+* Only Claude Code can ask and be asked. Codex has `codex queue`, which
+  could deliver to it later.
+* `codescope` also runs as a child of each Claude Code that has the setting
+  on, from the same file as the app.

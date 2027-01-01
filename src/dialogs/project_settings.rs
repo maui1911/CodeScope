@@ -249,6 +249,21 @@ fn worktree_choices(
     choices
 }
 
+/// The projects `project` may reach without asking, each with its group; one that is no longer
+/// there is left out.
+fn reached_by(config: &ProjectsConfig, project: &Project) -> Vec<(String, String)> {
+    let reached = project.may_reach.iter().filter_map(|id| config.project(id));
+    reached
+        .map(|to| {
+            let name = match codescope_core::agent_link::group_of(config, to) {
+                Some(group) => format!("{} ({group})", to.name),
+                None => to.name.clone(),
+            };
+            (to.id.clone(), name)
+        })
+        .collect()
+}
+
 /// Check `path` at the end of `named`, or uncheck it.
 fn toggle_worktree(named: &mut Vec<String>, path: &str) {
     match named.iter().position(|named| paths_match(named, path)) {
@@ -273,6 +288,9 @@ pub(crate) struct ProjectSettingsDialogState {
     agents: PhaseAgents,
     agent_choices: Vec<(String, String)>,
     own_agent: Option<String>,
+    /// The projects it may reach without asking, as id and name.
+    may_reach: Vec<(String, String)>,
+    taken_back: Vec<String>,
     error: Option<String>,
 }
 
@@ -502,6 +520,8 @@ impl AppShell {
             agents: project.dispatch.agents.clone(),
             agent_choices,
             own_agent,
+            may_reach: reached_by(&self.projects, &project),
+            taken_back: Vec::new(),
             error: None,
         });
         cx.notify();
@@ -544,11 +564,14 @@ impl AppShell {
             }
         };
         let project_id = state.project_id.clone();
+        let taken_back = state.taken_back.clone();
         let saved = ProjectsConfig::reload_and_edit(self.paths_ref().as_ref(), |config| {
             let Some(project) = config.projects.iter_mut().find(|p| p.id == project_id) else {
                 return Ok(false);
             };
-            let changed = project.dispatch != settings;
+            let reached = project.may_reach.len();
+            project.may_reach.retain(|id| !taken_back.contains(id));
+            let changed = project.dispatch != settings || project.may_reach.len() != reached;
             project.dispatch = settings;
             Ok(changed)
         });
@@ -578,6 +601,15 @@ impl AppShell {
     fn toggle_pool_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         if let Some(state) = self.project_settings_dialog.as_mut() {
             toggle_worktree(&mut state.named, path);
+            state.error = None;
+            cx.notify();
+        }
+    }
+
+    fn take_back_reach(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(state) = self.project_settings_dialog.as_mut() {
+            state.may_reach.retain(|(reached, _)| reached != id);
+            state.taken_back.push(id.to_string());
             state.error = None;
             cx.notify();
         }
@@ -993,6 +1025,58 @@ impl AppShell {
                     .to_string(),
             ));
 
+        let reach_row = |(id, name): &(String, String)| {
+            let id = id.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(ink)
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("project-settings-reach-{id}")))
+                        .px_2()
+                        .py(px(3.0))
+                        .text_size(px(12.0))
+                        .text_color(ink_dim)
+                        .border_1()
+                        .border_color(divider)
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(frost).text_color(ink))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.take_back_reach(&id, cx);
+                            }),
+                        )
+                        .child("Ask again"),
+                )
+        };
+        let reaches = (!state.may_reach.is_empty() || !state.taken_back.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(heading("REACHES WITHOUT ASKING"))
+                .children(state.may_reach.iter().map(reach_row))
+                .child(hint(
+                    "The projects whose agents this project's agents may message after you picked \
+                     Always allow. Ask again takes that back once you save."
+                        .to_string(),
+                ))
+        });
+
         let fits = f32::from(viewport.height) - BESIDE_THE_BODY;
         let body = div()
             .id("project-settings-body")
@@ -1007,7 +1091,8 @@ impl AppShell {
             .child(worktrees)
             .child(agents)
             .child(skills)
-            .child(reviewers);
+            .child(reviewers)
+            .children(reaches);
 
         let cancel_btn = div()
             .id("project-settings-cancel")
@@ -1198,6 +1283,21 @@ mod tests {
         assert_eq!(pool.setup_inputs, ["Cargo.lock", "schema/sql"]);
         let err = read_pool(true, &none, "").unwrap_err();
         assert!(err.starts_with("Check the worktrees"), "{err}");
+    }
+
+    #[test]
+    fn a_project_it_may_reach_shows_with_its_group_and_a_removed_one_not_at_all() {
+        let mut infra = Project::new("/work/infra".into());
+        infra.group_id = Some("w".into());
+        let mut app = Project::new("/work/app".into());
+        app.may_reach = vec!["gone".into(), infra.id.clone()];
+        let group = codescope_core::ProjectGroup { id: "w".into(), name: "Work".into() };
+        let config = ProjectsConfig {
+            projects: vec![app.clone(), infra.clone()],
+            project_groups: vec![group],
+            ..Default::default()
+        };
+        assert_eq!(reached_by(&config, &app), [(infra.id, "infra (Work)".to_string())]);
     }
 
     #[test]

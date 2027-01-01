@@ -65,6 +65,7 @@ use crate::sidebar::{
 };
 use crate::theme;
 
+pub(crate) mod agent_link;
 pub(crate) mod board_dispatch;
 mod claude_update;
 
@@ -724,7 +725,7 @@ struct Toast {
     /// auto-dismiss task skips these; the user must click the action
     /// or the explicit × to clear.
     expires_at: Option<Instant>,
-    action: Option<ToastAction>,
+    actions: Vec<ToastAction>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -743,8 +744,8 @@ pub(crate) struct ToastAction {
     pub kind: ToastActionKind,
 }
 
-/// What clicking a toast-action button does. Restricted to the
-/// update flow's exact needs; expand only when a new caller appears.
+/// What clicking a toast-action button does. Restricted to its
+/// callers' exact needs; expand only when a new caller appears.
 #[derive(Clone, Debug)]
 pub(crate) enum ToastActionKind {
     /// Start downloading + atomic-swapping the binary for this
@@ -756,6 +757,8 @@ pub(crate) enum ToastActionKind {
     RestartForUpdate,
     /// Open the GitHub releases page in the default browser.
     OpenReleasesPage,
+    /// Answer whether a project's agent may reach another project.
+    AnswerReach(agent_link::Consent),
 }
 
 /// How long a toast stays visible before the auto-dismiss task
@@ -1150,6 +1153,7 @@ pub struct AppShell {
     /// Claude tabs still on an older build than the installed one, and
     /// their restarts — see [`claude_update`].
     claude_updates: claude_update::ClaudeUpdates,
+    agent_link: agent_link::AgentLink,
     /// Per Copilot tab: what its lock files said about each candidate,
     /// valid while the candidate's directory mtime holds (see
     /// `codescope_core::agents::copilot::live_session::Verdicts`).
@@ -1363,7 +1367,8 @@ impl AppShell {
         // session" rows iterate this list. Mirrors C#
         // `AgentRegistry.FromConfig`, honouring `settings.agents`
         // overrides + the `default_agent` flag.
-        let agent_registry = codescope_core::AgentRegistry::from_settings(&settings);
+        let agent_registry =
+            codescope_core::AgentRegistry::for_launches(&settings, &paths.agent_mcp_file());
         // One focus handle for the sidebar's filter input — owned at
         // the shell level so it survives sidebar entity recreation.
         let sidebar_filter_focus = cx.focus_handle();
@@ -1478,7 +1483,7 @@ impl AppShell {
                             // default agent. Skip the fallback so the
                             // sidebar's "Shell" row keeps its promise.
                             (None, None) if *force_shell => (None, None),
-                            (None, None) => match default_agent_launch_for(&this.settings) {
+                            (None, None) => match default_agent_launch_for(&this.agent_registry) {
                                 Some((id, at)) => (Some(id), at),
                                 None => (None, None),
                             },
@@ -1837,6 +1842,7 @@ impl AppShell {
         // Spot Claude tabs left on an older build by a Claude Code
         // update and offer to restart them in place.
         Self::start_claude_update_watch(cx);
+        Self::start_agent_link(&paths, window, cx);
 
         // Restore sidebar geometry from layout. Width is clamped on
         // load too — a corrupt or hand-edited layout.json could
@@ -1947,6 +1953,7 @@ impl AppShell {
             telemetry_tails: HashMap::new(),
             claude_procs: HashMap::new(),
             claude_updates: claude_update::ClaudeUpdates::default(),
+            agent_link: agent_link::AgentLink::default(),
             copilot_verdicts: HashMap::new(),
             last_window_placement: None,
             last_monitor_change: None,
@@ -3351,7 +3358,7 @@ impl AppShell {
             let resolved_agent_id: Option<String> = entry
                 .agent_id
                 .clone()
-                .or_else(|| default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string()));
+                .or_else(|| default_agent_launch_for(&self.agent_registry).map(|(id, _)| id.to_string()));
             // Gate the persistence on `agent_session_id.is_some()` —
             // only agent rows ever stamp that UUID, so its presence
             // is positive evidence the row was an agent. Rows with
@@ -4048,7 +4055,7 @@ impl AppShell {
         let backfill_agent_id: Option<String> = if restored.agent_id.is_none()
             && restored.agent_session_id.is_some()
         {
-            default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string())
+            default_agent_launch_for(&self.agent_registry).map(|(id, _)| id.to_string())
         } else {
             None
         };
@@ -4159,7 +4166,7 @@ impl AppShell {
         let resolved_agent_id: Option<String> = restored
             .agent_id
             .clone()
-            .or_else(|| default_agent_launch_for(&self.settings).map(|(id, _)| id.to_string()));
+            .or_else(|| default_agent_launch_for(&self.agent_registry).map(|(id, _)| id.to_string()));
         let auto_type: Option<SharedString> = launch
             .or_else(|| {
                 let profile = self.agent_registry.get_by_id(resolved_agent_id.as_deref()?)?;
@@ -4313,7 +4320,7 @@ impl AppShell {
         // this the sidebar keeps its construction-time registry and
         // the Settings dialog appears to do nothing for agent choice.
         let agent_registry =
-            codescope_core::AgentRegistry::from_settings(&settings);
+            codescope_core::AgentRegistry::for_launches(&settings, &self.paths.agent_mcp_file());
         // Compare before the swap: a font edit should reach running
         // terminals (see `push_font_to_terminals`), but pushing on
         // every apply would stage a pointless re-measure + PTY resize
@@ -4530,7 +4537,7 @@ impl AppShell {
             .active_project()
             .is_some_and(|p| !p.is_remote_shell() && !p.path.is_empty());
         let (agent_id, auto_type) = if has_project_context {
-            match default_agent_launch_for(&self.settings) {
+            match default_agent_launch_for(&self.agent_registry) {
                 Some((id, at)) => (Some(id), at),
                 None => (None, None),
             }
@@ -4583,7 +4590,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let env = tab_env();
+        let env = tab_env(self.next_tab_id, &self.paths.agent_link_file());
 
         // Resolve working directory + tab title. Explicit args win;
         // otherwise pull project context from the sidebar — clone the
@@ -5393,6 +5400,34 @@ impl AppShell {
                 };
                 let title = t.title.clone();
                 let detail = t.detail.clone();
+                let buttons: Vec<_> = t
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .map(|(at, action)| {
+                        let kind = action.kind.clone();
+                        div()
+                            .id(SharedString::from(format!("toast-action-{id}-{at}")))
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(ink_dim)
+                            .text_color(elevated)
+                            .text_size(px(11.0))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .child(action.label.clone())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_toast_action(id, kind.clone(), cx);
+                                }),
+                            )
+                    })
+                    .collect();
+                // One action sits beside the text; several get a row below it.
+                let (beside, below) =
+                    if buttons.len() > 1 { (Vec::new(), buttons) } else { (buttons, Vec::new()) };
                 div()
                     .id(("toast", id))
                     .flex()
@@ -5431,30 +5466,12 @@ impl AppShell {
                                     .text_color(ink_dim)
                                     .text_size(px(11.0))
                                     .child(d)
+                            }))
+                            .children((!below.is_empty()).then(|| {
+                                div().flex().flex_row().gap_2().pt_1().children(below)
                             })),
                     )
-                    .children(t.action.as_ref().map(|action| {
-                        let toast_id = t.id;
-                        let kind = action.kind.clone();
-                        let label = action.label.clone();
-                        div()
-                            .id(("toast-action", toast_id))
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(ink_dim)
-                            .text_color(elevated)
-                            .text_size(px(11.0))
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.85))
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_toast_action(toast_id, kind.clone(), cx);
-                                }),
-                            )
-                    }))
+                    .children(beside)
                     .child(
                         div()
                             .id(("toast-dismiss", id))
@@ -7586,7 +7603,7 @@ impl AppShell {
             title,
             detail,
             expires_at: None,
-            action: None,
+            actions: Vec::new(),
         });
         self.update_progress_toast_id = Some(id);
         cx.notify();
@@ -7626,7 +7643,7 @@ impl AppShell {
             title: title.into(),
             detail,
             expires_at: Some(Instant::now() + lifetime),
-            action: None,
+            actions: Vec::new(),
         });
         while self.toasts.len() > TOAST_VISIBLE_CAP {
             self.toasts.pop_back();
@@ -7651,6 +7668,18 @@ impl AppShell {
         action: ToastAction,
         cx: &mut Context<Self>,
     ) {
+        self.push_actions_toast(kind, title, detail, vec![action], cx);
+    }
+
+    /// [`Self::push_action_toast`] with a button per action; gives the toast's id.
+    fn push_actions_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        actions: Vec<ToastAction>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
         self.toasts.push_front(Toast {
@@ -7659,13 +7688,13 @@ impl AppShell {
             title: title.into(),
             detail,
             expires_at: None,
-            action: Some(action),
+            actions,
         });
         while self.toasts.len() > TOAST_VISIBLE_CAP {
             let drop_idx = self
                 .toasts
                 .iter()
-                .rposition(|t| t.action.is_none())
+                .rposition(|t| t.actions.is_empty())
                 .or_else(|| self.toasts.len().checked_sub(1));
             match drop_idx {
                 Some(i) => {
@@ -7674,7 +7703,9 @@ impl AppShell {
                 None => break,
             }
         }
+        self.drop_unanswerable_reaches();
         cx.notify();
+        id
     }
 
     /// Handle a click on a toast action button. Routes per
@@ -7711,6 +7742,7 @@ impl AppShell {
                 // are already flushed synchronously on mutation.
                 cx.quit();
             }
+            ToastActionKind::AnswerReach(consent) => self.answer_reach(toast_id, consent, cx),
             ToastActionKind::OpenReleasesPage => {
                 if let Err(err) = crate::update::open_releases_page() {
                     self.push_toast(
@@ -7911,6 +7943,7 @@ impl AppShell {
         let before = self.toasts.len();
         self.toasts.retain(|t| t.id != id);
         if self.toasts.len() != before {
+            self.drop_unanswerable_reaches();
             cx.notify();
         }
     }
@@ -9678,7 +9711,7 @@ impl AppShell {
         // right id (mirrors the OpenSession handler's Tier 3).
         let (effective_agent_id, effective_auto_type) = match auto_type.clone() {
             Some(at) => (None, Some(at)),
-            None => match default_agent_launch_for(&self.settings) {
+            None => match default_agent_launch_for(&self.agent_registry) {
                 Some((id, at)) => (Some(id), at),
                 None => (None, None),
             },
@@ -10559,9 +10592,8 @@ fn push_non_empty_font_candidate(candidates: &mut Vec<String>, family: &str) {
 /// argv to the pty (same `Option` semantics
 /// `build_new_session_auto_type` already documents).
 fn default_agent_launch_for(
-    settings: &Settings,
+    registry: &codescope_core::AgentRegistry,
 ) -> Option<(SharedString, Option<SharedString>)> {
-    let registry = codescope_core::AgentRegistry::from_settings(settings);
     let profile = registry.get_default()?;
     let id: SharedString = profile.id.clone().into();
     let auto_type = codescope_core::build_new_session_auto_type(profile).map(SharedString::from);
@@ -10578,13 +10610,18 @@ fn notified_state(snap: &codescope_core::TelemetrySnapshot) -> codescope_core::S
     if snap.quiet_timeout { codescope_core::SessionState::Busy } else { snap.state }
 }
 
-fn tab_env() -> HashMap<String, String> {
+fn tab_env(tab_id: u64, agent_link: &std::path::Path) -> HashMap<String, String> {
     HashMap::from([
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
         ("TERM_PROGRAM".into(), "CodeScope".into()),
         ("TERM_PROGRAM_VERSION".into(), "0.0.1".into()),
         ("CODESCOPE_DEV".into(), String::new()),
+        (
+            codescope_core::agent_link::LINK_VAR.into(),
+            agent_link.to_string_lossy().into_owned(),
+        ),
+        (codescope_core::agent_link::TAB_VAR.into(), tab_id.to_string()),
     ])
 }
 
@@ -11278,7 +11315,7 @@ mod tests {
     #[test]
     fn default_agent_launch_for_default_settings_returns_claude() {
         let settings = Settings::default();
-        let (id, cmd) = default_agent_launch_for(&settings).expect("default present");
+        let (id, cmd) = default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).expect("default present");
         assert_eq!(id.as_ref(), "claude");
         assert_eq!(cmd.as_deref().map(|s| s.as_ref()), Some("claude"));
     }
@@ -11292,7 +11329,7 @@ mod tests {
             default_agent: "codex".into(),
             ..Settings::default()
         };
-        let (id, cmd) = default_agent_launch_for(&settings).expect("default present");
+        let (id, cmd) = default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).expect("default present");
         assert_eq!(id.as_ref(), "codex");
         let cmd = cmd.expect("codex profile has a command");
         assert!(
@@ -11322,7 +11359,7 @@ mod tests {
             }],
             ..Settings::default()
         };
-        let (id, cmd) = default_agent_launch_for(&settings).expect("default present");
+        let (id, cmd) = default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).expect("default present");
         assert_eq!(id.as_ref(), "custom");
         assert_eq!(cmd.as_deref().map(|s| s.as_ref()), Some("my-cli --init fresh"));
     }
@@ -11338,7 +11375,7 @@ mod tests {
             agents: vec![],
             ..Settings::default()
         };
-        assert!(default_agent_launch_for(&settings).is_some());
+        assert!(default_agent_launch_for(&codescope_core::AgentRegistry::from_settings(&settings)).is_some());
     }
 
     // ─── classify_activity_transition ──────────────────────────────
@@ -11457,7 +11494,9 @@ mod tests {
 
     #[test]
     fn a_tab_s_shell_starts_outside_the_dev_slot_codescope_runs_in() {
-        let env = tab_env();
+        let env = tab_env(7, std::path::Path::new("link.json"));
+        assert_eq!(env.get("CODESCOPE_TAB").map(String::as_str), Some("7"));
+        assert_eq!(env.get("CODESCOPE_AGENT_LINK").map(String::as_str), Some("link.json"));
         assert_eq!(env.get("CODESCOPE_DEV").map(String::as_str), Some(""));
         assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("CodeScope"));
     }

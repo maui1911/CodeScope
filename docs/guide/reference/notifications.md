@@ -8,7 +8,8 @@ is the item's number, `#M` the issue a pull request is for.
 - **OS notification:** the same title and text as the bell entry, from your operating system, sent
   only while CodeScope isn't the active window. On Windows a click on it opens nothing; the bell
   entry does.
-- **Toast:** a short message in the CodeScope window that goes away on its own.
+- **Toast:** a short message in the CodeScope window that goes away on its own, unless it has
+  buttons.
 
 Each error a toast, a bell entry or a card shows also gets a line in `board.log`, with the whole
 message. See [Files](files.md#in-codescopes-folders).
@@ -104,6 +105,14 @@ attention in a tab, and a new CodeScope release. See
 [Projects, worktrees, tabs and agents](../basics.md#the-bell).
 
 ## Toasts
+
+### Agents of other projects
+
+| Toast | Says |
+| --- | --- |
+| `<project>` wants to reach `<project>` | *Allow*, *Always allow* or *Deny*. Stays up for 5 minutes, and raises an OS notification while CodeScope isn't the active window. See [Let an agent ask the agent of another project](../how-to/reach-other-projects.md). |
+| Started an agent in `<project>` | The project whose agent asked for it. |
+| Could not keep "Always allow" | Why `projects.json` couldn't be written. This request went through. |
 
 ### Starting
 

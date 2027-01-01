@@ -5774,7 +5774,8 @@ impl Sidebar {
                     }),
                 )
             })
-            .when(is_repo, |menu| {
+            // What a project may reach is taken back there, so one without git needs it then too.
+            .when(is_repo || !project.may_reach.is_empty(), |menu| {
                 let project_id = project.id.clone();
                 menu.child(item(
                     "menu-project-settings",

@@ -3185,7 +3185,7 @@ impl AppShell {
         }
     }
 
-    fn keeping_focus<T>(
+    pub(super) fn keeping_focus<T>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4499,7 +4499,7 @@ impl AppShell {
         .detach();
     }
 
-    fn project_agent(&self, project: &Project) -> Option<AgentProfile> {
+    pub(super) fn project_agent(&self, project: &Project) -> Option<AgentProfile> {
         project
             .default_agent_id
             .as_deref()

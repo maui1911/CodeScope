@@ -25,6 +25,7 @@ The page lists the agents. Click one to show its settings next to the list.
 | Default agent | `defaultAgent` | Claude Code | The agent a new session starts, and a project that doesn't pick one. |
 | Extra arguments | `agentOverrides.<id>.args` | none | Added to every new and resumed session of that agent, after its own arguments. CodeScope types the command into the shell, so quotes work the way the shell reads them. |
 | Permission mode | `agentOverrides.<id>.permissionMode` | Not set | Claude Code only. Adds `--permission-mode <mode>` to every new and resumed session. *Not set* leaves the mode to Claude Code's own settings. See [Set Claude Code's permission mode](../how-to/permission-mode.md). |
+| Reach the agents of other projects | `agentOverrides.<id>.reachProjects` | off | Claude Code only. Gives every new and resumed session the tools to find another project's agent, or to start one. See [Let an agent ask the agent of another project](../how-to/reach-other-projects.md). |
 
 A changed agent applies from the next session that starts or resumes; a session that runs keeps
 what it started with.
